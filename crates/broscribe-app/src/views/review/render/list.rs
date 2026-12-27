@@ -46,13 +46,13 @@ impl ReviewView {
         cx: &Context<Self>,
         render: impl Fn(&Self, usize, &Window, &Context<Self>) -> AnyElement + 'static,
     ) -> Vec<AnyElement> {
+        if list.item_count() != count {
+            list.reset(count);
+        }
         if count < VIRTUAL_QUEUE_MIN {
             return (0..count)
                 .map(|ix| kit::focus_target(render(self, ix, window, cx)).into_any_element())
                 .collect();
-        }
-        if list.item_count() != count {
-            list.reset(count);
         }
         let height = (window.viewport_size().height * 0.62).max(window.rem_size() * 6.);
         let rows = kit::virtual_list(

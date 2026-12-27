@@ -1657,7 +1657,7 @@ fn link_directory_match(
     data_dir: &Path,
     person: &PersonId,
     found: &DirectoryMatch,
-) -> std::result::Result<PhotoOutcome, DirectoryMessage> {
+) -> std::result::Result<(Option<String>, DirectoryMessage), DirectoryMessage> {
     let current = match lib.load_person(person) {
         Ok(p) => Some(p),
         Err(Error::NotFound(_)) => None,
@@ -1689,18 +1689,29 @@ fn link_directory_match(
     let (Some(current), Some(email)) = (current, found.email.as_deref()) else {
         return Err(DirectoryMessage::Label(Key::PeopleStateLinkUnavailable));
     };
-    if let Some(spec) = link_edit(&current, email) {
-        cli.run_blocking_stdin(
-            &link_args(person, found),
-            ChildKind::Command,
-            spec_stdin(&spec),
-        )
-        .map_err(|e| DirectoryMessage::Command(Key::PeopleStateLinkFailed, e))?;
-    }
+    let added_email = if let Some(spec) = link_edit(&current, email) {
+        let edit = cli
+            .run_blocking_stdin(
+                &link_args(person, found),
+                ChildKind::Command,
+                spec_stdin(&spec),
+            )
+            .map_err(|e| DirectoryMessage::Command(Key::PeopleStateLinkFailed, e))?;
+        (edit["changed"] == true).then(|| email.trim().to_owned())
+    } else {
+        None
+    };
     let source = found.source.as_ref().map_or(PhotoSource::Google, |source| {
         PhotoSource::Microsoft(source.account.clone())
     });
-    request_photo(cli, lib, person, &source)
+    // The edit is already committed even if the account disappears before
+    // the separate photo command. Keep its confirmation and refresh the view.
+    let photo = match request_photo(cli, lib, person, &source) {
+        Ok(outcome) => DirectoryMessage::photo(outcome),
+        Err(error) if added_email.is_some() => error,
+        Err(error) => return Err(error),
+    };
+    Ok((added_email, photo))
 }
 
 /// Number of directory avatars loaded eagerly with the initial People list.
@@ -2157,12 +2168,15 @@ enum DirectoryMessage {
     Photo {
         heading: Key,
         errors: Vec<AccountProblem>,
-        added_email: Option<String>,
+    },
+    EmailAdded {
+        email: String,
+        photo: Box<DirectoryMessage>,
     },
 }
 
 impl DirectoryMessage {
-    fn photo(outcome: PhotoOutcome, added_email: Option<String>) -> Self {
+    fn photo(outcome: PhotoOutcome) -> Self {
         let heading = if outcome.photo.is_some() {
             Key::PeopleStatePhotoUpdated
         } else if outcome.errors.is_empty() {
@@ -2173,7 +2187,6 @@ impl DirectoryMessage {
         Self::Photo {
             heading,
             errors: outcome.errors,
-            added_email,
         }
     }
 
@@ -2188,25 +2201,19 @@ impl DirectoryMessage {
                 &core_user_text_in(locale, error),
                 "",
             ),
-            Self::Photo {
-                heading,
-                errors,
-                added_email,
-            } => {
+            Self::Photo { heading, errors } => {
                 let mut photo = i18n::t_in(locale, *heading).to_owned();
                 for error in errors {
                     photo.push(' ');
                     photo.push_str(&error.text_in(locale));
                 }
-                match added_email {
-                    Some(email) => i18n::fmt_in(
-                        locale,
-                        Key::PeopleStateEmailAdded,
-                        &[("email", email), ("photo", &photo)],
-                    ),
-                    None => photo,
-                }
+                photo
             }
+            Self::EmailAdded { email, photo } => i18n::fmt_in(
+                locale,
+                Key::PeopleStateEmailAdded,
+                &[("email", email), ("photo", &photo.text_in(locale))],
+            ),
         }
     }
 }
@@ -2924,7 +2931,13 @@ impl PeopleView {
         let samples: HashMap<_, _> = samples
             .map(|row| (&row.summary.id, row.voice_samples))
             .collect();
-        if current && (found.samples.iter()).all(|s| samples.contains_key(&s.person_id)) {
+        if current
+            && found.contributors.iter().all(|id| samples.contains_key(id))
+            && found
+                .samples
+                .iter()
+                .all(|s| samples.contains_key(&s.person_id))
+        {
             found.samples.retain(|s| samples[&s.person_id] > 0);
         } else {
             // The samples of someone merged went elsewhere: no total is better
@@ -3204,7 +3217,6 @@ impl PeopleView {
         let cli = self.state.read(cx).cli().clone();
         let lib = self.state.read(cx).library().clone();
         let data_dir = self.state.read(cx).paths().data_dir.clone();
-        let added_email = found.email.clone();
         let target = person.clone();
         let task = cx
             .background_executor()
@@ -3219,9 +3231,15 @@ impl PeopleView {
                 }
                 view.directory.linking = None;
                 view.directory.message = Some(match result {
-                    Ok(outcome) => {
+                    Ok((added_email, photo)) => {
                         view.reload(cx);
-                        DirectoryMessage::photo(outcome, added_email)
+                        match added_email {
+                            Some(email) => DirectoryMessage::EmailAdded {
+                                email,
+                                photo: Box::new(photo),
+                            },
+                            None => photo,
+                        }
                     }
                     Err(message) => message,
                 });
@@ -3329,7 +3347,7 @@ impl PeopleView {
                 view.directory.message = Some(match result {
                     Ok(outcome) => {
                         view.reload(cx);
-                        DirectoryMessage::photo(outcome, None)
+                        DirectoryMessage::photo(outcome)
                     }
                     Err(message) => message,
                 });
@@ -4894,7 +4912,7 @@ mod tests {
         let problem = parse_photo(&serde_json::json!({
             "errors": [{"integration":"google","code":"schema","message":private}]
         }));
-        let problem = DirectoryMessage::photo(problem, None);
+        let problem = DirectoryMessage::photo(problem);
         let playback = SamplePlayback {
             active: Some("current".into()),
             status: Some(SampleStatus::Loading),
@@ -5917,11 +5935,11 @@ mod tests {
         }));
         assert_eq!(outcome.photo, Some(PathBuf::from("/synthetic/p.img")));
         assert_eq!(
-            DirectoryMessage::photo(outcome, None).text_in(i18n::Locale::EnUs),
+            DirectoryMessage::photo(outcome).text_in(i18n::Locale::EnUs),
             "Photo updated. microsoft-graph: Access denied."
         );
         assert!(
-            DirectoryMessage::photo(PhotoOutcome::default(), None)
+            DirectoryMessage::photo(PhotoOutcome::default())
                 .text_in(i18n::Locale::EnUs)
                 .starts_with("The selected account")
         );

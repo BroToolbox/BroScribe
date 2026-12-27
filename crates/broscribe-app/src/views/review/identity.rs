@@ -198,6 +198,7 @@ impl Identification {
 pub(super) struct MergeSelection {
     preview: PersonMergePreview,
     keep: PersonId,
+    similarity: Option<(f32, usize)>,
 }
 
 #[derive(Default)]
@@ -245,6 +246,8 @@ enum HistoryEdit {
     Short(ops::BulkDismiss),
 }
 
+const HISTORY_LIMIT: usize = 20;
+
 impl ReviewIdentity {
     pub(super) fn can_replay(&self, redo: bool) -> bool {
         !self.saving
@@ -260,37 +263,58 @@ impl ReviewIdentity {
         label: Key,
         outcome: ReviewText,
         edit: Option<ops::ReviewEdit>,
-    ) {
-        self.redo_edits.clear();
-        if let Some(edit) = edit {
-            self.push(HistoryEntry {
-                generation: 0,
-                label,
-                outcome,
-                edit: HistoryEdit::Identity(Box::new(edit)),
-            });
-        }
+    ) -> u64 {
+        self.push(
+            label,
+            outcome,
+            edit.map(|edit| HistoryEdit::Identity(Box::new(edit))),
+        )
     }
 
     pub(super) fn remember_short(&mut self, receipt: ops::BulkDismiss) {
         if !receipt.is_empty() {
-            self.redo_edits.clear();
-            self.push(HistoryEntry {
-                generation: 0,
-                label: Key::ReviewShortHistory,
-                outcome: Key::ReviewShortDone.into(),
-                edit: HistoryEdit::Short(receipt),
-            });
+            self.push(
+                Key::ReviewShortHistory,
+                Key::ReviewShortDone.into(),
+                Some(HistoryEdit::Short(receipt)),
+            );
         }
     }
 
-    fn push(&mut self, mut entry: HistoryEntry) {
+    fn push(&mut self, label: Key, outcome: ReviewText, edit: Option<HistoryEdit>) -> u64 {
+        self.redo_edits.clear();
+        // A successful identification can lack a reversible edit. Its session
+        // result must still have a distinct ID from the previous decision.
         self.edit_generation += 1;
-        entry.generation = self.edit_generation;
-        if self.undo_edits.len() == 20 {
-            self.undo_edits.remove(0);
+        if let Some(edit) = edit {
+            self.push_entry(
+                HistoryEntry {
+                    generation: self.edit_generation,
+                    label,
+                    outcome,
+                    edit,
+                },
+                false,
+            );
         }
-        self.undo_edits.push(entry);
+        self.edit_generation
+    }
+
+    fn push_entry(&mut self, entry: HistoryEntry, into_redo: bool) {
+        if into_redo {
+            self.redo_edits.push(entry);
+        } else {
+            self.undo_edits.push(entry);
+        }
+        // Partial bulk replay leaves both a retry and an opposite receipt.
+        // Keep both stack tops and discard the oldest applied edit first.
+        while self.undo_edits.len() + self.redo_edits.len() > HISTORY_LIMIT {
+            if self.undo_edits.len() > 1 {
+                self.undo_edits.remove(0);
+            } else {
+                self.redo_edits.remove(0);
+            }
+        }
     }
 }
 
@@ -340,6 +364,7 @@ impl ReviewView {
                         view.identity.merge = Some(MergeSelection {
                             keep: preview.keep.clone(),
                             preview: preview.clone(),
+                            similarity: None,
                         });
                         view.identity.manual_merge = Some(preview);
                     }
@@ -679,14 +704,13 @@ impl ReviewView {
                 view.identity.saving = false;
                 match result {
                     Ok(((label, message, learning, changed, named, kind), edit)) => {
+                        let generation = view.identity.remember(label, message.clone(), edit);
                         if let Some(key) = &selected
                             && let Some((outcome, named)) = named
                             && !named.is_empty()
                         {
-                            view.focus_intend(key, outcome);
-                            view.focus_named(key, named);
+                            view.focus_named(generation, key, outcome, named);
                         }
-                        view.identity.remember(label, message.clone(), edit);
                         view.clear_identity_preview(cx);
                         // The checked group is out of date once some of it is named.
                         view.clear_focus_selection();
@@ -800,12 +824,10 @@ impl ReviewView {
                 let label = entry.label;
                 match result {
                     Ok(()) => {
-                        let to = if redo {
-                            &mut view.identity.undo_edits
-                        } else {
-                            &mut view.identity.redo_edits
-                        };
-                        to.push(entry);
+                        if let Some(focus) = &mut view.focus {
+                            focus.replay_name(entry.generation, redo);
+                        }
+                        view.identity.push_entry(entry, !redo);
                         view.message_kind = StatusKind::Done;
                         let key = if redo {
                             Key::ReviewRedid
@@ -823,12 +845,7 @@ impl ReviewView {
                     }
                     Err(e) => {
                         if e.code() != "identity_edit_changed" {
-                            let from = if redo {
-                                &mut view.identity.redo_edits
-                            } else {
-                                &mut view.identity.undo_edits
-                            };
-                            from.push(entry);
+                            view.identity.push_entry(entry, redo);
                         }
                         view.message_kind = StatusKind::Failed;
                         view.message = Some(ReviewText::failure(
@@ -879,29 +896,24 @@ impl ReviewView {
             let (receipt, result) = task.await;
             view.update(cx, |view, cx| {
                 view.identity.saving = false;
-                let generation = &mut view.identity.edit_generation;
-                let mut entry = |edit| {
-                    *generation += 1;
-                    HistoryEntry {
-                        generation: *generation,
-                        label,
-                        outcome: Key::ReviewShortDone.into(),
-                        edit: HistoryEdit::Short(edit),
+                let mut keep = |edit: ops::BulkDismiss, into_redo| {
+                    if !edit.is_empty() {
+                        view.identity.edit_generation += 1;
+                        view.identity.push_entry(
+                            HistoryEntry {
+                                generation: view.identity.edit_generation,
+                                label,
+                                outcome: Key::ReviewShortDone.into(),
+                                edit: HistoryEdit::Short(edit),
+                            },
+                            into_redo,
+                        );
                     }
                 };
-                let (from, to) = if redo {
-                    (&mut view.identity.redo_edits, &mut view.identity.undo_edits)
-                } else {
-                    (&mut view.identity.undo_edits, &mut view.identity.redo_edits)
-                };
-                if !receipt.is_empty() {
-                    from.push(entry(receipt));
-                }
+                keep(receipt, redo);
                 match result {
                     Ok((outcome, opposite)) => {
-                        if !opposite.is_empty() {
-                            to.push(entry(opposite));
-                        }
+                        keep(opposite, !redo);
                         view.finish_short_decision(redo, &outcome, cx);
                     }
                     Err(error) => {
@@ -1105,6 +1117,11 @@ mod tests {
             cx.notify();
         });
         click(&mut visual, "duplicate-review-1", Role::Button);
+        let metrics = |visual: &mut VisualTestContext| {
+            let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+            tree.read(tree.find("duplicate-voice-1")).1.to_owned()
+        };
+        let original = metrics(&mut visual);
         let mut person = lib.load_person(&fixture.jose).unwrap();
         person.name = "José Updated".into();
         ops::with_index(&lib, |tx, index| {
@@ -1112,7 +1129,8 @@ mod tests {
             index.upsert_person(tx, &person)
         })
         .unwrap();
-        let fresh = load_review(&lib).unwrap();
+        let mut fresh = load_review(&lib).unwrap();
+        fresh.identity.duplicates[0].meeting_count += 1;
         let revision = fresh.identity.duplicates[0].revision.clone();
         view.update(&mut visual, |view, cx| {
             view.apply_rows(view.generation, Ok(fresh), cx);
@@ -1122,6 +1140,7 @@ mod tests {
             assert_ne!(shown.revision, revision);
             assert!(!shown.names.contains(&person.name));
         });
+        assert_eq!(metrics(&mut visual), original);
         click(&mut visual, "duplicate-confirm-1", Role::Button);
         click(&mut visual, "duplicate-merge-yes", Role::Button);
         visual.run_until_parked();
@@ -1198,6 +1217,34 @@ mod tests {
                 assert!(view.message().unwrap().contains("pending merge changed"));
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_split_bulk_history_keeps_the_retry_and_opposite_within_the_limit() {
+        let mut history = ReviewIdentity::default();
+        let push = |history: &mut ReviewIdentity| {
+            history.push(
+                Key::ReviewShortHistory,
+                Key::ReviewShortDone.into(),
+                Some(HistoryEdit::Short(ops::BulkDismiss::default())),
+            )
+        };
+        for _ in 0..HISTORY_LIMIT {
+            push(&mut history);
+        }
+        let retry = history.undo_edits.last().unwrap().generation;
+        // A partial undo keeps the retry and sends the successful subset to Redo.
+        let mut opposite = history.undo_edits.last().unwrap().clone();
+        history.edit_generation += 1;
+        opposite.generation = history.edit_generation;
+        history.push_entry(opposite, true);
+        assert_eq!(history.undo_edits.last().unwrap().generation, retry);
+        assert_eq!(history.redo_edits.last().unwrap().generation, retry + 1);
+        let successful = history.redo_edits.pop().unwrap();
+        history.push_entry(successful, false);
+        assert_eq!(history.undo_edits.len(), HISTORY_LIMIT);
+        push(&mut history);
+        assert_eq!(history.undo_edits.len(), HISTORY_LIMIT);
     }
 
     #[gpui::test]

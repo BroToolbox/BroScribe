@@ -1116,15 +1116,16 @@ impl PeopleView {
                         },
                     ))
                 });
+        let pane = pane.when_some(self.detail_error.as_ref(), |pane, error| {
+            pane.child(kit::retry_line(
+                "person-detail-state",
+                people_failure(Key::PeopleListPersonFailed, error, cx),
+                cx,
+                |this, _, cx| this.load_detail(cx),
+            ))
+        });
         let Some(detail) = &self.detail else {
-            let pane = if let Some(error) = &self.detail_error {
-                pane.child(kit::retry_line(
-                    "person-detail-state",
-                    people_failure(Key::PeopleListPersonFailed, error, cx),
-                    cx,
-                    |this, _, cx| this.load_detail(cx),
-                ))
-            } else if self.detail_loading {
+            let pane = if self.detail_loading {
                 pane.child(
                     kit::status_line(
                         "person-detail-loading",

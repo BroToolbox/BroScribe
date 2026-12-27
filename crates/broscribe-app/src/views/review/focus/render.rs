@@ -17,6 +17,18 @@ fn key_hint(key: &'static str) -> Option<Kbd> {
     Keystroke::parse(key).ok().map(Kbd::new)
 }
 
+// Clips are ranked independently of the transcript. A repeated line cannot
+// be attributed to a particular time by text, even if only one clip survived.
+fn excerpt_start(text: &str, excerpts: &[String], clips: &[SampleClip]) -> Option<f64> {
+    let text = text.trim();
+    if text.is_empty() || excerpts.iter().filter(|line| line.trim() == text).count() != 1 {
+        return None;
+    }
+    let mut matching = clips.iter().filter(|clip| clip.text.trim() == text);
+    let clip = matching.next()?;
+    matching.next().is_none().then_some(clip.start)
+}
+
 impl ReviewView {
     fn focus_reference_button(
         &self,
@@ -486,18 +498,10 @@ impl ReviewView {
             .take(2)
             .enumerate()
             .map(|(qi, text)| {
-                let timestamp = row
-                    .samples
-                    .iter()
-                    .find(|clip| clip.text.trim() == text.trim());
+                let timestamp = excerpt_start(text, &row.entry.sample_text, &row.samples);
                 let source = timestamp.map_or_else(
                     || meeting.to_owned(),
-                    |clip| {
-                        format!(
-                            "{meeting} · {}",
-                            crate::ui::format::format_clock(clip.start)
-                        )
-                    },
+                    |start| format!("{meeting} · {}", crate::ui::format::format_clock(start)),
                 );
                 div()
                     .id(("identify-quote", qi))
@@ -1205,22 +1209,14 @@ impl ReviewView {
         } else {
             i18n::t(Key::ReviewDone, cx)
         };
-        let meetings: HashSet<_> = answers
-            .iter()
-            .filter_map(|answer| focus.changed_meetings.get(&answer.key))
-            .flatten()
-            .collect();
+        let meetings = focus.named_meeting_count();
         let mut words = vec![i18n::plural(
             PluralKey::ReviewAnswers,
             answers.len() as u64,
             cx,
         )];
-        if !meetings.is_empty() {
-            words.push(i18n::plural(
-                PluralKey::ReviewNamedIn,
-                meetings.len() as u64,
-                cx,
-            ));
+        if meetings > 0 {
+            words.push(i18n::plural(PluralKey::ReviewNamedIn, meetings as u64, cx));
         }
         if skipped > 0 {
             words.push(i18n::fmt(
@@ -1319,9 +1315,7 @@ impl ReviewView {
             .border_color(cx.theme().border)
             .child(div().text_role(TextRole::Label).child(voice))
             .when_else(
-                self.focus
-                    .as_ref()
-                    .is_some_and(|focus| focus.changed_meetings.contains_key(&answer.key)),
+                matches!(answer.outcome, Outcome::Named(_) | Outcome::Linked { .. }),
                 |row| row.child(kit::badge(BadgeTone::Named, outcome.clone(), cx)),
                 |row| {
                     row.child(
@@ -1407,4 +1401,20 @@ impl ReviewView {
             self.identify_scroll.set_offset(offset);
         }
     }
+}
+
+#[test]
+fn repeated_excerpts_or_clips_have_no_inferred_timestamp() {
+    let excerpts = ["Again".to_owned(), " Again ".to_owned()];
+    let clips = [20., 5.].map(|start| SampleClip {
+        start,
+        end: start + 1.,
+        text: "Again".into(),
+    });
+    assert_eq!(excerpt_start("Again", &excerpts, &clips[..1]), None);
+    assert_eq!(excerpt_start("Again", &excerpts[..1], &clips), None);
+    assert_eq!(
+        excerpt_start("Again", &excerpts[..1], &clips[1..]),
+        Some(5.)
+    );
 }

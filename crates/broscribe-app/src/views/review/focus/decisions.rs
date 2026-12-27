@@ -77,25 +77,27 @@ impl ReviewView {
             self.wait_for_write(cx);
             return;
         }
-        let staged = self.take_staged_name();
-        let Some(row) = self.rows.iter().find(|row| row.key() == key) else {
+        let Some(ix) = self.rows.iter().position(|row| row.key() == key) else {
             self.report_stale_selection(cx);
             return;
         };
-        if let Some(staged) = staged
-            && (staged.key != key || row.speaker_revision().as_ref() != Some(&staged.revision))
-        {
-            self.report_stale_selection(cx);
-            return;
-        }
+        // The R shortcut can arrive even when there is no suggestion to reject.
         let person = if reject {
-            let Some(person) = accept_target(&row.entry.item).cloned() else {
+            let Some(person) = accept_target(&self.rows[ix].entry.item).cloned() else {
                 return;
             };
             Some(person)
         } else {
             None
         };
+        let staged = self.take_staged_name();
+        let row = &self.rows[ix];
+        if let Some(staged) = staged
+            && (staged.key != key || row.speaker_revision().as_ref() != Some(&staged.revision))
+        {
+            self.report_stale_selection(cx);
+            return;
+        }
         let group = if self.focus.is_some() {
             self.displayed_group(&key)
         } else {

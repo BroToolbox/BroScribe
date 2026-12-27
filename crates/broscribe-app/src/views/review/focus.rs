@@ -111,6 +111,14 @@ pub enum Phase {
     Finished,
 }
 
+#[derive(Debug)]
+struct NamingDecision {
+    key: RowKey,
+    outcome: Outcome,
+    meetings: Vec<MeetingId>,
+    applied: bool,
+}
+
 /// The focused mode's own state; everything else is the queue's.
 #[derive(Debug, Default)]
 pub struct FocusMode {
@@ -124,7 +132,9 @@ pub struct FocusMode {
     intents: HashMap<RowKey, Outcome>,
     answers: Vec<Answer>,
     selection: Option<(RowKey, Arc<identity::Group>, HashSet<MeetingId>)>,
-    changed_meetings: HashMap<RowKey, HashSet<MeetingId>>,
+    /// One representative can be named in several partial batches. Track
+    /// each write by its history generation so undo affects only that batch.
+    names: HashMap<u64, NamingDecision>,
     /// Possible duplicates skipped (by their pair's IDs).
     skipped_pairs: HashSet<(String, String)>,
     /// The voice last shown in this mode, to reset the card scroll on change.
@@ -197,6 +207,32 @@ impl FocusMode {
 
     pub fn answers(&self) -> &[Answer] {
         &self.answers
+    }
+
+    fn named_meeting_count(&self) -> usize {
+        self.names
+            .values()
+            .filter(|decision| decision.applied)
+            .flat_map(|decision| &decision.meetings)
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    pub(super) fn replay_name(&mut self, generation: u64, redo: bool) {
+        let Some(decision) = self.names.get_mut(&generation) else {
+            return;
+        };
+        decision.applied = redo;
+        if redo {
+            self.intents
+                .insert(decision.key.clone(), decision.outcome.clone());
+        } else {
+            if self.intents.get(&decision.key) == Some(&decision.outcome) {
+                self.intents.remove(&decision.key);
+            }
+            self.answers
+                .retain(|answer| answer.key != decision.key || answer.outcome != decision.outcome);
+        }
     }
 
     /// The position of the voice shown among the voices seen ("2 of 7"), with
@@ -783,15 +819,24 @@ impl ReviewView {
 
     pub(super) fn focus_named(
         &mut self,
+        generation: u64,
         key: &RowKey,
-        meetings: impl IntoIterator<Item = MeetingId>,
+        outcome: Outcome,
+        meetings: Vec<MeetingId>,
     ) {
         if let Some(focus) = &mut self.focus {
-            focus
-                .changed_meetings
-                .entry(key.clone())
-                .or_default()
-                .extend(meetings);
+            focus.intend(key, outcome.clone());
+            // A new decision clears Redo, so inactive names cannot return.
+            focus.names.retain(|_, decision| decision.applied);
+            focus.names.insert(
+                generation,
+                NamingDecision {
+                    key: key.clone(),
+                    outcome,
+                    meetings,
+                    applied: true,
+                },
+            );
         }
     }
 
@@ -1433,8 +1478,28 @@ mod tests {
             assert_eq!(first, s.jose);
             press(&window, cx, "1");
             assert_eq!(named(&lib, &s, 1), (Assignment::None, None));
+            press(&window, cx, "r");
             press(&window, cx, "enter");
             assert_eq!(named(&lib, &s, 1), (Assignment::Confirmed, Some(first)));
+            for redo in [false, true] {
+                window
+                    .update(cx, |view, _, cx| view.replay_identity(redo, cx))
+                    .unwrap();
+                cx.run_until_parked();
+                window
+                    .update(cx, |view, _, _| {
+                        let focus = view.focused_mode().unwrap();
+                        assert_eq!(focus.named_meeting_count(), usize::from(redo));
+                        assert_eq!(
+                            focus.answers().iter().any(|answer| {
+                                answer.key == (s.meeting.clone(), sid(1))
+                                    && matches!(answer.outcome, Outcome::Named(_))
+                            }),
+                            redo
+                        );
+                    })
+                    .unwrap();
+            }
         }
 
         #[gpui::test]
@@ -2214,6 +2279,11 @@ mod tests {
                     .update(cx, |view, window, _| {
                         assert!(view.displayed_group(&primary).is_none());
                         assert!(view.replay_target(false).is_some());
+                        let focus = view.focused_mode().unwrap();
+                        assert_eq!(focus.named_meeting_count(), 1);
+                        if !stopped {
+                            assert!(!focus.answers().iter().any(|answer| answer.key == primary));
+                        }
                         let message = view.message().unwrap();
                         assert!(message.contains("in 1 meeting"), "{message}");
                         assert_eq!(

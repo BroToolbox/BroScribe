@@ -1020,6 +1020,26 @@ fn fill_secondary_lists(view: &mut ReviewView, n: u32) -> Vec<String> {
     ]
 }
 
+#[gpui::test]
+fn live_keyboard_paging_stops_when_the_list_becomes_inline(cx: &mut TestAppContext) {
+    let (view, visual, _, _dir) = long_review_queue(cx, 8);
+    view.update(visual, |view, cx| {
+        fill_secondary_lists(view, 8);
+        cx.notify();
+    });
+    visual.update(crate::ui::a11y_tree::draw_and_read);
+    view.update(visual, |view, cx| {
+        assert_eq!(view.live_list.item_count(), 8);
+        view.live.pop();
+        cx.notify();
+    });
+    visual.update(crate::ui::a11y_tree::draw_and_read);
+    assert_eq!(
+        view.read_with(visual, |view, _| view.live_list.item_count()),
+        7
+    );
+}
+
 /// Round 14: the review page's other long lists, at Standard and Largest.
 /// The dismissed and short lists, like the queue, are one Tab stop each, the
 /// selected row; after the wheel moved it away, Tab and Shift+Tab still
@@ -2035,6 +2055,37 @@ fn double_check_history_relabels_the_saved_name_and_undone_decision(cx: &mut Tes
                     && node.name == expected
             }));
         });
+    }
+}
+
+#[gpui::test]
+fn double_check_distinguishes_namesakes_in_headings_and_actions(cx: &mut TestAppContext) {
+    let (window, _lib, s, _dir) = open_double_check_review(cx);
+    let ids = [s.ana, s.ana_other];
+    let name = "Synthetic contact";
+    window
+        .update(cx, |view, _, cx| {
+            let checks = view.identity_checks.as_mut().unwrap().as_mut().unwrap();
+            checks.groups = ids
+                .iter()
+                .map(|id| ops::IdentityCheckGroup {
+                    person_id: id.clone(),
+                    person_name: name.into(),
+                    meeting_count: 1,
+                    alert_indices: vec![],
+                    sample_outlier_indices: vec![],
+                })
+                .collect();
+            cx.notify();
+        })
+        .unwrap();
+    let tree = rendered(window, cx);
+    for id in ids {
+        let label = profile_name_in(Locale::EnUs, &id, name);
+        for part in ["toggle", "person"] {
+            let node = tree.find(&format!("identity-check-{part}/{id}"));
+            assert!(tree.read(node).1.contains(&label));
+        }
     }
 }
 

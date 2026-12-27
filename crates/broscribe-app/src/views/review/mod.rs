@@ -2588,9 +2588,7 @@ impl ReviewView {
                     // the recheck it requested, and follow the recheck.
                     Ok(Done::Named(naming, edit)) => {
                         let key = (focus_id.clone(), speaker_id);
-                        view.focus_intend(&key, focus::Outcome::Named(naming.person_name.clone()));
-                        view.focus_named(&key, [focus_id.clone()]);
-                        view.identity.remember(
+                        let generation = view.identity.remember(
                             Key::ReviewIdentification,
                             ReviewText::new(|locale| {
                                 i18n::fmt_in(
@@ -2610,6 +2608,12 @@ impl ReviewView {
                                 )
                             }),
                             edit.map(|edit| *edit),
+                        );
+                        view.focus_named(
+                            generation,
+                            &key,
+                            focus::Outcome::Named(naming.person_name.clone()),
+                            vec![focus_id.clone()],
                         );
                         view.recheck_focus = Some((focus_id, meeting_title));
                         view.recheck_hidden = None;

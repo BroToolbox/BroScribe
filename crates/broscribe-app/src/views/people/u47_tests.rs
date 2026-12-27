@@ -741,6 +741,26 @@ fn empty_and_loading_people_and_detail_show_the_correct_header(cx: &mut TestAppC
         assert!(position(checks) < position(directory));
         assert!(position(directory) < position(forget));
     });
+
+    // A failed refresh keeps the last snapshot usable, with a visible retry.
+    let prints = lib
+        .person_dir(&b.id)
+        .join(broscribe_core::paths::VOICEPRINTS_JSON);
+    std::fs::write(&prints, "{corrupt").unwrap();
+    people.update(&mut visual, |view, cx| view.load_detail(cx));
+    visual.run_until_parked();
+    let tree = visual.update(draw_and_read);
+    tree.find("person-contact-heading");
+    tree.find("person-detail-state-retry");
+    std::fs::remove_file(prints).unwrap();
+    people.update(&mut visual, |view, cx| view.load_detail(cx));
+    visual.run_until_parked();
+    assert!(
+        visual
+            .update(draw_and_read)
+            .all("person-detail-state")
+            .is_empty()
+    );
 }
 
 #[gpui::test]
@@ -1865,6 +1885,79 @@ fn record_your_voice_opens_setup_at_the_voice_step(cx: &mut TestAppContext) {
     visual.update(|_, cx| {
         let assistant = crate::ui::setup_window::show(&state, &setup_deps(), cx).unwrap();
         assert_eq!(assistant.read(cx).step(), crate::views::setup::Step::Voice);
+    });
+}
+
+#[gpui::test]
+fn directory_link_keeps_the_saved_email_when_the_photo_fails(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let person = Person::new(PersonId::random(), "Synthetic contact");
+    save_people(&lib, &[&person]);
+    let mut updated = person.clone();
+    let email = "directory@example.invalid";
+    updated.emails.push(email.into());
+    let photos = std::sync::atomic::AtomicBool::new(false);
+    let app = state_with_fake_cli(
+        dir.path(),
+        lib.clone(),
+        move |req, _| {
+            let command = req.joined();
+            if command.contains("people edit") {
+                save_people(&lib, &[&updated]);
+                return Ok(serde_json::json!({"changed": true}));
+            }
+            if command.contains("people photo")
+                && !photos.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(CliError::answered("account_not_found", "Account removed."));
+            }
+            Ok(serde_json::json!({}))
+        },
+        cx,
+    );
+    let (people, window) = mounted(&app, cx);
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    select(&people, &person, &mut visual);
+    people.update(&mut visual, |view, cx| {
+        view.directory.search = Some(DirectorySearch {
+            results: vec![DirectoryMatch {
+                integration: IntegrationId::Google,
+                generation: 0,
+                source: None,
+                name: None,
+                email: Some(email.into()),
+            }],
+            errors: vec![],
+        });
+        view.link_directory_match(0, cx);
+    });
+    visual.run_until_parked();
+    people.update(&mut visual, |view, cx| {
+        assert_eq!(view.detail().unwrap().person.emails, [email]);
+        let message = view
+            .directory
+            .message
+            .as_ref()
+            .unwrap()
+            .text_in(i18n::Locale::EnUs);
+        assert!(
+            message.starts_with(&format!("Added {email}. Couldn't get the photo.")),
+            "{message}"
+        );
+        // A second photo lookup does not add the same email again.
+        view.link_directory_match(0, cx);
+    });
+    visual.run_until_parked();
+    people.read_with(&visual, |view, cx| {
+        let message = view
+            .directory
+            .message
+            .as_ref()
+            .unwrap()
+            .text_in(i18n::locale(cx));
+        assert_eq!(message, i18n::t(Key::PeopleStateNoPhoto, cx));
     });
 }
 
@@ -3695,19 +3788,39 @@ fn no_count_of_saved_voices_outlives_its_samples(cx: &mut TestAppContext) {
         "remove",
         "forget voice",
         "forget person",
+        "forget clean profile",
         "merge",
         "another model",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (lib, ana, zoe) = saved_voices_fixture(dir.path());
-        keep_only_the_doubt(&lib, &zoe);
+        let clean = way == "forget clean profile";
+        if clean {
+            lib.write(|tx| {
+                let mut prints = tx.library().load_voiceprints(&zoe.id)?;
+                prints.embeddings.retain(|p| p.id == "vp-0");
+                tx.save_voiceprints(&prints)
+            })
+            .unwrap();
+        } else {
+            keep_only_the_doubt(&lib, &zoe);
+        }
         let second = Person::new(PersonId::parse("p-000003").unwrap(), "Zoe Second");
         save_people(&lib, &[&second]);
         let (app, people, mut visual) = voices_page(dir.path(), &lib, cx);
         click(&mut visual, "people-check-voices", Role::Button);
-        assert_eq!(samples_to_check(&people, &visual), 1);
+        assert_eq!(samples_to_check(&people, &visual), usize::from(!clean));
         let old = people.update(&mut visual, |view, _| {
             let found = view.saved_voices.as_ref().unwrap().as_ref().unwrap();
+            if clean {
+                assert_eq!(found.checked, 1);
+                assert!(
+                    found
+                        .samples
+                        .iter()
+                        .all(|sample| sample.person_id != zoe.id)
+                );
+            }
             found.clone()
         });
         select(&people, &zoe, &mut visual);
