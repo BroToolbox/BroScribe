@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use broscribe_core::index::{
     self, ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, Index, IndexDatabase,
-    IndexRevision, PersonSummary,
+    IndexRevision, PersonProfile,
 };
 use broscribe_core::library::Library;
 use broscribe_core::schema::{Action, ActionStatus, StatusSource};
@@ -122,7 +122,7 @@ pub(super) struct Catalog {
     decisions: Vec<Arc<DecisionItem>>,
     pub manual_actions: usize,
     pub summary_meetings: usize,
-    pub people: Vec<PersonSummary>,
+    pub people: Vec<PersonProfile>,
     pub by_person: HashMap<PersonId, usize>,
     pub owners: Arc<[OptionItem]>,
     pub meetings: Arc<[OptionItem]>,
@@ -138,7 +138,7 @@ impl Catalog {
     fn read(index: &Index, locale: Locale) -> Result<Self> {
         let actions = index.list_actions(&ActionQuery::default())?;
         let decisions = index.list_decisions(&DecisionQuery::default())?;
-        let mut people = index.list_people()?;
+        let mut people = index.list_person_profiles()?;
         people.sort_by_key(|person| {
             (
                 !person.is_self,

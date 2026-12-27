@@ -674,7 +674,7 @@ impl FilterChoices {
             }
             Err(e) => return Err(e),
         };
-        let people = index.list_people()?;
+        let people = index.list_person_profiles()?;
         let unnamed_self = people
             .iter()
             .position(|p| p.is_self && p.name.trim().is_empty());

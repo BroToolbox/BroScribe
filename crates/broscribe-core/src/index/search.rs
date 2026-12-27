@@ -338,6 +338,19 @@ pub(crate) struct IndexedReviewItem {
     pub audio: Option<ReviewAudio>,
 }
 
+/// An indexed profile without the speaker statistics in [`PersonSummary`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersonProfile {
+    pub id: PersonId,
+    pub name: String,
+    pub is_self: bool,
+    pub aliases: Vec<String>,
+    pub emails: Vec<String>,
+    pub company: Option<String>,
+    pub role: Option<String>,
+    pub hue: u8,
+}
+
 /// A person with the meetings and talk time they are named in
 /// (`confirmed` or `auto` speakers).
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -3410,19 +3423,19 @@ impl Index {
             .collect()
     }
 
-    /// Every indexed person by name, with meeting count and talk time.
-    pub fn list_people(&self) -> Result<Vec<PersonSummary>> {
-        self.read_snapshot_without_vectors(|| self.list_people_in_snapshot())
+    /// Every indexed profile in [`Self::list_people`] order, without reading speakers.
+    pub fn list_person_profiles(&self) -> Result<Vec<PersonProfile>> {
+        self.read_snapshot_without_vectors(|| self.person_profiles_in_snapshot())
     }
 
-    fn list_people_in_snapshot(&self) -> Result<Vec<PersonSummary>> {
-        type Raw = (String, String, bool, i64, Option<String>, Option<String>);
+    fn person_profiles_in_snapshot(&self) -> Result<Vec<PersonProfile>> {
         let (company, role) = if self.version >= PERSON_CRM_VERSION {
             ("p.company", "p.role")
         } else {
             ("NULL", "NULL")
         };
-        let rows: Vec<Raw> = {
+        let mut profiles = Vec::new();
+        {
             let mut stmt = self
                 .conn
                 .prepare(&format!(
@@ -3430,21 +3443,56 @@ impl Index {
                      FROM people p ORDER BY p.name_fold, p.id",
                 ))
                 .map_err(db)?;
-            stmt.query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })
-            .map_err(db)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(db)?
+            let mut rows = stmt.query([]).map_err(db)?;
+            while let Some(row) = rows.next().map_err(db)? {
+                let id = PersonId::parse(&row.get::<_, String>(0).map_err(db)?)
+                    .map_err(|e| bad_row("person ID", e))?;
+                profiles.push(PersonProfile {
+                    hue: person_hue(&id, row.get(3).map_err(db)?),
+                    id,
+                    name: row.get(1).map_err(db)?,
+                    is_self: row.get(2).map_err(db)?,
+                    company: row.get(4).map_err(db)?,
+                    role: row.get(5).map_err(db)?,
+                    aliases: Vec::new(),
+                    emails: Vec::new(),
+                });
+            }
+        }
+        if profiles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let grouped = |sql: &str| -> Result<HashMap<String, Vec<String>>> {
+            let mut map: HashMap<String, Vec<String>> = HashMap::new();
+            let mut stmt = self.conn.prepare(sql).map_err(db)?;
+            let mut rows = stmt.query([]).map_err(db)?;
+            while let Some(row) = rows.next().map_err(db)? {
+                map.entry(row.get(0).map_err(db)?)
+                    .or_default()
+                    .push(row.get(1).map_err(db)?);
+            }
+            Ok(map)
         };
-        if rows.is_empty() {
+        let mut aliases_by_person =
+            grouped("SELECT person_id, alias FROM person_aliases ORDER BY rowid")?;
+        let mut emails_by_person =
+            grouped("SELECT person_id, email FROM person_emails ORDER BY rowid")?;
+        for profile in &mut profiles {
+            let id = profile.id.as_str();
+            profile.aliases = aliases_by_person.remove(id).unwrap_or_default();
+            profile.emails = emails_by_person.remove(id).unwrap_or_default();
+        }
+        Ok(profiles)
+    }
+
+    /// Every indexed person by name, with meeting count and talk time.
+    pub fn list_people(&self) -> Result<Vec<PersonSummary>> {
+        self.read_snapshot_without_vectors(|| self.list_people_in_snapshot())
+    }
+
+    fn list_people_in_snapshot(&self) -> Result<Vec<PersonSummary>> {
+        let profiles = self.person_profiles_in_snapshot()?;
+        if profiles.is_empty() {
             return Ok(Vec::new());
         }
         let mut stats: HashMap<String, (i64, f64)> = HashMap::new();
@@ -3466,37 +3514,20 @@ impl Index {
                 );
             }
         }
-        let grouped = |sql: &str| -> Result<HashMap<String, Vec<String>>> {
-            let mut map: HashMap<String, Vec<String>> = HashMap::new();
-            let mut stmt = self.conn.prepare(sql).map_err(db)?;
-            let mut rows = stmt.query([]).map_err(db)?;
-            while let Some(row) = rows.next().map_err(db)? {
-                map.entry(row.get(0).map_err(db)?)
-                    .or_default()
-                    .push(row.get(1).map_err(db)?);
-            }
-            Ok(map)
-        };
-        let mut aliases_by_person =
-            grouped("SELECT person_id, alias FROM person_aliases ORDER BY rowid")?;
-        let mut emails_by_person =
-            grouped("SELECT person_id, email FROM person_emails ORDER BY rowid")?;
-        rows.into_iter()
-            .map(|(id_str, name, is_self, hue, company, role)| {
-                let (meetings, talk_s) = stats.get(&id_str).copied().unwrap_or((0, 0.0));
-                let aliases = aliases_by_person.remove(&id_str).unwrap_or_default();
-                let emails = emails_by_person.remove(&id_str).unwrap_or_default();
-                let id = PersonId::parse(&id_str).map_err(|e| bad_row("person ID", e))?;
-                let hue = person_hue(&id, hue);
+        profiles
+            .into_iter()
+            .map(|profile| {
+                let (meetings, talk_s) =
+                    stats.get(profile.id.as_str()).copied().unwrap_or((0, 0.0));
                 Ok(PersonSummary {
-                    id,
-                    name,
-                    is_self,
-                    aliases,
-                    emails,
-                    company,
-                    role,
-                    hue,
+                    id: profile.id,
+                    name: profile.name,
+                    is_self: profile.is_self,
+                    aliases: profile.aliases,
+                    emails: profile.emails,
+                    company: profile.company,
+                    role: profile.role,
+                    hue: profile.hue,
                     meetings: as_u32(meetings)?,
                     talk_s,
                 })

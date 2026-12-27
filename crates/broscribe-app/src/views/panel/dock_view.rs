@@ -69,7 +69,7 @@ impl RecordingPanel {
         let people = cx.background_executor().spawn(async move {
             let root = library.root();
             match broscribe_core::index::Index::open_readonly(root) {
-                Ok(index) => index.list_people().unwrap_or_default(),
+                Ok(index) => index.list_person_profiles().unwrap_or_default(),
                 Err(_) => Vec::new(),
             }
         });
