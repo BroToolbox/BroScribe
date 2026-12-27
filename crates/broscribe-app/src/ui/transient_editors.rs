@@ -15,7 +15,7 @@ use super::scroll_regions::test_only;
 
 /// What opens the surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Opener {
+pub(super) enum Opener {
     /// gpui-component `Popover::new`.
     Popover,
     /// `window.open_dialog`.
@@ -172,7 +172,7 @@ const SURFACES: &[Surface] = &[
 ];
 
 /// One opener found in the sources: file, enclosing function, kind.
-type Found = (String, String, Opener);
+pub(super) type Found = (String, String, Opener);
 
 #[derive(Default)]
 struct Openers {
@@ -249,21 +249,13 @@ impl<'ast> Visit<'ast> for Openers {
     }
 }
 
-/// Every opener in the shipping sources.
-fn found_openers() -> Vec<Found> {
-    let mut all = Vec::new();
-    for (name, source) in super::scroll_regions::shipping() {
-        let file = syn::parse_file(source).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let mut openers = Openers::default();
-        openers.visit_file(&file);
-        all.extend(
-            openers
-                .found
-                .into_iter()
-                .map(|(function, opener)| (name.clone(), function, opener)),
-        );
-    }
-    all
+pub(super) fn found_openers(name: &str, file: &syn::File) -> impl Iterator<Item = Found> {
+    let mut openers = Openers::default();
+    openers.visit_file(file);
+    openers
+        .found
+        .into_iter()
+        .map(move |(function, opener)| (name.to_owned(), function, opener))
 }
 
 fn count(items: impl IntoIterator<Item = Found>) -> BTreeMap<Found, usize> {
@@ -276,7 +268,7 @@ fn count(items: impl IntoIterator<Item = Found>) -> BTreeMap<Found, usize> {
 
 #[test]
 fn every_transient_editor_closes_on_escape() {
-    let found = count(found_openers());
+    let found = count(super::tests::SOURCE_CHECKS.openers.iter().cloned());
     let listed = count(
         SURFACES
             .iter()

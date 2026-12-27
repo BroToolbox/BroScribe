@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use super::{retired_words, sources};
 use crate::i18n::{ALL_ENTRIES, Locale};
-use crate::ui::scroll_regions::{rust_sources, shipping, test_only};
+use crate::ui::scroll_regions::{rust_sources, test_only};
 use proc_macro2::{TokenStream, TokenTree};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
@@ -145,7 +145,7 @@ fn in_window_controls_use_sentence_case_and_second_person() {
     assert_eq!(control_problem("Change my languages"), Some("first person"));
     assert_eq!(control_problem("Change Languages"), Some("title case"));
     let mut findings = Vec::new();
-    for copy in &*APP_COPY {
+    for copy in &super::SOURCE_CHECKS.copy {
         let path = &copy.path;
         for (line, key) in &copy.control_keys {
             for label in &ENGLISH[key.as_str()] {
@@ -1225,28 +1225,28 @@ fn bound(values: &[(String, Expr)], path: &syn::Path) -> Option<usize> {
 type Found = Vec<(usize, String)>;
 
 /// What [`AppCopy`] finds in one app source.
-struct FileCopy {
+pub(super) struct FileCopy {
     path: String,
     shown: Found,
     sentences: Found,
     control_keys: Found,
 }
 
-fn app_copy<'a>(sources: impl IntoIterator<Item = &'a (String, String)>) -> Vec<FileCopy> {
-    let files: Vec<_> = sources
-        .into_iter()
-        .map(|(path, source)| {
-            let file = syn::parse_file(source).unwrap_or_else(|err| panic!("{path}: {err}"));
+pub(super) fn app_copy<'a>(files: impl Iterator<Item = (&'a str, syn::File)>) -> Vec<FileCopy> {
+    let mut parameters = TextParameters::default();
+    let files: Vec<_> = files
+        .filter(|(_, file)| !test_only(&file.attrs))
+        .map(|(path, mut file)| {
+            parameters.visit_file(&file);
+            // AppCopy skips these modules. Release large inline test suites
+            // before holding files for the cross-file text-parameter pass.
+            file.items
+                .retain(|item| !matches!(item, syn::Item::Mod(m) if test_only(&m.attrs)));
             (path, file)
         })
-        .filter(|(_, file)| !test_only(&file.attrs))
         .collect();
-    let mut parameters = TextParameters::default();
     files
-        .iter()
-        .for_each(|(_, file)| parameters.visit_file(file));
-    files
-        .iter()
+        .into_iter()
         .map(|(path, file)| {
             let mut copy = AppCopy {
                 parameters: &parameters,
@@ -1255,9 +1255,9 @@ fn app_copy<'a>(sources: impl IntoIterator<Item = &'a (String, String)>) -> Vec<
                 sentences: BTreeSet::new(),
                 control_keys: Vec::new(),
             };
-            copy.visit_file(file);
+            copy.visit_file(&file);
             FileCopy {
-                path: (*path).clone(),
+                path: path.to_owned(),
                 shown: copy.shown.into_iter().collect(),
                 sentences: copy.sentences.into_iter().collect(),
                 control_keys: copy.control_keys,
@@ -1266,14 +1266,12 @@ fn app_copy<'a>(sources: impl IntoIterator<Item = &'a (String, String)>) -> Vec<
         .collect()
 }
 
-static APP_COPY: LazyLock<Vec<FileCopy>> = LazyLock::new(|| app_copy(shipping()));
-
 #[test]
 fn app_texts_come_from_the_catalogue() {
     let accepted = [SHOWN_AS_WRITTEN, INTERNAL_SENTENCES];
     let mut unused: BTreeSet<_> = accepted.concat().into_iter().collect();
     let mut findings = BTreeSet::new();
-    for copy in &*APP_COPY {
+    for copy in &super::SOURCE_CHECKS.copy {
         let path = &copy.path;
         for (found, accepted) in [&copy.shown, &copy.sentences].into_iter().zip(accepted) {
             for (line, words) in found {
@@ -1302,8 +1300,10 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
             fn tabs(id: impl Into<ElementId>, labels: impl IntoIterator<Item = SharedString>) {}
             impl Editor { fn row(&self, row_id: SharedString, name: Option<SharedString>) {} }
         "#;
-        let sources = [kit, source].map(|source| ("view.rs".to_owned(), source.to_owned()));
-        let copy = app_copy(&sources).pop().unwrap();
+        let files = [kit, source]
+            .into_iter()
+            .map(|text| ("view.rs", syn::parse_file(text).unwrap()));
+        let copy = app_copy(files).pop().unwrap();
         [copy.shown, copy.sentences, copy.control_keys]
             .map(|found| found.into_iter().map(|(_, words)| words).collect())
     };

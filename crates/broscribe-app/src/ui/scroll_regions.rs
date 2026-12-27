@@ -168,7 +168,7 @@ pub(super) fn test_only(attrs: &[syn::Attribute]) -> bool {
 }
 
 #[derive(Default)]
-struct Scan {
+pub(super) struct Scan {
     functions: Vec<String>,
     /// Kit scroll areas: (function, constructor).
     areas: Vec<(String, String)>,
@@ -390,17 +390,7 @@ pub(super) fn shipping() -> impl Iterator<Item = &'static (String, String)> {
 }
 
 fn scans() -> &'static [(String, Scan)] {
-    static SCANS: OnceLock<Vec<(String, Scan)>> = OnceLock::new();
-    SCANS.get_or_init(|| {
-        shipping()
-            .map(|(name, source)| {
-                let file = syn::parse_file(source).unwrap_or_else(|e| panic!("{name}: {e}"));
-                let mut scan = Scan::default();
-                scan.visit_file(&file);
-                (name.clone(), scan)
-            })
-            .collect()
-    })
+    &super::tests::SOURCE_CHECKS.regions
 }
 
 /// The text of `fn name`'s body in `source`, skipping braces in literals.

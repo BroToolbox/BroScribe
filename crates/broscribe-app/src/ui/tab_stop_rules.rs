@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 
 use syn::visit::{self, Visit};
 
-use super::scroll_regions::{shipping, test_only};
+use super::scroll_regions::test_only;
 
 /// Methods that continue the element they are called on in a closure.
 const CONTINUATIONS: &[&str] = &["when", "when_some", "when_none", "when_else", "map"];
@@ -149,7 +149,7 @@ struct Function {
 }
 
 #[derive(Default)]
-struct Scan {
+pub(super) struct Scan {
     file: String,
     functions_stack: Vec<String>,
     findings: Vec<Finding>,
@@ -277,18 +277,21 @@ impl<'ast> Visit<'ast> for Scan {
     }
 }
 
-/// The calls GPUI ignores in `sources` (file name, text).
-fn ignored_tab_calls<'a>(sources: impl IntoIterator<Item = &'a (String, String)>) -> Vec<String> {
-    // Functions by name, with the file that defines each.
+pub(super) fn scan(name: &str, file: &syn::File) -> Scan {
+    let mut scan = Scan {
+        file: name.to_owned(),
+        ..Scan::default()
+    };
+    scan.visit_file(file);
+    scan
+}
+
+/// Resolve calls only after collecting functions from every file.
+pub(super) fn ignored_tab_calls(scans: impl IntoIterator<Item = Scan>) -> Vec<String> {
     let mut functions: BTreeMap<String, Vec<(String, Function)>> = BTreeMap::new();
     let mut candidates = Vec::new();
-    for (name, source) in sources {
-        let file = syn::parse_file(source).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let mut scan = Scan {
-            file: name.clone(),
-            ..Scan::default()
-        };
-        scan.visit_file(&file);
+    for scan in scans {
+        let name = scan.file;
         for (function, found) in scan.functions {
             functions
                 .entry(function)
@@ -360,7 +363,7 @@ fn ignored_tab_calls<'a>(sources: impl IntoIterator<Item = &'a (String, String)>
 
 #[test]
 fn a_div_takes_its_tab_behaviour_from_its_handle() {
-    let findings = ignored_tab_calls(shipping());
+    let findings = &super::tests::SOURCE_CHECKS.tabs;
     assert!(
         findings.is_empty(),
         "GPUI ignores these calls; give the focus handle its Tab behaviour \
@@ -403,7 +406,7 @@ fn the_tab_stop_rule_sees_through_closures_helpers_and_aliases() {
                 .child(play_text(Button::new("j"), "Play").tab_stop(false))
         }
     "#;
-    let findings = ignored_tab_calls(&[("probe.rs".into(), source.into())]);
+    let findings = ignored_tab_calls([scan("probe.rs", &syn::parse_file(source).unwrap())]);
     let functions: Vec<&str> = findings
         .iter()
         .map(|finding| {
