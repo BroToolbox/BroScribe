@@ -4608,6 +4608,19 @@ fn google_client_secret_removal_and_revoking_sign_out_have_json_shapes() {
     assert_eq!(refused["error"]["code"], "sign_out_first", "{refused}");
     assert!(deps.secrets.get(&secret).unwrap().is_some());
 
+    let (code, stale) = command(
+        &deps,
+        &[
+            "integrations",
+            "logout",
+            "google",
+            "--revoke-at-google",
+            "--generation",
+            "0",
+        ],
+    );
+    assert_eq!(code, 1, "{stale}");
+    assert_eq!(stale["error"]["code"], "superseded");
     // Nothing is stored to revoke, so nothing is sent to Google.
     let (code, logout) = command(
         &deps,

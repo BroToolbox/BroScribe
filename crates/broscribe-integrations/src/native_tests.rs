@@ -40,6 +40,7 @@ impl SecretStore for NoSecrets {
 #[derive(Default)]
 struct Gated {
     fake: FakeSystemCalendar,
+    listing_error: Mutex<Option<&'static str>>,
     gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     authorization_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
@@ -83,6 +84,12 @@ impl SystemCalendar for Gated {
         self.fake.request_access()
     }
     fn calendars(&self) -> broscribe_platform::Result<Vec<SystemCalendarInfo>> {
+        if let Some(code) = self.listing_error.lock().unwrap().take() {
+            return Err(broscribe_platform::Error::Service {
+                code,
+                message: "synthetic listing failure".into(),
+            });
+        }
         self.fake.calendars()
     }
     fn events(
@@ -497,6 +504,47 @@ fn disconnect_or_reconfigure_during_a_query_discards_its_result() {
     assert_eq!(cache.events.len(), 1);
     assert_eq!(cache.events[0].id, "personal-1");
     h.assert_no_oauth_side_effects();
+}
+
+#[test]
+fn connect_and_configure_fence_revocations_before_access_returns() {
+    let calendar = granted_with_two_calendars();
+    let h = Harness::with(calendar.clone());
+    let configure = || {
+        h.service
+            .configure_native_calendars(CalendarProvider::EventKit, &["work".into()])
+    };
+    h.connect().unwrap();
+    configure().unwrap();
+    for connect in [false, true] {
+        let generation = h.sync().unwrap().events[0].account_generation.unwrap();
+        calendar.set_authorization(CalendarAuthorization::Denied);
+        let result = if connect { h.connect() } else { configure() };
+        assert_eq!(result.unwrap_err().code(), "calendar_denied");
+        // Restore the grant before any status or authority poll can observe the denial.
+        calendar.set_authorization(CalendarAuthorization::Granted);
+        assert!(!h.cache_file_exists());
+        let state = h.state();
+        assert!(state.generation > generation);
+        assert_eq!(state.status, AccountStatus::Active);
+        assert_eq!(state.native_calendar_ids, ["work"]);
+    }
+
+    let generation = h.sync().unwrap().events[0].account_generation.unwrap();
+    *calendar.listing_error.lock().unwrap() = Some("busy");
+    assert_eq!(configure().unwrap_err().code(), "busy");
+    assert_eq!(h.state().generation, generation);
+    assert!(h.cache_file_exists());
+    *calendar.listing_error.lock().unwrap() = Some("calendar_denied");
+    assert_eq!(configure().unwrap_err().code(), "calendar_denied");
+    assert!(h.state().generation > generation);
+    assert!(!h.cache_file_exists());
+
+    let generation = h.sync().unwrap().events[0].account_generation.unwrap();
+    calendar.set_authorization(CalendarAuthorization::WriteOnly);
+    *calendar.fake.request_result.lock().unwrap() = CalendarAuthorization::Granted;
+    assert!(h.connect().unwrap().state.generation > generation);
+    assert!(!h.cache_file_exists());
 }
 
 #[test]

@@ -912,7 +912,7 @@ impl Integrations {
                 // never revives old caches or journal stamps. Report the fenced state.
                 if revoked {
                     match self.revoke_native(id, state.generation) {
-                        Ok(()) | Err(IntegrationError::Superseded(_)) => {}
+                        Ok(_) | Err(IntegrationError::Superseded(_)) => {}
                         Err(error) => return Err(error),
                     }
                     state = self.account_state(id)?;
@@ -1148,8 +1148,13 @@ impl Integrations {
         let id = IntegrationId::of_provider(provider);
         let native = self.native()?;
         let _request = NativeRequest::begin(&self.coordinators[&id].native_request)?;
-        let generation = self.state(id, |_, s| Ok(s.generation))?;
-        let authorization = match native.authorization()? {
+        let (mut generation, status) = self.state(id, |_, s| Ok((s.generation, s.status)))?;
+        let authorization = native.authorization()?;
+        if status == AccountStatus::Active && authorization != CalendarAuthorization::Granted {
+            // Even a prompt that immediately restores access must not revive the old copy.
+            generation = self.revoke_native(id, generation)?;
+        }
+        let authorization = match authorization {
             CalendarAuthorization::NotDetermined | CalendarAuthorization::WriteOnly => {
                 native.request_access()?
             }
@@ -1196,11 +1201,17 @@ impl Integrations {
         if status != AccountStatus::Active {
             return Err(IntegrationError::SignedOut(id.to_string()));
         }
-        require_granted(native.authorization()?)?;
+        self.require_native_access(id, generation, native.authorization()?)?;
         let selected = if calendar_ids.is_empty() {
             Vec::new()
         } else {
-            let eligible = native.calendars()?;
+            let eligible = match native.calendars() {
+                Err(error) if is_revocation(error.code()) => {
+                    self.revoke_native(id, generation)?;
+                    return Err(error.into());
+                }
+                result => result?,
+            };
             let mut selected: Vec<String> = Vec::with_capacity(calendar_ids.len());
             for wanted in calendar_ids {
                 if !eligible.iter().any(|c| c.id == *wanted) {
@@ -1309,7 +1320,7 @@ impl Integrations {
         }
         if self.native()?.authorization()? != CalendarAuthorization::Granted {
             match self.revoke_native(id, generation) {
-                Ok(()) | Err(IntegrationError::Superseded(_)) => return Ok(None),
+                Ok(_) | Err(IntegrationError::Superseded(_)) => return Ok(None),
                 Err(error) => return Err(error),
             }
         }
@@ -1351,22 +1362,36 @@ impl Integrations {
         )
     }
 
+    fn require_native_access(
+        &self,
+        id: IntegrationId,
+        generation: u64,
+        authorization: CalendarAuthorization,
+    ) -> Result<()> {
+        if let Err(error) = require_granted(authorization) {
+            self.revoke_native(id, generation)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// A native provider's permission was observed revoked or limited at `generation`:
     /// advance the generation durably, then drop its copy. The opt-in and selection stay;
     /// only a new grant and read publish again. Repeated denied polls keep the generation.
-    fn revoke_native(&self, id: IntegrationId, generation: u64) -> Result<()> {
+    fn revoke_native(&self, id: IntegrationId, generation: u64) -> Result<u64> {
         self.state_tx(id, |tx| {
             Self::fence(id, generation, &tx.s)?;
             let cache = tx.dir.join(CALENDAR_FILE);
             if tx.s.capabilities.calendar == Capability::Denied && !cache.exists() {
-                return Ok(());
+                return Ok(generation);
             }
             tx.s.generation = bump(generation)?;
             tx.s.last_sync = None;
             tx.s.capabilities.calendar = Capability::Denied;
             // Fence pending reads durably even if removing the copy fails.
             tx.persist()?;
-            remove_file_if_exists(&cache)
+            remove_file_if_exists(&cache)?;
+            Ok(tx.s.generation)
         })
     }
 
@@ -1421,6 +1446,16 @@ impl Integrations {
     /// transaction with no lock held, even when local cleanup failed; both results are
     /// returned. When both fail the user removes access at Google themselves.
     pub fn logout_and_revoke(&self, id: IntegrationId) -> Result<GoogleSignOut> {
+        self.logout_and_revoke_checked(id, None)
+    }
+
+    /// Bind a delayed confirmation to the sign-in the user saw. Check under
+    /// the same lock as sign-out, before capturing anything for revocation.
+    pub fn logout_and_revoke_checked(
+        &self,
+        id: IntegrationId,
+        generation: Option<u64>,
+    ) -> Result<GoogleSignOut> {
         if id != IntegrationId::Google {
             return Err(service_error(
                 "revocation_unsupported",
@@ -1430,9 +1465,15 @@ impl Integrations {
         // Outside the transaction, so it survives a failed sign-out. `None`: never read.
         let mut captured = None;
         let local = self.state_tx(id, |tx| {
+            if generation.is_some_and(|expected| expected != tx.s.generation) {
+                return Err(IntegrationError::Superseded(id.to_string()));
+            }
             captured = Some(self.stored_refresh_token(&tx.s));
             self.sign_out(id, tx, AccountStatus::SignedOut)
         });
+        if let Err(error @ IntegrationError::Superseded(_)) = local {
+            return Err(error);
+        }
         let remote_revocation = match captured {
             // Missing endpoint settings never hide the local result.
             Some(Ok(Some(token))) => match self
@@ -2085,14 +2126,7 @@ impl Integrations {
         if status != AccountStatus::Active {
             return Err(IntegrationError::SignedOut(id.to_string()));
         }
-        let require_access = || -> Result<()> {
-            if let Err(error) = require_granted(native.authorization()?) {
-                // Revoked or limited: drop the copy rather than serve it until a new grant.
-                self.revoke_native(id, generation)?;
-                return Err(error);
-            }
-            Ok(())
-        };
+        let require_access = || self.require_native_access(id, generation, native.authorization()?);
         require_access()?;
         // Mark a fresh authorized read before querying the platform. A second
         // revocation must fence it even if the first already removed the

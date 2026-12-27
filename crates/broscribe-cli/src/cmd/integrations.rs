@@ -212,9 +212,7 @@ fn open(ctx: &Ctx<'_>) -> Result<(Integrations, InvalidTables)> {
 /// Why `id`'s own settings are unusable: its table, or the `[integration]`
 /// key itself, did not parse.
 fn config_error(invalid: &InvalidTables, id: IntegrationId) -> Option<&String> {
-    invalid
-        .get(id.as_str())
-        .or_else(|| invalid.get("integration"))
+    invalid.get(id.as_str())
 }
 
 /// Every integration with usable settings; a malformed table disables only
@@ -367,11 +365,17 @@ fn revocation_note(outcome: &RevocationOutcome) -> String {
 /// `logout google --revoke-at-google`: the local sign-out, then the explicit revocation
 /// at Google. Both results are always reported; a failed local sign-out also fails the
 /// command (with an `error` beside the revocation outcome).
-fn logout_and_revoke(ctx: &mut Ctx<'_>, id: IntegrationId) -> Result<Value> {
+fn logout_and_revoke(
+    ctx: &mut Ctx<'_>,
+    id: IntegrationId,
+    generation: Option<u64>,
+) -> Result<Value> {
     ctx.note(format!(
         "Signing out, then asking Google to revoke this sign-in. Google revokes every permission granted to your OAuth project, for every data folder, Mac or tool signed in with it. If anything fails, remove your OAuth app at {GOOGLE_PERMISSIONS}."
     ));
-    let done = service(ctx)?.logout_and_revoke(id).map_err(core)?;
+    let done = service(ctx)?
+        .logout_and_revoke_checked(id, generation)
+        .map_err(core)?;
     let note = revocation_note(&done.remote_revocation);
     ctx.note(&note);
     let mut value = json!({
@@ -863,6 +867,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: IntegrationsCmd) -> Result<()> {
         IntegrationsCmd::Logout {
             integration,
             revoke_at_google,
+            generation,
         } => {
             let id: IntegrationId = integration.into();
             if revoke_at_google && id != IntegrationId::Google {
@@ -893,7 +898,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: IntegrationsCmd) -> Result<()> {
                     false,
                 )
             } else if revoke_at_google {
-                (logout_and_revoke(ctx, id)?, true)
+                (logout_and_revoke(ctx, id, generation)?, true)
             } else {
                 let service = service(ctx)?;
                 service.logout(id).map_err(core)?;

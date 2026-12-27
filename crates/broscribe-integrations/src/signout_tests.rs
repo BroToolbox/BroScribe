@@ -73,7 +73,14 @@ fn revoking_sign_out_sends_the_stored_refresh_token_once_after_the_local_sign_ou
         })
     };
     let i = signed_in(&server, secrets.clone(), tmp.path());
-    let done = i.logout_and_revoke(IntegrationId::Google).unwrap();
+    let generation = google_state(tmp.path()).generation;
+    let stale = i.logout_and_revoke_checked(IntegrationId::Google, Some(generation - 1));
+    assert!(matches!(stale, Err(IntegrationError::Superseded(_))));
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert_eq!(google_state(tmp.path()).status, AccountStatus::Active);
+    let done = i
+        .logout_and_revoke_checked(IntegrationId::Google, Some(generation))
+        .unwrap();
     assert_eq!(done.local, Ok(()));
     assert_eq!(
         done.remote_revocation,

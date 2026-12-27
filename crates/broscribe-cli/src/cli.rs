@@ -4317,6 +4317,9 @@ pub(crate) enum IntegrationsCmd {
         /// while to apply it.
         #[arg(long)]
         revoke_at_google: bool,
+        /// Refuse revocation if the Google sign-in has changed since confirmation.
+        #[arg(long, requires = "revoke_at_google")]
+        generation: Option<u64>,
     },
     /// Refresh calendar data for connected integrations.
     Sync { integration: Option<IntegrationArg> },

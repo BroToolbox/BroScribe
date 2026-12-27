@@ -56,6 +56,28 @@ fn enable_optional(h: &Accounts, account: MicrosoftAccount) -> MicrosoftAccount 
 }
 
 #[test]
+fn a_removed_account_no_longer_reports_its_previous_access_block() {
+    let h = Accounts::new();
+    let a = h.add("a");
+    h.age_refresh(&a.account);
+    *h.cloud.oauth_error.lock().unwrap() =
+        Some(json!({"error":"invalid_grant","error_codes":[53003]}));
+    assert_eq!(
+        h.service.keep_account_alive(&a.account).unwrap_err().code(),
+        "conditional_access_blocked"
+    );
+    h.service.remove_account(&a.account, a.generation).unwrap();
+    let from = Utc::now();
+    assert_eq!(
+        h.service
+            .sync_account(&a.account, from, from + Delta::days(1))
+            .unwrap_err()
+            .code(),
+        "account_not_found"
+    );
+}
+
+#[test]
 fn removed_identity_adds_a_fresh_handle_and_never_revives_old_secret_or_authority() {
     let h = Accounts::new();
     *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
@@ -1173,6 +1195,47 @@ fn removing_one_route_keeps_the_others_and_route_reads_report_retained_copies() 
         "invalid_calendar_target"
     );
     assert_eq!(current(&h, &a.account), removed);
+}
+
+#[test]
+fn removals_report_remaining_capability_and_a_missing_copy() {
+    let h = Accounts::new();
+    *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
+    let a = enable_optional(&h, h.add("a"));
+    let a = h.select(&a, &[own(), shared(), group()]);
+    h.cloud
+        .denied
+        .lock()
+        .unwrap()
+        .push("/api/me/calendars/shared-copy/calendarView".into());
+    let read = h.sync(&a.account);
+    assert_eq!(read.outcome, AccountSyncOutcome::Partial);
+    assert_eq!(read.event_count, 2);
+    let remove = |account: &MicrosoftAccount, target: &CalendarTarget| {
+        h.service
+            .remove_calendar_target(
+                &account.account,
+                account.generation,
+                account.selection_generation,
+                target,
+            )
+            .unwrap()
+    };
+    let available = remove(&current(&h, &a.account), &shared());
+    assert_eq!(available.account.calendar, Capability::Available);
+    assert_eq!(current(&h, &a.account), available.account);
+
+    std::fs::remove_file(account_files(&h, &a.account).join(CALENDAR_FILE)).unwrap();
+    let missing = remove(&available.account, &group());
+    assert_eq!(missing.copy_error.unwrap().code, "io");
+    assert_eq!(missing.account.selected_calendars, [own()]);
+    assert_eq!(missing.account.route_reads[0].copy, RouteCopy::Empty);
+    assert_eq!(missing.account.route_reads[0].cached_events, 0);
+    assert_eq!(current(&h, &a.account), missing.account);
+
+    let empty = remove(&missing.account, &own());
+    assert!(empty.copy_error.is_none());
+    assert_eq!(empty.account.calendar, Capability::NotRequested);
 }
 
 #[test]

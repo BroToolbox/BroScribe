@@ -527,12 +527,12 @@ impl Integrations {
     /// a change while the request ran, so none is reported as `superseded`.
     fn admit_account(&self, stored: &StoredAccount) -> Result<()> {
         let id = integration_id(stored.view.account.integration);
-        if stored.view.access_error.as_deref() == Some("conditional_access_blocked") {
-            return Err(IntegrationError::ConditionalAccessBlocked);
-        }
         match stored.view.status {
             AccountStatus::SignedOut => {
                 Err(service_error("account_not_found", "account was removed"))
+            }
+            _ if stored.view.access_error.as_deref() == Some("conditional_access_blocked") => {
+                Err(IntegrationError::ConditionalAccessBlocked)
             }
             AccountStatus::ReauthRequired => Err(IntegrationError::ReauthRequired(id.to_string())),
             AccountStatus::Active => {
@@ -752,13 +752,7 @@ impl Integrations {
                 }
             }
             stored.view.last_sync = Some(now);
-            stored.view.calendar = match outcome {
-                AccountSyncOutcome::Available => Capability::Available,
-                AccountSyncOutcome::NoSelection => Capability::NotRequested,
-                AccountSyncOutcome::Partial => Capability::Partial,
-                AccountSyncOutcome::Denied => Capability::Denied,
-                AccountSyncOutcome::Error => Capability::Error,
-            };
+            stored.view.calendar = sync_capability(outcome);
             stored.view.shared_calendars =
                 route_capability(&targets, false, stored.view.shared_calendars);
             stored.view.microsoft365_groups =
@@ -818,8 +812,8 @@ impl Integrations {
             stored.view.target_results.retain(|t| &t.target != target);
             stored.view.route_reads.retain(|t| &t.target != target);
             stored.readable_targets.retain(|t| t != target);
-            if stored.view.selected_calendars.is_empty() {
-                stored.view.calendar = Capability::NotRequested;
+            if stored.view.selected_calendars.is_empty() || !stored.view.target_results.is_empty() {
+                stored.view.calendar = sync_capability(sync_outcome(&stored.view.target_results));
             }
             // Persist `copy_stale = true` in the first save whenever readable siblings remain
             // so a process exit or post-rename dir-sync failure after this save still protects
@@ -831,7 +825,14 @@ impl Integrations {
             let mut dropped_older_sibling = false;
             let carried = read_json_opt::<CalendarCache>(&cache_path).and_then(|cache| {
                 let Some(mut cache) = cache else {
-                    return Ok(false);
+                    return if has_readable_siblings {
+                        Err(IntegrationError::io(
+                            &cache_path,
+                            std::io::ErrorKind::NotFound.into(),
+                        ))
+                    } else {
+                        Ok(())
+                    };
                 };
                 cache.events.retain_mut(|event| {
                     let Some(stamp) = &mut event.remote else {
@@ -851,15 +852,14 @@ impl Integrations {
                     stamp.selection_generation = selection_generation;
                     true
                 });
-                write_json_private(&cache_path, &cache)?;
-                Ok(true)
+                write_json_private(&cache_path, &cache)
             });
             let error = match carried {
-                Ok(carried_copy) => {
+                Ok(()) => {
                     // Clear `copy_stale` only after generation-matched carry-over succeeds,
                     // preserving any earlier unresolved stale state (`was_copy_stale`).
-                    let desired_stale = has_readable_siblings
-                        && (was_copy_stale || !carried_copy || dropped_older_sibling);
+                    let desired_stale =
+                        has_readable_siblings && (was_copy_stale || dropped_older_sibling);
                     let stored = &mut r.accounts[index];
                     if stored.copy_stale != desired_stale {
                         stored.copy_stale = desired_stale;
@@ -1169,6 +1169,16 @@ pub(super) fn refresh_scopes(stored: &StoredAccount) -> Vec<String> {
         scopes.insert(0, "offline_access".into());
     }
     scopes
+}
+
+fn sync_capability(outcome: AccountSyncOutcome) -> Capability {
+    match outcome {
+        AccountSyncOutcome::Available => Capability::Available,
+        AccountSyncOutcome::NoSelection => Capability::NotRequested,
+        AccountSyncOutcome::Partial => Capability::Partial,
+        AccountSyncOutcome::Denied => Capability::Denied,
+        AccountSyncOutcome::Error => Capability::Error,
+    }
 }
 
 fn sync_outcome(targets: &[CalendarTargetResult]) -> AccountSyncOutcome {

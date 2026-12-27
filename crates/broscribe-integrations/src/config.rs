@@ -198,6 +198,7 @@ pub struct IntegrationsConfig {
 
 /// `[integration.<name>]` tables whose settings did not parse, by table name, each with a
 /// message naming only the table and the TOML type error (never the document text).
+/// A malformed parent marks each built-in integration invalid.
 pub type InvalidTables = BTreeMap<String, String>;
 
 impl IntegrationsConfig {
@@ -267,10 +268,13 @@ impl IntegrationsConfig {
                 }
             }
             Some(_) => {
-                invalid.insert(
-                    "integration".into(),
-                    "[integration] must contain one table per integration".into(),
-                );
+                // "integration" itself can also be the literal name of a child table.
+                for id in IntegrationId::ALL {
+                    invalid.insert(
+                        id.to_string(),
+                        "[integration] must contain one table per integration".into(),
+                    );
+                }
             }
         }
         Ok((config, invalid))
@@ -280,10 +284,7 @@ impl IntegrationsConfig {
     /// never affects it, while its own malformed table fails closed as `not_configured`.
     pub fn load_settings(data_dir: &Path, id: IntegrationId) -> Result<IntegrationSettings> {
         let (config, invalid) = Self::load_isolated(data_dir)?;
-        if let Some(message) = invalid
-            .get(id.as_str())
-            .or_else(|| invalid.get("integration"))
-        {
+        if let Some(message) = invalid.get(id.as_str()) {
             return Err(IntegrationError::NotConfigured(
                 id.to_string(),
                 message.clone(),
@@ -510,6 +511,37 @@ client_id = "retired-native"
             IntegrationId::of_provider(CalendarProvider::EventKit),
             IntegrationId::SystemCalendar
         );
+    }
+
+    #[test]
+    fn a_child_named_integration_is_not_the_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = Config::path(tmp.path());
+        std::fs::write(
+            &path,
+            r#"
+[integration.integration]
+client_id = 123
+[integration.google]
+client_id = "synthetic-google"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            IntegrationsConfig::load_settings(tmp.path(), IntegrationId::Google)
+                .unwrap()
+                .client_id(),
+            Some("synthetic-google")
+        );
+        std::fs::write(path, "integration = 123").unwrap();
+        for id in IntegrationId::ALL {
+            assert_eq!(
+                IntegrationsConfig::load_settings(tmp.path(), id)
+                    .unwrap_err()
+                    .code(),
+                "not_configured"
+            );
+        }
     }
 
     #[test]
