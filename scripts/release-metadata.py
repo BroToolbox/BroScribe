@@ -758,7 +758,8 @@ def check_draft_assets(tag: str, files: list[Path], envelope: bool, *, version: 
 def check_expected_identity(record: dict, expected_commit: str | None, expected_build: int | None,
                             expected_cargo_lock_sha256: str | None) -> None:
     if expected_commit is not None:
-        commit = record.get("git", {}).get("commit")
+        git = record.get("git")
+        commit = git.get("commit") if isinstance(git, dict) else None
         if commit != expected_commit:
             raise MetadataError(f"release provenance is for commit {commit}, expected {expected_commit}")
     if expected_build is not None and record["build"] != expected_build:
@@ -796,8 +797,8 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
         if (record.get("schema"), record.get("product"), record.get("version"), record.get("target")) != (
                 1, "BroScribe", release_ver, target) or type(build) is not int or build <= 0:
             raise MetadataError(f"{artifact.name} provenance disagrees with the release identity")
-        git = record.get("git", {})
-        if git.get("dirty") is not False or not is_hex(git.get("commit"), 40):
+        git = record.get("git")
+        if not isinstance(git, dict) or git.get("dirty") is not False or not is_hex(git.get("commit"), 40):
             raise MetadataError(f"{artifact.name} does not identify a clean release commit")
         records.append(record)
         adhoc = mac and folder.name == "macos-arm64-adhoc"

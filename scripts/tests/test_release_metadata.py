@@ -127,6 +127,12 @@ class ManifestTests(unittest.TestCase):
                 code, err = quiet(metadata.main, [*args, flag, mismatch])
                 self.assertEqual(code, 1, err)
                 self.assertFalse(out.exists())
+        provenance.write_text(json.dumps(record | {"git": None}))
+        code, err = quiet(metadata.main, [*args, "--expected-commit", record["git"]["commit"]])
+        self.assertEqual(code, 1, err)
+        self.assertIn("release provenance", err)
+        self.assertFalse(out.exists())
+        provenance.write_text(json.dumps(record))
         code, err = quiet(metadata.main, [*args, "--expected-version", record["version"],
                                           "--expected-build", str(record["build"]),
                                           "--expected-commit", record["git"]["commit"],
