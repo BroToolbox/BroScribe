@@ -15,7 +15,6 @@ import sys
 import tempfile
 import textwrap
 import threading
-import time
 import unittest
 import zlib
 from pathlib import Path
@@ -694,14 +693,10 @@ class Workflow(unittest.TestCase):
     os.name == "posix" and shutil.which("bash") and shutil.which("git"),
     "POSIX bash and git are required",
 )
-class PublishStep(unittest.TestCase):
-    """Run the publish step's script against a local bare repository."""
-
+class WorkflowRepository(unittest.TestCase):
     def setUp(self):
-        workflow = (REPO / ".github/workflows/screenshots.yml").read_text(encoding="utf-8")
-        step = workflow.split("      - name: Replace the screenshots branch when the pixels changed\n", 1)[1]
-        self.script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.server = self.root / "server"
         self.remote = self.server / "owner/repo.git"
@@ -712,15 +707,22 @@ class PublishStep(unittest.TestCase):
         (self.source / "scripts/linux-desktop").mkdir(parents=True)
         shutil.copy(HARNESS / "shots.py", self.source / "scripts/linux-desktop/shots.py")
 
-    def tearDown(self):
-        self.tmp.cleanup()
-
     def git(self, *args, cwd=None):
         env = {**os.environ, "GIT_AUTHOR_NAME": "Synthetic", "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
                "GIT_COMMITTER_NAME": "Synthetic", "GIT_COMMITTER_EMAIL": "synthetic@example.invalid",
                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
         return subprocess.run(["git", *args], cwd=cwd, env=env, check=True,
                               capture_output=True, text=True).stdout.strip()
+
+
+class PublishStep(WorkflowRepository):
+    """Run the publish step's script against a local bare repository."""
+
+    def setUp(self):
+        workflow = (REPO / ".github/workflows/screenshots.yml").read_text(encoding="utf-8")
+        step = workflow.split("      - name: Replace the screenshots branch when the pixels changed\n", 1)[1]
+        self.script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        super().setUp()
 
     def commit_main(self, label, path="crates/change.txt"):
         # By default a screenshot input changes (a crate), as in a run that
@@ -770,6 +772,7 @@ class PublishStep(unittest.TestCase):
         return tip, files, parents, manifest["source_commit"]
 
     def test_publishes_changes_once_as_a_single_orphan_commit(self):
+        self.assertIsNone(self.branch())
         first = self.commit_main("first")
         self.assertIn("Published", self.publish(first, 10))
         tip, files, parents, source = self.branch()
@@ -840,12 +843,6 @@ class PublishStep(unittest.TestCase):
         self.git("commit", "--quiet", "--all", "--amend", "-m", "rewritten", cwd=work)
         self.git("push", "--quiet", "--force", "origin", "HEAD:refs/heads/screenshots", cwd=work)
         shutil.rmtree(work)
-
-    def test_first_creation_uses_an_empty_lease(self):
-        self.assertIsNone(self.branch())
-        first = self.commit_main("first")
-        self.assertIn("Published", self.publish(first, 10))
-        self.assertEqual(first, self.branch()[3])
 
     def test_lease_refuses_a_branch_that_changed_after_it_was_read(self):
         # A wrapper creates or moves the branch just before the push, as a
@@ -1049,7 +1046,6 @@ class R2Upload(unittest.TestCase):
         empty_sha256 = hashlib.sha256(b"").hexdigest()
         signed_headers, authorization = shots._sign_sigv4(
             method="GET",
-            host="examplebucket.s3.amazonaws.com",
             canonical_uri="/test.txt",
             headers={
                 "host": "examplebucket.s3.amazonaws.com",
@@ -1072,7 +1068,7 @@ class R2Upload(unittest.TestCase):
             authorization,
         )
 
-    def start_server(self, statuses, *, delay=0.0):
+    def start_server(self, statuses):
         received = []
         queue = list(statuses)
 
@@ -1087,8 +1083,6 @@ class R2Upload(unittest.TestCase):
                         "body": body,
                     }
                 )
-                if delay > 0:
-                    time.sleep(delay)
                 code = queue.pop(0) if queue else 200
                 try:
                     self.send_response(code)
@@ -1249,11 +1243,7 @@ class R2Upload(unittest.TestCase):
             self.assertEqual(1, len(received))
 
 
-@unittest.skipUnless(
-    os.name == "posix" and shutil.which("bash") and shutil.which("git"),
-    "POSIX bash and git are required",
-)
-class CommentStep(unittest.TestCase):
+class CommentStep(WorkflowRepository):
     """Run the PR comment steps' scripts against a local bare repository and stub gh CLI."""
 
     def setUp(self):
@@ -1269,30 +1259,11 @@ class CommentStep(unittest.TestCase):
         self.prep_script = textwrap.dedent(prep.split("        run: |\n", 1)[1])
         self.r2_script = textwrap.dedent(r2.split("        run: |\n", 1)[1])
         self.post_script = textwrap.dedent(post.split("        run: |\n", 1)[1])
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-        self.server = self.root / "server"
-        self.remote = self.server / "owner/repo.git"
-        self.git("init", "--quiet", "--bare", "--initial-branch=main", str(self.remote))
-        self.git("-C", str(self.remote), "config", "uploadpack.allowAnySHA1InWant", "true")
-        self.source = self.root / "source"
-        self.git("init", "--quiet", "--initial-branch=main", str(self.source))
-        (self.source / "scripts/linux-desktop").mkdir(parents=True)
-        shutil.copy(HARNESS / "shots.py", self.source / "scripts/linux-desktop/shots.py")
+        super().setUp()
         self.git("add", "--all", cwd=self.source)
         self.git("commit", "--quiet", "-m", "init", cwd=self.source)
         self.git("push", "--quiet", str(self.remote), "HEAD:refs/heads/main", cwd=self.source)
         self.base_commit = self.git("rev-parse", "HEAD", cwd=self.source)
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def git(self, *args, cwd=None):
-        env = {**os.environ, "GIT_AUTHOR_NAME": "Synthetic", "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
-               "GIT_COMMITTER_NAME": "Synthetic", "GIT_COMMITTER_EMAIL": "synthetic@example.invalid",
-               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-        return subprocess.run(["git", *args], cwd=cwd, env=env, check=True,
-                              capture_output=True, text=True).stdout.strip()
 
     def publish_baseline(self, shade=10):
         branch = self.root / "screenshots-branch"
@@ -1313,7 +1284,6 @@ class CommentStep(unittest.TestCase):
         existing_comments=None,
         artifact_id="777",
         extra_env=None,
-        succeed=True,
     ):
         self.runs = getattr(self, "runs", 0) + 1
         run = self.root / f"run-{self.runs}"
@@ -1409,10 +1379,7 @@ class CommentStep(unittest.TestCase):
         }
         prep_res = subprocess.run(["bash", "-c", self.prep_script], cwd=checkout, env=prep_env, capture_output=True, text=True)
         combined = prep_res.stdout + prep_res.stderr
-        if succeed:
-            self.assertEqual(0, prep_res.returncode, combined)
-        elif prep_res.returncode != 0:
-            return combined, json.loads(state_file.read_text(encoding="utf-8")), summary
+        self.assertEqual(0, prep_res.returncode, combined)
         prep_outputs = parse_outputs(prep_out)
 
         if prep_outputs.get("skip") != "true":
@@ -1444,10 +1411,7 @@ class CommentStep(unittest.TestCase):
             }
             post_res = subprocess.run(["bash", "-c", self.post_script], cwd=checkout, env=post_env, capture_output=True, text=True)
             combined += post_res.stdout + post_res.stderr
-            if succeed:
-                self.assertEqual(0, post_res.returncode, combined)
-            else:
-                self.assertNotEqual(0, post_res.returncode, combined)
+            self.assertEqual(0, post_res.returncode, combined)
 
         self.assertNotIn("synthetic-gh-token", combined)
         self.assertNotIn("synthetic-read-token", combined)
