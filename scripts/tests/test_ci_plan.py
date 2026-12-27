@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -28,7 +29,7 @@ def jobs(suffix=""):
     native = {ci.MAC, ci.WINDOWS}
     if suffix:
         native = {f"{platform} ({suite}){suffix}" for platform in ("macOS arm64", "Windows x86-64 MSVC")
-                  for suite in ("unit", "integration")}
+                  for suite in ("app", "workspace")}
     states = dict.fromkeys(ci.COMMON | native, "success")
     states[ci.WINDOWS_RELEASE] = "skipped" if suffix else "success"
     return {"total_count": len(states), "jobs": [{"name": k, "conclusion": v} for k, v in states.items()]}
@@ -97,25 +98,27 @@ class PlanTests(unittest.TestCase):
 
 class NativeTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "uses POSIX shell fixtures")
-    def test_windows_selectors_reach_cargo_without_carriage_returns(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            (root / "scripts").mkdir()
-            script = root / "scripts/ci-native-tests.sh"
-            shutil.copyfile(REPO / "scripts/ci-native-tests.sh", script)
-            # Simulate CRLF with a second layer of newline translation.
-            for name, body in {
-                "cargo": """echo '{"packages":[{"targets":[{"kind":["bin"],"name":"worker","test":true}]}]}'""",
-                "python": r"""python3 "$@" | awk '{ printf "%s\r\r\n", $0 }'""",
-                "scripts/build-target.sh": r"""printf '%s\0' "$@" >> args""",
-            }.items():
-                stub = root / name
-                stub.write_text(f"#!/bin/bash\nset -eo pipefail\n{body}\n")
+    def test_only_the_workspace_suite_leaves_out_the_app_unit_tests(self):
+        manifest = "crates/broscribe-app/Cargo.toml"
+        for suite, args, lib_tests in (
+            ("full", ["--workspace", "--no-fail-fast"], True),
+            ("app", ["--no-fail-fast", "-p", "broscribe-app", "--lib"], True),
+            ("workspace", ["--workspace", "--no-fail-fast"], False),
+        ):
+            with self.subTest(suite), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                for name in ("scripts/ci-native-tests.sh", manifest):
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(REPO / name, root / name)
+                stub = root / "scripts/build-target.sh"
+                stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > args\n')
                 stub.chmod(0o755)
-            subprocess.run(["bash", script, "x86_64-pc-windows-msvc", "integration"],
-                           env={**os.environ, "PATH": temp + os.pathsep + os.environ["PATH"]}, check=True)
-            args = (root / "args").read_bytes().split(b"\0")
-            self.assertEqual(args[args.index(b"--bin") + 1], b"worker")
+                subprocess.run(["bash", root / "scripts/ci-native-tests.sh", "triple", suite], check=True)
+                self.assertEqual(["triple", "test", "--locked", *args], (root / "args").read_text().split())
+                before = tomllib.loads((REPO / manifest).read_text(encoding="utf-8"))
+                after = tomllib.loads((root / manifest).read_text(encoding="utf-8"))
+                self.assertEqual(lib_tests, after["lib"].pop("test", True))
+                self.assertEqual(before, after)
 
 
 class RecoveryTests(unittest.TestCase):
@@ -159,7 +162,7 @@ class RecoveryTests(unittest.TestCase):
         for runner_id in (0, None):
             with patch.dict(job, runner_id=runner_id):
                 self.assertEqual([(f"repos/{SLUG}/actions/jobs/22/rerun", ["--method", "POST"])], posts())
-        second = dict(job, id=23, name="macOS arm64 (integration)")
+        second = dict(job, id=23, name="macOS arm64 (workspace)")
         self.assertEqual([(f"repos/{SLUG}/actions/runs/17/rerun-failed-jobs", ["--method", "POST"])],
                          posts(second, second_annotations=[annotation]))
         self.assertEqual([], posts(second))  # Every cancellation needs its own allocation evidence.

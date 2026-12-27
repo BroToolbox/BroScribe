@@ -195,7 +195,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(github.event_name == 'pull_request' && '["unit","integration"]' || '["full"]') }}
+        suite: ${{ fromJSON(github.event_name == 'pull_request' && '["app","workspace"]' || '["full"]') }}
     needs: supply-chain
     if: needs.supply-chain.outputs.plan == 'full'
     runs-on: macos-15
@@ -280,11 +280,11 @@ jobs:
         run: python3 scripts/ci-cache.py normalize-vendor-mtimes --target-dir target
 
       - name: Clippy (warnings are errors)
-        if: matrix.suite != 'unit'
+        if: matrix.suite != 'workspace'
         run: scripts/build-target.sh aarch64-apple-darwin clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Verify shipping binaries exclude dev-only features
-        if: matrix.suite != 'unit'
+        if: matrix.suite != 'workspace'
         run: scripts/check-shipping-features.sh aarch64-apple-darwin
 
       - name: Tests
@@ -301,7 +301,7 @@ jobs:
       # ship with. Linking those needs a second code generation: on pull requests
       # only the Linux arm64 job does it, here only pushes to main and manual runs.
       - name: Check the shipping packages with their own features
-        if: matrix.suite != 'unit'
+        if: matrix.suite != 'app'
         run: scripts/build-target.sh aarch64-apple-darwin check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
 
       - name: Link broscribe-app executable (not on pull requests)
@@ -309,11 +309,11 @@ jobs:
         run: scripts/build-target.sh aarch64-apple-darwin build --locked -p broscribe-app --bin broscribe-app
 
       - name: Native menu separator paint
-        if: matrix.suite != 'integration'
-        run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --lib native_renderer_paints_the_menu_separator -- --ignored
+        if: matrix.suite != 'workspace'
+        run: scripts/build-target.sh aarch64-apple-darwin test --locked ${{ matrix.suite == 'app' && '-p broscribe-app' || '--workspace' }} --lib native_renderer_paints_the_menu_separator -- --ignored
 
       - name: Verify the macOS third-party licence inventory
-        if: matrix.suite != 'unit'
+        if: matrix.suite != 'app'
         run: python3 scripts/third-party-notices.py --target aarch64-apple-darwin --native-lib-dir third_party/sherpa-onnx/lib-osx-arm64 --out-dir "$RUNNER_TEMP/broscribe-notices"
 
       - name: Lock file unchanged
@@ -456,7 +456,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(github.event_name == 'pull_request' && '["unit","integration"]' || '["full"]') }}
+        suite: ${{ fromJSON(github.event_name == 'pull_request' && '["app","workspace"]' || '["full"]') }}
     needs: supply-chain
     if: needs.supply-chain.outputs.plan == 'full'
     runs-on: windows-2025
@@ -499,12 +499,12 @@ jobs:
           command -v powershell.exe >/dev/null
 
       - name: Cleanup matcher (Windows PowerShell 5.1)
-        if: matrix.suite != 'unit'
+        if: matrix.suite != 'app'
         shell: powershell
         run: powershell.exe -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
 
       - name: Cleanup matcher (PowerShell 7)
-        if: matrix.suite != 'unit'
+        if: matrix.suite != 'app'
         shell: pwsh
         run: pwsh -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
 
@@ -553,7 +553,7 @@ jobs:
         run: python scripts/ci-cache.py normalize-vendor-mtimes --target-dir "$CARGO_TARGET_DIR"
 
       - name: Clippy (warnings are errors)
-        if: matrix.suite != 'unit'
+        if: matrix.suite != 'workspace'
         run: |
           set -euo pipefail
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
@@ -561,7 +561,7 @@ jobs:
           scripts/build-target.sh x86_64-pc-windows-msvc clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Verify shipping binaries exclude dev-only features
-        if: matrix.suite != 'unit'
+        if: matrix.suite != 'workspace'
         run: scripts/check-shipping-features.sh x86_64-pc-windows-msvc
 
       # cargo test compiles all test harnesses and examples. Linking and
@@ -583,7 +583,7 @@ jobs:
       # As on macOS: on pull requests only the Linux arm64 job links with these
       # features. windows-release does on pushes to main and manual runs.
       - name: Check the shipping packages with their own features
-        if: matrix.suite != 'unit'
+        if: matrix.suite != 'app'
         run: |
           set -euo pipefail
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
@@ -591,7 +591,7 @@ jobs:
           scripts/build-target.sh x86_64-pc-windows-msvc check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
 
       - name: Verify the Windows third-party licence inventory
-        if: matrix.suite != 'unit'
+        if: matrix.suite != 'app'
         run: python scripts/third-party-notices.py --target x86_64-pc-windows-msvc --native-lib-dir third_party/sherpa-onnx/lib-win-x64 --out-dir "$RUNNER_TEMP/broscribe-notices"
 
       - name: Lock file unchanged

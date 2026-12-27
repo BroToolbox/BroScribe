@@ -11,7 +11,7 @@ import subprocess
 MAC = "macOS arm64 (clippy, tests)"
 WINDOWS = "Windows x86-64 MSVC (clippy and tests)"
 PR_NATIVE = {f"{platform} ({suite})" for platform in ("macOS arm64", "Windows x86-64 MSVC")
-             for suite in ("unit", "integration")}
+             for suite in ("app", "workspace")}
 WINDOWS_RELEASE = "Windows x86-64 MSVC (release build)"
 COMMON = {
     "Lock age, script tests and formatting",
