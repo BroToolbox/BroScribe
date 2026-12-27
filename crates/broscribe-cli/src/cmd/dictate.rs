@@ -41,7 +41,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
                 translate_to: translate,
                 ..DictationStart::default()
             };
-            let entry = start(ctx, &mut open(ctx)?, params, duration)?;
+            let (entry, input) = start(ctx, &mut open(ctx)?, params, duration)?;
             if let DictationDeliveryRecord::SavedOnly {
                 reason: Some(reason),
             } = &entry.outcome
@@ -51,7 +51,11 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
                 ));
                 ctx.exit_code = Some(1);
             }
-            return ctx.emit(value(&entry)?, |out| writeln!(out, "{}", entry.text));
+            let mut result = value(&entry)?;
+            if let Some(input) = input {
+                result["input"] = input;
+            }
+            return ctx.emit(result, |out| writeln!(out, "{}", entry.text));
         }
         DictateCmd::Status => Call::DictationStatus,
         DictateCmd::Warmup => Call::DictationWarmup,
@@ -188,11 +192,12 @@ fn unload_unsupported(error: &broscribe_ipc::IpcError) -> bool {
 }
 
 fn start(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     client: &mut Client,
     params: DictationStart,
     duration: Option<u64>,
-) -> Result<DictationEntry> {
+) -> Result<(DictationEntry, Option<Value>)> {
+    let triggered = Instant::now();
     let started: DictationStarted = from_value(
         client
             .call(Call::DictationStart(params))
@@ -200,7 +205,7 @@ fn start(
     )?;
     let enter = Arc::new(AtomicBool::new(false));
     if duration.is_none() && std::io::stdin().is_terminal() {
-        eprintln!("Dictating. Press Enter to finish or Ctrl+C to cancel.");
+        ctx.note("Preparing the microphone. Press Enter to finish or Ctrl+C to cancel.");
         let enter = enter.clone();
         std::thread::spawn(move || {
             let _ = std::io::stdin().read_line(&mut String::new());
@@ -211,6 +216,8 @@ fn start(
     let finish_at = duration
         .filter(|&seconds| seconds < MAX_CAPTURE_SECONDS)
         .map(|seconds| began + Duration::from_secs(seconds));
+    let finish_requested =
+        |now| enter.load(Ordering::Acquire) || finish_at.is_some_and(|at| now >= at);
     // Finishing can wait for an outstanding warmup or partial, recognition,
     // and then translation or rewrite. Leave room for the IPC transitions.
     let processing_budget =
@@ -218,6 +225,8 @@ fn start(
     let deadline =
         began + Duration::from_secs(duration.unwrap_or(MAX_CAPTURE_SECONDS)) + processing_budget;
     let mut processing = false;
+    let mut input = None;
+    let mut noted_device = false;
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -233,7 +242,7 @@ fn start(
             });
             ctx.check_request_cancelled()?;
         }
-        if !processing && (enter.load(Ordering::Acquire) || finish_at.is_some_and(|at| now >= at)) {
+        if !processing && finish_requested(now) {
             client
                 .call(Call::DictationFinish {
                     dictation_id: started.dictation_id.clone(),
@@ -248,10 +257,41 @@ fn start(
             Err(error) => return Err(error.into()),
         };
         match event {
+            DictationEvent::Level {
+                dictation_id,
+                input: evidence,
+                ..
+            } if dictation_id == started.dictation_id && !processing && input.is_none() => {
+                // Enter or the deadline may have arrived during the blocking read.
+                if finish_requested(Instant::now()) || ctx.check_request_cancelled().is_err() {
+                    continue;
+                }
+                let Some(evidence) = evidence else {
+                    if !ctx.json && !noted_device {
+                        ctx.note("Listening.");
+                        noted_device = true;
+                    }
+                    continue;
+                };
+                if evidence.mic_fallback && !noted_device {
+                    if !ctx.json {
+                        ctx.note("Selected microphone unavailable. Using the system default.");
+                    }
+                    noted_device = true;
+                }
+                if let Some(ms) = evidence.first_signal_ms(triggered.elapsed()) {
+                    if !ctx.json {
+                        ctx.note("Microphone ready. Speak now.");
+                    }
+                    input = Some(
+                        serde_json::json!({"first_signal_ms": ms, "mic_fallback": evidence.mic_fallback}),
+                    );
+                }
+            }
             DictationEvent::Completed {
                 dictation_id,
                 entry,
-            } if dictation_id == started.dictation_id => return Ok(*entry),
+            } if dictation_id == started.dictation_id => return Ok((*entry, input)),
             DictationEvent::Processing { dictation_id } if dictation_id == started.dictation_id => {
                 processing = true
             }

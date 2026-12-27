@@ -54,6 +54,32 @@ pub(crate) fn shortcut_name(shortcut: Shortcut) -> Key {
     }
 }
 
+/// Windows and Linux have no floating popup. Show the same mic state on
+/// the tab and beside the test button, including the measured startup time.
+pub(crate) fn live_status(
+    session: &crate::dictation::Session,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let locale = i18n::locale(cx);
+    let (kind, key) = match session.phase {
+        Phase::Arming => (StatusKind::Pending, popup::input_key(session)),
+        Phase::Listening => (StatusKind::Info, popup::input_key(session)),
+        Phase::Writing => (StatusKind::Pending, Key::DictationPopupWriting),
+        Phase::Done(done) => (StatusKind::Done, popup::done_key(done)),
+        Phase::Failed(failure) => (StatusKind::Attention, popup::failure_key(failure)),
+    };
+    let label = i18n::t_in(locale, key);
+    let words = match (session.phase, session.first_signal_ms) {
+        (Phase::Listening, Some(ms)) => i18n::fmt_in(
+            locale,
+            Key::DictationInputTiming,
+            &[("status", label), ("ms", &ms.to_string())],
+        ),
+        _ => label.to_owned(),
+    };
+    kit::status_line("dictation-live-state", kind, words, cx)
+}
+
 /// A desktop assignment supersedes the preferred key in both views.
 pub(crate) fn desktop_key(
     shortcuts: &DesktopShortcuts,
@@ -365,18 +391,10 @@ impl DictationView {
             }
             None => (NativePlatform::host_platform(), None),
         };
-        // What the running dictation is doing, said here too: on Windows and
-        // Linux there is no popup to say it.
-        let live = session.map(|(phase, ..)| {
-            let (kind, key) = match phase {
-                Phase::Arming => (StatusKind::Pending, Key::DictationPopupArming),
-                Phase::Listening => (StatusKind::Info, Key::DictationPopupListening),
-                Phase::Writing => (StatusKind::Pending, Key::DictationPopupWriting),
-                Phase::Done(done) => (StatusKind::Done, popup::done_key(done)),
-                Phase::Failed(failure) => (StatusKind::Attention, popup::failure_key(failure)),
-            };
-            kit::status_line("dictation-live-state", kind, i18n::t_in(locale, key), cx)
-        });
+        let live = controller
+            .as_ref()
+            .and_then(|ctl| ctl.read(cx).session())
+            .map(|s| live_status(s, cx));
         let unavailable = matches!(&desktop, Some(DesktopShortcuts::Unavailable))
             || matches!(&desktop, Some(DesktopShortcuts::Active(keys)) if keys.is_empty());
         let face = match session {

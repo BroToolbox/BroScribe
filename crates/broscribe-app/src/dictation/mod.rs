@@ -13,7 +13,7 @@ pub mod shortcuts;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use broscribe_core::dictation::{
     DictationDeliveryRecord, DictationEntry, DictationId, DictationStore,
@@ -97,6 +97,8 @@ pub enum Done {
 pub enum Failure {
     /// Nothing was heard.
     NoSound,
+    NoInput,
+    NoSpeech,
     Microphone,
     Agent,
     /// A meeting recording took the microphone; the text so far is in Recent.
@@ -166,7 +168,10 @@ pub struct Session {
     /// The popup's language search holds the keyboard, so Esc is the list's.
     pub picker_has_focus: bool,
     commands: Option<mpsc::UnboundedSender<LinkCommand>>,
-    started: bool,
+    triggered: Instant,
+    started: Option<DictationId>,
+    pub first_signal_ms: Option<u64>,
+    pub mic_fallback: bool,
     finish_requested: bool,
     /// The agent sent the dictation's end; the connection closing after it
     /// says nothing more.
@@ -193,6 +198,13 @@ impl Session {
         self.is_active() && !self.delivering
     }
 
+    fn writing(&mut self) {
+        self.phase = Phase::Writing;
+        self.level = 0;
+        self.languages_open = false;
+        self.picker_has_focus = false;
+    }
+
     fn send(&self, command: LinkCommand) {
         if let Some(commands) = &self.commands {
             let _ = commands.unbounded_send(command);
@@ -215,8 +227,8 @@ pub enum Notice {
 // Both producers use one FIFO. A completion cannot overtake a portal
 // interruption already queued while the UI was handling other events.
 enum Input {
-    Hotkey(HotkeyAction),
-    Link(u64, LinkEvent),
+    Hotkey(HotkeyAction, Instant),
+    Link(u64, LinkEvent, Instant),
 }
 
 pub struct DictationController {
@@ -278,8 +290,8 @@ impl DictationController {
             while let Some(input) = inputs.next().await {
                 if this
                     .update(cx, |this, cx| match input {
-                        Input::Hotkey(action) => this.hotkey(action, cx),
-                        Input::Link(serial, event) => this.link_event(serial, event, cx),
+                        Input::Hotkey(action, at) => this.hotkey(action, at, cx),
+                        Input::Link(serial, event, at) => this.link_event(serial, event, at, cx),
                     })
                     .is_err()
                 {
@@ -534,7 +546,7 @@ impl DictationController {
             None => {
                 let actions = self.input_tx.clone();
                 let callback: HotkeyCallback = Arc::new(move |action| {
-                    let _ = actions.unbounded_send(Input::Hotkey(action));
+                    let _ = actions.unbounded_send(Input::Hotkey(action, Instant::now()));
                 });
                 self.platform
                     .monitor
@@ -675,7 +687,7 @@ impl DictationController {
         notices
     }
 
-    fn hotkey(&mut self, action: HotkeyAction, cx: &mut Context<Self>) {
+    fn hotkey(&mut self, action: HotkeyAction, at: Instant, cx: &mut Context<Self>) {
         if action == HotkeyAction::RegistrationChanged {
             cx.notify();
             return;
@@ -706,16 +718,16 @@ impl DictationController {
                 }
             }
             (HotkeyAction::HoldDown, None) => {
-                self.start(hold, cx);
+                self.start_at(hold, at, cx);
             }
             (HotkeyAction::HoldUp, Some(origin)) if origin == hold => {
                 self.finish(cx);
             }
             (HotkeyAction::Toggle, None) => {
-                self.start(Origin::Shortcut(HotkeyKind::Toggle), cx);
+                self.start_at(Origin::Shortcut(HotkeyKind::Toggle), at, cx);
             }
             (HotkeyAction::AiToggle, None) => {
-                self.start(Origin::Shortcut(HotkeyKind::AiToggle), cx);
+                self.start_at(Origin::Shortcut(HotkeyKind::AiToggle), at, cx);
             }
             (HotkeyAction::Toggle | HotkeyAction::AiToggle, Some(origin)) if origin != hold => {
                 self.finish(cx);
@@ -743,6 +755,10 @@ impl DictationController {
     }
 
     pub fn start(&mut self, origin: Origin, cx: &mut Context<Self>) {
+        self.start_at(origin, Instant::now(), cx);
+    }
+
+    fn start_at(&mut self, origin: Origin, triggered: Instant, cx: &mut Context<Self>) {
         if self.is_active() {
             return;
         }
@@ -793,7 +809,10 @@ impl DictationController {
             languages_open: false,
             picker_has_focus: false,
             commands: None,
-            started: false,
+            triggered,
+            started: None,
+            first_signal_ms: None,
+            mic_fallback: false,
             finish_requested: false,
             ipc_ended: false,
             delivering: false,
@@ -884,7 +903,11 @@ impl DictationController {
         cx.background_spawn(async move {
             while let Some(event) = events.next().await {
                 let closed = matches!(event, LinkEvent::Closed(_));
-                if tx.unbounded_send(Input::Link(serial, event)).is_err() || closed {
+                if tx
+                    .unbounded_send(Input::Link(serial, event, Instant::now()))
+                    .is_err()
+                    || closed
+                {
                     break;
                 }
             }
@@ -892,7 +915,7 @@ impl DictationController {
         .detach();
     }
 
-    fn link_event(&mut self, serial: u64, event: LinkEvent, cx: &mut Context<Self>) {
+    fn link_event(&mut self, serial: u64, event: LinkEvent, at: Instant, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_mut().filter(|s| s.serial == serial) else {
             // A cancelled dictation the agent finished anyway is in Recent.
             if matches!(
@@ -912,9 +935,8 @@ impl DictationController {
             session.ipc_ended = true;
         }
         match event {
-            LinkEvent::Started(_) => {
-                session.started = true;
-                session.phase = Phase::Listening;
+            LinkEvent::Started(id) => {
+                session.started = Some(id);
                 let remember = session.translate_remember_on_start.take();
                 if std::mem::take(&mut session.translate_clear_on_start) {
                     session.translate_pending += 1;
@@ -926,9 +948,40 @@ impl DictationController {
                 self.remember_translate(remember, cx);
                 self.sync_cancel_hotkey();
             }
-            LinkEvent::Dictation(DictationEvent::Level { level, .. }) => {
+            LinkEvent::Dictation(DictationEvent::Level {
+                dictation_id,
+                level,
+                input,
+            }) => {
+                if session.started.as_ref() != Some(&dictation_id)
+                    || session.finish_requested
+                    || session.ipc_ended
+                    || !matches!(session.phase, Phase::Arming | Phase::Listening)
+                {
+                    return;
+                }
                 let step = quantize(level);
-                if step == session.level || session.phase != Phase::Listening {
+                if session.phase == Phase::Arming {
+                    if let Some(input) = input {
+                        let changed = session.mic_fallback != input.mic_fallback;
+                        session.mic_fallback = input.mic_fallback;
+                        session.first_signal_ms =
+                            input.first_signal_ms(at.saturating_duration_since(session.triggered));
+                        if session.first_signal_ms.is_none() {
+                            if changed {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                    }
+                    // Legacy agents have no signal evidence. Give them a
+                    // neutral active label, never the invitation to speak.
+                    session.phase = Phase::Listening;
+                    session.level = step;
+                    cx.notify();
+                    return;
+                }
+                if step == session.level {
                     return;
                 }
                 session.level = step;
@@ -947,10 +1000,7 @@ impl DictationController {
                 if !session.is_active() {
                     return;
                 }
-                session.phase = Phase::Writing;
-                session.level = 0;
-                session.languages_open = false;
-                session.picker_has_focus = false;
+                session.writing();
                 self.sync_cancel_hotkey();
             }
             LinkEvent::Dictation(DictationEvent::Completed { entry, .. }) => {
@@ -959,6 +1009,14 @@ impl DictationController {
             }
             LinkEvent::Dictation(DictationEvent::Failed { code, .. }) => {
                 let failure = match code.as_str() {
+                    "dictation_no_input" | "dictation_zero_input" | "dictation_no_speech"
+                        if self.shortcut_interrupted =>
+                    {
+                        Failure::ShortcutInterrupted
+                    }
+                    "dictation_no_input" => Failure::NoInput,
+                    "dictation_zero_input" => Failure::NoSound,
+                    "dictation_no_speech" => Failure::NoSpeech,
                     "dictation_microphone" => Failure::Microphone,
                     _ => Failure::Failed,
                 };
@@ -970,12 +1028,12 @@ impl DictationController {
                 return;
             }
             LinkEvent::Dictation(DictationEvent::Cancelled { .. }) => {
-                // Finished with nothing recognised (a cancel ends the session
-                // before its echo arrives).
+                // Older agents use Cancelled for an empty transcript. A user
+                // cancellation ends this session before its echo arrives.
                 let failure = if self.shortcut_interrupted {
                     Failure::ShortcutInterrupted
                 } else {
-                    Failure::NoSound
+                    Failure::NoSpeech
                 };
                 self.fail(failure, cx);
                 return;
@@ -1023,12 +1081,17 @@ impl DictationController {
             return;
         }
         session.finish_requested = true;
-        if session.started {
+        if session.started.is_some() {
             session.send(LinkCommand::Finish);
         } else if session.commands.is_none() {
             // Still in the start chime: nothing was captured.
             self.end(cx);
+            return;
         }
+        // Stop inviting speech as soon as the user releases the shortcut.
+        session.writing();
+        self.sync_cancel_hotkey();
+        cx.notify();
     }
 
     /// Esc: closes the language list first, then cancels.
@@ -1153,9 +1216,7 @@ impl DictationController {
             return;
         }
         session.delivering = true;
-        session.phase = Phase::Writing;
-        session.languages_open = false;
-        session.picker_has_focus = false;
+        session.writing();
         let test = session.is_test();
         let literal = session.literal;
         let target = session.target.clone();
