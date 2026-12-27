@@ -277,6 +277,11 @@ pub struct TrackPauseSpan {
 }
 
 impl SessionManifest {
+    pub(crate) fn pauses_before(&self, host_ns: u64) -> usize {
+        self.pauses
+            .partition_point(|pause| pause.to_ns.is_some_and(|end| end <= host_ns))
+    }
+
     pub fn track(&self, track: Track) -> &TrackJournal {
         match track {
             Track::Mic => &self.mic,
@@ -1342,8 +1347,7 @@ pub struct JournalWriter {
     next_seq: [u64; 2],
     /// The next chunk opened does not continue the previous one.
     next_after_gap: [bool; 2],
-    /// Host time the next block of each track should start at; `None` at a
-    /// segment start or after a pause.
+    /// Expected host time of the next block, unset at segment start.
     expected_ns: [Option<u64>; 2],
     paused: bool,
     #[cfg(not(target_endian = "little"))]
@@ -1829,8 +1833,22 @@ impl JournalWriter {
             return Ok(());
         }
         let t = track.index();
-        if let Some(expected) = self.expected_ns[t]
-            && host_start_ns > expected + GAP_NS
+        // A callback delivered after resume can still precede the pause.
+        // Split on the first post-pause samples, even for sub-jitter pauses.
+        let completed = &self.manifest.pauses[..self.manifest.pauses_before(host_start_ns)];
+        let crossed_pause = completed
+            .last()
+            .and_then(|pause| pause.to_ns)
+            .is_some_and(|end| {
+                self.manifest
+                    .track(track)
+                    .chunks
+                    .last()
+                    .is_some_and(|chunk| chunk.host_start_ns < end)
+            });
+        if crossed_pause
+            || self.expected_ns[t]
+                .is_some_and(|expected| host_start_ns > expected.saturating_add(GAP_NS))
         {
             self.close(track)?;
             self.next_after_gap[t] = true;
@@ -2103,8 +2121,6 @@ impl JournalWriter {
     fn close_for_pause(&mut self) -> Result<()> {
         for track in Track::ALL {
             self.close(track)?;
-            self.next_after_gap[track.index()] = true;
-            self.expected_ns[track.index()] = None;
         }
         Ok(())
     }

@@ -1582,10 +1582,7 @@ fn append(
     // A callback can arrive after resume even though its samples were captured
     // during the pause. Use capture time, not worker arrival time, to exclude it.
     let mut offset = 0;
-    let start = writer
-        .manifest()
-        .pauses
-        .partition_point(|pause| pause.to_ns.is_some_and(|end| end <= host));
+    let start = writer.manifest().pauses_before(host);
     for index in start..writer.manifest().pauses.len() {
         let pause = writer.manifest().pauses[index];
         let before = frame_at(pause.from_ns, samples.len());
@@ -1927,6 +1924,7 @@ mod tests {
             };
             append(writer, anchor, audio, &[], None).unwrap();
         };
+        deliver(&mut writer, 950, 0.05);
         writer.pause(1_000_000_000).unwrap();
         deliver(&mut writer, 970, 0.1);
         deliver(&mut writer, 990, 0.2);
@@ -1935,20 +1933,41 @@ mod tests {
         assert!(!writer.append(Track::Mic, 1_030_000_000, &[0.4]).unwrap());
         writer.resume(2_000_000_000).unwrap();
         deliver(&mut writer, 1990, 0.5);
+        // A single late callback straddles a pause shorter than device jitter.
+        writer.pause(2_020_000_000).unwrap();
+        writer.resume(2_021_000_000).unwrap();
+        deliver(&mut writer, 2010, 0.6);
         let dir = writer.dir().to_owned();
         let manifest = writer.finish(2_100_000_000, "user").unwrap();
         let chunks = &manifest.mic.chunks;
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].host_start_ns, 970_000_000);
-        assert_eq!(chunks[1].host_start_ns, 2_000_000_000);
-        assert!(chunks[1].after_gap);
         assert_eq!(
-            journal::read_chunk(&dir, Track::Mic, &chunks[0]).unwrap(),
-            [vec![0.1; 20], vec![0.2; 10]].concat()
+            chunks
+                .iter()
+                .map(|c| (c.host_start_ns, c.after_gap))
+                .collect::<Vec<_>>(),
+            [
+                (950_000_000, false),
+                (970_000_000, false),
+                (2_000_000_000, true),
+                (2_010_000_000, false),
+                (2_021_000_000, true),
+            ]
         );
         assert_eq!(
             journal::read_chunk(&dir, Track::Mic, &chunks[1]).unwrap(),
+            [vec![0.1; 20], vec![0.2; 10]].concat()
+        );
+        assert_eq!(
+            journal::read_chunk(&dir, Track::Mic, &chunks[2]).unwrap(),
             [0.5; 10]
+        );
+        assert_eq!(
+            journal::read_chunk(&dir, Track::Mic, &chunks[3]).unwrap(),
+            [0.6; 10]
+        );
+        assert_eq!(
+            journal::read_chunk(&dir, Track::Mic, &chunks[4]).unwrap(),
+            [0.6; 9]
         );
     }
 
