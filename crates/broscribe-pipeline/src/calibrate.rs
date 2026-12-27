@@ -299,6 +299,16 @@ pub fn calibrate(
     let mut hinted: Vec<(&ManifestMeeting, String, u64)> = Vec::new();
     let mut checked = CheckedFiles::default();
     for entry in manifest.meetings.iter().filter(|m| !m.hints.is_empty()) {
+        if entry.per_participant || !entry.sources.is_empty() {
+            report.failed.push(failure(
+                entry,
+                &Error::Unsupported(
+                    "calibration needs a mixed audio_path without sources or per-participant tracks"
+                        .into(),
+                ),
+            ));
+            continue;
+        }
         let (sha, bytes) = match checked.hash(&entry.audio_path) {
             Ok(x) => x,
             Err(e) => {
@@ -553,16 +563,23 @@ pub fn calibrate(
     let (config, thresholds) = Config::update(data_dir, |config| {
         Ok(config.set_calibrated_thresholds(&model, thresholds))
     })?;
+    let config = config.into_effective(data_dir);
     report.written = true;
     report.thresholds = Some(thresholds);
     report_retained_naming_preset(env, &config, &model);
+    if model != config.profile.speaker_embedding {
+        env.say(format_args!(
+            "thresholds for {model} stored (used when it becomes the active model)"
+        ));
+        return Ok(report);
+    }
     env.say("thresholds written; re-resolving unconfirmed speakers");
     report.changes = crate::reresolve::re_resolve_with_live(
         env.lib,
         &model,
         Some(&thresholds),
-        &env.config.live,
-        env.config.readers.speaker_activity_mode(),
+        &config.live,
+        config.readers.speaker_activity_mode(),
     )?
     .into_iter()
     .flat_map(|p| p.changes)
@@ -916,20 +933,25 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn repeated_recordings_are_analyzed_once() {
-        let fx = Fixture::new();
-        let hints = || {
-            vec![
-                hint("Ana Example", &[(0.0, 4.0)]),
-                hint("Bea Example", &[(4.0, 8.0)]),
-            ]
-        };
-        let mut meetings: Vec<ManifestMeeting> = recordings(&fx)
+    fn hints() -> Vec<SpeakerHint> {
+        vec![
+            hint("Ana Example", &[(0.0, 4.0)]),
+            hint("Bea Example", &[(4.0, 8.0)]),
+        ]
+    }
+
+    fn hinted_recordings(fx: &Fixture) -> Vec<ManifestMeeting> {
+        recordings(fx)
             .iter()
             .enumerate()
             .map(|(i, p)| entry(i, p, u32::try_from(i + 1).unwrap(), hints()))
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn repeated_recordings_are_analyzed_once() {
+        let fx = Fixture::new();
+        let mut meetings = hinted_recordings(&fx);
         // The same entry again (same path and metadata) …
         let mut repeat = meetings[0].clone();
         repeat.index = 5;
@@ -938,6 +960,20 @@ mod tests {
         std::fs::copy(&meetings[1].audio_path, &copy).unwrap();
         let moved = entry(6, &copy, 9, hints());
         meetings.extend([repeat, moved]);
+        // A shared primary path doesn't make these single-track duplicates.
+        let mut pair = entry(7, &meetings[0].audio_path, 10, hints());
+        for (i, role) in [TrackRole::Mic, TrackRole::System].into_iter().enumerate() {
+            pair.sources.push(crate::manifest::ManifestSource {
+                path: meetings[i].audio_path.clone(),
+                audio_track_index: Some(0),
+                offset_s: i as f64,
+                role,
+                person_hint: None,
+            });
+        }
+        let mut container = entry(8, &meetings[0].audio_path, 11, hints());
+        container.per_participant = true;
+        meetings.extend([pair, container]);
         let manifest = Manifest {
             id: "calibration".into(),
             generated_at: None,
@@ -955,6 +991,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.analyzed, 5, "{r:?}");
+        assert_eq!(r.failed.iter().map(|f| f.index).collect::<Vec<_>>(), [7, 8]);
+        assert!(
+            r.failed
+                .iter()
+                .all(|f| f.message.contains("mixed audio_path"))
+        );
         assert_eq!(r.splits.enroll + r.splits.calibrate + r.splits.evaluate, 5);
         assert_eq!(
             r.duplicates,
@@ -971,6 +1013,55 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn calibration_stores_but_does_not_apply_an_inactive_model() {
+        let fx = Fixture::new();
+        let data = fx._tmp.path().join("data");
+        let manifest = Manifest {
+            id: "calibration".into(),
+            generated_at: None,
+            people: Vec::new(),
+            meetings: hinted_recordings(&fx),
+            issues: Vec::new(),
+        };
+        // Re-resolution would demote this unsupported automatic name.
+        let id = import_file(
+            &fx.env(),
+            &mut models(),
+            &manifest.meetings[0].audio_path,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let person = Person::new(fx.lib.new_person_id(), "Other Example");
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&person)?;
+                let mut meeting = tx.load_meeting(&id)?;
+                meeting.speakers[0].assignment = Assignment::Auto;
+                meeting.speakers[0].person_id = Some(person.id.clone());
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let before = fx.lib.load_meeting(&id).unwrap();
+        Config::update(&data, |config| {
+            config.profile.speaker_embedding = "wespeaker-resnet34-lm".into();
+            Ok(())
+        })
+        .unwrap();
+        let report = calibrate(
+            &fx.env(),
+            &mut models(),
+            &manifest,
+            &data,
+            &CalibrateOptions::default(),
+        )
+        .unwrap();
+        assert!(report.written);
+        assert!(report.changes.is_empty());
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), before);
     }
 
     #[test]

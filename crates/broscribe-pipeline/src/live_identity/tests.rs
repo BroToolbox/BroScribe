@@ -1210,6 +1210,16 @@ fn record_live_replay_anchors_round_trip_through_pause_and_final_timeline() {
     assert_eq!(summary.turns_unanchored, 0);
     assert!(summary.anchor_roundtrip_max_samples <= 1);
     assert!(summary.turn_live_vs_final_max_ms < 50.0, "{summary:?}");
+
+    // One short recording: no closed chunk is visible until finish.
+    let mut tail = ReplayOptions::new(tmp.path().join("tail"), RATE);
+    tail.chunk_s = 5.0;
+    let pcm = vec![0.0; RATE as usize];
+    let summary = replay(&pcm, &tail, &models, &mut evidence(&[], None), &mut |_| {
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(summary.retained_max_samples, pcm.len());
 }
 
 #[test]
@@ -1221,10 +1231,11 @@ fn record_live_replay_refuses_non_finite_or_backward_options() {
         embedder: &embedder,
     };
     let pcm = tone(200.0, 1.0);
-    let cases: [fn(&mut ReplayOptions); 9] = [
+    let cases: [fn(&mut ReplayOptions); 10] = [
         |o| o.block_s = f64::NAN,
         |o| o.block_s = 0.0,
         |o| o.turn_s = f64::INFINITY,
+        |o| o.turn_s = 1e-20,
         |o| o.chunk_s = -1.0,
         |o| o.pace = f64::NAN,
         |o| o.pace = -1.0,

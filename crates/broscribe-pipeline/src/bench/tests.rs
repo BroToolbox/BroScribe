@@ -296,6 +296,16 @@ fn excerpt_add_copies_text_and_confirmed_turns_only() {
 
     assert!(add_excerpt(&fx.env(), &data, "../x", &m.id, 0.0, 1.0).is_err());
     assert!(add_excerpt(&fx.env(), &data, "s", &m.id, 5.0, 1.0).is_err());
+
+    let mut full = load_set(&data, "s").unwrap();
+    full.excerpts[0].id = "e0".into();
+    full.excerpts[1].id = format!("e{}", u32::MAX);
+    save_set(&data, "s", &full).unwrap();
+    assert!(matches!(
+        add_excerpt(&fx.env(), &data, "s", &m.id, 0.0, 1.0),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(load_set(&data, "s").unwrap(), full);
 }
 
 #[test]
@@ -460,6 +470,11 @@ fn benchmark_analyzes_every_source_on_the_meeting_timeline() {
     set.excerpts[0].audio_path = None;
     set.excerpts[0].start = 3.0;
     set.excerpts[0].end = 10.0;
+    // A missing file with the same spelling must not reuse meeting audio.
+    let mut file = set.excerpts[0].clone();
+    file.id = "e2".into();
+    file.audio_path = Some(file.meeting_id.take().unwrap().as_str().into());
+    set.excerpts.push(file);
     save_set(&data, "s", &set).unwrap();
     let report = run_worker(
         &fx.env(),
@@ -486,6 +501,7 @@ fn benchmark_analyzes_every_source_on_the_meeting_timeline() {
         [(3.0, 6.0), (6.0, 10.0)]
     );
     assert_ne!(excerpt.turns[0].label, excerpt.turns[1].label);
+    assert!(report.excerpts[1].error.is_some());
 }
 
 #[test]
@@ -548,6 +564,20 @@ fn benchmark_naming_excludes_confirmed_and_weak_samples_from_its_meeting() {
             auto_merge: None,
         },
     );
+    let run = || {
+        run_worker(
+            &fx.env(),
+            &provider(),
+            &data,
+            &WorkerOptions {
+                set: "s".into(),
+                candidate: "active".into(),
+                ..Default::default()
+            },
+            &USAGE,
+        )
+        .unwrap()
+    };
     // Held out by meeting ID, and by content hash when the excerpt names the
     // previously imported audio file instead.
     for by_meeting in [true, false] {
@@ -560,18 +590,7 @@ fn benchmark_naming_excludes_confirmed_and_weak_samples_from_its_meeting() {
             set.excerpts[0].audio_path = Some(file.clone());
         }
         save_set(&data, "s", &set).unwrap();
-        let report = run_worker(
-            &fx.env(),
-            &provider(),
-            &data,
-            &WorkerOptions {
-                set: "s".into(),
-                candidate: "active".into(),
-                ..Default::default()
-            },
-            &USAGE,
-        )
-        .unwrap();
+        let report = run();
         assert!(
             report.excerpts[0].error.is_none(),
             "{:?}",
@@ -586,6 +605,29 @@ fn benchmark_naming_excludes_confirmed_and_weak_samples_from_its_meeting() {
             report.excerpts[0].speakers
         );
     }
+
+    // m-000000 is a real source ID. A different file must keep its
+    // evidence in both the sample count and the naming pool.
+    vps.embeddings.truncate(1);
+    let sample = &mut vps.embeddings[0];
+    sample.source.kind = schema::VoiceprintKind::Auto;
+    sample.source.meeting_id = Some(MeetingId::parse("m-000000").unwrap());
+    sample.strength = schema::Strength::Weak;
+    fx.lib.write(|tx| tx.save_voiceprints(&vps)).unwrap();
+    let mut set = load_set(&data, "s").unwrap();
+    set.excerpts[0].audio_path = Some(fx.wav(
+        "distinct.wav",
+        &[(Some(0), 4.0), (Some(1), 4.0), (None, 0.5)],
+    ));
+    save_set(&data, "s", &set).unwrap();
+    let report = run();
+    assert_eq!(report.people_with_voiceprints, 1);
+    assert!(
+        report.excerpts[0]
+            .speakers
+            .iter()
+            .any(|s| s.suggested.as_deref() == Some(person.id.as_str()))
+    );
 }
 
 /// The meetings held out are found by the file's hash, so a file replaced
