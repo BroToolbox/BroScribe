@@ -8387,6 +8387,7 @@ mod tests {
 
     #[gpui::test]
     fn back_scans_the_library_at_most_once(cx: &mut TestAppContext) {
+        #[cfg(debug_assertions)]
         use broscribe_core::library::{reset_read_counters, scan_meeting_folders_count};
 
         let dir = tempfile::tempdir().unwrap();
@@ -8402,43 +8403,45 @@ mod tests {
             list: None,
             meeting_dir,
         };
-        let back = |visual: &mut gpui::VisualTestContext, entries: Vec<HistoryEntry>| {
-            let sync_scans = visual.update(|window, cx| {
+        let back = |visual: &mut gpui::VisualTestContext,
+                    entries: Vec<HistoryEntry>,
+                    _expected_scans: usize| {
+            visual.update(|window, cx| {
                 main.update(cx, |main, cx| {
                     main.back = entries.into();
+                    #[cfg(debug_assertions)]
                     reset_read_counters();
                     main.navigate_history(false, window, cx);
-                    scan_meeting_folders_count()
+                    #[cfg(debug_assertions)]
+                    assert_eq!(
+                        scan_meeting_folders_count(),
+                        0,
+                        "Back must never scan folders on the UI thread"
+                    );
                 })
             });
-            assert_eq!(
-                sync_scans, 0,
-                "navigate_history must never scan meeting folders synchronously on the UI thread"
-            );
             // Run the background validation before the destination MeetingView starts its own load.
             while visual.executor().dispatcher().as_test().unwrap().tick(true) {}
-            let validation_scans = scan_meeting_folders_count();
+            #[cfg(debug_assertions)]
+            assert_eq!(scan_meeting_folders_count(), _expected_scans);
             visual.run_until_parked();
-            (
-                validation_scans,
-                state.read_with(visual, |state, _| state.route().clone()),
-            )
+            state.read_with(visual, |state, _| state.route().clone())
         };
         let deleted = || meeting(MeetingId::random(), None);
         let entries = vec![meeting(kept.clone(), None), deleted(), deleted(), deleted()];
         assert_eq!(
-            back(visual, entries),
-            (1, Route::Meeting { id: kept.clone() })
+            back(visual, entries, 1),
+            Route::Meeting { id: kept.clone() }
         );
         // The page already open is skipped without a look at the library.
         assert_eq!(
-            back(visual, vec![meeting(kept.clone(), None)]),
-            (0, Route::Meetings)
+            back(visual, vec![meeting(kept.clone(), None)], 0),
+            Route::Meetings
         );
         // A cached meeting folder path verifies existence in O(1) with zero directory scans.
         assert_eq!(
-            back(visual, vec![meeting(kept.clone(), Some(kept_dir))]),
-            (0, Route::Meeting { id: kept })
+            back(visual, vec![meeting(kept.clone(), Some(kept_dir))], 0),
+            Route::Meeting { id: kept }
         );
     }
 

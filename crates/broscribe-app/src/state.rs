@@ -5603,6 +5603,7 @@ license = "MIT"
     ) {
         use std::cell::RefCell;
 
+        #[cfg(debug_assertions)]
         use broscribe_core::library::{reset_read_counters, scan_meeting_folders_count};
         use broscribe_core::queue::{ENRICH_KIND, JOB_JSON, JobState, Queue, REVOKED};
 
@@ -5644,9 +5645,11 @@ license = "MIT"
             log.text()
         );
         // Subsequent check does zero meeting scans because the watch ended.
+        #[cfg(debug_assertions)]
         reset_read_counters();
         state.update(cx, |s, cx| s.check_generations(cx));
         cx.run_until_parked();
+        #[cfg(debug_assertions)]
         assert_eq!(scan_meeting_folders_count(), 0);
 
         // 2. Revoked failed job (before folder cleanup) also ends silently without failure notice.

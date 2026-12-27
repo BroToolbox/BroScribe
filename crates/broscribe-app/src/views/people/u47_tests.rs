@@ -135,8 +135,10 @@ fn the_forget_report_reads_each_meeting_once() {
         .write(|tx| {
             let mut index = Index::open(tx.root())?;
             let outcome = broscribe_core::ops::forget_person(tx, &mut index, person.id.as_str())?;
+            #[cfg(debug_assertions)]
             let before = broscribe_core::library::meeting_reads();
             let items = retained_after_forget(tx, &outcome, ForgetKind::Person, i18n::Locale::EnUs);
+            #[cfg(debug_assertions)]
             assert_eq!(broscribe_core::library::meeting_reads() - before, 3);
             Ok(items)
         })
