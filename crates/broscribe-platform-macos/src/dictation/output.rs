@@ -1,8 +1,10 @@
 use std::cell::{Cell, RefCell};
+use std::ptr::NonNull;
 use std::time::Duration;
 
 use broscribe_platform::{
-    CopyReason, DeliveryOptions, DeliveryOutcome, DictationOutput, Error, Result, TargetApp,
+    CopyReason, DeliveryOptions, DeliveryOutcome, DictationOutput, Error, FocusedControl, Result,
+    TargetApp,
 };
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
@@ -12,7 +14,9 @@ use objc2_app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSWorkspace,
 };
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
-use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
+};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
     CGPreflightPostEventAccess, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
@@ -20,7 +24,10 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSArray, NSData, NSString};
 
-use crate::ax::{copy_attribute, set_timeout};
+use crate::ax::{
+    Element, application, attribute_error, copy_attribute, copy_attributes, listed_child,
+    set_timeout,
+};
 
 use super::IsSecureEventInputEnabled;
 
@@ -80,50 +87,155 @@ fn event_input_secure() -> bool {
     unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
-fn secure_input_for(pid: Option<u32>) -> bool {
-    if event_input_secure() {
-        return true;
-    }
-    // SAFETY: queries AX trust without prompting.
-    if !unsafe { AXIsProcessTrusted() } {
-        return false;
-    }
-    let Some(pid) = pid.or_else(frontmost_pid) else {
-        return event_input_secure();
+const AX_TIMEOUT: f32 = 0.05;
+
+enum Field {
+    Protected,
+    Unknown,
+    Editor(FocusedControl),
+}
+
+fn focused_element(app: &AXUIElement) -> std::result::Result<CFRetained<AXUIElement>, AXError> {
+    copy_attribute(app, "AXFocusedUIElement")?
+        .downcast::<AXUIElement>()
+        .map_err(|_| AXError::Failure)
+}
+
+fn inspect_field(
+    app: &AXUIElement,
+    pid: u32,
+    require_editor: bool,
+) -> std::result::Result<Field, AXError> {
+    let element = focused_element(app)?;
+    set_timeout(&element, AX_TIMEOUT);
+    // AppKit uses a secure subrole. Some providers expose it as the role.
+    // Read both even if one is missing. Never request the field value.
+    let name = |attr| {
+        copy_attribute(&element, attr)?
+            .downcast::<CFString>()
+            .map(|s| s.to_string())
+            .map_err(|_| AXError::Failure)
     };
-    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
-        return event_input_secure();
-    };
-    // SAFETY: per-application AX proxy scoped to `pid`; timeout applies to this element only.
-    let app = unsafe { AXUIElement::new_application(raw_pid) };
-    set_timeout(&app, 0.05);
-    let element = match copy_attribute(&app, "AXFocusedUIElement") {
-        Ok(value) => match value.downcast::<AXUIElement>() {
-            Ok(element) => element,
-            Err(_) => return event_input_secure(),
-        },
-        Err(AXError::CannotComplete) => return true,
-        Err(_) => return event_input_secure(),
-    };
-    set_timeout(&element, 0.05);
-    // AppKit exposes AXSecureTextField as a subrole. Also accept it as a role.
-    // Fail closed if reading either attribute times out.
-    let secure_role = CFString::from_str("AXSecureTextField");
-    for attribute in ["AXSubrole", "AXRole"] {
-        match copy_attribute(&element, attribute) {
-            Ok(role) => {
-                if role
-                    .downcast::<CFString>()
-                    .is_ok_and(|role| *role == *secure_role)
-                {
-                    return true;
-                }
-            }
-            Err(AXError::CannotComplete) => return true,
-            Err(_) => {}
+    let subrole = name("AXSubrole");
+    let role = name("AXRole");
+    for attr in [&subrole, &role] {
+        if matches!(
+            attr.as_deref(),
+            Ok("AXSecureTextField") | Err(&AXError::CannotComplete)
+        ) {
+            return Ok(Field::Protected);
         }
     }
-    event_input_secure()
+    let editor = matches!(
+        subrole,
+        Ok(_) | Err(AXError::AttributeUnsupported | AXError::NoValue)
+    ) && matches!(
+        role.as_deref(),
+        Ok("AXTextField" | "AXTextArea" | "AXComboBox")
+    );
+    let window = if require_editor && editor {
+        match editor_window(&element, pid, role.as_deref() == Ok("AXTextArea")) {
+            Ok(window) => window,
+            Err(AXError::CannotComplete) => return Ok(Field::Protected),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    // A switch during AX IPC invalidates even the secure-input observation.
+    // Avoid a clipboard write if the new field could be a password.
+    let field = Element::from(element);
+    if !focused_element(app).is_ok_and(|current| Element::from(current) == field) {
+        return Ok(Field::Protected);
+    }
+    Ok(match window {
+        Some(window) => Field::Editor(FocusedControl::new((window, field))),
+        None => Field::Unknown,
+    })
+}
+
+fn editor_window(
+    element: &AXUIElement,
+    pid: u32,
+    text_area: bool,
+) -> std::result::Result<Option<Element>, AXError> {
+    let mut owner = 0;
+    // SAFETY: owner is a writable pid_t for the lifetime of the call.
+    let status = unsafe { element.pid(NonNull::from(&mut owner)) };
+    if status != AXError::Success {
+        return Err(status);
+    }
+    if u32::try_from(owner) != Ok(pid) {
+        return Ok(None);
+    }
+    let names = ["AXEnabled", "AXFocused", "AXWindow"].map(CFString::from_str);
+    let attrs = copy_attributes(element, &CFArray::from_retained_objects(&names))?;
+    if attrs
+        .iter()
+        .any(|v| attribute_error(&v) == Some(AXError::CannotComplete))
+    {
+        return Err(AXError::CannotComplete);
+    }
+    let yes = |index| {
+        attrs
+            .get(index)
+            .as_deref()
+            .and_then(|v| v.downcast_ref::<CFBoolean>())
+            .is_some_and(CFBoolean::as_bool)
+    };
+    let Some(window) = attrs.get(2).and_then(|v| v.downcast::<AXUIElement>().ok()) else {
+        return Ok(None);
+    };
+    if !yes(1) {
+        return Ok(None);
+    }
+    // Both standalone NSTextViews and a field editor reused by multiple
+    // controls can omit AXEnabled. Only accept a listed, writable view.
+    let enabled = yes(0)
+        || (text_area
+            && attrs.get(0).as_deref().and_then(attribute_error)
+                == Some(AXError::AttributeUnsupported)
+            && listed_child(element, AX_TIMEOUT)?);
+    if !enabled {
+        return Ok(None);
+    }
+    // This queries writability only. It never fetches or sets AXValue.
+    let mut writable = 0;
+    // SAFETY: writable is a valid Boolean out-pointer for this call.
+    let status = unsafe {
+        element.is_attribute_settable(&CFString::from_str("AXValue"), NonNull::from(&mut writable))
+    };
+    if status != AXError::Success {
+        return Err(status);
+    }
+    if writable == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Element::from(window)))
+}
+
+fn field_for(pid: u32, require_editor: bool) -> Field {
+    if event_input_secure() {
+        return Field::Protected;
+    }
+    // SAFETY: read trust without prompting.
+    if !unsafe { AXIsProcessTrusted() } {
+        return Field::Unknown;
+    }
+    let Ok(app) = application(pid, AX_TIMEOUT) else {
+        return Field::Unknown;
+    };
+    match inspect_field(&app, pid, require_editor) {
+        Ok(field) => field,
+        Err(AXError::CannotComplete) => Field::Protected,
+        Err(_) => Field::Unknown,
+    }
+}
+
+fn secure_input() -> bool {
+    frontmost_pid().is_some_and(|pid| {
+        matches!(field_for(pid, false), Field::Protected) || frontmost_pid() != Some(pid)
+    }) || event_input_secure()
 }
 
 fn frontmost_pid() -> Option<u32> {
@@ -150,18 +262,15 @@ fn frontmost_window_id(pid: u32) -> Option<u64> {
         value.downcast_ref::<CFNumber>()?.as_i64()
     };
     for dict in list.iter() {
-        if number(&dict, k_layer).unwrap_or(0) != 0 {
-            continue;
-        }
         let Some(owner_pid) = number(&dict, k_pid).and_then(|p| u32::try_from(p).ok()) else {
             continue;
         };
-        if owner_pid != pid {
+        if owner_pid != pid || number(&dict, k_layer)? != 0 {
             continue;
         }
-        if let Some(id) = number(&dict, k_number).and_then(|id| u64::try_from(id).ok()) {
-            return Some(id);
-        }
+        return u64::try_from(number(&dict, k_number)?)
+            .ok()
+            .filter(|id| *id != 0);
     }
     None
 }
@@ -174,14 +283,27 @@ fn capture_target() -> Result<TargetApp> {
         .ok()
         .filter(|pid| *pid != 0)
         .ok_or_else(|| Error::Unsupported("the frontmost app has no process identifier".into()))?;
+    let bundle_id = app.bundleIdentifier().map(|id| id.to_string());
+    let app_name = app
+        .localizedName()
+        .map_or_else(|| "Unknown app".into(), |name| name.to_string());
+    let window_id = frontmost_window_id(pid);
+    let field = field_for(pid, true);
+    let secure_input = matches!(field, Field::Protected)
+        || window_id != frontmost_window_id(pid)
+        || frontmost_pid() != Some(pid)
+        || event_input_secure();
+    let control = match field {
+        Field::Editor(control) if window_id.is_some() && !secure_input => Some(control),
+        _ => None,
+    };
     Ok(TargetApp {
         pid,
-        bundle_id: app.bundleIdentifier().map(|id| id.to_string()),
-        window_id: frontmost_window_id(pid),
-        app_name: app
-            .localizedName()
-            .map_or_else(|| "Unknown app".into(), |name| name.to_string()),
-        secure_input: secure_input_for(Some(pid)),
+        bundle_id,
+        app_name,
+        window_id,
+        control,
+        secure_input,
     })
 }
 
@@ -191,37 +313,19 @@ fn can_post_events() -> bool {
     trusted && CGPreflightPostEventAccess()
 }
 
-fn target_matches(
-    expected_pid: u32,
-    expected_window_id: Option<u64>,
-    current_pid: Option<u32>,
-    current_window_id: Option<u64>,
-) -> bool {
-    current_pid == Some(expected_pid)
-        && (expected_window_id.is_none() || expected_window_id == current_window_id)
-}
-
-fn copy_reason(
-    opts: &DeliveryOptions,
-    pid: Option<u32>,
-    window_id: Option<u64>,
-    can_post: bool,
-) -> Option<CopyReason> {
-    if !opts.paste {
-        Some(CopyReason::CopyOnlyMode)
-    } else if opts
-        .expected_target
-        .as_ref()
-        .is_some_and(|target| !target_matches(target.pid, target.window_id, pid, window_id))
-    {
-        Some(CopyReason::TargetChanged)
-    } else if !can_post {
-        Some(CopyReason::PermissionMissing)
-    } else if pid.is_none() {
-        Some(CopyReason::PasteUnavailable)
-    } else {
-        None
+fn check_focus(opts: &DeliveryOptions) -> std::result::Result<(), DeliveryOutcome> {
+    if event_input_secure() {
+        return Err(DeliveryOutcome::SavedOnlySecureField);
     }
+    if !opts.paste || opts.expected_target.as_ref().is_none_or(|t| t.secure_input) {
+        return opts.check_focus(None, None);
+    }
+    let current = capture_target().ok();
+    let restriction = (!can_post_events()).then_some(CopyReason::PermissionMissing);
+    if event_input_secure() {
+        return Err(DeliveryOutcome::SavedOnlySecureField);
+    }
+    opts.check_focus(current.as_ref(), restriction)
 }
 
 fn paste_text(text: &str, trailing_space: bool) -> String {
@@ -373,21 +477,12 @@ fn schedule_restore(pasteboard: &NSPasteboard, count: isize, items: PasteboardIt
     }
 }
 
-fn schedule_enter(pid: u32, expected_window_id: Option<u64>, generation: u64) {
+fn schedule_enter(opts: DeliveryOptions, generation: u64, written: isize) {
     let when = ENTER_SETTLE
         .try_into()
         .expect("enter settle duration fits DispatchTime");
     let _ = DispatchQueue::main().after(when, move || {
-        if !delivery_generation_current(generation) || secure_input_for(Some(pid)) {
-            return;
-        }
-        let current_pid = frontmost_pid();
-        let current_window_id = current_pid.and_then(frontmost_window_id);
-        if !target_matches(pid, expected_window_id, current_pid, current_window_id)
-            || !can_post_events()
-            || event_input_secure()
-            || !delivery_generation_current(generation)
-        {
+        if !delivery_generation_current(generation) {
             return;
         }
         let Some(source) = CGEventSource::new(CGEventSourceStateID::Private) else {
@@ -396,6 +491,13 @@ fn schedule_enter(pid: u32, expected_window_id: Option<u64>, generation: u64) {
         let Some(enter) = key_events(&source, RETURN, CGEventFlags::empty()) else {
             return;
         };
+        if check_focus(&opts).is_err()
+            || NSPasteboard::generalPasteboard().changeCount() != written
+            || event_input_secure()
+            || !delivery_generation_current(generation)
+        {
+            return;
+        }
         for event in enter {
             CGEvent::post(CGEventTapLocation::AnnotatedSessionEventTap, Some(&event));
         }
@@ -442,56 +544,35 @@ fn write_clipboard(
     Ok(written)
 }
 
-fn copy_text(
-    pasteboard: &NSPasteboard,
-    text: &str,
-    reason: CopyReason,
-    expected_count: Option<isize>,
-    pid: Option<u32>,
-    rollback: Option<&PasteboardItems>,
-) -> Result<DeliveryOutcome> {
-    let items = text_item(text, false)?;
-    if secure_input_for(pid) {
-        return Ok(DeliveryOutcome::SavedOnlySecureField);
-    }
-    write_clipboard(pasteboard, &items, expected_count, rollback)?;
-    Ok(DeliveryOutcome::Copied(reason))
-}
-
 fn deliver(text: &str, opts: &DeliveryOptions) -> Result<DeliveryOutcome> {
     let generation = next_delivery_generation();
-    let current_pid = frontmost_pid();
-    let expected_pid = opts.expected_target.as_ref().map(|target| target.pid);
-    if opts
-        .expected_target
-        .as_ref()
-        .is_some_and(|target| target.secure_input)
-        || secure_input_for(expected_pid.or(current_pid))
-    {
-        return Ok(DeliveryOutcome::SavedOnlySecureField);
-    }
-
-    let current_window_id = current_pid.and_then(frontmost_window_id);
     let pasteboard = NSPasteboard::generalPasteboard();
-    if let Some(reason) = copy_reason(opts, current_pid, current_window_id, can_post_events()) {
-        return copy_text(&pasteboard, text, reason, None, current_pid, None);
+    let ensure_current = || {
+        delivery_generation_current(generation)
+            .then_some(())
+            .ok_or_else(|| Error::Unsupported("dictation delivery was superseded".into()))
+    };
+    let fallback = |outcome, count, rollback: Option<&PasteboardItems>| {
+        if matches!(outcome, DeliveryOutcome::Copied(_)) {
+            let items = text_item(text, false)?;
+            // Recheck protection in the live app, including in copy-only mode.
+            if secure_input() {
+                return Ok(DeliveryOutcome::SavedOnlySecureField);
+            }
+            ensure_current()?;
+            write_clipboard(&pasteboard, &items, count, rollback)?;
+        }
+        Ok(outcome)
+    };
+    if let Err(outcome) = check_focus(opts) {
+        return fallback(outcome, None, None);
     }
-    let Some((pid, pinned_window_id, paste)) = current_pid.and_then(|pid| {
-        let source = CGEventSource::new(CGEventSourceStateID::Private)?;
-        let paste = key_events(&source, ANSI_V, CGEventFlags::MaskCommand)?;
-        let window_id = opts
-            .expected_target
-            .as_ref()
-            .and_then(|target| target.window_id)
-            .or(current_window_id);
-        Some((pid, window_id, paste))
-    }) else {
-        return copy_text(
-            &pasteboard,
-            text,
-            CopyReason::PasteUnavailable,
+    let Some(paste) = CGEventSource::new(CGEventSourceStateID::Private)
+        .and_then(|source| key_events(&source, ANSI_V, CGEventFlags::MaskCommand))
+    else {
+        return fallback(
+            DeliveryOutcome::Copied(CopyReason::PasteUnavailable),
             None,
-            current_pid,
             None,
         );
     };
@@ -499,69 +580,36 @@ fn deliver(text: &str, opts: &DeliveryOptions) -> Result<DeliveryOutcome> {
     let items = text_item(&paste_text(text, opts.trailing_space), true)?;
     let before = pasteboard.changeCount();
     let rollback = snapshot(&pasteboard, before);
-    // A pasteboard data provider can run while we snapshot, so re-verify
-    // secure input first and target identity immediately afterward before writing.
-    if secure_input_for(Some(pid)) {
-        return Ok(DeliveryOutcome::SavedOnlySecureField);
+    // Reading a lazy pasteboard provider and writing our own item can both
+    // run other code. Check the original editor again after each operation.
+    if let Err(outcome) = check_focus(opts) {
+        return fallback(outcome, Some(before), Some(&rollback));
     }
-    let check_pid = frontmost_pid();
-    let check_window_id = check_pid.and_then(frontmost_window_id);
-    if !target_matches(pid, pinned_window_id, check_pid, check_window_id) {
-        return copy_text(
-            &pasteboard,
-            text,
-            CopyReason::TargetChanged,
-            opts.keep_clipboard.then_some(before),
-            check_pid,
-            opts.keep_clipboard.then_some(&rollback),
-        );
-    }
+    ensure_current()?;
     let written = write_clipboard(&pasteboard, &items, Some(before), Some(&rollback))?;
-
-    // Check AX secure-input before reading final target identity so any focus switch
-    // during the AX IPC is rejected before posting Cmd+V.
-    if secure_input_for(Some(pid)) {
-        restore(&pasteboard, written, Some(&rollback));
-        return Ok(DeliveryOutcome::SavedOnlySecureField);
-    }
-    let post_pid = frontmost_pid();
-    let post_window_id = post_pid.and_then(frontmost_window_id);
-    let post_copy_reason = if !target_matches(pid, pinned_window_id, post_pid, post_window_id) {
-        Some(CopyReason::TargetChanged)
-    } else if !can_post_events() {
-        Some(CopyReason::PermissionMissing)
-    } else {
-        None
-    };
-    if let Some(reason) = post_copy_reason {
-        let result = copy_text(
-            &pasteboard,
-            text,
-            reason,
-            Some(written),
-            post_pid,
-            Some(&rollback),
-        );
+    if let Err(outcome) = check_focus(opts) {
+        let result = fallback(outcome, Some(written), Some(&rollback));
         if matches!(result, Ok(DeliveryOutcome::SavedOnlySecureField) | Err(_)) {
             restore(&pasteboard, written, Some(&rollback));
         }
         return result;
     }
-    if event_input_secure() {
+    if pasteboard.changeCount() != written || !delivery_generation_current(generation) {
         restore(&pasteboard, written, Some(&rollback));
-        return Ok(DeliveryOutcome::SavedOnlySecureField);
-    }
-    if pasteboard.changeCount() != written {
         return Err(Error::Unsupported(
             "the pasteboard changed before the dictation could be pasted".into(),
         ));
+    }
+    if event_input_secure() {
+        restore(&pasteboard, written, Some(&rollback));
+        return Ok(DeliveryOutcome::SavedOnlySecureField);
     }
     for event in paste {
         CGEvent::post(CGEventTapLocation::AnnotatedSessionEventTap, Some(&event));
     }
 
     if opts.press_enter {
-        schedule_enter(pid, pinned_window_id, generation);
+        schedule_enter(opts.clone(), generation, written);
     }
 
     if opts.keep_clipboard {
@@ -576,7 +624,7 @@ impl DictationOutput for MacDictationOutput {
     }
 
     fn is_secure_input(&self) -> Result<bool> {
-        Ok(on_main(|| secure_input_for(None)))
+        Ok(on_main(secure_input))
     }
 
     fn deliver(&self, text: &str, opts: &DeliveryOptions) -> Result<DeliveryOutcome> {
@@ -659,39 +707,12 @@ mod tests {
     }
 
     #[test]
-    fn copy_mode_prioritizes_copy_only_over_target_changes_and_checks_window_ids() {
-        let opts = DeliveryOptions {
-            paste: true,
-            expected_target: Some(TargetApp {
-                pid: 42,
-                bundle_id: None,
-                window_id: Some(700),
-                app_name: "Editor".into(),
-                secure_input: false,
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            copy_reason(&opts, Some(7), Some(700), true),
-            Some(CopyReason::TargetChanged)
-        );
-        assert_eq!(
-            copy_reason(&opts, Some(42), Some(701), true),
-            Some(CopyReason::TargetChanged)
-        );
-        assert_eq!(
-            copy_reason(&opts, Some(42), Some(700), false),
-            Some(CopyReason::PermissionMissing)
-        );
-        assert_eq!(copy_reason(&opts, Some(42), Some(700), true), None);
-        let copy_only = DeliveryOptions {
-            paste: false,
-            ..opts
-        };
-        assert_eq!(
-            copy_reason(&copy_only, Some(7), Some(701), false),
-            Some(CopyReason::CopyOnlyMode)
-        );
+    fn independently_acquired_ax_references_compare_by_native_identity() {
+        let reference = |pid| Element::from(application(pid, AX_TIMEOUT).unwrap());
+        let target = |window, field| FocusedControl::new((reference(window), reference(field)));
+        assert!(target(101, 102) == target(101, 102));
+        assert!(target(101, 102) != target(101, 103));
+        assert!(target(101, 102) != target(104, 102));
     }
 
     #[test]

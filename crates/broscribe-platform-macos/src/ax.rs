@@ -75,12 +75,28 @@ const MAX_ELEMENTS: usize = 128;
 #[derive(Debug, PartialEq, Eq)]
 struct Full;
 
-/// An element kept to recognise the same document or window later.
-struct Element(CFRetained<AXUIElement>);
+/// An element kept to recognise the same document, window or editor later.
+pub(crate) struct Element(CFRetained<AXUIElement>);
 // SAFETY: an AXUIElementRef is an immutable CF reference to a remote
 // element; it is only retained, released and compared with `CFEqual` here,
 // which Core Foundation allows from any thread.
 unsafe impl Send for Element {}
+// SAFETY: shared access only allows equality checks on the immutable reference.
+unsafe impl Sync for Element {}
+
+impl From<CFRetained<AXUIElement>> for Element {
+    fn from(element: CFRetained<AXUIElement>) -> Self {
+        Self(element)
+    }
+}
+
+impl PartialEq for Element {
+    fn eq(&self, other: &Self) -> bool {
+        CFEqual(Some(&self.0), Some(&other.0))
+    }
+}
+
+impl Eq for Element {}
 
 /// One registry of web documents and top-level windows: each distinct
 /// element (by `CFEqual`, the header's documented equality for
@@ -179,7 +195,7 @@ fn ax_error(what: &str, pid: u32, err: AXError) -> Error {
     }
 }
 
-fn application(pid: u32, timeout_s: f32) -> Result<CFRetained<AXUIElement>> {
+pub(crate) fn application(pid: u32, timeout_s: f32) -> Result<CFRetained<AXUIElement>> {
     let raw = libc::pid_t::try_from(pid)
         .ok()
         .filter(|p| *p > 0)
@@ -217,8 +233,35 @@ pub(crate) fn copy_attribute(
         .ok_or(AXError::NoValue)
 }
 
+/// Check a direct child by identity. A large container or an inaccessible
+/// parent can prevent confirmation, so bound the request at the provider.
+pub(crate) fn listed_child(
+    element: &AXUIElement,
+    timeout_s: f32,
+) -> std::result::Result<bool, AXError> {
+    let parent = copy_attribute(element, "AXParent")?
+        .downcast::<AXUIElement>()
+        .map_err(|_| AXError::Failure)?;
+    set_timeout(&parent, timeout_s);
+    let mut children = ptr::null();
+    let name = CFString::from_str("AXChildren");
+    // SAFETY: valid out-pointer for a retained array from the Copy call.
+    let status =
+        unsafe { parent.copy_attribute_values(&name, 0, 64, NonNull::from(&mut children)) };
+    if status != AXError::Success {
+        return Err(status);
+    }
+    let raw = NonNull::new(children.cast_mut()).ok_or(AXError::NoValue)?;
+    // SAFETY: AXChildren is a +1 CFArray of CF objects.
+    let children: CFRetained<CFArray<CFType>> =
+        unsafe { CFRetained::cast_unchecked(CFRetained::from_raw(raw)) };
+    Ok(children
+        .iter()
+        .any(|child| CFEqual(Some(&child), Some(element))))
+}
+
 /// Bulk reads can succeed while individual slots contain AX error values.
-fn copy_attributes(
+pub(crate) fn copy_attributes(
     element: &AXUIElement,
     names: &CFArray<CFString>,
 ) -> std::result::Result<CFRetained<CFArray<CFType>>, AXError> {
@@ -241,7 +284,7 @@ fn copy_attributes(
     Ok(unsafe { CFRetained::cast_unchecked(CFRetained::from_raw(values)) })
 }
 
-fn attribute_error(value: &CFType) -> Option<AXError> {
+pub(crate) fn attribute_error(value: &CFType) -> Option<AXError> {
     let value = value.downcast_ref::<AXValue>()?;
     let mut error = AXError::Failure;
     // SAFETY: the output points to an AXError. AXValueGetValue checks the

@@ -1219,7 +1219,7 @@ impl DictationController {
         session.writing();
         let test = session.is_test();
         let literal = session.literal;
-        let target = session.target.clone();
+        let target = session.target.take();
         self.sync_cancel_hotkey();
         if matches!(
             entry.outcome,

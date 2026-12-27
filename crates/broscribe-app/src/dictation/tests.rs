@@ -425,10 +425,15 @@ fn delivery_explanations_survive_reopening_the_history(cx: &mut TestAppContext) 
         (CopyReason::ElevatedTarget, "elevated_target"),
         (CopyReason::PasteUnavailable, "paste_unavailable"),
     ] {
-        *fakes.output.paste_failure.lock().unwrap() = Some(reason);
         fakes.monitor.emit(HotkeyAction::Toggle);
         cx.run_until_parked();
         started(&fakes, cx);
+        if reason == CopyReason::TargetChanged {
+            fakes.output.target.lock().unwrap().control =
+                Some(broscribe_platform::FocusedControl::new(2_u32));
+        } else {
+            *fakes.output.paste_failure.lock().unwrap() = Some(reason);
+        }
         if reason == CopyReason::PermissionMissing {
             fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Denied;
         }

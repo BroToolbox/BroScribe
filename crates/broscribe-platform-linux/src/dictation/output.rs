@@ -164,6 +164,7 @@ fn target(window: u32, pid: u32, secure_input: bool) -> TargetApp {
     TargetApp {
         pid,
         bundle_id: None,
+        control: None,
         window_id: Some(u64::from(window)),
         app_name,
         secure_input,
