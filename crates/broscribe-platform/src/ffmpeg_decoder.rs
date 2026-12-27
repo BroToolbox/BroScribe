@@ -552,7 +552,7 @@ impl MediaDecoder for FfmpegDecoder {
         let sync_nonce = fresh_sync_nonce();
         let mut command = Command::new(ffmpeg);
         crate::bounded::hide_console_window(&mut command);
-        let mut child = command
+        command
             .env_remove("AV_LOG_FORCE_COLOR")
             .env_remove("AV_LOG_FORCE_256COLOR")
             .env("AV_LOG_FORCE_NOCOLOR", "1")
@@ -596,8 +596,8 @@ impl MediaDecoder for FfmpegDecoder {
             .args(["-f", "f32le", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = crate::bounded::spawn_piped(&mut command)
             .map_err(|e| Error::io(format!("running {}", ffmpeg.display()), e))?;
 
         let mut stdout = child
