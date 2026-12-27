@@ -1312,8 +1312,9 @@ impl LibraryView {
                     picker.set_date(kit::DateSelection::Range(Some((start, end))), window, cx);
                 });
             }
+            let text = std::mem::take(&mut self.filters.text);
             self.search_input.update(cx, |input, cx| {
-                input.set_value(self.filters.text.clone(), window, cx);
+                input.set_value(text, window, cx);
             });
         }
         let search = self.state.read(cx).search();
@@ -5891,6 +5892,51 @@ mod tests {
     }
 
     #[gpui::test]
+    fn empty_transcript_pages_still_offer_the_next_meeting(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+
+        let (_dir, lib, state, window, view, ids) =
+            setup_library_test_with_fake_cli(cx, &["Recording", "Planning"], |ids| {
+                let audio = ids[0].clone();
+                let meeting = ids[1].clone();
+                move |req, _| {
+                    let args = req.full_joined();
+                    let page = if args.contains("--cursor c3") {
+                        json!({"results": [{"meeting_id": meeting, "snippet": "**zephyr**"}]})
+                    } else {
+                        let next = if args.contains("--cursor c2") {
+                            "c3"
+                        } else {
+                            "c2"
+                        };
+                        json!({"results": [{"meeting_id": audio}], "next_cursor": next})
+                    };
+                    crate::test_support::cli_result_json(page)
+                }
+            });
+        let mut audio = lib.load_meeting(&ids[0]).unwrap();
+        audio.import_kind = broscribe_core::schema::ImportKind::OtherAudio;
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.save_meeting(&audio)?;
+            index.upsert_meeting(tx, &audio)
+        })
+        .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        view.update(&mut visual, |view, _| {
+            view.filters.has_summary = Some(false)
+        });
+        type_search(&mut visual, window, &view, "zephyr");
+        state.read_with(&visual, |state, _| {
+            assert!(state.search().results().is_empty());
+            assert!(state.search().has_more());
+        });
+        crate::ui::kit::dialog_gate::click(&mut visual, "library-waiting-load-more", Role::Button);
+        state.read_with(&visual, |state, _| {
+            assert_eq!(state.search().results()[0].meeting_id, ids[1]);
+        });
+    }
+
+    #[gpui::test]
     fn no_title_match_with_a_failed_transcript_search_doesnt_claim_no_meeting_matches(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -6826,6 +6872,19 @@ mod tests {
                 "filtered-out Waiting must not steal focus to an unmounted handle"
             );
             assert_eq!(v.list_focus(cx), v.view_focus);
+        });
+
+        // Clearing a text search restored by Back must reveal Waiting again.
+        view.update_in(visual, |v, window, cx| {
+            let mut place = v.place(cx);
+            place.filters = LibraryFilters {
+                text: "page".into(),
+                ..Default::default()
+            };
+            v.restore_place(place, window, cx);
+            assert!(v.visible_waiting(cx).is_empty());
+            v.clear_text(window, cx);
+            assert_eq!(v.visible_waiting(cx).len(), 1);
         });
     }
 

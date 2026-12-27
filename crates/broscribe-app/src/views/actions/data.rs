@@ -10,10 +10,10 @@ use broscribe_core::index::{
 use broscribe_core::library::Library;
 use broscribe_core::schema::{Action, ActionStatus, StatusSource};
 use broscribe_core::{Error, MeetingId, PersonId, Result, ops};
-use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone as _};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate};
 
 use crate::i18n::{self, Key as CopyKey, Locale};
-use crate::ui::format::{LocalDay, local_day};
+use crate::ui::format::{LocalDay, local_day, start_of_day};
 use crate::ui::select::OptionItem;
 use broscribe_core::manual_actions::{self, Create};
 
@@ -91,17 +91,6 @@ pub(super) enum Sort {
     #[default]
     Due,
     Owner,
-}
-
-fn day_start(day: NaiveDate) -> Option<DateTime<FixedOffset>> {
-    // Some time zones change the offset at midnight.
-    (0..24)
-        .find_map(|hour| {
-            Local
-                .from_local_datetime(&day.and_hms_opt(hour, 0, 0)?)
-                .earliest()
-        })
-        .map(|date| date.fixed_offset())
 }
 
 pub(in crate::views) fn meeting_title(title: Option<&str>, locale: Locale) -> &str {
@@ -290,7 +279,7 @@ pub(super) fn read_in(
             }),
         };
         let (since, until) = filter.dates.map_or((None, None), |(start, end)| {
-            (day_start(start), end.succ_opt().and_then(day_start))
+            (start_of_day(start), end.succ_opt().and_then(start_of_day))
         });
         let text = (!filter.words.trim().is_empty()).then(|| filter.words.trim().to_owned());
         let meeting = &filter.meeting;

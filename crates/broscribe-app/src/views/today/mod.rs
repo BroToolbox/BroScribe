@@ -403,6 +403,12 @@ impl Surface {
     }
 }
 
+struct AgendaButton {
+    focus: FocusHandle,
+    /// Kept out of the element ID because a Join link can contain a password.
+    link: Option<String>,
+}
+
 pub(crate) struct TodayView {
     state: Entity<AppState>,
     daemon: Option<Entity<DaemonClient>>,
@@ -430,11 +436,12 @@ pub(crate) struct TodayView {
     policy_target: Option<String>,
     next_focus: FocusHandle,
     /// Each Join and guest button by what it opens, so focus never passes to another.
-    agenda_focus: HashMap<String, FocusHandle>,
+    agenda_focus: HashMap<String, AgendaButton>,
     /// The answer to `last_time_for`: the read of the library, and the known guests of how many.
     last_time: Option<broscribe_core::index::SharedMeeting>,
     last_time_for: Option<(usize, (BTreeSet<PersonId>, usize))>,
     last_time_read: Option<Task<()>>,
+    join_attempt: u64,
     /// The Join button whose link the browser could not open.
     join_failed: Option<String>,
     policy_feedback: Option<(String, Feedback)>,
@@ -540,6 +547,7 @@ impl TodayView {
             last_time: None,
             last_time_for: None,
             last_time_read: None,
+            join_attempt: 0,
             join_failed: None,
             policy_feedback: None,
             policy_opener,
@@ -570,6 +578,7 @@ impl TodayView {
                 self.policy_popover.dismiss(window, cx);
             }
             self.policy_target = None;
+            self.join_attempt += 1;
             self.join_failed = None;
             if matches!(self.policy_feedback, Some((_, Feedback::AgentFailed(..)))) {
                 self.policy_feedback = None;
@@ -985,17 +994,27 @@ impl TodayView {
     /// Opens an agenda link in the browser, off the UI thread. A link can hold the meeting's
     /// password and a launcher's error can quote it, so neither is shown or logged.
     fn join(&mut self, button: String, link: String, cx: &mut Context<Self>) {
-        cx.notify();
         // The meeting can leave the calendar after this button was drawn.
+        let (Some(target), Calendar::Current(calendar)) =
+            (self.agenda_focus.get(&button), &self.calendar)
+        else {
+            return;
+        };
         let now = self.state.read(cx).now();
-        if !matches!(&self.calendar, Calendar::Current(calendar) if calendar
-            .events
-            .iter()
-            .any(|event| event.end > now && event.join_link() == Some(&*link)))
+        if !self.active
+            || target.link.as_deref() != Some(link.as_str())
+            || !calendar
+                .events
+                .iter()
+                .any(|event| event.end > now && event.join_link() == Some(link.as_str()))
         {
             return;
         }
+        let focus = target.focus.clone();
+        self.join_attempt += 1;
+        let attempt = self.join_attempt;
         self.join_failed = None;
+        cx.notify();
         let browser = self.state.read(cx).browser();
         let opened = cx.background_spawn(async move { browser.map(|b| b.open(&link)) });
         cx.spawn(async move |view, cx| {
@@ -1003,11 +1022,18 @@ impl TodayView {
                 Some(Ok(())) => return,
                 failed => failed.and_then(Result::err),
             };
-            let code = error.as_ref().map(|error| error.code());
-            tracing::warn!(code, "a meeting link could not be opened");
             let _ = view.update(cx, |view, cx| {
-                view.join_failed = Some(button);
-                cx.notify();
+                if view.join_attempt == attempt
+                    && view
+                        .agenda_focus
+                        .get(&button)
+                        .is_some_and(|target| target.focus == focus)
+                {
+                    let code = error.as_ref().map(|error| error.code());
+                    tracing::warn!(code, "a meeting link could not be opened");
+                    view.join_failed = Some(button);
+                    cx.notify();
+                }
             });
         })
         .detach();

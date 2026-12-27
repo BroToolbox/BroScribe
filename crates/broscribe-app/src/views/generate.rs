@@ -421,6 +421,16 @@ pub enum ModelChoice {
     Other,
 }
 
+impl ModelChoice {
+    fn from_picker(id: &str) -> Self {
+        match id {
+            "default" => Self::Default,
+            "other" => Self::Other,
+            id => Self::Listed(id.strip_prefix("model:").unwrap_or(id).to_owned()),
+        }
+    }
+}
+
 /// Where a generation stands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
@@ -2467,14 +2477,7 @@ impl GeneratePanel {
                 options,
                 if listing { String::new() } else { selected },
                 cx,
-                |this, id, _, cx| {
-                    let choice = match id {
-                        "default" => ModelChoice::Default,
-                        "other" => ModelChoice::Other,
-                        id => ModelChoice::Listed(id.trim_start_matches("model:").to_owned()),
-                    };
-                    this.choose_model(choice, cx);
-                },
+                |this, id, _, cx| this.choose_model(ModelChoice::from_picker(id), cx),
             )
             .placeholder(if listing {
                 i18n::t(Key::SettingsProvidersListingModels, cx)
@@ -4083,7 +4086,8 @@ mod tests {
                 {"id": "large", "resolved": "synthetic-large-2"},
                 {"id": "small"},
                 {"id": "exact-1", "resolved": "exact-1"},
-                {"id": "blank", "resolved": "  "}
+                {"id": "blank", "resolved": "  "},
+                {"id": "model:foo"}
             ],
             "default_resolved": "synthetic-medium-3"
         }))
@@ -4103,6 +4107,10 @@ mod tests {
             (Locale::FrFr, "Dernière exécution : "),
         ] {
             let options = model_options(locale, &config, &ready, Some(&list));
+            assert_eq!(
+                ModelChoice::from_picker(&options[5].value),
+                ModelChoice::Listed("model:foo".into())
+            );
             assert!(
                 options
                     == [
@@ -4117,6 +4125,7 @@ mod tests {
                         // A hint that only repeats the ID is not shown.
                         OptionItem::new("model:exact-1", "exact-1"),
                         OptionItem::new("model:blank", "blank"),
+                        OptionItem::new("model:model:foo", "model:foo"),
                         OptionItem::new(
                             "other",
                             i18n::t_in(locale, Key::SettingsProvidersModelOtherOption)

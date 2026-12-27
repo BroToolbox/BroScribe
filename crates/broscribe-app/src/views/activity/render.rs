@@ -1336,12 +1336,16 @@ fn buttons(
 }
 
 fn has_download_retry(view: &ActivityController, item: &ActivityItem, cx: &App) -> bool {
-    view.state
-        .read(cx)
-        .activity()
-        .read(cx)
-        .download_action(&item.id, ActivityVerb::Retry)
-        .is_some()
+    // Setup OCR retries directly in activate_item. Settings downloads still
+    // require their own callback to enforce the model's licence checks.
+    item.id.starts_with("setup-linux-ocr-download:")
+        || view
+            .state
+            .read(cx)
+            .activity()
+            .read(cx)
+            .download_action(&item.id, ActivityVerb::Retry)
+            .is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -1555,6 +1559,31 @@ mod tests {
                 broscribe_core::schema::now(),
             )
         }
+    }
+
+    #[gpui::test]
+    fn only_setup_ocr_can_retry_without_a_download_callback(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let (_dir, state) = crate::test_support::activity_state(cx);
+        let controller = cx.new(|cx| super::ActivityController::new(state, cx));
+        controller.read_with(cx, |view, cx| {
+            for (id, direct) in [
+                ("setup-linux-ocr-download:1", true),
+                ("setup-model-download:1", false),
+                ("settings-download:synthetic:1", false),
+            ] {
+                let item = ActivityItem::new(
+                    id,
+                    ActivityKind::ModelDownload,
+                    "Model",
+                    ActivityState::Failed,
+                    "Synthetic",
+                    broscribe_core::schema::now(),
+                );
+                assert_eq!(super::has_download_retry(view, &item, cx), direct, "{id}");
+            }
+        });
     }
 
     #[test]

@@ -74,8 +74,9 @@ mod cases {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path()).unwrap();
         let mut config = Config::default();
+        let today = crate::ui::format::start_of_day(chrono::Local::now().date_naive()).unwrap();
         for index in 0..2 {
-            let start = (Utc::now() - TimeDelta::days(index)).fixed_offset();
+            let start = today - TimeDelta::days(index);
             let mut meeting = Meeting::new(MeetingId::random(), Source::Import, start);
             meeting.title = Some(format!("Fictional review session {index}"));
             meeting.processing.status = ProcessingStatus::Done;
@@ -1671,6 +1672,30 @@ mod cases {
         let said = tree.read(tree.find("today-join-failed")).1;
         assert!(said.contains("Couldn't open this link"), "{said}");
         assert!(!said.contains("zoom.us"), "{said}");
+
+        // Start both launches before either completion can reach the view.
+        let working = today.browser.clone();
+        today.view.update(today.visual, |view, cx| {
+            view.join(button.clone(), link.into(), cx);
+            view.state.update(cx, |state, _| state.set_browser(working));
+            view.join(button.clone(), link.into(), cx);
+        });
+        today.visual.run_until_parked();
+        assert_eq!(today.opened(), [link, link]);
+        assert!(today.show(0, &[&next]).all("today-join-failed").is_empty());
+
+        today.view.update_in(today.visual, |view, window, cx| {
+            view.state
+                .update(cx, |state, _| state.set_browser(Arc::new(Broken)));
+            view.join(button, link.into(), cx);
+            view.set_active(false, window, cx);
+        });
+        today.visual.run_until_parked();
+        assert!(
+            today
+                .view
+                .read_with(today.visual, |view, _| view.join_failed.is_none())
+        );
     }
 
     #[gpui::test]
@@ -1724,6 +1749,23 @@ mod cases {
             today.click(&format!("today-join-Call-{}-{copy}", event.start));
             assert_eq!(today.opened().last(), event.join_links.last());
         }
+
+        // Copy 1 becomes copy 0. Enter must not inherit the removed link's focus.
+        today.view.update_in(today.visual, |view, window, cx| {
+            view.agenda_focus[&format!("today-join-Call-{}-0", a.start)]
+                .focus
+                .focus(window, cx);
+        });
+        let opened = today.opened();
+        today.show(41, &[&b]);
+        press(today.visual, "enter");
+        today.visual.run_until_parked();
+        assert_eq!(today.opened(), opened);
+        assert!(
+            today
+                .visual
+                .update(|window, _| at_agenda.is_focused(window))
+        );
 
         // The same for a guest, once the next event has other ones.
         let other = today.event("Review", 60, "https://zoom.us/j/2", json!([]));

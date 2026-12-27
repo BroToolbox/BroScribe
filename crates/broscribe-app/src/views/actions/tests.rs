@@ -1729,13 +1729,25 @@ fn an_action_from_a_line_is_filled_in_and_opens_that_line_again(cx: &mut TestApp
     assert_eq!(tab(visual), crate::views::meeting::MeetingTab::Transcript);
     // Going elsewhere first wins over the answer.
     app.update(visual, |s, cx| {
-        s.open_source(source, cx);
+        s.open_source(source.clone(), cx);
         s.navigate(Route::Today, cx);
     });
     visual.run_until_parked();
     assert_eq!(
         app.read_with(visual, |s, _| s.route().clone()),
         Route::Today
+    );
+    // Returning to Actions before the read finishes is a different visit.
+    app.update(visual, |s, cx| {
+        s.navigate(Route::Actions, cx);
+        s.open_source(source, cx);
+        s.navigate(Route::Today, cx);
+        s.navigate(Route::Actions, cx);
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        app.read_with(visual, |s, _| s.route().clone()),
+        Route::Actions
     );
 }
 
