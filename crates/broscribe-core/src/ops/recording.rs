@@ -516,8 +516,6 @@ fn find_playback_cache<T>(
     }))
 }
 
-// ---- progress events ----
-
 /// Where a voice sample's audio lives.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ClipSource {

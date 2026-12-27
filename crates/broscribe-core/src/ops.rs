@@ -1280,9 +1280,7 @@ fn load_person_samples_inner(
         Vec::new()
     };
     let mut cacheable = track_sources && !degraded;
-    if let Some(meeting) = current
-        && let Some(refs) = reader_checks.remove(&meeting.id)
-    {
+    let mut validate_reader_samples = |meeting: &Meeting, refs: Vec<(usize, usize)>| {
         let evidence = UserSpeakerEvidence::of(meeting);
         for (profile_idx, vp_idx) in refs {
             let profile = &profiles[profile_idx];
@@ -1291,6 +1289,11 @@ fn load_person_samples_inner(
                 allowed_reader.insert((profile_idx, vp_idx));
             }
         }
+    };
+    if let Some(meeting) = current
+        && let Some(refs) = reader_checks.remove(&meeting.id)
+    {
+        validate_reader_samples(meeting, refs);
     }
     if !reader_checks.is_empty() {
         let lookup = lib.meeting_lookup_tolerant().ok();
@@ -1332,14 +1335,7 @@ fn load_person_samples_inner(
             let Some(Ok((_, meeting))) = found else {
                 continue;
             };
-            let evidence = UserSpeakerEvidence::of(&meeting);
-            for (profile_idx, vp_idx) in refs {
-                let profile = &profiles[profile_idx];
-                let vp = &profile.vps.embeddings[vp_idx];
-                if evidence.allows_voiceprint(&meeting, vp, &profile.person_id) {
-                    allowed_reader.insert((profile_idx, vp_idx));
-                }
-            }
+            validate_reader_samples(&meeting, refs);
         }
     }
 
@@ -2126,13 +2122,12 @@ fn stage_weak_samples_with_base(
         .add
         .keys()
         .chain(edits.remove.keys())
-        .chain(conflict_drops.keys())
         .chain(weak_speaker_drops.keys())
         .collect();
     let mut staged = StagedWeakEdits::default();
     for p in people {
         let is_active = lib.person_dir(p).join(paths::PERSON_MD).is_file();
-        let has_drops = conflict_drops.contains_key(p) || weak_speaker_drops.contains_key(p);
+        let has_drops = weak_speaker_drops.contains_key(p);
         // A forgotten person gets no samples back.
         if !is_active && !has_drops {
             continue;
@@ -2478,21 +2473,18 @@ fn name_speaker_locked(
     review::clear_dismissal(&mut meeting, speaker_id);
     // Preflight voiceprint ownership for the destination and every previous
     // owner before recording learning requests or writing any files.
-    let mut vps = lib.load_voiceprints(&pid)?;
-    validate_voiceprints_owner(&pid, &vps)?;
+    let mut vps = lib.load_own_voiceprints(&pid)?;
     for q in previous
         .iter()
         .chain(regroup.renamed.iter().map(|(_, q)| q))
     {
-        let prev_vps = lib.load_voiceprints(q)?;
-        validate_voiceprints_owner(q, &prev_vps)?;
+        lib.load_own_voiceprints(q)?;
     }
 
     if !regroup.separated.is_empty() {
         meeting.set_generated_stale();
         let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
-        vps = lib.load_voiceprints(&pid)?;
-        validate_voiceprints_owner(&pid, &vps)?;
+        vps = lib.load_own_voiceprints(&pid)?;
     }
 
     // Record the recheck from the completed overlay before saving the
@@ -3027,6 +3019,16 @@ fn clear_pending_unconfirm_best_effort(
     }
 }
 
+fn resolve_expected_person(lib: &Library, expected: Option<&str>) -> Result<Option<PersonId>> {
+    expected
+        .map(|reference| {
+            find_person(lib, reference)?
+                .map(|person| person.id)
+                .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))
+        })
+        .transpose()
+}
+
 fn check_expected_person(
     lib: &Library,
     meeting_id: &MeetingId,
@@ -3034,16 +3036,12 @@ fn check_expected_person(
     previous: &PersonId,
     expected_person: Option<&str>,
 ) -> Result<()> {
-    if let Some(expected_ref) = expected_person {
-        let expected = match find_person(lib, expected_ref)? {
-            Some(p) => p.id,
-            None => return Err(Error::NotFound(format!("person {}", expected_ref.trim()))),
-        };
-        if expected != *previous {
-            return Err(Error::InvalidInput(format!(
-                "{meeting_id} {speaker_id} is no longer confirmed as {expected}"
-            )));
-        }
+    if let Some(expected) = resolve_expected_person(lib, expected_person)?
+        && expected != *previous
+    {
+        return Err(Error::InvalidInput(format!(
+            "{meeting_id} {speaker_id} is no longer confirmed as {expected}"
+        )));
     }
     Ok(())
 }
@@ -3099,9 +3097,6 @@ fn find_resumable_pending(
                 && pending_matches_published_unconfirm(meeting, pending)
         })
         .collect();
-    if candidates.is_empty() {
-        return None;
-    }
     let best = candidates
         .iter()
         .copied()
@@ -3143,8 +3138,7 @@ fn stage_unconfirm_profile_cleanup(
     affected_speakers: &[SpeakerId],
     extra_removed_sample_ids: &BTreeSet<String>,
 ) -> Result<StagedUnconfirmProfile> {
-    let mut prev_vps = lib.load_voiceprints(previous)?;
-    validate_voiceprints_owner(previous, &prev_vps)?;
+    let mut prev_vps = lib.load_own_voiceprints(previous)?;
     let mut auto_ids = Vec::with_capacity(affected_speakers.len());
     for &sp in affected_speakers {
         auto_ids.push((sp, unique_weak_sample_id(meeting, sp, previous)?));
@@ -3334,8 +3328,7 @@ fn cleanup_orphaned_pending_samples(
         return Ok(());
     }
     check_profile_write(&lib, previous)?;
-    let mut vps = lib.load_voiceprints(previous)?;
-    validate_voiceprints_owner(previous, &vps)?;
+    let mut vps = lib.load_own_voiceprints(previous)?;
     let before_len = vps.embeddings.len();
     let mut dropped_models = BTreeSet::new();
     vps.embeddings.retain(|e| {
@@ -3616,14 +3609,7 @@ pub fn check_unconfirm_request(
     }
 
     let pending_map = read_pending_unconfirms_or_warn(lib)?;
-    let expected_pid = match expected_person {
-        Some(expected_ref) => Some(
-            find_person(lib, expected_ref)?
-                .map(|p| p.id)
-                .ok_or_else(|| Error::NotFound(format!("person {}", expected_ref.trim())))?,
-        ),
-        None => None,
-    };
+    let expected_pid = resolve_expected_person(lib, expected_person)?;
     if let Some((_, pending)) = find_resumable_pending(
         &pending_map,
         &meeting,
@@ -3790,16 +3776,7 @@ fn unconfirm_speaker_inner(
             // If an earlier unconfirm published the meeting but failed before
             // completing meeting outputs, SQLite indexing or profile cleanup,
             // finish it on retry.
-            let expected_pid = match expected_person {
-                Some(expected_ref) => Some(
-                    find_person(&lib, expected_ref)?
-                        .map(|p| p.id)
-                        .ok_or_else(|| {
-                            Error::NotFound(format!("person {}", expected_ref.trim()))
-                        })?,
-                ),
-                None => None,
-            };
+            let expected_pid = resolve_expected_person(&lib, expected_person)?;
             let Some((matched_key, pending)) = find_resumable_pending(
                 &pending_map,
                 &meeting,
@@ -3859,13 +3836,6 @@ fn unconfirm_speaker_inner(
     let original_fence = SpeakerFence::of(&meeting);
     let mut original_revisions = BTreeMap::new();
     original_revisions.insert(speaker_id, speaker_revision(&meeting, speaker));
-    if let Some(group) = meeting.speaker_groups.iter().find(|g| g.kept == speaker_id) {
-        for &m in &group.members {
-            if let Some(ms) = meeting.speaker(m) {
-                original_revisions.insert(m, speaker_revision(&meeting, ms));
-            }
-        }
-    }
 
     let mut separated = Vec::new();
     let mut unconfirmed_members = Vec::new();
@@ -3875,6 +3845,7 @@ fn unconfirm_speaker_inner(
             let Some(s) = meeting.speaker(m) else {
                 continue;
             };
+            original_revisions.insert(m, speaker_revision(&meeting, s));
             if s.assignment == Assignment::Confirmed && s.person_id.as_ref() == Some(&previous) {
                 unconfirmed_members.push(m);
             } else if proven.get(&m) == Some(&previous) {
@@ -4836,6 +4807,19 @@ impl ReviewWork {
     }
 }
 
+fn review_index(lib: &Library) -> Result<(BTreeSet<MeetingId>, Option<Index>)> {
+    let pending = Index::pending_review_state(lib.root())?;
+    let index = if pending.rebuild {
+        None
+    } else {
+        match Index::open_readonly(lib.root()) {
+            Ok(index) if index.review_evidence_ready()? => Some(index),
+            _ => None,
+        }
+    };
+    Ok((pending.meetings, index))
+}
+
 pub fn review_work(lib: &Library, config: &Config) -> Result<ReviewWork> {
     review_work_using(lib, config, &mut ReviewFiles::new(lib))
 }
@@ -4848,20 +4832,7 @@ pub fn review_work_using(
     let queue = configured_review_queue_using(lib, config, files)?;
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
-    let pending_state = Index::pending_review_state(lib.root())?;
-    let index = if pending_state.rebuild {
-        None
-    } else {
-        match Index::open_readonly(lib.root()) {
-            Ok(index) if index.review_evidence_ready()? => Some(index),
-            _ => None,
-        }
-    };
-    let pending = if index.is_some() {
-        pending_state.meetings
-    } else {
-        BTreeSet::new()
-    };
+    let (pending, index) = review_index(lib)?;
     let identity_checks = match &index {
         Some(index) => identity_checks::indexed_checks(lib, index, config, &pending, files, true),
         None => identity_checks(lib, None, config),
@@ -4915,18 +4886,10 @@ pub fn live_reviews_and_namings_indexed(
     Vec<crate::live_identity::LiveReviewMeeting>,
     Vec<crate::live_identity::RecordedSpeakerNaming>,
 )> {
-    let pending = Index::pending_review_state(lib.root())?;
-    let index = if pending.rebuild {
-        None
-    } else {
-        match Index::open_readonly(lib.root()) {
-            Ok(index) if index.review_evidence_ready()? => Some(index),
-            _ => None,
-        }
-    };
+    let (pending, index) = review_index(lib)?;
     if let Some(index) = index {
         let mut files = ReviewFiles::new(lib);
-        live_reviews_and_namings_from_index(&index, &pending.meetings, &mut files)
+        live_reviews_and_namings_from_index(&index, &pending, &mut files)
     } else {
         crate::live_identity::live_reviews_and_namings(lib)
     }
@@ -5147,27 +5110,24 @@ pub(crate) fn indexed_meeting_voice_reviews(
 }
 
 /// The naming-queue placements the index counts per meeting
-/// (`unnamed_voice_count`): recurring-voice promotion included. `None` when
-/// the library has no index.
-fn indexed_voice_reviews(
+/// (`unnamed_voice_count`): recurring-voice promotion included.
+fn meeting_voice_reviews(
     lib: &Library,
     config: &Config,
-) -> Result<Option<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>>> {
+) -> Result<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>> {
     let index = match Index::open_unmigrated(lib.root()) {
         Ok(index) => index,
-        Err(Error::NotFound(_)) => return Ok(None),
+        Err(Error::NotFound(_)) => return configured_voice_reviews(lib, config),
         Err(error) => return Err(error),
     };
-    index
-        .read_snapshot_without_vectors(|| {
-            let pending_state = Index::pending_review_state(lib.root())?;
-            if !pending_state.rebuild && index.review_evidence_ready()? {
-                indexed_meeting_voice_reviews(lib, &index, config, &pending_state)
-            } else {
-                configured_voice_reviews(lib, config)
-            }
-        })
-        .map(Some)
+    index.read_snapshot_without_vectors(|| {
+        let pending_state = Index::pending_review_state(lib.root())?;
+        if !pending_state.rebuild && index.review_evidence_ready()? {
+            indexed_meeting_voice_reviews(lib, &index, config, &pending_state)
+        } else {
+            configured_voice_reviews(lib, config)
+        }
+    })
 }
 
 fn display_name_for(person: &Person) -> Option<String> {
@@ -5177,16 +5137,6 @@ fn display_name_for(person: &Person) -> Option<String> {
         Some("Me".into())
     } else {
         None
-    }
-}
-
-fn meeting_voice_reviews(
-    lib: &Library,
-    config: &Config,
-) -> Result<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>> {
-    match indexed_voice_reviews(lib, config)? {
-        Some(reviews) => Ok(reviews),
-        None => configured_voice_reviews(lib, config),
     }
 }
 
@@ -6626,23 +6576,9 @@ pub fn recording_path(lib: &Library, meeting: &Meeting) -> Result<Option<PathBuf
 }
 
 fn file_matches(path: &Path, expected: &str) -> Result<bool> {
-    use sha2::{Digest as _, Sha256};
-    use std::io::Read as _;
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(Error::io_at(path, error)),
+    let Some(digest) = learning::hash_file(path)? else {
+        return Ok(false);
     };
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(|e| Error::io_at(path, e))?;
-        if read == 0 {
-            break;
-        }
-        hash.update(&buffer[..read]);
-    }
-    let digest = hash.finalize();
     const HEX: &[u8; 16] = b"0123456789abcdef";
     Ok(expected.len() == 64
         && digest
@@ -6858,6 +6794,17 @@ fn new_voiceprint(
     }
 }
 
+fn remove_samples_at(vps: &mut Voiceprints, drop: &BTreeSet<usize>) {
+    if !drop.is_empty() {
+        let mut i = 0;
+        vps.embeddings.retain(|_| {
+            let keep = !drop.contains(&i);
+            i += 1;
+            keep
+        });
+    }
+}
+
 /// Keeps at most [`MAX_CONFIRMED`] diverse confirmed samples of `model`.
 pub fn cap_confirmed_voiceprints(vps: &mut Voiceprints, model: &str) -> Result<()> {
     let mut drop: BTreeSet<usize> = BTreeSet::new();
@@ -6887,14 +6834,7 @@ pub fn cap_confirmed_voiceprints(vps: &mut Voiceprints, model: &str) -> Result<(
                 .map(|(_, &i)| i),
         );
     }
-    if !drop.is_empty() {
-        let mut i = 0;
-        vps.embeddings.retain(|_| {
-            let keep = !drop.contains(&i);
-            i += 1;
-            keep
-        });
-    }
+    remove_samples_at(vps, &drop);
     Ok(())
 }
 
@@ -6910,14 +6850,7 @@ fn cap_voiceprints(vps: &mut Voiceprints, model: &str) -> Result<()> {
     weak.sort_by_key(|&i| vps.embeddings[i].created_at);
     let kept = identity::cap_weak(weak.len(), MAX_WEAK);
     let drop: BTreeSet<_> = weak[..kept.start].iter().copied().collect();
-    if !drop.is_empty() {
-        let mut i = 0;
-        vps.embeddings.retain(|_| {
-            let keep = !drop.contains(&i);
-            i += 1;
-            keep
-        });
-    }
+    remove_samples_at(vps, &drop);
     Ok(())
 }
 
@@ -7540,53 +7473,42 @@ fn scrub_hints(root: &Path, keys: &HintKeys, unscrubbed: &mut Vec<String>) -> us
 }
 
 fn scrub_value(v: &mut Value, keys: &HintKeys, dropped: &mut BTreeSet<String>) -> usize {
-    match v {
-        Value::Array(items) => {
-            let before = items.len();
-            items.retain(|item| {
-                let Some(obj) = item.as_object() else {
-                    return true;
-                };
-                if !keys.entry_matches(obj) {
-                    return true;
-                }
-                for k in ["person_key", "key"] {
-                    if let Some(s) = obj.get(k).and_then(Value::as_str) {
-                        dropped.insert(s.to_owned());
-                    }
-                }
-                false
-            });
-            let mut n = before - items.len();
-            for item in items {
-                n += scrub_value(item, keys, dropped);
-            }
-            n
+    retain_hint_entries(v, &mut |item| {
+        let Some(obj) = item.as_object() else {
+            return true;
+        };
+        if !keys.entry_matches(obj) {
+            return true;
         }
-        Value::Object(map) => map
-            .values_mut()
-            .map(|x| scrub_value(x, keys, dropped))
-            .sum(),
-        _ => 0,
-    }
+        for k in ["person_key", "key"] {
+            if let Some(s) = obj.get(k).and_then(Value::as_str) {
+                dropped.insert(s.to_owned());
+            }
+        }
+        false
+    })
 }
 
 fn drop_majority(v: &mut Value, dropped: &BTreeSet<String>) -> usize {
+    retain_hint_entries(v, &mut |item| {
+        item.get("majority_key")
+            .and_then(Value::as_str)
+            .is_none_or(|k| !dropped.contains(k))
+    })
+}
+
+fn retain_hint_entries(v: &mut Value, keep: &mut impl FnMut(&Value) -> bool) -> usize {
     match v {
         Value::Array(items) => {
             let before = items.len();
-            items.retain(|item| {
-                item.get("majority_key")
-                    .and_then(Value::as_str)
-                    .is_none_or(|k| !dropped.contains(k))
-            });
+            items.retain(&mut *keep);
             let mut n = before - items.len();
             for item in items {
-                n += drop_majority(item, dropped);
+                n += retain_hint_entries(item, keep);
             }
             n
         }
-        Value::Object(map) => map.values_mut().map(|x| drop_majority(x, dropped)).sum(),
+        Value::Object(map) => map.values_mut().map(|x| retain_hint_entries(x, keep)).sum(),
         _ => 0,
     }
 }
@@ -7603,16 +7525,11 @@ fn is_enrollment_wav(path: &Path) -> bool {
 /// (`<lib>/people/<me>/enrollment/*.wav`): count and bytes.
 pub fn enrollment_files(library: &Library, me: &PersonId) -> Result<Vec<(PathBuf, u64)>> {
     let dir = library.person_dir(me).join("enrollment");
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(Error::io_at(&dir, e)),
-    };
     let mut files = Vec::new();
-    for entry in entries.flatten() {
+    for entry in crate::cleanup::entries(&dir)? {
         let path = entry.path();
         if is_enrollment_wav(&path) {
-            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let len = entry.metadata().map_err(|e| Error::io_at(&path, e))?.len();
             files.push((path, len));
         }
     }

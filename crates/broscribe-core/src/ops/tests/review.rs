@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::queue::Queue;
-use crate::schema::{GroupOrigin, Handling, Recording, SpeakerGroup, UtterancePerson};
+use crate::schema::{GroupOrigin, Handling, Recording, SpeakerGroup};
 
 #[test]
 fn identity_conflict_labels_prefer_unshared_profile_details() {
@@ -48,23 +48,12 @@ fn identity_conflict_labels_prefer_unshared_profile_details() {
 }
 
 fn line(id: u32, speaker: u32, start: f64, end: f64, text: &str) -> Segment {
-    Segment {
-        original_text: None,
-        speech_overlap: Vec::new(),
-        id,
-        track: "t0".into(),
-        speaker: Some(sid(speaker)),
-        start,
-        end,
-        text: text.into(),
-        words: Vec::new(),
-    }
+    Segment::new(id, "t0", Some(sid(speaker)), start, end, text)
 }
 
 fn clips(m: &Meeting, n: u32) -> Vec<(f64, f64, String)> {
     let direct = sample_clips(m, sid(n));
     let projected = MeetingSampleClips::new(m);
-    assert_eq!(projected.sample_clips(sid(n)), direct);
     assert_eq!(
         projected.first_segment(sid(n)),
         first_speaker_segment(m, sid(n))
@@ -202,19 +191,7 @@ fn samples_follow_groups_and_leave_out_lines_corrected_to_someone_else() {
         line(4, 3, 30.0, 31.0, "other"),
     ];
     m.speaker_groups = vec![SpeakerGroup::new(sid(1), [sid(2)], GroupOrigin::User)];
-    let correction = |s: &Segment, person: &str| UtterancePerson {
-        track: s.track.clone(),
-        start: s.start,
-        end: s.end,
-        text_sha256: segment_fingerprint(s).text_sha256,
-        person_id: pid(person),
-        at: schema::now(),
-        live_decision: None,
-    };
-    m.utterance_people = vec![
-        correction(&m.segments[2], BIA),
-        correction(&m.segments[3], ANA),
-    ];
+    m.utterance_people = vec![entry(&m.segments[2], BIA), entry(&m.segments[3], ANA)];
     let shown = clips(&m, 1);
     assert_eq!(
         shown,

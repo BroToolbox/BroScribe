@@ -11,7 +11,6 @@ use crate::live_identity::{
 };
 use crate::schema::ReviewSource;
 
-const BIA_NAME: &str = "Bia Example";
 const ANA_NAME: &str = "Ana Example";
 
 fn live_range(from_s: f64, to_s: f64) -> LiveRange {
@@ -101,17 +100,14 @@ fn review_badge_replaces_pending_live_decisions_in_both_directions() {
 /// review, with its derived note.
 fn jointly_supported() -> (TempDir, Library, SegmentFingerprint) {
     let mut m = meeting(MA, 10, Vec::new());
-    m.segments = vec![Segment {
-        original_text: None,
-        speech_overlap: Vec::new(),
-        id: 0,
-        track: "system".into(),
-        speaker: None,
-        start: 1.0,
-        end: 3.0,
-        text: "synthetic joint line".into(),
-        words: Vec::new(),
-    }];
+    m.segments = vec![Segment::new(
+        0,
+        "system",
+        None,
+        1.0,
+        3.0,
+        "synthetic joint line",
+    )];
     let fp = segment_fingerprint(&m.segments[0]);
     m.utterance_people.push(schema::UtterancePerson {
         track: fp.track.clone(),
@@ -424,15 +420,9 @@ fn undo_returns_a_sample_after_the_recheck_updates_live_names() {
                 m.live_attributions
                     .push(record(decision, person, span, applied, supported));
                 for line in &lines {
-                    let fp = segment_fingerprint(line);
                     m.utterance_people.push(schema::UtterancePerson {
-                        track: fp.track,
-                        start: fp.start,
-                        end: fp.end,
-                        text_sha256: fp.text_sha256,
-                        person_id: pid(person),
-                        at: schema::now(),
                         live_decision: Some(decision),
+                        ..entry(line, person)
                     });
                 }
             }
@@ -996,27 +986,15 @@ fn the_library_review_list_is_every_meetings_open_live_decisions() {
 /// to a line the user corrected on the meeting.
 fn unmapped() -> (TempDir, Library) {
     let mut m = meeting(MA, 10, Vec::new());
-    m.segments = vec![Segment {
-        original_text: None,
-        speech_overlap: Vec::new(),
-        id: 0,
-        track: "system".into(),
-        speaker: None,
-        start: 1.0,
-        end: 3.0,
-        text: "synthetic user line".into(),
-        words: Vec::new(),
-    }];
-    let fp = segment_fingerprint(&m.segments[0]);
-    m.utterance_people.push(schema::UtterancePerson {
-        track: fp.track,
-        start: fp.start,
-        end: fp.end,
-        text_sha256: fp.text_sha256,
-        person_id: pid(ANA),
-        at: schema::now(),
-        live_decision: None,
-    });
+    m.segments = vec![Segment::new(
+        0,
+        "system",
+        None,
+        1.0,
+        3.0,
+        "synthetic user line",
+    )];
+    m.utterance_people.push(entry(&m.segments[0], ANA));
     let mut cut = record(4, BIA, (40.0, 42.0), LiveOutcome::Unmapped, Vec::new());
     cut.from_s = None;
     cut.to_s = None;
@@ -1301,17 +1279,14 @@ fn clearing_a_jointly_supported_line_overrides_every_supporting_decision() {
 #[test]
 fn forgetting_a_person_regenerates_live_notes_without_their_name() {
     let mut m = meeting(MA, 10, Vec::new());
-    m.segments = vec![Segment {
-        original_text: None,
-        speech_overlap: Vec::new(),
-        id: 0,
-        track: "system".into(),
-        speaker: None,
-        start: 1.0,
-        end: 3.0,
-        text: "synthetic disputed line".into(),
-        words: Vec::new(),
-    }];
+    m.segments = vec![Segment::new(
+        0,
+        "system",
+        None,
+        1.0,
+        3.0,
+        "synthetic disputed line",
+    )];
     m.live_attributions = vec![
         record(
             1,
@@ -1781,28 +1756,8 @@ fn emptied_sentence_is_not_reattributed_by_recheck_and_restores_live_promotion()
         s1.track = "system".into();
         let mut m = meeting(MA, 10, vec![s1]);
         m.segments = vec![
-            Segment {
-                id: 0,
-                track: "system".into(),
-                speaker: Some(sid(1)),
-                start: 1.0,
-                end: 3.0,
-                text: "First sentence.".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
-            Segment {
-                id: 1,
-                track: "system".into(),
-                speaker: Some(sid(1)),
-                start: 3.0,
-                end: 5.0,
-                text: "Second sentence.".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
+            Segment::new(0, "system", Some(sid(1)), 1.0, 3.0, "First sentence."),
+            Segment::new(1, "system", Some(sid(1)), 3.0, 5.0, "Second sentence."),
         ];
         let records = if shared_decision {
             vec![record(

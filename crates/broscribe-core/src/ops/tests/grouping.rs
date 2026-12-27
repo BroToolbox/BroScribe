@@ -5,8 +5,6 @@ use super::*;
 use crate::index::{ActionQuery, DecisionQuery, GeneratedKind};
 use crate::schema::{GroupOrigin, SpeakerGroup};
 
-const CAI: &str = "p-c3c3c3";
-
 fn people() -> Vec<(Person, Vec<Vec<f32>>)> {
     vec![
         (Person::new(pid(ANA), "Ana Example"), Vec::new()),
@@ -1435,10 +1433,9 @@ fn auto_group_meetings_batch_yields_after_write_budget_and_preserves_committed_o
     assert_eq!(last_turn.items.len(), 1);
 }
 
-#[test]
-fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_charges_budget() {
-    use std::time::Duration;
+type RepairEntries = [(Option<PathBuf>, MeetingId); 2];
 
+fn group_repair_library() -> (TempDir, Library, RepairEntries) {
     // Two existing groups whose kept speaker has an Auto assignment to Ana
     // that a member speaker rejected: re-resolving drops Ana's assignment
     // without adding any new group or changing the displayed speaker count,
@@ -1462,7 +1459,7 @@ fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_c
 
     let ma = make_repair_meeting(MA, 10);
     let mb = make_repair_meeting(MB, 11);
-    let (_tmp, lib) = setup(people(), vec![ma, mb]);
+    let (tmp, lib) = setup(people(), vec![ma, mb]);
 
     // Seed weak voiceprints for Ana from both meetings so `sync_weak_samples`
     // writes `voiceprints.json` under the meeting's merge recovery receipt
@@ -1496,10 +1493,15 @@ fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_c
     })
     .unwrap();
 
-    let entries = vec![
-        (Some(lib.meeting_dir(&mid(MA)).unwrap()), mid(MA)),
-        (Some(lib.meeting_dir(&mid(MB)).unwrap()), mid(MB)),
-    ];
+    let entries = [MA, MB].map(|id| (Some(lib.meeting_dir(&mid(id)).unwrap()), mid(id)));
+    (tmp, lib, entries)
+}
+
+#[test]
+fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_charges_budget() {
+    use std::time::Duration;
+
+    let (_tmp, lib, entries) = group_repair_library();
 
     // 1) A failure during `sync_weak_samples` happens BEFORE `meeting.json`
     // rename: merge recovery rolls back `voiceprints.json`, leaves MA unchanged,
@@ -1633,59 +1635,8 @@ fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_c
 fn auto_group_batch_stops_before_overwriting_pending_receipt_and_reopen_restores_profiles() {
     use std::time::Duration;
 
-    let make_repair_meeting = |id: &str, day: u32| {
-        let mut s1 = spk(1, Some(basis(0)));
-        s1.person_id = Some(pid(ANA));
-        s1.assignment = Assignment::Auto;
-        let mut s2 = spk(2, Some(basis(0)));
-        s2.rejected_person_ids.push(pid(ANA));
-        let mut m = meeting(id, day, vec![s1, s2]);
-        m.speaker_groups.push(SpeakerGroup {
-            id: "G1".into(),
-            kept: sid(1),
-            members: vec![sid(2)],
-            origin: GroupOrigin::Auto { score: 0.95 },
-            at: m.created_at,
-        });
-        m
-    };
-
-    let ma = make_repair_meeting(MA, 10);
-    let mb = make_repair_meeting(MB, 11);
-    let (_tmp, lib) = setup(people(), vec![ma, mb]);
-    lib.write(|tx| {
-        for mid_str in [MA, MB] {
-            let weak = crate::schema::Voiceprint {
-                id: format!("vp-weak-{mid_str}"),
-                model: MODEL.into(),
-                dim: basis(0).len(),
-                vector_b64: crate::schema::encode_vector(&basis(0)),
-                source: crate::schema::VoiceprintSource {
-                    kind: crate::schema::VoiceprintKind::Auto,
-                    meeting_id: Some(mid(mid_str)),
-                    sha256: None,
-                    start: 0.0,
-                    end: 5.0,
-                    ranges: Vec::new(),
-                    speaker_id: Some(sid(1)),
-                    speaker_track: Some("t0".into()),
-                    speaker_namespace: String::new(),
-                    line: None,
-                },
-                device: None,
-                strength: crate::schema::Strength::Weak,
-                created_at: crate::schema::now(),
-            };
-            tx.upsert_voiceprints(&pid(ANA), vec![weak])?;
-        }
-        Ok(())
-    })
-    .unwrap();
+    let (_tmp, lib, entries) = group_repair_library();
     let prints_before = lib.load_voiceprints(&pid(ANA)).unwrap();
-    let entries = vec![
-        (Some(lib.meeting_dir(&mid(MA)).unwrap()), mid(MA)),
-        (Some(lib.meeting_dir(&mid(MB)).unwrap()), mid(MB)),
-    ];
 
     // Inject BOTH a pre-rename write failure on MA's voiceprints.json AND a
     // rollback failure so `.pending-line-merge.json` remains on disk for MA.

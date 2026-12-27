@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Error, Library, MeetingId, PersonId, Result, WriteTx,
-    cleanup::StoreRoot,
+    cleanup::{StoreRoot, is_sha256},
     config::Thresholds,
     fsutil, identity,
     index::Index,
@@ -107,6 +107,18 @@ pub fn preview_person_merge(
     preview_person_merge_with_clips(lib, pair, model, true)
 }
 
+fn merge_survivor(a: &Person, a_meetings: usize, b: &Person, b_meetings: usize) -> PersonId {
+    if b.is_self
+        || (!a.is_self
+            && ((a.needs_review && !b.needs_review)
+                || (a.needs_review == b.needs_review && b_meetings > a_meetings)))
+    {
+        b.id.clone()
+    } else {
+        a.id.clone()
+    }
+}
+
 fn preview_person_merge_with_clips(
     lib: &Library,
     pair: &PersonPair,
@@ -142,15 +154,7 @@ fn preview_person_merge_with_clips(
             "Two profiles marked as you cannot be merged.".into(),
         ));
     }
-    let keep_id = if b.is_self
-        || (!a.is_self
-            && ((a.needs_review && !b.needs_review)
-                || (a.needs_review == b.needs_review && b_meetings > a_meetings)))
-    {
-        b.id.clone()
-    } else {
-        a.id.clone()
-    };
+    let keep_id = merge_survivor(&a, a_meetings, &b, b_meetings);
     let revision = review_revision(&(model, a_revision, b_revision))?;
     let clip = |id: &PersonId, sample: &Option<VoiceprintSource>| {
         resolve_clips
@@ -298,16 +302,6 @@ fn duplicates_using(
             }
             let a = &profiles[&a_person.id];
             let b = &profiles[&b_person.id];
-            let keep = if b_person.is_self
-                || (!a_person.is_self
-                    && ((a_person.needs_review && !b_person.needs_review)
-                        || (a_person.needs_review == b_person.needs_review
-                            && b.meetings.len() > a.meetings.len())))
-            {
-                &b_person.id
-            } else {
-                &a_person.id
-            };
             pairs.push(PersonDuplicate {
                 pair,
                 names: [
@@ -325,7 +319,7 @@ fn duplicates_using(
                 }),
                 score,
                 meeting_count: a.meetings.union(&b.meetings).count(),
-                keep: keep.clone(),
+                keep: merge_survivor(a_person, a.meetings.len(), b_person, b.meetings.len()),
                 keep_locked: a_person.is_self || b_person.is_self,
                 revision: review_revision(&(
                     model,
@@ -825,7 +819,7 @@ pub fn merge_people(
 
     for (name, mark) in &pending.verified_enrollment {
         let dest = to.join(name);
-        let Some(sha) = name.strip_suffix(".wav").filter(|sha| enrollment_hash(sha)) else {
+        let Some(sha) = name.strip_suffix(".wav").filter(|sha| is_sha256(sha)) else {
             return Err(enrollment_conflict(&dest));
         };
         if !store
@@ -903,10 +897,6 @@ pub(super) fn copy_enrollment(
         };
     }
     store.create_marked_file(path, bytes)
-}
-
-fn enrollment_hash(sha: &str) -> bool {
-    sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn append_unique(target: &mut Vec<String>, incoming: impl IntoIterator<Item = String>, own: &str) {
@@ -1108,7 +1098,7 @@ pub(super) fn verified_enrollment_files(
         .map(|print| &print.source)
         .filter(|source| source.kind == VoiceprintKind::Enrollment && source.meeting_id.is_none())
         .filter_map(|source| source.sha256.as_ref())
-        .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|sha| is_sha256(sha))
         .collect();
     let mut listed = Vec::new();
     for sha256 in hashes {

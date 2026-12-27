@@ -1048,6 +1048,29 @@ struct ProfileChange {
     kept_checks: BTreeMap<String, Change<Option<identity_checks::KeptValue>>>,
 }
 
+fn profile_changes<T: Clone + PartialEq>(
+    before: BTreeMap<String, T>,
+    mut after: BTreeMap<String, T>,
+) -> BTreeMap<String, Change<Option<T>>> {
+    let mut changes: BTreeMap<_, _> = before
+        .into_iter()
+        .filter_map(|(id, old)| {
+            let change = Change::between(Some(old), after.remove(&id))?;
+            Some((id, change))
+        })
+        .collect();
+    changes.extend(after.into_iter().map(|(id, value)| {
+        (
+            id,
+            Change {
+                before: None,
+                after: Some(value),
+            },
+        )
+    }));
+    changes
+}
+
 impl ProfileChange {
     fn between(before: ProfileState, after: ProfileState, merge: bool) -> Self {
         let old_keys = &before.prints.removed_confirmations;
@@ -1073,53 +1096,15 @@ impl ProfileChange {
             .into_iter()
             .map(|p| (p.id.clone(), p))
             .collect();
-        let mut new: BTreeMap<_, _> = after
+        let new: BTreeMap<_, _> = after
             .prints
             .embeddings
             .into_iter()
             .map(|p| (p.id.clone(), p))
             .collect();
         let known_prints = new.clone();
-        let prints = old
-            .into_iter()
-            .filter_map(|(id, print)| {
-                let change = Change::between(Some(print), new.remove(&id))?;
-                Some((id, change))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let prints = prints
-            .into_iter()
-            .chain(new.into_iter().map(|(id, print)| {
-                (
-                    id,
-                    Change {
-                        before: None,
-                        after: Some(print),
-                    },
-                )
-            }))
-            .collect();
-        let mut new_kept = after.kept_checks;
-        let kept_checks = before
-            .kept_checks
-            .into_iter()
-            .filter_map(|(k, rev)| {
-                let change = Change::between(Some(rev), new_kept.remove(&k))?;
-                Some((k, change))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let kept_checks = kept_checks
-            .into_iter()
-            .chain(new_kept.into_iter().map(|(k, rev)| {
-                (
-                    k,
-                    Change {
-                        before: None,
-                        after: Some(rev),
-                    },
-                )
-            }))
-            .collect();
+        let prints = profile_changes(old, new);
+        let kept_checks = profile_changes(before.kept_checks, after.kept_checks);
         Self {
             // An identification can create a profile. Keep the name in People,
             // where later independent decisions might already refer to it.
@@ -2866,8 +2851,7 @@ impl ReviewEdit {
                             continue;
                         }
                         let auto_id = super::unique_weak_sample_id(meeting, orig_sp.id, person)?;
-                        let vps = lib.load_voiceprints(person)?;
-                        super::validate_voiceprints_owner(person, &vps)?;
+                        let vps = lib.load_own_voiceprints(person)?;
                         for print in vps.embeddings {
                             if print.source.kind == VoiceprintKind::Auto
                                 && print.strength == Strength::Weak
@@ -2920,8 +2904,7 @@ impl ReviewEdit {
                     let person = &owner.person;
                     let mut profile = people.get_mut(person);
                     let auto_id = super::unique_weak_sample_id(meeting, speaker, person)?;
-                    let prints = lib.load_voiceprints(person)?;
-                    super::validate_voiceprints_owner(person, &prints)?;
+                    let prints = lib.load_own_voiceprints(person)?;
                     for print in prints.embeddings {
                         let confirmation = (self.line_merge || redo)
                             && profile.is_some()
@@ -3470,8 +3453,7 @@ impl ReviewEdit {
                                 && (!self.line_merge
                                     || !redo
                                     || authorized_reconfirm.contains(&sp_id))
-                                && (super::effective_speaker(&meeting, sp_id) == sp_id
-                                    || super::group_of(&meeting, sp_id).is_none())
+                                && super::effective_speaker(&meeting, sp_id) == sp_id
                             {
                                 reconfirm_speakers.insert(sp_id, (pid.clone(), fence));
                                 if let Some(promo) = &sp.live_promotion {

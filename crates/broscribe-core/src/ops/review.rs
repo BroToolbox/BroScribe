@@ -638,34 +638,26 @@ mod tests {
         assert_eq!(clips.sample_clips(s1).len(), 1);
     }
 
-    #[test]
-    fn restored_canonical_meeting_overrides_stale_index_dismissal() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = Library::open(tmp.path()).unwrap();
+    fn indexed_speaker(
+        lib: &Library,
+        id: &str,
+        text: &str,
+        dismissed: bool,
+    ) -> (Meeting, SpeakerId, std::path::PathBuf) {
         let s1 = SpeakerId::new(1).unwrap();
         let mut speaker = Speaker::new(s1, "system");
         speaker.talk_s = 20.0;
-        speaker.review_dismissed_at = Some(now());
+        speaker.review_dismissed_at = dismissed.then(now);
 
         let mut meeting = Meeting::new(
-            crate::MeetingId::parse("m-000010").unwrap(),
+            crate::MeetingId::parse(id).unwrap(),
             Source::Recording,
             now(),
         );
         meeting.processing.status = crate::schema::ProcessingStatus::Done;
         meeting.duration_s = 30.0;
         meeting.speakers = vec![speaker];
-        meeting.segments = vec![Segment {
-            id: 1,
-            track: "system".into(),
-            speaker: Some(s1),
-            start: 1.0,
-            end: 21.0,
-            text: "restored line".into(),
-            original_text: None,
-            words: vec![],
-            speech_overlap: vec![],
-        }];
+        meeting.segments = vec![Segment::new(1, "system", Some(s1), 1.0, 21.0, text)];
 
         lib.write(|tx| {
             tx.create_meeting_dir(&meeting)?;
@@ -675,6 +667,14 @@ mod tests {
         })
         .unwrap();
         let dir = lib.meeting_dir(&meeting.id).unwrap();
+        (meeting, s1, dir)
+    }
+
+    #[test]
+    fn restored_canonical_meeting_overrides_stale_index_dismissal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let (mut meeting, s1, dir) = indexed_speaker(&lib, "m-000010", "restored line", true);
         assert!(crate::ops::review_queue(&lib, None).unwrap().is_empty());
         assert_eq!(review_dismissed_count(&lib).unwrap(), 1);
 
@@ -702,38 +702,7 @@ mod tests {
     fn pending_global_rebuild_falls_back_to_canonical_files_for_dismissed_speakers() {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
-        let s1 = SpeakerId::new(1).unwrap();
-        let mut speaker = Speaker::new(s1, "system");
-        speaker.talk_s = 20.0;
-
-        let mut meeting = Meeting::new(
-            crate::MeetingId::parse("m-000011").unwrap(),
-            Source::Recording,
-            now(),
-        );
-        meeting.processing.status = crate::schema::ProcessingStatus::Done;
-        meeting.duration_s = 30.0;
-        meeting.speakers = vec![speaker];
-        meeting.segments = vec![Segment {
-            id: 1,
-            track: "system".into(),
-            speaker: Some(s1),
-            start: 1.0,
-            end: 21.0,
-            text: "speaker line".into(),
-            original_text: None,
-            words: vec![],
-            speech_overlap: vec![],
-        }];
-
-        lib.write(|tx| {
-            tx.create_meeting_dir(&meeting)?;
-            tx.save_meeting(&meeting)?;
-            Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
-        let dir = lib.meeting_dir(&meeting.id).unwrap();
+        let (mut meeting, s1, dir) = indexed_speaker(&lib, "m-000011", "speaker line", false);
         assert_eq!(
             dismissed_speakers_count_using(&lib, &mut ReviewFiles::new(&lib)).unwrap(),
             0

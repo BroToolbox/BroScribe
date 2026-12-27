@@ -432,17 +432,16 @@ fn build_cached_profile(
     })
 }
 
+fn independent_samples(print: &Voiceprint, other: &Voiceprint) -> bool {
+    other.id != print.id
+        && (print.source.meeting_id.is_none() || other.source.meeting_id != print.source.meeting_id)
+        && (print.source.sha256.is_none() || other.source.sha256 != print.source.sha256)
+}
+
 fn compute_low_self_samples(samples: &[(Voiceprint, Vec<f32>, f64)], below: f32) -> Vec<usize> {
     let mut low = Vec::new();
     for (index, (print, vector, norm)) in samples.iter().enumerate() {
-        let sample_id = print.id.as_str();
-        let sample_meeting = print.source.meeting_id.as_ref();
-        let sample_sha = print.source.sha256.as_deref();
-        let independent = |other: &Voiceprint| {
-            other.id != sample_id
-                && !(sample_meeting.is_some() && other.source.meeting_id.as_ref() == sample_meeting)
-                && !(sample_sha.is_some() && other.source.sha256.as_deref() == sample_sha)
-        };
+        let independent = |other: &Voiceprint| independent_samples(print, other);
         if let Some(self_stats) = score_against_samples(vector, *norm, samples, below, &independent)
             && self_stats.score < below
         {
@@ -878,41 +877,29 @@ fn find_qualifying_closer(
     independent: &impl Fn(&Voiceprint) -> bool,
 ) -> (bool, Option<CloserPerson>) {
     let (closer_floor, strong_floor, _) = closer_thresholds(config);
-    if self_recordings >= MIN_REFERENCE_RECORDINGS {
-        let closer = find_closer_person(
-            lib,
-            vector,
-            query_norm,
-            subject,
-            rejected,
-            all_profiles,
-            names,
-            unreadable_profiles,
-            config,
-            closer_floor,
-            1,
-            independent,
-        );
-        (true, closer)
+    let enough_self = self_recordings >= MIN_REFERENCE_RECORDINGS;
+    let (floor, min_recordings) = if enough_self {
+        (closer_floor, 1)
     } else {
-        // Require a strong closer candidate with >= MIN_STRONG_CLOSER_RECORDINGS
-        // so a single-recording match never hides an independently backed one.
-        let closer = find_closer_person(
-            lib,
-            vector,
-            query_norm,
-            subject,
-            rejected,
-            all_profiles,
-            names,
-            unreadable_profiles,
-            config,
-            strong_floor,
-            MIN_STRONG_CLOSER_RECORDINGS,
-            independent,
-        );
-        (closer.is_some(), closer)
-    }
+        // Require strong independent backing so a single-recording match
+        // never hides an independently backed one.
+        (strong_floor, MIN_STRONG_CLOSER_RECORDINGS)
+    };
+    let closer = find_closer_person(
+        lib,
+        vector,
+        query_norm,
+        subject,
+        rejected,
+        all_profiles,
+        names,
+        unreadable_profiles,
+        config,
+        floor,
+        min_recordings,
+        independent,
+    );
+    (enough_self || closer.is_some(), closer)
 }
 
 fn alert_revisions(
@@ -1180,14 +1167,7 @@ fn evaluate_sample_outlier(
 ) -> Result<Option<(SampleOutlier, String, bool)>> {
     let below = config.identity_checks.similarity_floor;
     let model = &config.profile.speaker_embedding;
-    let sample_id = print.id.as_str();
-    let sample_meeting = print.source.meeting_id.as_ref();
-    let sample_sha = print.source.sha256.as_deref();
-    let independent = |other: &Voiceprint| {
-        other.id != sample_id
-            && !(sample_meeting.is_some() && other.source.meeting_id.as_ref() == sample_meeting)
-            && !(sample_sha.is_some() && other.source.sha256.as_deref() == sample_sha)
-    };
+    let independent = |other: &Voiceprint| independent_samples(print, other);
     let Some(self_stats) = score_against_profile(vector, query_norm, profile, below, &independent)
     else {
         return Ok(None);
@@ -1702,11 +1682,8 @@ fn run_indexed_checks(
             // `--json` runs never disagree on sample outliers; skip clip
             // hydration on modern rows when clips are omitted or no recording
             // exists (`occurrence_sample` is always `None` without a recording).
-            let needs_hydration = if include_clips {
-                evidence.recording_sha256.is_some() || evidence.grouping_revision.is_none()
-            } else {
-                evidence.grouping_revision.is_none()
-            };
+            let needs_hydration = evidence.grouping_revision.is_none()
+                || (include_clips && evidence.recording_sha256.is_some());
             if let Some(alert) = target
                 && needs_hydration
                 && let Ok((_, meeting)) = files.find(&evidence.meeting)
@@ -1823,15 +1800,7 @@ pub fn identity_checks_indexed_with_clips(
         profile.name = Some(name);
         target = Some((person.clone(), profile));
     }
-    let pending = Index::pending_review_state(lib.root())?;
-    let index = if pending.rebuild {
-        None
-    } else {
-        match Index::open_readonly(lib.root()) {
-            Ok(index) if index.review_evidence_ready()? => Some(index),
-            _ => None,
-        }
-    };
+    let (pending, index) = super::review_index(lib)?;
     if let Some(index) = index {
         let mut files = ReviewFiles::new(lib);
         run_indexed_checks(
@@ -1839,7 +1808,7 @@ pub fn identity_checks_indexed_with_clips(
             &index,
             config,
             target,
-            &pending.meetings,
+            &pending,
             &mut files,
             include_clips,
         )
@@ -1913,11 +1882,7 @@ pub fn identity_checks(
     )?;
     let mut names = BTreeMap::new();
     let target_people: Vec<PersonId> = match person {
-        Some(id) => all_profiles
-            .contains_key(id)
-            .then(|| id.clone())
-            .into_iter()
-            .collect(),
+        Some(id) => vec![id.clone()],
         None => all_profiles.keys().cloned().collect(),
     };
     let target_set: BTreeSet<&PersonId> = target_people.iter().collect();

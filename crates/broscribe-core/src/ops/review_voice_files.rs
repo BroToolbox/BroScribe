@@ -429,31 +429,23 @@ mod tests {
             assert_eq!(builds, 1);
             assert!(Arc::ptr_eq(&p1, &p2));
             assert!(Arc::ptr_eq(&p1, &p3));
-            // Inserting a `None` build followed by a `Some` build for another
-            // model must still retain at most one entry per `(path, model)`.
-            let _ = read_identity_profile(&lib, &person, "synthetic-model-2", None, |_| {
-                Ok(CachedIdentityProfile {
-                    samples: Vec::new(),
-                    low_self_samples: Vec::new(),
+            // A floorless profile cannot answer the first request with a floor.
+            let model = "synthetic-model-2";
+            let profile = |floor: Option<f32>| {
+                read_identity_profile(&lib, &person, model, floor, |_| {
+                    let mut sample = synthetic_print("b");
+                    sample.model = model.into();
+                    Ok(CachedIdentityProfile {
+                        samples: vec![(sample, vec![1.0, 0.0], 1.0)],
+                        low_self_samples: if floor.is_some() { vec![0] } else { Vec::new() },
+                    })
                 })
-            })
-            .unwrap();
-            let _ = read_identity_profile(&lib, &person, "synthetic-model-2", Some(0.35), |_| {
-                Ok(CachedIdentityProfile {
-                    samples: Vec::new(),
-                    low_self_samples: Vec::new(),
-                })
-            })
-            .unwrap();
-            let cache = IDENTITY_PROFILE_CACHE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let entries = cache.entries.as_ref().map_or(0, |map| {
-                map.keys()
-                    .filter(|(p, m)| *p == vp_path && m == "synthetic-model-2")
-                    .count()
-            });
-            assert_eq!(entries, 1);
+                .unwrap()
+            };
+            assert!(profile(None).low_self_samples.is_empty());
+            let rich = profile(Some(0.35));
+            assert_eq!(rich.low_self_samples, [0]);
+            assert!(Arc::ptr_eq(&rich, &profile(Some(0.35))));
         }
     }
 }

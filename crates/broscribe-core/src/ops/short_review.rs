@@ -144,9 +144,7 @@ impl ShortReviewPreview {
 pub fn preview_short_reviews(lib: &Library, config: &Config) -> Result<ShortReviewPreview> {
     let mut files = ReviewFiles::new(lib);
     let queue = super::configured_review_queue_using(lib, config, &mut files)?;
-    Ok(ShortReviewPreview::read_using(config, &queue, &mut files)?
-        .confirmation()
-        .label)
+    ShortReviewPreview::read_using(config, &queue, &mut files)
 }
 
 fn by_meeting(targets: &[ShortReviewTarget]) -> BTreeMap<&MeetingId, Vec<&ShortReviewTarget>> {
@@ -175,11 +173,10 @@ fn recording_hold(
     config: &Config,
     at: Timestamp,
 ) -> Option<RecordingHold> {
-    if retention::eligible(before, config, at, false) != Verdict::Keep(KeepReason::WaitingForNames)
-    {
+    let before_status = retention::explain(before, config, at, false);
+    if before_status.verdict != Verdict::Keep(KeepReason::WaitingForNames) {
         return None;
     }
-    let before_status = retention::explain(before, config, at, false);
     if before_status
         .blocking_speakers
         .iter()
@@ -307,16 +304,6 @@ fn apply_with_queue(
         .iter()
         .map(|hold| (hold.meeting_id.clone(), hold.eligible_after_s))
         .collect();
-    let mut unique = BTreeSet::new();
-    if preview
-        .targets
-        .iter()
-        .any(|target| !unique.insert((&target.meeting_id, target.speaker_id)))
-    {
-        return Err(Error::InvalidInput(
-            "A short review preview lists an occurrence twice.".into(),
-        ));
-    }
 
     let mut outcome = ShortReviewOutcome::default();
     let mut receipt = BulkDismiss {
