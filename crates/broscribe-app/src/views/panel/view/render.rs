@@ -1551,7 +1551,10 @@ impl RecordingPanel {
             .position(|row| row.key == RowKey::Turn(id.clone()));
         let anchor = ix
             .and_then(|ix| self.transcript.bounds_for_item(ix))
-            .map_or_else(|| window.bounds().center(), |bounds| bounds.bottom_left());
+            .map_or_else(
+                || gpui::Bounds::new(gpui::Point::default(), window.viewport_size()).center(),
+                |bounds| bounds.bottom_left(),
+            );
         Some(popup.render_at(anchor))
     }
 
@@ -1892,7 +1895,7 @@ impl RecordingPanel {
         let busy =
             self.live_pending() || self.live_naming.is_some() || !self.daemon.read(cx).connected;
         let locale = i18n::locale(cx);
-        let actions = self.live_row_actions(locale, turn);
+        let actions = Self::live_row_actions(locale, turn, library_revision);
         let badge = if state.naming {
             (
                 kit::BadgeTone::Neutral,
@@ -2006,6 +2009,9 @@ impl RecordingPanel {
             row.on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if !this.library_link_is_current(library_revision, cx) {
+                        return;
+                    }
                     let items = Self::live_row_menu(
                         kit::MenuItems::new(),
                         &actions,
@@ -4809,11 +4815,7 @@ impl RecordingPanel {
             return None;
         }
         let locale = i18n::locale(cx);
-        let notes: Vec<&str> = self
-            .old_notes
-            .iter()
-            .map(|(_, note)| note.as_str())
-            .collect();
+        let notes: Vec<&str> = self.old_notes.iter().map(|(_, note)| note.trim()).collect();
         let notes = notes.join("\n");
         let status = kit::status_line(
             "old-note",

@@ -493,7 +493,7 @@ impl PanelModel {
                     .and_then(|r| r.health.disk)
                     .is_some_and(|d| d.level == DiskLevel::Ok)
                 {
-                    self.warnings.remove(&WarningSlot::Disk);
+                    changed |= self.warnings.remove(&WarningSlot::Disk).is_some();
                 }
                 changed
             }
@@ -2120,7 +2120,8 @@ pub struct RecordingPanel {
     /// Registered people for the dock, and the people revision they were
     /// read at (or are being read at).
     dock_known: Rc<dock::KnownPeople>,
-    dock_known_generation: u64,
+    /// Until the current names and aliases are available, only IDs are safe.
+    dock_people_block: Option<Key>,
     dock_known_revision: Option<u64>,
     dock_view_cache: Option<(dock_view::DockViewKey, Rc<dock_view::DockView>)>,
     dock_focus: gpui::FocusHandle,
@@ -5758,6 +5759,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn dock_checks_saved_aliases_before_sending_a_guest_name(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        h.event(
+            cx,
+            recording_with("s1", |recording| {
+                recording.observed_roster = vec![
+                    member("ZÉ", Some("guest@example.test")),
+                    member("New guest", None),
+                    member("Known", Some("jp@example.com")),
+                ];
+            }),
+        );
+        h.event(cx, live_event(suggested(2)));
+        h.act(cx, |view, _, cx| {
+            let dock = view.dock_view(cx).unwrap();
+            let alias = &dock.chips[0].person;
+            assert!(alias.ambiguous);
+            assert_eq!(alias.person_ref(), None);
+            assert_eq!(dock::tap(alias, dock.target.as_ref().unwrap()), None);
+            assert_eq!(
+                dock.chips[1].person.person_ref().as_deref(),
+                Some("New guest")
+            );
+            for block in [Key::ReviewPickerLoading, Key::ReviewPickerReadError] {
+                view.dock_people_block = Some(block);
+                let dock = view.dock_view(cx).unwrap();
+                assert_eq!(dock.chips[1].person.person_ref(), None);
+                assert_eq!(
+                    dock.chips[2].person.person_ref().as_deref(),
+                    Some(h._s.jose.as_str())
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
     fn dock_click_and_digit_require_the_library_used_to_resolve_the_chip(cx: &mut TestAppContext) {
         use crate::ui::{a11y_tree, kit::dialog_gate::click};
         let h = Harness::new(cx);
@@ -6291,7 +6328,7 @@ mod tests {
                 .unwrap()
         );
 
-        // Your microphone speaking: nothing to name.
+        // Microphone turns cannot be named live.
         h.event(
             cx,
             live_event(live_turn("mic-64000", 1, "preview", json!({}))),
@@ -6300,7 +6337,7 @@ mod tests {
         vcx.update(|window, cx| focus.focus(window, cx));
         assert_name_block(
             &mut vcx,
-            "This turn is from your microphone, so it’s you. Nothing to name.",
+            "This turn came from the microphone. You can’t name the speaker live.",
         );
         vcx.update(|window, cx| focus.focus(window, cx));
         vcx.simulate_keystrokes("3");
@@ -6494,6 +6531,18 @@ mod tests {
             .unwrap();
 
         h.event(cx, on_library(recording("s1"), &other));
+        assert_eq!(turns(&h, cx).len(), 2);
+        cx.update_window(h.window.into(), |_, window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            for id in [
+                "live-name-system-16000",
+                "live-confirm-system-16000",
+                "live-clear-mic-0",
+            ] {
+                assert!(tree.all(id).is_empty(), "{id}");
+            }
+        })
+        .unwrap();
         h.event(cx, recording("s1"));
         h.event(cx, live_event(suggested(3)));
         h.act(cx, |view, window, cx| {
@@ -8661,6 +8710,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn late_note_replies_settle_only_the_submitted_session_and_text(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        h.event(cx, recording("s1"));
+        h.type_into(cx, |v| v.drafts.note.clone(), "Synthetic note");
+        h.window
+            .update(cx, |panel, window, cx| {
+                panel.keep_open();
+                panel.submit_note("s1", window, cx);
+            })
+            .unwrap();
+        // The stop arrives before the successful reply.
+        h.event(cx, stopped("s1"));
+        assert_eq!(h.value(cx, |v| v.drafts.note.clone()), "");
+
+        h.event(cx, recording("s2"));
+        h.type_into(cx, |v| v.drafts.note.clone(), "Synthetic note");
+        h.window
+            .update(cx, |panel, window, cx| panel.submit_note("s2", window, cx))
+            .unwrap();
+        // A new recording can even have an identical draft by the time the
+        // reply removes the submitted note from the old notes list.
+        h.daemon.update(cx, |d, cx| d.received(recording("s3"), cx));
+        h.type_into(cx, |v| v.drafts.note.clone(), "Synthetic note");
+        assert_eq!(h.value(cx, |v| v.drafts.note.clone()), "Synthetic note");
+        h.act(cx, |panel, _, _| assert!(panel.old_notes.is_empty()));
+
+        h.window
+            .update(cx, |panel, window, cx| {
+                panel.submit_note("s3", window, cx);
+                panel
+                    .drafts
+                    .note
+                    .update(cx, |input, cx| input.set_value("New draft", window, cx));
+            })
+            .unwrap();
+        h.event(cx, recording("s4"));
+        h.act(cx, |panel, _, _| {
+            assert_eq!(panel.old_notes, [("s3".to_owned(), "New draft".to_owned())]);
+        });
+    }
+
+    #[gpui::test]
     fn note_enter_and_bookmark_click_use_the_agent_timestamp(cx: &mut TestAppContext) {
         use crate::ui::{a11y_tree, kit::dialog_gate::click};
         use gpui::Focusable as _;
@@ -9868,6 +9959,15 @@ mod tests {
             },
             now
         ));
+        let healthy = recording_with("s1", |r| {
+            r.status = RecordingStatus::Paused;
+            r.health.disk = Some(DiskHealth {
+                free_bytes: 50_000_000_000,
+                headroom_s: 90_000.,
+                level: DiskLevel::Ok,
+            });
+        });
+        model.apply(&healthy, now);
         assert!(model.apply(
             &Event::CaptureWarning {
                 session_id: "s1".into(),
@@ -9876,18 +9976,12 @@ mod tests {
             now
         ));
         assert_eq!(model.capture_warnings().collect::<Vec<_>>(), [&disk_low]);
-        // A state whose disk is fine again ends the disk warning.
-        model.apply(
-            &recording_with("s1", |r| {
-                r.health.disk = Some(DiskHealth {
-                    free_bytes: 50_000_000_000,
-                    headroom_s: 90_000.,
-                    level: DiskLevel::Ok,
-                })
-            }),
-            now,
-        );
+        // Even an otherwise identical snapshot redraws when clearing a late warning.
+        let revision = model.revision();
+        assert!(model.apply(&healthy, now));
+        assert_eq!(model.revision(), revision + 1);
         assert_eq!(model.capture_warnings().count(), 0);
+        assert!(!model.apply(&healthy, now));
     }
 
     /// The answer to a naming can overtake a snapshot asked for before it.

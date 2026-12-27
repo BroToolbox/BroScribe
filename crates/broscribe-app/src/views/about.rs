@@ -362,6 +362,7 @@ pub struct AboutView {
     help: Option<HelpDestination>,
     diagnostics_focus: gpui::FocusHandle,
     licences_focus: gpui::FocusHandle,
+    unavailable_focus: gpui::FocusHandle,
     scroll: gpui::ScrollHandle,
     _copy: Option<Task<()>>,
 }
@@ -403,6 +404,7 @@ impl AboutView {
             help: None,
             diagnostics_focus: cx.focus_handle(),
             licences_focus: cx.focus_handle(),
+            unavailable_focus: cx.focus_handle(),
             scroll: gpui::ScrollHandle::new(),
             _copy: None,
         }
@@ -541,16 +543,19 @@ impl AboutView {
                 return lines;
             }
             Some(Err(why)) => {
-                lines.push(kit::status_line(
-                    "about-unavailable",
-                    kit::StatusKind::Failed,
-                    failure_text(
-                        i18n::t_in(locale, Key::AboutUnavailable),
-                        &core_user_text_in(locale, why),
-                        "",
-                    ),
-                    cx,
-                ));
+                lines.push(
+                    kit::status_line(
+                        "about-unavailable",
+                        kit::StatusKind::Failed,
+                        failure_text(
+                            i18n::t_in(locale, Key::AboutUnavailable),
+                            &core_user_text_in(locale, why),
+                            "",
+                        ),
+                        cx,
+                    )
+                    .track_focus(&self.unavailable_focus),
+                );
                 return lines;
             }
             Some(Ok(facts)) => facts,
@@ -587,6 +592,12 @@ impl Render for AboutView {
                 self.help = None;
                 self.scroll.scroll_to_bottom();
                 let focus = self.diagnostics_focus.clone();
+                window.on_next_frame(move |window, cx| focus.focus(window, cx));
+            }
+            Some(HelpDestination::Licences) if matches!(self.facts, Some(Err(_))) => {
+                self.help = None;
+                self.scroll.scroll_to_item(1); // The build card follows the header.
+                let focus = self.unavailable_focus.clone();
                 window.on_next_frame(move |window, cx| focus.focus(window, cx));
             }
             Some(HelpDestination::Licences) if self.facts.is_some() => {
@@ -1527,7 +1538,24 @@ mod tests {
         let failing: Arc<dyn PlatformAboutReader> =
             Arc::new(FakeAboutReader::failing("synthetic failure"));
         let window = cx.add_window(|_, cx| AboutView::new(failing, None, cx));
+        window
+            .update(cx, |about, _, cx| {
+                about.help = Some(HelpDestination::Licences);
+                cx.notify();
+            })
+            .unwrap();
         cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx);
+        })
+        .unwrap();
+        window
+            .update(cx, |about, window, _| {
+                assert!(about.unavailable_focus.is_focused(window));
+                assert!(!about.licence_counts_open);
+            })
+            .unwrap();
         let shown = nodes(window, cx);
         let (_, role, unavailable) = shown
             .iter()

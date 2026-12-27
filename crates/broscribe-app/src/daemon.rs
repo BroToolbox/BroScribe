@@ -298,9 +298,8 @@ impl Transport for SocketTransport {
         if call.is_mutating() {
             Client::call_mutating(&self.socket, call, DEFAULT_TIMEOUT).map_err(agent_call_error)
         } else {
-            // `Call::Subscribe` switches the socket to an output-only event
-            // stream, so it must never borrow from or be returned to the pool.
-            let poolable = !matches!(call, Call::Subscribe);
+            // Both subscriptions turn the socket into an output-only stream.
+            let poolable = !matches!(call, Call::Subscribe | Call::Watch);
             if poolable && let Some(mut client) = self.take_client() {
                 match client.call(call.clone()) {
                     Ok(value) => {

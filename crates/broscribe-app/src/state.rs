@@ -62,6 +62,11 @@ struct SamplesCache {
     load: PeopleSamplesLoad,
 }
 
+enum JobMeetingTitle {
+    Loading(u64),
+    Loaded(String),
+}
+
 /// A mounted meeting view and its window ([`AppState::meeting_view_shown`]).
 struct ShownMeeting {
     token: u64,
@@ -722,7 +727,8 @@ pub struct AppState {
     meetings_revision: u64,
     people_revision: u64,
     jobs: JobsStatus,
-    job_meeting_titles: HashMap<MeetingId, Option<String>>,
+    job_meeting_titles: HashMap<MeetingId, JobMeetingTitle>,
+    job_title_batch: u64,
     dismissed_job_failures: HashMap<String, HashSet<String>>,
     dismissed_failures_revision: u64,
     dismissed_failure_watermark: HashMap<String, u64>,
@@ -929,6 +935,7 @@ impl AppState {
             people_revision: 0,
             jobs: JobsStatus::with_failure_seq(failure_seq),
             job_meeting_titles: HashMap::new(),
+            job_title_batch: 0,
             dismissed_job_failures: Default::default(),
             dismissed_failures_revision: 0,
             dismissed_failure_watermark: Default::default(),
@@ -1388,9 +1395,10 @@ impl AppState {
     }
 
     pub(crate) fn job_meeting_title(&self, id: &MeetingId) -> Option<&str> {
-        self.job_meeting_titles
-            .get(id)
-            .and_then(|title| title.as_deref())
+        match self.job_meeting_titles.get(id)? {
+            JobMeetingTitle::Loaded(title) => Some(title),
+            JobMeetingTitle::Loading(_) => None,
+        }
     }
 
     pub(crate) fn shown_job_failure(&self, include_daemon: bool) -> Option<&jobs::FailedJob> {
@@ -1933,8 +1941,13 @@ impl AppState {
         if missing.is_empty() {
             return;
         }
-        self.job_meeting_titles
-            .extend(missing.iter().map(|id| (id.clone(), None)));
+        self.job_title_batch = self.job_title_batch.wrapping_add(1);
+        let batch = self.job_title_batch;
+        self.job_meeting_titles.extend(
+            missing
+                .iter()
+                .map(|id| (id.clone(), JobMeetingTitle::Loading(batch))),
+        );
         let library = self.library.clone();
         let task = self.cli.spawn(cx.background_executor(), async move {
             let lookup = library.meeting_lookup_tolerant().ok();
@@ -1954,11 +1967,19 @@ impl AppState {
             let titles = task.await;
             let _ = this.update(cx, |state, cx| {
                 for (id, title) in titles {
-                    if let Some(entry) = state.job_meeting_titles.get_mut(&id)
-                        && *entry != title
-                    {
-                        *entry = title;
+                    // A rename or a new job may already have scheduled a fresh read.
+                    let entry = state.job_meeting_titles.get(&id);
+                    if !matches!(entry, Some(JobMeetingTitle::Loading(current)) if *current == batch) {
+                        continue;
+                    }
+                    if let Some(title) = title {
+                        state
+                            .job_meeting_titles
+                            .insert(id, JobMeetingTitle::Loaded(title));
                         cx.notify();
+                    } else {
+                        // Failed reads should be retried on the next resolution.
+                        state.job_meeting_titles.remove(&id);
                     }
                 }
             });
@@ -2944,13 +2965,13 @@ impl AppState {
     /// Opens the meeting an action or decision comes from, at its line or
     /// time, unless the user goes elsewhere while that is looked up.
     pub(crate) fn open_source(&mut self, source: Source, cx: &mut Context<Self>) {
-        let (from, library) = (self.route().clone(), self.library().clone());
+        let (visit, library) = (self.route_visit(), self.library().clone());
         let job = cx.background_spawn(async move { (source.place(&library), source) });
         cx.spawn(async move |this, cx| {
             let (place, source) = job.await;
             let id = source.meeting().clone();
             let _ = this.update(cx, |this, cx| {
-                if *this.route() != from {
+                if this.route_visit() != visit {
                     return;
                 }
                 match place {
@@ -3658,6 +3679,8 @@ impl AppState {
         }
         if changes.affects_meetings() {
             self.meetings_revision += 1;
+            self.job_meeting_titles.clear();
+            self.resolve_job_meetings(cx);
             self.rerun_search_if_visible(cx);
             self.refresh_meetings_count(cx);
         }
@@ -3682,6 +3705,8 @@ impl AppState {
         self.check_index_upgrade(cx);
         self.refresh_activity(cx);
         self.meetings_revision += 1;
+        self.job_meeting_titles.clear();
+        self.resolve_job_meetings(cx);
         self.people_revision += 1;
         self.rerun_search_if_visible(cx);
         self.refresh_review_count(cx);
@@ -4627,6 +4652,33 @@ mod tests {
         state.read_with(cx, |s, _| {
             let titles = [1, 2, 3].map(|n| s.job_meeting_title(&id(n)));
             assert_eq!(titles, [Some("Synthetic plan"), Some(""), None]);
+        });
+        lib.write(|tx| {
+            tx.update_meeting(&id(1), |meeting| {
+                meeting.title = Some("Renamed plan".into());
+                Ok(())
+            })?;
+            let recovered = Meeting::new(id(3), Source::Import, schema::now());
+            tx.create_meeting_dir(&recovered)?;
+            tx.save_meeting(&recovered)?;
+            Ok(())
+        })
+        .unwrap();
+        state.update(cx, |s, cx| s.resolve_job_meetings(cx));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| assert_eq!(s.job_meeting_title(&id(3)), Some("")));
+        state.update(cx, |s, cx| {
+            s.library_changed(
+                &Changes {
+                    index: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.job_meeting_title(&id(1)), Some("Renamed plan"))
         });
     }
 

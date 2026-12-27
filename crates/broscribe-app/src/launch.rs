@@ -1042,9 +1042,9 @@ mod tests {
             ),
             (
                 AgentStartStatus::Outdated {
-                    agent_protocol: Some(6),
+                    agent_protocol: Some(broscribe_ipc::PROTOCOL_VERSION + 1),
                 },
-                "BroScribe Agent is older than this app. Reinstall it to continue.",
+                "BroScribe Agent is incompatible with this app. Reinstall it to match this version.",
                 Some(Reinstall),
                 true,
             ),

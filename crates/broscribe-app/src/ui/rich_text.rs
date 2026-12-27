@@ -72,11 +72,16 @@ pub(crate) fn word_highlights(
     let hit = find_hit_style(cx);
     // The index snippet uses the original spellings. Fold case for repeated
     // occurrences and keep byte offsets in the original Unicode text.
+    // Use the same per-character mapping on both sides, including final sigma.
+    let fold = |ch: char| match ch {
+        'ς' => 'σ'.to_lowercase(),
+        _ => ch.to_lowercase(),
+    };
     let mut folded = String::new();
     let mut offsets = Vec::new();
     for (index, ch) in text.char_indices() {
         offsets.push((folded.len(), index));
-        folded.extend(ch.to_lowercase());
+        folded.extend(fold(ch));
     }
     offsets.push((folded.len(), text.len()));
     let original = |index| {
@@ -87,7 +92,7 @@ pub(crate) fn word_highlights(
     };
     let mut ranges = Vec::new();
     for word in words.iter().filter(|word| !word.is_empty()) {
-        let word = word.to_lowercase();
+        let word: String = word.chars().flat_map(fold).collect();
         for (start, matched) in folded.match_indices(&word) {
             if let Some((start, end)) = original(start).zip(original(start + matched.len())) {
                 ranges.push(start..end);
@@ -596,6 +601,19 @@ mod tests {
 
     fn at(x: f32, y: f32) -> Point<Pixels> {
         point(px(x), px(y))
+    }
+
+    #[gpui::test]
+    fn snippet_hits_keep_original_offsets_across_case_expansion_and_final_sigma(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui::init);
+        let text = "İ ΟΣ ος";
+        cx.update(|cx| {
+            let hits = word_highlights(text, &["ΟΣ".into()], cx);
+            let words: Vec<_> = hits.into_iter().map(|(range, _)| &text[range]).collect();
+            assert_eq!(words, ["ΟΣ", "ος"]);
+        });
     }
 
     /// A selection on one row is one rectangle from its start to its end,

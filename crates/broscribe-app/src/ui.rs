@@ -1470,19 +1470,26 @@ impl MainWindow {
         {
             return;
         }
+        let dialog = if window.has_active_dialog(cx) {
+            // Drops can arrive from Recording controls while another dialog
+            // owns this window. Leave them queued until that dialog closes.
+            let Some(form) = self.import.as_ref().and_then(|form| form.upgrade()) else {
+                return;
+            };
+            Some(form)
+        } else {
+            None
+        };
         let paths = self
             .imports
             .update(cx, |runs, _| runs.take_dialog_request());
-        if let Some(form) = self.import.as_ref().and_then(|form| form.upgrade())
-            && window.has_active_dialog(cx)
-        {
+        if let Some(form) = dialog {
             form.update(cx, |form, cx| form.append_paths(paths, window, cx));
         } else if let Some(page) = &self.import_page
             && !self.settings_open
-            && !window.has_active_dialog(cx)
         {
             page.update(cx, |form, cx| form.append_paths(paths, window, cx));
-        } else if !window.has_active_dialog(cx) {
+        } else {
             let state = self.state.clone();
             let form = cx.new(|cx| ImportSheet::new(state, paths, window, cx));
             let first = std::cell::Cell::new(true);
@@ -3706,6 +3713,12 @@ impl Render for MainWindow {
         // Reading the modal state here schedules a redraw when it closes.
         // Wait to change routes as well, so the existing dialog can finish.
         let has_dialog = window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
+        if !has_dialog && self.imports.read(cx).has_dialog_request() {
+            let this = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = this.update(cx, |this, cx| this.sync_import_dialog(window, cx));
+            });
+        }
         if !self.retry_confirmations.is_empty() && !has_dialog && !self.settings_open {
             let this = cx.weak_entity();
             window.defer(cx, move |window, cx| {
@@ -6648,8 +6661,12 @@ mod tests {
     /// Linux desktop without a tray; Close ends that launch.
     #[gpui::test]
     fn the_already_running_notice_says_where_the_app_is(cx: &mut TestAppContext) {
+        assert_eq!(
+            already_running_text_in(Locale::EnUs, StatusIconPlace::MenuBar),
+            "BroScribe couldn't bring its window forward. If you see the BroScribe icon in the \
+             menu bar, open the window there. Otherwise, wait a moment and open BroScribe again."
+        );
         for (place, says) in [
-            (StatusIconPlace::MenuBar, "in the menu bar"),
             (
                 StatusIconPlace::NotificationArea,
                 "in the notification area (under ^ on the taskbar)",
@@ -12324,6 +12341,34 @@ mod tests {
             "already-running",
             &["Close"],
         );
+    }
+
+    #[gpui::test]
+    fn panel_drops_wait_for_an_unrelated_dialog_to_close(cx: &mut TestAppContext) {
+        use gpui::component::WindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        let path = dir.path().join("synthetic.wav");
+        std::fs::write(&path, []).unwrap();
+        visual.update(|window, cx| {
+            window.open_dialog(cx, |dialog, _, _| dialog.title("Existing dialog"));
+            ImportRuns::request_dialog(vec![path.clone()], cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(main.read(cx).imports.read(cx).has_dialog_request());
+            assert!(main.read(cx).open_import_for_test().is_none());
+            window.close_dialog(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            assert!(!main.read(cx).imports.read(cx).has_dialog_request());
+            let form = main.read(cx).open_import_for_test().unwrap();
+            assert_eq!(form.read(cx).form(cx).paths, [path]);
+        });
     }
 
     /// The import dialog's body scrolls around the import form, which

@@ -34,8 +34,7 @@ const CALENDAR_REFRESH: Duration = Duration::from_secs(30);
 /// the next calendar event, and whether the view is the route.
 pub(in crate::views::panel) struct LiveSurface {
     title: Entity<InputState>,
-    /// The calendar title (trimmed) last written into `title`: a draft that
-    /// differs is the user's, and a new event never replaces it.
+    /// The current calendar suggestion, even while the user edits `title`.
     title_seed: String,
     /// The spoken language chosen for the next recording; `None` follows
     /// the configured default, `Some("")` is Automatic.
@@ -351,8 +350,8 @@ impl RecordingPanel {
         if draft == live.title_seed && seed != live.title_seed {
             live.title
                 .update(cx, |input, cx| input.set_value(seed.clone(), window, cx));
-            live.title_seed = seed;
         }
+        live.title_seed = seed;
         live.next = next;
         cx.notify();
     }
@@ -777,14 +776,13 @@ impl RecordingPanel {
             stopped.is_some() || saved.is_some_and(|saved| shown_here(&saved.session_id));
         if after_recording {
             let (visor, has_primary) = self.new_idle_visor(Key::LiveOpenInLibrary, cx);
-            let saved_won = saved.is_some_and(|saved| shown_here(&saved.session_id));
-            let fraction = (!saved_won)
-                .then_some(stopped)
-                .flatten()
-                .and_then(|stopped| match stopped.state {
-                    StoppedRecordingState::Running { fraction } => fraction,
-                    _ => None,
-                });
+            let fraction =
+                stopped
+                    .filter(|_| saved.is_none())
+                    .and_then(|stopped| match stopped.state {
+                        StoppedRecordingState::Running { fraction } => fraction,
+                        _ => None,
+                    });
             return kit::stack()
                 .w_full()
                 .child(visor)

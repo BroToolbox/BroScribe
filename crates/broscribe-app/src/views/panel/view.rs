@@ -471,7 +471,7 @@ impl RecordingPanel {
             dock_target: dock::DockTarget::SpeakingNow,
             dock_order: (None, Vec::new()),
             dock_known: Rc::default(),
-            dock_known_generation: 0,
+            dock_people_block: Some(Key::ReviewPickerLoading),
             dock_known_revision: None,
             dock_view_cache: None,
             dock_focus: cx.focus_handle(),
@@ -1205,8 +1205,8 @@ impl RecordingPanel {
             return;
         }
         let shown = ShownTurn::of(turn);
-        let actions = self.live_row_actions(i18n::locale(cx), turn);
         let library_revision = self.library_link_revision(cx);
+        let actions = Self::live_row_actions(i18n::locale(cx), turn, library_revision);
         let items = Self::live_row_menu(
             kit::MenuItems::new(),
             &actions,
@@ -1861,20 +1861,34 @@ impl RecordingPanel {
             Call::RecordBookmark { .. } => Key::PanelBookmarkAdded,
             _ => unreachable!("note controls only send notes and bookmarks"),
         };
+        let session = session.to_owned();
         self.submit(
-            ControlKey::new(Control::Note, Some(session)),
+            ControlKey::new(Control::Note, Some(&session)),
             call,
             window,
             cx,
-            move |this, value, current, window, cx| {
+            move |this, value, _, window, cx| {
                 let at_s = value
                     .get("at_s")
                     .and_then(Value::as_f64)
                     .unwrap_or(fallback_at);
-                if current && draft.as_deref() == Some(this.drafts.note.read(cx).value().as_ref()) {
-                    this.drafts
-                        .note
-                        .update(cx, |input, cx| input.set_value("", window, cx));
+                if let Some(draft) = draft {
+                    // A stop leaves the field in place. A later start moves
+                    // the draft to old_notes and gives the field a new owner.
+                    if this.last_shown_session.as_ref() == Some(&session) {
+                        if this.drafts.note.read(cx).value() == draft {
+                            this.drafts
+                                .note
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                        }
+                    } else if let Some(index) = this
+                        .old_notes
+                        .iter()
+                        .position(|(old, text)| *old == session && *text == draft)
+                    {
+                        this.old_notes.remove(index);
+                        this.old_notes_copied = false;
+                    }
                 }
                 ControlStatus::done(ControlText::Mark(kind, format_clock(at_s)))
             },
@@ -2413,6 +2427,9 @@ impl RecordingPanel {
         self.live_revision += 1;
         self.live_name_undo = None;
         self.live_batch.clear();
+        if let Some((_, menu)) = self.transcript_menu.take() {
+            menu.restore_focus(window, cx);
+        }
         if self.live_naming.is_some() {
             self.cancel_live_naming(window, cx);
         }
@@ -2445,7 +2462,7 @@ impl RecordingPanel {
         self.roster_key = (None, Vec::new(), 0);
         self.dock_order.1.clear();
         self.dock_known = Rc::default();
-        self.dock_known_generation = self.dock_known_generation.wrapping_add(1);
+        self.dock_people_block = Some(Key::ReviewPickerLoading);
         self.dock_known_revision = None;
         self.dock_view_cache = None;
         self.sync_roster(cx);
@@ -3016,7 +3033,14 @@ impl RecordingPanel {
         );
     }
 
-    fn live_row_actions(&self, locale: Locale, turn: &LiveTurn) -> Vec<LiveRowAction> {
+    fn live_row_actions(
+        locale: Locale,
+        turn: &LiveTurn,
+        library_revision: Option<u64>,
+    ) -> Vec<LiveRowAction> {
+        if library_revision.is_none() {
+            return Vec::new();
+        }
         let position = spoken_position_in(locale, turn.start_s);
         let mut actions = Vec::new();
         let suggested = turn
@@ -3045,20 +3069,18 @@ impl RecordingPanel {
                 description: i18n::fmt_in(locale, Key::PanelClearLine, &[("time", &position)]),
             });
         }
-        if self.is_library_matched() {
-            actions.push(LiveRowAction {
-                action: LiveAction::Name,
-                id: "name",
-                label: match turn.status {
-                    LiveTurnStatus::Suggested | LiveTurnStatus::Named => {
-                        i18n::t_in(locale, Key::ReviewName)
-                    }
-                    _ => i18n::t_in(locale, Key::MeetingVoiceWho),
-                },
-                shortcut: if suggested.is_some() { "n" } else { "enter" },
-                description: i18n::fmt_in(locale, Key::PanelNameLine, &[("time", &position)]),
-            });
-        }
+        actions.push(LiveRowAction {
+            action: LiveAction::Name,
+            id: "name",
+            label: match turn.status {
+                LiveTurnStatus::Suggested | LiveTurnStatus::Named => {
+                    i18n::t_in(locale, Key::ReviewName)
+                }
+                _ => i18n::t_in(locale, Key::MeetingVoiceWho),
+            },
+            shortcut: if suggested.is_some() { "n" } else { "enter" },
+            description: i18n::fmt_in(locale, Key::PanelNameLine, &[("time", &position)]),
+        });
         actions
     }
 
@@ -3192,10 +3214,9 @@ impl RecordingPanel {
                         )
                 } else {
                     (key.session.is_some() && key.session == active)
-                        // The agent may announce the new session before it
-                        // answers the start: the start keeps its fence until
-                        // its answer settles it.
-                        || (key.control == Control::Start
+                        // The state stream can overtake a start or a note
+                        // reply. Keep the request until its draft settles.
+                        || (matches!(key.control, Control::Start | Control::Note)
                             && state.status == ControlStatus::Pending)
                 }
             });
@@ -3209,9 +3230,9 @@ impl RecordingPanel {
             self.live_revision += 1;
             self.start_refusal = None;
             if let Some(session) = &active {
-                let note = self.drafts.note.read(cx).value().trim().to_owned();
+                let note = self.drafts.note.read(cx).value().to_string();
                 if let Some(old) = self.last_shown_session.take()
-                    && !note.is_empty()
+                    && !note.trim().is_empty()
                 {
                     self.old_notes.push((old, note));
                     self.old_notes_copied = false;

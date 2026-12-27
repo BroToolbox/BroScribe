@@ -4,7 +4,7 @@
 //! someone…* records attendance through the shared picker. *Who's this?* on an older
 //! turn retargets the dock until *Back to speaking now*.
 
-use super::dock::{self, Chip, ChipState, DockInputs, DockTarget, KnownPerson};
+use super::dock::{self, Chip, ChipState, DockInputs, DockTarget, KnownPeople};
 use super::*;
 use crate::ui::kit::OpensMenu as _;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
@@ -23,7 +23,8 @@ pub(super) struct DockViewKey {
     session_id: String,
     dock_revision: u64,
     matched: bool,
-    dock_known_generation: u64,
+    dock_known_revision: Option<u64>,
+    dock_people_block: Option<Key>,
     confirmed: Vec<(String, String)>,
     dock_target: DockTarget,
 }
@@ -64,14 +65,13 @@ impl RecordingPanel {
             return;
         }
         self.dock_known_revision = Some(revision);
+        self.dock_people_block = Some(Key::ReviewPickerLoading);
+        cx.notify();
         let library = self.state.read(cx).library().clone();
         let samples = self.state.update(cx, |state, cx| state.people_samples(cx));
         let known = cx.background_executor().spawn(async move {
-            let root = library.root();
-            let people = match broscribe_core::index::Index::open_readonly(root) {
-                Ok(index) => index.list_person_profiles().unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
+            let people = broscribe_core::index::Index::open_readonly(library.root())?
+                .list_person_profiles()?;
             // Without samples nobody shows "known voice"; naming still works.
             let voices: BTreeSet<String> = samples
                 .await
@@ -84,29 +84,16 @@ impl RecordingPanel {
                         .collect()
                 })
                 .unwrap_or_default();
-            let known: Vec<KnownPerson> = people
-                .into_iter()
-                .map(|p| KnownPerson {
-                    has_voice: voices.contains(p.id.as_str()),
-                    id: p.id.as_str().to_owned(),
-                    folded: broscribe_core::names::folded_name(&p.name),
-                    name: p.name,
-                    emails: p.emails,
-                    is_self: p.is_self,
-                    hue: p.hue,
-                })
-                .collect();
-            dock::KnownPeople::new(known)
+            Ok::<_, broscribe_core::Error>(KnownPeople::from_profiles(people, &voices))
         });
         cx.spawn(async move |this, cx| {
             let known = known.await;
             this.update(cx, |this, cx| {
                 if this.library_link_is_current(Some(library_revision), cx)
                     && this.dock_known_revision == Some(revision)
-                    && this.dock_known.all() != known.all()
                 {
-                    this.dock_known = Rc::new(known);
-                    this.dock_known_generation = this.dock_known_generation.wrapping_add(1);
+                    this.dock_people_block = known.is_err().then_some(Key::ReviewPickerReadError);
+                    this.dock_known = Rc::new(known.unwrap_or_default());
                     this.dock_view_cache = None;
                     cx.notify();
                 }
@@ -136,7 +123,8 @@ impl RecordingPanel {
             session_id: session.clone(),
             dock_revision: model.dock_revision(),
             matched,
-            dock_known_generation: self.dock_known_generation,
+            dock_known_revision: self.dock_known_revision,
+            dock_people_block: self.dock_people_block,
             confirmed,
             dock_target: self.dock_target.clone(),
         };
@@ -145,13 +133,20 @@ impl RecordingPanel {
         {
             return Some(Rc::clone(cached));
         }
-        let people = dock::people(DockInputs {
+        let mut people = dock::people(DockInputs {
             observed: &recording.observed_roster,
             expected: &recording.expected_roster,
             confirmed: &key.confirmed,
             turns: &model.turns,
             known: matched.then_some(&self.dock_known),
         });
+        if self.dock_people_block.is_some() {
+            // A plain name could select an unseen alias. ID-based actions
+            // remain available while the index is loading or unreadable.
+            for person in &mut people {
+                person.ambiguous |= person.person_id.is_none();
+            }
+        }
         let people = dock::stable_order(&mut self.dock_order.1, people);
         let (mut target, retargeted) = dock::target_turn(&self.dock_target, &model.turns);
         // Nothing is being said while paused; an older turn can still be named.
@@ -559,7 +554,7 @@ impl RecordingPanel {
                     } else if busy {
                         Some(Key::PanelDockWaiting)
                     } else if chip.person.ambiguous {
-                        Some(Key::PanelDockAmbiguous)
+                        Some(self.dock_people_block.unwrap_or(Key::PanelDockAmbiguous))
                     } else {
                         None
                     }

@@ -111,7 +111,7 @@ enum RecordControlFailure {
     StartRefusal(crate::daemon::StartRefusal),
     Command {
         kind: RecordCommandKind,
-        cause: String,
+        error: broscribe_ipc::IpcError,
     },
 }
 
@@ -137,15 +137,6 @@ pub(crate) enum SidebarSlotStyle {
 }
 
 impl RecordControlFailure {
-    fn text(&self, locale: Locale) -> String {
-        match self {
-            Self::StartRefusal(refusal) => refusal.words_in(locale),
-            Self::Command { kind, cause } => {
-                failure_text(i18n::t_in(locale, kind.key()), cause, "")
-            }
-        }
-    }
-
     fn start_refusal(&self) -> Option<&crate::daemon::StartRefusal> {
         match self {
             Self::StartRefusal(refusal) => Some(refusal),
@@ -664,21 +655,24 @@ impl RecordControl {
         Option<&crate::daemon::StartRefusal>,
         String,
     )> {
-        let failure = self.failure.as_ref()?;
-        let full = failure.text(locale);
-        match failure {
+        match self.failure.as_ref()? {
             RecordControlFailure::StartRefusal(refusal) => Some((
                 i18n::t_in(locale, Key::RecordErrorStartHeading).to_owned(),
                 Some(refusal.cause_in(locale)),
                 Some(refusal),
-                full,
+                refusal.words_in(locale),
             )),
-            RecordControlFailure::Command { kind, cause } => Some((
-                i18n::t_in(locale, kind.key()).to_owned(),
-                (!cause.is_empty()).then(|| cause.clone()),
-                None,
-                full,
-            )),
+            RecordControlFailure::Command { kind, error } => {
+                let heading = i18n::t_in(locale, kind.key());
+                let cause = agent_error_text_in(locale, error);
+                let full = failure_text(heading, &cause, "");
+                Some((
+                    heading.to_owned(),
+                    (!cause.is_empty()).then_some(cause),
+                    None,
+                    full,
+                ))
+            }
         }
     }
 
@@ -875,7 +869,7 @@ impl RecordControl {
                     } else {
                         this.failure = Some(RecordControlFailure::Command {
                             kind: command_kind,
-                            cause: agent_error_text_in(crate::i18n::locale(cx), &error),
+                            error,
                         });
                     }
                 }
@@ -1724,12 +1718,8 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(transport.calls().len(), 1);
         assert!(control.read_with(cx, |control, _| {
-            control
-                .failure
-                .as_ref()
-                .unwrap()
-                .text(Locale::EnUs)
-                .starts_with("Couldn't start recording.")
+            let (_, _, _, text) = control.failure_parts(Locale::EnUs).unwrap();
+            text.starts_with("Couldn't start recording.")
         }));
 
         let observed = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -1980,7 +1970,10 @@ mod tests {
             DaemonClient::detached(
                 crate::test_support::FakeTransport::with_handler(|call| {
                     if matches!(call, Call::RecordPause { .. }) {
-                        Err(IpcError::new("failed", ""))
+                        Err(IpcError::new(
+                            crate::daemon::AGENT_UNCERTAIN,
+                            "synthetic diagnostic",
+                        ))
                     } else {
                         Ok(json!({}))
                     }
@@ -2056,19 +2049,23 @@ mod tests {
             );
         });
         cx.run_until_parked();
-        inspect(
-            cx,
-            "banners-record-failure",
-            "Impossible de mettre l’enregistrement en pause.",
-        );
+        let french = "Impossible de mettre l’enregistrement en pause. BroScribe Agent n’a pas \
+                      confirmé si l’action a eu lieu. Vérifiez avant de réessayer.";
+        let english = "Couldn't pause recording. BroScribe Agent didn't confirm whether it \
+                       happened. Check before trying again.";
+        inspect(cx, "banners-record-failure", french);
         cx.update(|cx| i18n::apply_locale(Locale::EnUs, cx));
-        inspect(cx, "banners-record-failure", "Couldn't pause recording.");
+        inspect(cx, "banners-record-failure", english);
+        control.update(cx, |control, cx| {
+            control.set_card_placement(CardPlacement::SidebarInline, cx)
+        });
+        inspect(cx, "sidebar-start-failure", english);
         cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
-        inspect(
-            cx,
-            "banners-record-failure",
-            "Impossible de mettre l’enregistrement en pause.",
-        );
+        inspect(cx, "sidebar-start-failure", french);
+        control.update(cx, |control, cx| {
+            control.set_card_placement(CardPlacement::AppBanners, cx)
+        });
+        inspect(cx, "banners-record-failure", french);
 
         daemon.update(cx, |daemon, cx| {
             daemon.panel.recording = None;

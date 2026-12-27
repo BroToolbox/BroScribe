@@ -20,7 +20,7 @@
 //!   only per-turn actions stay Name, Confirm and Clear (design.md, *Live
 //!   speaker identity*).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use broscribe_core::names::folded_name;
 use broscribe_ipc::live::{
@@ -77,19 +77,47 @@ pub struct KnownPerson {
     pub hue: u8,
 }
 
-/// One immutable people revision. Keep the rows in library order for change
-/// detection and the first e-mail match. The two sorted indexes only store
-/// row numbers, so neither IDs nor folded names need a second copy.
+/// One immutable people revision. Keep library order for the first e-mail
+/// match and index rows by number to avoid copying IDs and folded names.
 #[derive(Debug, Default)]
 pub struct KnownPeople {
     people: Vec<KnownPerson>,
     by_id: Vec<usize>,
     by_name: Vec<usize>,
     by_email: HashMap<String, usize>,
+    /// An alias can make a guest name ambiguous, but cannot identify a speaker.
+    folded_aliases: HashSet<String>,
 }
 
 impl KnownPeople {
-    pub fn new(people: Vec<KnownPerson>) -> Self {
+    pub fn from_profiles(
+        profiles: Vec<broscribe_core::index::PersonProfile>,
+        voices: &BTreeSet<String>,
+    ) -> Self {
+        let folded_aliases = profiles
+            .iter()
+            .flat_map(|p| &p.aliases)
+            .map(|alias| folded_name(alias))
+            .collect();
+        let people = profiles
+            .into_iter()
+            .map(|p| KnownPerson {
+                has_voice: voices.contains(p.id.as_str()),
+                id: p.id.as_str().to_owned(),
+                folded: folded_name(&p.name),
+                name: p.name,
+                emails: p.emails,
+                is_self: p.is_self,
+                hue: p.hue,
+            })
+            .collect();
+        Self {
+            folded_aliases,
+            ..Self::new(people)
+        }
+    }
+
+    fn new(people: Vec<KnownPerson>) -> Self {
         let mut by_id: Vec<_> = (0..people.len()).collect();
         let mut by_name = by_id.clone();
         by_id.sort_by_key(|&i| &people[i].id);
@@ -108,11 +136,8 @@ impl KnownPeople {
             by_id,
             by_name,
             by_email,
+            folded_aliases: HashSet::new(),
         }
-    }
-
-    pub fn all(&self) -> &[KnownPerson] {
-        &self.people
     }
 
     pub fn get(&self, id: &str) -> Option<&KnownPerson> {
@@ -414,7 +439,8 @@ pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
         person.ambiguous = person.person_id.is_none()
             && !folded.is_empty()
             && (name_counts.get(folded.as_str()).copied().unwrap_or(0) > 1
-                || known.named(folded).next().is_some());
+                || known.named(folded).next().is_some()
+                || known.folded_aliases.contains(folded));
     }
     out
 }

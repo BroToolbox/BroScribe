@@ -639,17 +639,31 @@ mod cases {
         assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
         visual.update(|window, cx| window.close_dialog(cx));
         visual.run_until_parked();
-        // A new event never replaces it either.
+        // A new suggestion leaves the draft alone. Returning to the old
+        // suggestion still counts as a typed title.
         visual.update(|window, cx| {
-            panel.update(cx, |panel, cx| panel.set_next_event(None, window, cx))
+            let mut next = upcoming_calendar()["events"][0].clone();
+            next["title"] = json!("Next event");
+            panel.update(cx, |panel, cx| {
+                panel.set_next_event(Some(serde_json::from_value(next).unwrap()), window, cx)
+            })
         });
         assert_eq!(
             visual.update(|_, cx| panel.read(cx).live.as_ref().unwrap().title_draft(cx)),
             "Synthetic title"
         );
         visual.update(|window, cx| {
+            let input = panel.read(cx).live_title_input().unwrap();
+            input.update(cx, |input, cx| input.set_value("Orbit sync", window, cx));
+        });
+        assert!(drafts(visual));
+        visual.update(|window, cx| {
             panel.update(cx, |panel, cx| panel.discard_unsaved_edits(window, cx))
         });
+        assert_eq!(
+            visual.update(|_, cx| panel.read(cx).live.as_ref().unwrap().title_draft(cx)),
+            "Next event"
+        );
         assert!(!drafts(visual));
 
         // An unsent note holds Quit, and stays in view once capture ends.
@@ -833,17 +847,20 @@ mod cases {
             Call::CalendarUpcoming { .. } => Ok(no_events()),
             _ => Ok(json!({})),
         });
-        h.event(
-            cx,
-            daemon_state(
-                None,
-                json!([stopped_entry("s1", Some("Synthetic stopped"))]),
-                json!([]),
-            ),
-        );
+        let mut running = stopped_entry("s1", Some("Synthetic stopped"));
+        running["state"] = json!({"phase": "running", "fraction": 0.42});
+        h.event(cx, daemon_state(None, json!([running.clone()]), json!([])));
         let (_, visual) = live(&h, cx, 1200.);
         assert!(shown(visual, "live-recordings"));
         assert!(shown(visual, "stopped-s1"));
+        assert!(shown(visual, "live-saving-progress"));
+        let newer = json!([{
+            "session_id": "s2", "meeting_id": "m-synthetic", "title": "Synthetic saved",
+            "saved_at": "2026-11-14T11:01:00Z"
+        }]);
+        h.event(visual, daemon_state(None, json!([running]), newer));
+        assert_eq!(text(visual, "visor-state"), "Saved");
+        assert!(!shown(visual, "live-saving-progress"));
     }
 
     /// Idle, the next recording's title field follows the language too.

@@ -209,7 +209,7 @@ impl std::fmt::Display for WorkerSpawnFailure {
 
 /// Worker messages received between two UI updates. A `progress` event of a
 /// job merges into that job's pending `progress` since the last other
-/// message (newest fraction, message and kind win field by field, as
+/// message (newest fraction, message, kind and meeting ID win field by field, as
 /// [`JobsStatus::apply`] would leave them), unknown events and repeated
 /// `idle` are dropped (they change nothing), and job starts, ends, failures
 /// and worker exits are always kept, in order.
@@ -239,6 +239,7 @@ impl WorkerBatch {
                     for last in pending {
                         if last.job_id == new.job_id {
                             last.kind = new.kind.clone().or(last.kind.take());
+                            last.meeting_id = new.meeting_id.clone().or(last.meeting_id.take());
                             last.fraction = new.fraction.or(last.fraction);
                             last.message = new.message.clone().or(last.message.take());
                             if new.retention_stop.is_some() || new.message.is_some() {
@@ -4347,6 +4348,8 @@ mod tests {
         sent.extend([
             progress("j-2", 0.1),
             // Merges across the other job's progress.
+            ev(r#"{"event":"progress","job_id":"j-1","meeting_id":"m-001001"}"#),
+            ev(r#"{"event":"progress","job_id":"j-1","meeting_id":"m-001002"}"#),
             progress("j-1", 1.0),
             ev(r#"{"event":"something_new"}"#),
             ev(r#"{"event":"job_failed","job_id":"j-1","message":"boom"}"#),
@@ -4368,7 +4371,7 @@ mod tests {
                 event: ProgressEventKind::Progress,
                 job_id: Some("j-1".into()),
                 kind: None,
-                meeting_id: None,
+                meeting_id: Some(broscribe_core::MeetingId::parse("m-001002").unwrap()),
                 fraction: Some(1.0),
                 failure_attempt: None,
                 message: Some("decoding".into()),

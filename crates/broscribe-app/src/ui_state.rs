@@ -589,8 +589,9 @@ pub fn panel_frame(
             continue;
         };
         let visible = &displays[index].visible;
-        if frame.overlaps_by(visible, MIN_OVERLAP) {
-            return Some((index, clamp_panel(*frame, visible)));
+        let clamped = clamp_panel(*frame, visible);
+        if frame.overlaps_by(visible, MIN_OVERLAP) && clamped.overlaps_by(visible, MIN_OVERLAP) {
+            return Some((index, clamped));
         }
     }
     None
@@ -1513,6 +1514,10 @@ mod tests {
             panel_frame(&odd, std::slice::from_ref(&laptop)),
             Some((0, Frame::new(100., 100., 720., 900.)))
         );
+        // The saved frame overlaps by 400 px, but shrinking it hides the entire panel.
+        odd.frames
+            .insert("uuid:laptop".into(), Frame::new(-800., 100., 1200., 500.));
+        assert_eq!(panel_frame(&odd, std::slice::from_ref(&laptop)), None);
         // Nothing remembered.
         assert_eq!(
             panel_frame(&RecordingControlsState::default(), &[laptop, external]),

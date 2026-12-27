@@ -241,6 +241,8 @@ pub struct DictationController {
     permission_bar: Option<PermissionBar>,
     capabilities: HotkeyCapabilities,
     session: Option<Session>,
+    /// Serialize accepted picks across sessions in the order the agent confirmed them.
+    translate_save: Option<Task<()>>,
     serial: u64,
     last_failure: Option<Failure>,
     /// Retain the notice independently of a later agent failure until next start.
@@ -303,6 +305,7 @@ impl DictationController {
             cancel_armed: false,
             recording_shortcut: false,
             session: None,
+            translate_save: None,
             serial: 0,
             last_failure: None,
             shortcut_interrupted: false,
@@ -1104,9 +1107,10 @@ impl DictationController {
         let asked = session.commands.is_some();
         if asked {
             session.translate_clear_on_start = false;
-            session.translate_remember_on_start = None;
+            // The start request already carries its own pick. A later one
+            // can still be refused after Started confirms the first.
             session.translate_pending += 1;
-            session.send(LinkCommand::Translate(target.clone()));
+            session.send(LinkCommand::Translate(target));
         } else {
             session.translate_clear_on_start = target.is_none() && configured_default;
             session.translate_remember_on_start = target;
@@ -1116,19 +1120,24 @@ impl DictationController {
     }
 
     /// Remembers a translation target as the latest one used.
-    fn remember_translate(&self, target: Option<String>, cx: &mut Context<Self>) {
+    fn remember_translate(&mut self, target: Option<String>, cx: &mut Context<Self>) {
         let (Some(tag), Some(state)) = (target, self.state.upgrade()) else {
             return;
         };
-        let save = crate::views::settings::update_config(
-            &state,
-            move |config| config.dictation.record_recent_translate(&tag),
-            cx,
-        );
-        cx.background_spawn(async move {
+        let previous = self.translate_save.take();
+        self.translate_save = Some(cx.spawn(async move |_, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let save = cx.update(|cx| {
+                crate::views::settings::update_config(
+                    &state,
+                    move |config| config.dictation.record_recent_translate(&tag),
+                    cx,
+                )
+            });
             let _ = save.await;
-        })
-        .detach();
+        }));
     }
 
     /// The delivery commit point: from here Esc is disarmed and the result

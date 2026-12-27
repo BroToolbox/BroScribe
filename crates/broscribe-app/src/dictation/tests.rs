@@ -1012,7 +1012,15 @@ fn a_language_picked_during_the_chime_goes_with_the_start(cx: &mut TestAppContex
             .is_empty(),
         "MRU waits for startup to succeed"
     );
+    // The link is open but has not acknowledged the startup target yet.
+    fakes
+        .controller
+        .update(cx, |ctl, cx| ctl.set_translate(Some("fr".into()), cx));
     started(&fakes, cx);
+    send(&fakes, LinkEvent::TranslateRejected(Some("fr".into())), cx);
+    fakes.controller.read_with(cx, |ctl, _| {
+        assert_eq!(ctl.session().unwrap().translate.as_deref(), Some("de"));
+    });
     assert_eq!(
         Config::load(&data_dir)
             .unwrap()
@@ -1020,6 +1028,29 @@ fn a_language_picked_during_the_chime_goes_with_the_start(cx: &mut TestAppContex
             .recent_translate_languages,
         ["de"]
     );
+}
+
+#[gpui::test]
+fn accepted_targets_are_saved_in_acknowledgement_order(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), quiet);
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    started(&fakes, cx);
+    let (events, _) = fakes.link.session();
+    for tag in ["fr", "de"] {
+        fakes
+            .controller
+            .update(cx, |ctl, cx| ctl.set_translate(Some(tag.into()), cx));
+        events
+            .unbounded_send(LinkEvent::TranslateAccepted(Some(tag.into())))
+            .unwrap();
+    }
+    cx.run_until_parked();
+    let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    let saved = Config::load(&data_dir).unwrap().dictation;
+    assert_eq!(saved.last_translate_language.as_deref(), Some("de"));
+    assert_eq!(saved.recent_translate_languages, ["de", "fr"]);
 }
 
 #[gpui::test]

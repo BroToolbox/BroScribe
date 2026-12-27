@@ -443,7 +443,20 @@ impl NotificationHost {
                     DaemonEvent::Received(Event::State(state)) => {
                         let stale = this.state.reconcile(&state.pending_notifications);
                         let mut changed = !stale.is_empty();
-                        changed |= state.recording.is_some() && this.state.drop_browser_calls();
+                        if state.recording.is_some() {
+                            // Permission may still be pending. Withdraw each native post
+                            // and retire its callback before it can create a fallback.
+                            let calls: Vec<_> = this
+                                .state
+                                .pending
+                                .keys()
+                                .filter(|id| id.starts_with(BROWSER_CALL_PREFIX))
+                                .cloned()
+                                .collect();
+                            for id in calls {
+                                this.dismiss(&id, cx);
+                            }
+                        }
                         for id in stale {
                             this.deliveries.remove(&id);
                             if let Err(error) = this.notifier.withdraw(&id) {
@@ -2177,11 +2190,68 @@ mod tests {
         );
         let kept = receive(state(serde_json::Value::Null));
         assert_eq!(kept, ["browser-call-2", "other-synthetic"]);
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
+        let pending = "browser-call-3";
+        assert_eq!(receive(notice(pending)), kept);
         let recording = serde_json::json!({
             "session_id": "s-20260101-000000-aaaa", "status": "recording",
             "started_at": "2026-01-01T10:00:00+00:00", "elapsed_s": 1.0, "health": {"tracks": []}
         });
-        assert_eq!(receive(state(recording)), ["other-synthetic"]);
+        // A permission callback already in the pump can arrive after withdrawal.
+        let (callbacks, serial) = host.read_with(cx, |host, _| {
+            (host.callbacks.clone(), host.deliveries[pending].serial)
+        });
+        daemon.update(cx, |daemon, cx| daemon.received(state(recording), cx));
+        callbacks
+            .unbounded_send((
+                Some(serial),
+                NotificationAction {
+                    id: pending.into(),
+                    action: "__denied".into(),
+                },
+            ))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!notifier.act(pending, "__denied"));
+        host.read_with(cx, |host, _| {
+            assert!(!host.state.pending.contains_key(pending));
+            assert!(!host.deliveries.contains_key(pending));
+            assert_eq!(
+                host.fallbacks()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["other-synthetic"]
+            );
+        });
+    }
+
+    #[test]
+    fn no_remaining_reviews_does_not_imply_every_speaker_was_named() {
+        let request = NotificationRequest {
+            id: "final-synthetic".into(),
+            notice: Some(broscribe_ipc::NoticeKind::FinalTranscript {
+                title: Some("Atlas".into()),
+                speakers: 0,
+            }),
+            title: String::new(),
+            body: String::new(),
+            actions: Vec::new(),
+            meeting_id: Some("m-000123".into()),
+        };
+        for (locale, expected) in [
+            (Locale::EnUs, "No speakers left to review in “Atlas”."),
+            (
+                Locale::FrFr,
+                "Il ne reste aucun intervenant à vérifier dans « Atlas ».",
+            ),
+            (
+                Locale::PtBr,
+                "Não há mais falantes para revisar em “Atlas”.",
+            ),
+        ] {
+            assert_eq!(localize_notice(&request, locale).body, expected);
+        }
     }
 
     #[test]
