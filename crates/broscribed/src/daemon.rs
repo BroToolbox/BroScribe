@@ -419,6 +419,9 @@ pub(crate) struct Shared {
     /// Sessions taken out of `session` whose capture is still stopping (the
     /// journal writer may still write): never cleaned up meanwhile.
     stopping_sessions: Mutex<HashSet<String>>,
+    /// Cancelled starts whose discard and manifest writes both failed.
+    /// Retry the latter on recovery, only for this exact capture.
+    unfenced_starts: Mutex<HashMap<String, DateTime<chrono::Utc>>>,
     /// Last issued reader generation: unique per reader incarnation.
     reader_generations: AtomicU64,
     /// Meeting apps on the mic at the last successful detector poll,
@@ -1362,6 +1365,7 @@ impl Daemon {
                 saved: Mutex::new(VecDeque::new()),
                 discard_results: Mutex::default(),
                 stopping_sessions: Mutex::new(HashSet::new()),
+                unfenced_starts: Mutex::default(),
                 reader_generations: AtomicU64::new(0),
                 auto_stop_candidates: Mutex::new(Vec::new()),
                 tag_mutations: Mutex::new(()),
@@ -2701,8 +2705,10 @@ impl Daemon {
         )
         .await;
         match outcome {
-            Ok(Value::Null) => {}
-            Ok(_) => self.shared.notify(crate::autostop::saved_notice(&decision)),
+            Ok(result) if result.get("job_id").is_some() => {
+                self.shared.notify(crate::autostop::saved_notice(&decision))
+            }
+            Ok(_) => {} // Superseded or discarded before enqueue.
             Err(error) => {
                 tracing::warn!(code = %error.code, "automatic stop did not finish");
                 self.shared
@@ -3439,7 +3445,8 @@ fn rebuild_stopped(s: &Shared) {
     let mut stopped = Vec::new();
     let mut stopped_ids: HashSet<String> = HashSet::new();
     for journal in sessions {
-        if blocked.contains(&journal.manifest.session_id)
+        if journal.manifest.stop_reason.as_deref() == Some("start_failed")
+            || blocked.contains(&journal.manifest.session_id)
             || final_save_finished_in(s, &queue_res, &journal.manifest.session_id, &journal.dir)
         {
             continue;
@@ -4728,20 +4735,40 @@ fn start_recording(
         reason
     };
     if let Some(reason) = cancelled {
+        prepared.discard_requested.store(true, Ordering::Release);
+        lock(&s.stopping_sessions).insert(session_id.clone());
         drop(session);
-        // Never activated and never acknowledged: nobody knows this
-        // recording, so its journal is closed and removed (as a start that
-        // failed to open), never queued. The slot is held until then, so no
-        // recovery sweep takes it for an orphan meanwhile.
-        match handle.stop() {
+        // Never activated or acknowledged. Removal can leave a manifest
+        // beside an unverified file, and a crash can interrupt stop itself.
+        // Fence this capture before either step, while we still own the slot.
+        let root = s.cfg.journal_root();
+        // The journal-only form cannot authorize removing jobs or meetings.
+        let fenced = lifecycle::write_legacy_discard_intent(&root, &session_id);
+        let stopped = handle.stop();
+        if let Err(error) = &fenced {
+            tracing::warn!(code = error.code(), "fencing a cancelled recording start");
+            // The discard folder may be unwritable while the journal is fine.
+            // The writer has joined, so we can mark the manifest itself.
+            lock(&s.unfenced_starts).insert(session_id.clone(), started_at.to_utc());
+            mark_failed_start(s, &session_id, &root.join(&session_id));
+        }
+        match stopped {
             Ok(stopped) => {
-                if let Err(error) = broscribe_capture::journal::remove(&stopped.journal_dir) {
+                if let Err(error) = journal::remove(&stopped.journal_dir) {
                     tracing::warn!(code = error.code(), "removing a cancelled start's journal");
                 }
             }
             Err(error) => tracing::warn!(code = error.code(), "stopping a cancelled start"),
         }
+        lock(&s.stopping_sessions).remove(&session_id);
         drop(slot);
+        if fenced.is_ok() {
+            // Retire the fence through normal cleanup, which keeps it if
+            // this capture remains. Never wait for the library to stop.
+            spawn_discard_cleanup(s, session_id);
+        } else if journal_gone(&root.join(&session_id)) {
+            lock(&s.unfenced_starts).remove(&session_id);
+        }
         return Err(if reason == MEETING_ENDED {
             IpcError::new(MEETING_ENDED, "the detected meeting is no longer on")
         } else if s.stopping.load(Ordering::Acquire) || s.shutdown.is_triggered() {
@@ -4843,6 +4870,45 @@ fn start_recording(
     s.reader_wake.notify_one();
     s.integration_kick.notify_one();
     Ok(json!({ "session_id": session_id }))
+}
+
+/// A last-resort cancellation record when the journal-only discard could
+/// not be persisted. Never rewrite a replacement capture or follow a link.
+fn mark_failed_start(s: &Shared, id: &str, dir: &std::path::Path) {
+    let Some(started_at) = lock(&s.unfenced_starts).get(id).copied() else {
+        return;
+    };
+    let mark = || -> broscribe_core::Result<()> {
+        let path = dir.join(journal::MANIFEST_FILE);
+        let store = broscribe_core::cleanup::StoreRoot::open(&s.cfg.journal_root())?
+            .ok_or_else(|| lifecycle::stale_session(id))?;
+        let version = store
+            .file_version(&path)
+            .ok_or_else(|| lifecycle::stale_session(id))?;
+        let mut manifest = journal::load_manifest(dir)?;
+        journal::check_library(&manifest, s.lib.root())?;
+        if manifest.session_id != id || manifest.started_at != started_at {
+            return Err(lifecycle::stale_session(id));
+        }
+        manifest.stop_reason = Some("start_failed".into());
+        let bytes =
+            serde_json::to_vec(&manifest).map_err(|error| Error::Internal(error.to_string()))?;
+        broscribe_core::fsutil::write_atomic_checked(&path, &bytes, || {
+            if store.file_version(&path) != Some(version) {
+                return Err(lifecycle::stale_session(id));
+            }
+            Ok(true)
+        })
+    };
+    match mark() {
+        Ok(()) => {
+            lock(&s.unfenced_starts).remove(id);
+        }
+        Err(error) => tracing::error!(
+            code = error.code(),
+            "could not persist recording start cancellation"
+        ),
+    }
 }
 
 /// What an opened session needs at its commit.
@@ -5907,6 +5973,15 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> QueuedRecovery {
             };
             if let Err(error) = journal::check_library(&manifest, tx.root()) {
                 batch_issues.push(journal_issue(o.session_id, &error));
+                continue;
+            }
+            if manifest.stop_reason.as_deref() == Some("start_failed") {
+                continue;
+            }
+            let cancelled =
+                lock(&s.unfenced_starts).get(&o.session_id) == Some(&manifest.started_at);
+            if cancelled {
+                mark_failed_start(s, &o.session_id, &o.journal_dir);
                 continue;
             }
             let retained_finished = match lifecycle::retained_journal_is_finished(&o.journal_dir) {
@@ -11864,6 +11939,32 @@ pub(crate) mod tests {
         d.finish().await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_stop_during_discard_does_not_announce_transcription() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let sub = d.subscribe();
+        let calls = Calls::install(&d);
+        detected_zoom(&d, &calls).await;
+        calls.on_mic(&[]);
+        calls.on_screen(&[]);
+        let decision = calls.due_decision(&d, || ());
+        lifecycle::write_active_discard_intent(
+            &d.shared.lib,
+            &d.shared.cfg.journal_root(),
+            &decision.session_id,
+        )
+        .unwrap();
+        d.auto_stop(decision).await;
+        assert!(!d.shared.is_recording());
+        assert_eq!(final_jobs(tmp.path()), 0);
+        assert!(!notices(&sub).iter().any(|n| matches!(
+            n.notice,
+            Some(broscribe_ipc::NoticeKind::AutoStopped { .. })
+        )));
+        d.finish().await;
+    }
+
     /// The agent tells the user about a call in a browser: a notice without
     /// buttons, which detection, prompts and automatic stop know nothing about.
     #[tokio::test(flavor = "multi_thread")]
@@ -13632,6 +13733,78 @@ pub(crate) mod tests {
         // The next start is admitted as usual.
         start(&d).await;
         d.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_start_with_an_unowned_file_is_fenced_from_recovery() {
+        for block_discard in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (stop, release) = std::sync::mpsc::channel();
+            let engine = Arc::new(Engine {
+                stop_while_starting: Mutex::new(Some("disk_low")),
+                stop_gate: Mutex::new(Some(release)),
+                ..Default::default()
+            });
+            let d = daemon(tmp.path(), engine);
+            let session = "s-20261117-100000-000a";
+            *lock(&d.shared.next_session_id) = Some(session.into());
+            let root = d.shared.cfg.journal_root();
+            let dir = root.join(session);
+            let obstacle = lifecycle::discard_intent_path(&root, session)
+                .unwrap()
+                .with_extension("fence");
+            if block_discard {
+                std::fs::create_dir_all(&obstacle).unwrap();
+            }
+            let starting = tokio::spawn({
+                let d = d.clone();
+                async move {
+                    d.handle(call(Call::RecordStart(RecordStartParams::default())))
+                        .await
+                }
+            });
+            until("the cancelled start to enter stop", || {
+                dir.join(journal::MANIFEST_FILE).is_file() && lock(&d.shared.starting).is_none()
+            })
+            .await;
+            let foreign = dir.join("unrelated");
+            std::fs::write(&foreign, b"keep").unwrap();
+            stop.send(()).unwrap();
+            assert_eq!(
+                starting.await.unwrap().outcome.unwrap_err().code,
+                "capture_failed"
+            );
+            if block_discard {
+                std::fs::remove_dir(obstacle).unwrap();
+                assert!(lock(&d.shared.unfenced_starts).is_empty());
+                assert_eq!(
+                    journal::load_manifest(&dir).unwrap().stop_reason.as_deref(),
+                    Some("start_failed")
+                );
+            } else {
+                // Run through cleanup even if the background attempt has not run yet.
+                assert!(!discard_cleanup(&d.shared, session).unwrap());
+                assert!(lifecycle::is_legacy_discard(&root, session).unwrap());
+                assert!(lifecycle::publication_blocked(
+                    d.shared.lib.root(),
+                    &dir,
+                    session
+                ));
+            }
+            assert_eq!(std::fs::read(foreign).unwrap(), b"keep");
+            let recovered = journal::recover_orphans(&root, d.shared.lib.root()).unwrap();
+            assert_eq!(recovered.recovered.len(), 1);
+            let recovery = queue_recovered(
+                &d.shared,
+                vec![StoppedSession {
+                    session_id: session.into(),
+                    journal_dir: dir,
+                }],
+            );
+            assert!(recovery.ready.is_empty() && recovery.issues.is_empty());
+            assert_eq!(final_jobs(tmp.path()), 0);
+            d.finish().await;
+        }
     }
 
     fn call(call: Call) -> Request {

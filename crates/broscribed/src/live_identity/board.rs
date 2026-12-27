@@ -119,7 +119,9 @@ fn word_units(from: u64, to: u64, words: &[LiveWord]) -> Vec<(u64, u64)> {
 }
 
 impl PreviewBoard {
-    pub fn new(session_id: impl Into<String>, settings: LiveIdentitySettings) -> Self {
+    pub fn new(session_id: impl Into<String>, mut settings: LiveIdentitySettings) -> Self {
+        // ASR still publishes the newest turn when the companion is disabled.
+        settings.max_turns = settings.max_turns.max(1);
         Self {
             session_id: session_id.into(),
             settings,
@@ -466,8 +468,7 @@ impl PreviewBoard {
         let mut voices: Vec<(u64, u32)> = Vec::new();
         let mut supported = 0u64;
         let mut total = 0u64;
-        // Preselect spans intersecting the turn once before walking each word,
-        // preserving exact span order for equal-support ties.
+        // Preselect spans intersecting the turn once before walking each word.
         let turn_spans: Vec<_> = self.spans[i]
             .iter()
             .filter(|s| s.to > from && s.from < to)
@@ -498,7 +499,9 @@ impl PreviewBoard {
             }
             let best = per.iter().max_by_key(|(_, ov)| *ov).copied();
             match best {
-                Some((key, ov)) if ov * 2 >= len => {
+                Some((key, ov))
+                    if ov * 2 >= len && !per.iter().any(|&(other, n)| other != key && n == ov) =>
+                {
                     supported += len;
                     if !voices.contains(&key) {
                         voices.push(key);

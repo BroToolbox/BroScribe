@@ -212,6 +212,31 @@ fn record_live_turns_revise_with_windows_and_decisions_stay_on_their_range() {
 }
 
 #[test]
+fn tied_voices_cannot_identify_a_word_or_a_wordless_turn() {
+    let mut spans = [Span(0.0, 1.0, 1, false), Span(1.0, 2.0, 2, false)];
+    for _ in 0..2 {
+        let mut board = PreviewBoard::new("s1", LiveIdentitySettings::default());
+        board.ingest_window(
+            &window(
+                1,
+                0.0,
+                2.0,
+                &spans,
+                &[(1, Some("p-ana")), (2, Some("p-bia"))],
+                "e1",
+            ),
+            &names,
+        );
+        for segment in [seg(0.0, 2.0, &[]), seg(0.0, 2.0, &[(0.0, 2.0)])] {
+            let turn = board.ingest_segment(&segment, &names);
+            assert_eq!(turn.unresolved, Some(UnresolvedReason::Mixed));
+            assert!(turn.voice.is_none() && turn.suggestion.is_none());
+        }
+        spans.reverse();
+    }
+}
+
+#[test]
 fn record_live_mixed_overlapping_and_unsupported_turns_stay_unresolved() {
     let mut board = PreviewBoard::new("s1", LiveIdentitySettings::default());
     let mixed = board.ingest_segment(&seg(1.0, 7.0, &[(1.0, 2.0), (6.0, 7.0)]), &names);
@@ -329,6 +354,18 @@ fn record_live_evidence_change_on_one_track_drops_suggestions_on_both() {
     let mut confirm = params(&suggested, LiveAction::Confirm, Some("p-ana"));
     confirm.evidence = "e2".into();
     assert_eq!(board.check(&confirm).unwrap_err().code(), STALE_REVISION);
+}
+
+#[test]
+fn zero_turn_limit_still_retains_the_latest_asr_turn() {
+    let settings = LiveIdentitySettings {
+        max_turns: 0,
+        ..Default::default()
+    };
+    let mut board = PreviewBoard::new("s1", settings);
+    board.ingest_segment(&seg(0.0, 1.0, &[]), &names);
+    let latest = board.ingest_segment(&seg(1.0, 2.0, &[]), &names);
+    assert_eq!(board.snapshot().turns, [latest]);
 }
 
 #[test]

@@ -63,6 +63,7 @@ fn compute_runnable_ranks(
     s: &Shared,
     snap: &QueueSnapshot,
     runnable: &HashSet<&JobId>,
+    due_moves: &[JobId],
     exhausted: &HashSet<JobId>,
     running_job_id: Option<&str>,
     now: Instant,
@@ -70,15 +71,16 @@ fn compute_runnable_ranks(
     let waiting_map = lock(&s.waiting).clone();
     let mut ranks = HashMap::new();
     let mut next_waiting_in: Option<Duration> = None;
-    for j in &snap.jobs {
-        if !runnable.contains(&j.id)
-            || exhausted.contains(&j.id)
-            || j.attempts >= s.cfg.max_attempts
-            || running_job_id == Some(j.id.as_str())
-        {
+    let ordinary = snap.jobs.iter().filter(|j| {
+        runnable.contains(&j.id) && !exhausted.contains(&j.id) && j.attempts < s.cfg.max_attempts
+    });
+    // As in next(), settle interrupted moves first, even for an exhausted
+    // import. A job also eligible for ordinary work occupies only one place.
+    for id in due_moves.iter().chain(ordinary.map(|j| &j.id)) {
+        if running_job_id == Some(id.as_str()) || ranks.contains_key(id) {
             continue;
         }
-        if let Some(&until) = waiting_map.get(&j.id)
+        if let Some(&until) = waiting_map.get(id)
             && now < until
         {
             let left = until.saturating_duration_since(now);
@@ -86,7 +88,7 @@ fn compute_runnable_ranks(
             continue;
         }
         let rank = ranks.len();
-        ranks.insert(j.id.clone(), rank);
+        ranks.insert(id.clone(), rank);
     }
     let total_runnable = ranks.len();
     RunnableRanks {
@@ -144,6 +146,7 @@ impl<'a> StoppedJobClassifier<'a> {
         let probe = s.probe.as_ref();
         let delay = |attempts| retry_delay(s, attempts);
         let pending = snap.pending_work(probe, &delay);
+        let recoveries = queue.pending_move_recoveries(snap, probe);
         let at = snap.at();
         let runnable_refs: HashSet<&JobId> = pending.runnable.iter().collect();
         let exhausted = readonly_exhausted_ids(s, snap, &pending, &runnable_refs);
@@ -153,11 +156,17 @@ impl<'a> StoppedJobClassifier<'a> {
             s,
             snap,
             &runnable_refs,
+            &recoveries.runnable,
             &exhausted,
             running.as_ref().map(|r| r.job_id.as_str()),
             now,
         );
-        let next_due = pending.next_due_at.map(|due| until(at, due));
+        let next_due = pending
+            .next_due_at
+            .into_iter()
+            .chain(recoveries.next_due_at)
+            .min()
+            .map(|due| until(at, due));
         let next_wake = match (next_due, computed.next_waiting_in) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -375,6 +384,7 @@ fn next(s: &Shared) -> Result<Scan> {
         s,
         &snap,
         &runnable,
+        &recoveries.runnable,
         &exhausted,
         running.as_ref().map(|r| r.job_id.as_str()),
         now,
@@ -1162,7 +1172,7 @@ fn ready_notification(
     let name = title.unwrap_or(UNTITLED_MEETING);
     let speakers = speakers_needing_name(meeting);
     let body = match speakers {
-        0 => format!("Every speaker in “{name}” has a name."),
+        0 => format!("No speakers left to review in “{name}”."),
         1 => format!("1 speaker in “{name}” needs a name."),
         n => format!("{n} speakers in “{name}” need a name."),
     };
@@ -1724,11 +1734,11 @@ pub(crate) mod tests {
                 "Final transcript ready"
             )
         );
-        assert_eq!(every.body, "Every speaker in “Weekly sync” has a name.");
+        assert_eq!(every.body, "No speakers left to review in “Weekly sync”.");
         // No speakers at all is the same sentence, never "0 speakers".
         assert_eq!(
             announced(Some("Weekly sync"), &[]).body,
-            "Every speaker in “Weekly sync” has a name."
+            "No speakers left to review in “Weekly sync”."
         );
         // A suggestion is not a name yet.
         assert_eq!(
@@ -1781,7 +1791,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 announced(title, &[confirmed]).body,
-                "Every speaker in “Untitled meeting” has a name.",
+                "No speakers left to review in “Untitled meeting”.",
                 "{title:?}"
             );
         }
@@ -1806,7 +1816,7 @@ pub(crate) mod tests {
         // needing a name.
         assert_eq!(
             announced(Some("Weekly sync"), &[dismissed, dismissed, confirmed]).body,
-            "Every speaker in “Weekly sync” has a name."
+            "No speakers left to review in “Weekly sync”."
         );
     }
 
@@ -1857,7 +1867,7 @@ pub(crate) mod tests {
         // The kept speaker's name is the group's.
         assert_eq!(
             grouped(&[confirmed, unnamed, confirmed]),
-            "Every speaker in “Weekly sync” has a name."
+            "No speakers left to review in “Weekly sync”."
         );
         // One undismissed member keeps the group in review.
         assert_eq!(
@@ -1866,7 +1876,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             grouped(&[dismissed, dismissed, confirmed]),
-            "Every speaker in “Weekly sync” has a name."
+            "No speakers left to review in “Weekly sync”."
         );
     }
 
@@ -2378,8 +2388,26 @@ pub(crate) mod tests {
         let queue = Queue::open(s.lib.root()).unwrap();
         let earlier = s
             .lib
-            .write(|tx| queue.enqueue(tx, "synthetic", "earlier", serde_json::json!({})))
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    "earlier",
+                    serde_json::json!({
+                        "session_id": "earlier",
+                        "journal_dir": s.cfg.journal_root().join("earlier"),
+                    }),
+                )
+            })
             .unwrap();
+        let readonly = || {
+            let snap = own_jobs(s, &queue).unwrap();
+            let (classifier, wake) = StoppedJobClassifier::new_readonly_with_wake(s, &queue, &snap);
+            (
+                classifier.classify(&queue.get(&earlier).unwrap()).unwrap(),
+                wake,
+            )
+        };
         let id = s
             .lib
             .write(|tx| {
@@ -2406,6 +2434,11 @@ pub(crate) mod tests {
         let scan = next(s).unwrap();
         assert!(scan.recover_moves);
         assert_eq!(scan.job.unwrap().id, id);
+        assert_eq!(
+            scan.stopped["earlier"],
+            StoppedRecordingState::Queued { ahead: 1 }
+        );
+        assert_eq!(readonly().0, scan.stopped["earlier"]);
         assert_eq!(queue.get(&id).unwrap().state, JobState::Failed);
         let lease = queue
             .claim_due_move_recovery(&s.lib, &id, s.probe.as_ref())
@@ -2419,6 +2452,13 @@ pub(crate) mod tests {
         let scan = next(s).unwrap();
         assert!(!scan.recover_moves);
         assert_eq!(scan.job.unwrap().id, earlier);
+        assert_eq!(
+            scan.stopped["earlier"],
+            StoppedRecordingState::Queued { ahead: 0 }
+        );
+        let (state, wake) = readonly();
+        assert_eq!(state, scan.stopped["earlier"]);
+        assert!(wake.is_some_and(|delay| !delay.is_zero() && delay <= MOVE_RECOVERY_RETRY));
         assert!(
             scan.wake_in
                 .is_some_and(|delay| !delay.is_zero() && delay <= MOVE_RECOVERY_RETRY)

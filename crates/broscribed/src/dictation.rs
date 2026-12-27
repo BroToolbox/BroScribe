@@ -691,11 +691,12 @@ impl Manager {
                     "A dictation history entry exceeds the IPC limit.",
                 ));
             }
-            if bytes + size + 1 > broscribe_ipc::MAX_LINE_BYTES - 1024 {
+            let charged = size + usize::from(!page.is_empty()); // Comma between entries.
+            if bytes + charged > broscribe_ipc::MAX_LINE_BYTES - 1024 {
                 next_before = page.last().map(|entry: &DictationEntry| entry.id.clone());
                 break;
             }
-            bytes += size + 1;
+            bytes += charged;
             page.push(entry);
         }
         Ok(DictationRecentsPage {
@@ -2512,6 +2513,42 @@ mod tests {
         ));
     }
 
+    fn recent_entry() -> DictationEntry {
+        DictationEntry {
+            schema_version: DictationEntry::SCHEMA_VERSION,
+            id: DictationId::generate(),
+            created_at: now(),
+            target_app: None,
+            text: "Synthetic dictation.".into(),
+            original_text: None,
+            source_language: None,
+            target_language: None,
+            ai_rewritten: false,
+            audio_file: None,
+            audio_expires_at: None,
+            outcome: DictationDeliveryRecord::SavedOnly { reason: None },
+        }
+    }
+
+    #[test]
+    fn recents_exactly_at_the_page_limit_still_has_a_cursor() {
+        let fixture = Fixture::new(false, CAPTURE_LIMIT);
+        let manager = &fixture.manager;
+        let older = manager.store.append(recent_entry(), None, now()).unwrap();
+        let mut entry = recent_entry();
+        entry.target_app = Some(String::new());
+        let remaining =
+            broscribe_ipc::MAX_LINE_BYTES - 1024 - serde_json::to_vec(&entry).unwrap().len();
+        entry.target_app = Some("x".repeat(remaining));
+        let newest = manager.store.append(entry, None, now()).unwrap();
+        let first = manager.recents(None).unwrap();
+        assert_eq!(first.next_before.as_ref(), Some(&newest.id));
+        assert_eq!(first.entries, [newest]);
+        let second = manager.recents(first.next_before.as_ref()).unwrap();
+        assert_eq!(second.entries, [older]);
+        assert_eq!(second.next_before, None);
+    }
+
     #[tokio::test]
     async fn recents_clear_replay_keeps_entries_added_after_the_original_request() {
         use broscribe_ipc::{Call, Request, RequestState};
@@ -2519,28 +2556,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
         let store = daemon.shared.dictation.store();
-        let save = || {
-            store
-                .append(
-                    DictationEntry {
-                        schema_version: DictationEntry::SCHEMA_VERSION,
-                        id: DictationId::generate(),
-                        created_at: now(),
-                        target_app: None,
-                        text: "Synthetic dictation.".into(),
-                        original_text: None,
-                        source_language: None,
-                        target_language: None,
-                        ai_rewritten: false,
-                        audio_file: None,
-                        audio_expires_at: None,
-                        outcome: DictationDeliveryRecord::SavedOnly { reason: None },
-                    },
-                    None,
-                    now(),
-                )
-                .unwrap()
-        };
+        let save = || store.append(recent_entry(), None, now()).unwrap();
         save();
         let request = Request::new(Call::DictationRecentsClear);
         let first = daemon
