@@ -191,7 +191,11 @@ jobs:
           enableCrossOsArchive: true
 
   macos:
-    name: macOS arm64 (clippy, tests)${{ github.event_name == 'pull_request' && format(' [PR {0} tree {1}]', github.event.number, needs.supply-chain.outputs.tree) || '' }}
+    name: macOS arm64 ${{ github.event_name == 'pull_request' && format('({0}) [PR {1} tree {2}]', matrix.suite, github.event.number, needs.supply-chain.outputs.tree) || '(clippy, tests)' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(github.event_name == 'pull_request' && '["unit","integration"]' || '["full"]') }}
     needs: supply-chain
     if: needs.supply-chain.outputs.plan == 'full'
     runs-on: macos-15
@@ -276,24 +280,28 @@ jobs:
         run: python3 scripts/ci-cache.py normalize-vendor-mtimes --target-dir target
 
       - name: Clippy (warnings are errors)
+        if: matrix.suite != 'unit'
         run: scripts/build-target.sh aarch64-apple-darwin clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Verify shipping binaries exclude dev-only features
+        if: matrix.suite != 'unit'
         run: scripts/check-shipping-features.sh aarch64-apple-darwin
 
       - name: Tests
         env:
+          TEST_SUITE: ${{ matrix.suite }}
           # Run full proptest and 500-meeting scale coverage on main pushes and
           # manual dispatches; pull requests use the fast default budgets.
           BROSCRIBE_PROPTEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '0' }}
           BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
-        run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --no-fail-fast
+        run: scripts/ci-native-tests.sh aarch64-apple-darwin "$TEST_SUITE"
 
       # The tests link broscribe-app (its integration test needs the binary) with
       # test features. Type-check the shipping packages with the features they
       # ship with. Linking those needs a second code generation: on pull requests
       # only the Linux arm64 job does it, here only pushes to main and manual runs.
       - name: Check the shipping packages with their own features
+        if: matrix.suite != 'unit'
         run: scripts/build-target.sh aarch64-apple-darwin check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
 
       - name: Link broscribe-app executable (not on pull requests)
@@ -301,9 +309,11 @@ jobs:
         run: scripts/build-target.sh aarch64-apple-darwin build --locked -p broscribe-app --bin broscribe-app
 
       - name: Native menu separator paint
+        if: matrix.suite != 'integration'
         run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --lib native_renderer_paints_the_menu_separator -- --ignored
 
       - name: Verify the macOS third-party licence inventory
+        if: matrix.suite != 'unit'
         run: python3 scripts/third-party-notices.py --target aarch64-apple-darwin --native-lib-dir third_party/sherpa-onnx/lib-osx-arm64 --out-dir "$RUNNER_TEMP/broscribe-notices"
 
       - name: Lock file unchanged
@@ -442,7 +452,11 @@ jobs:
   # PowerShell matcher tests, Clippy, shipping feature gate, workspace tests,
   # shipping package check, and third-party licence inventory.
   windows:
-    name: Windows x86-64 MSVC (clippy and tests)${{ github.event_name == 'pull_request' && format(' [PR {0} tree {1}]', github.event.number, needs.supply-chain.outputs.tree) || '' }}
+    name: Windows x86-64 MSVC ${{ github.event_name == 'pull_request' && format('({0}) [PR {1} tree {2}]', matrix.suite, github.event.number, needs.supply-chain.outputs.tree) || '(clippy and tests)' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(github.event_name == 'pull_request' && '["unit","integration"]' || '["full"]') }}
     needs: supply-chain
     if: needs.supply-chain.outputs.plan == 'full'
     runs-on: windows-2025
@@ -485,10 +499,12 @@ jobs:
           command -v powershell.exe >/dev/null
 
       - name: Cleanup matcher (Windows PowerShell 5.1)
+        if: matrix.suite != 'unit'
         shell: powershell
         run: powershell.exe -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
 
       - name: Cleanup matcher (PowerShell 7)
+        if: matrix.suite != 'unit'
         shell: pwsh
         run: pwsh -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
 
@@ -537,6 +553,7 @@ jobs:
         run: python scripts/ci-cache.py normalize-vendor-mtimes --target-dir "$CARGO_TARGET_DIR"
 
       - name: Clippy (warnings are errors)
+        if: matrix.suite != 'unit'
         run: |
           set -euo pipefail
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
@@ -544,6 +561,7 @@ jobs:
           scripts/build-target.sh x86_64-pc-windows-msvc clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Verify shipping binaries exclude dev-only features
+        if: matrix.suite != 'unit'
         run: scripts/check-shipping-features.sh x86_64-pc-windows-msvc
 
       # cargo test compiles all test harnesses and examples. Linking and
@@ -551,6 +569,7 @@ jobs:
       # UI Automation, credentials, tray and GUI acceptance.
       - name: Workspace tests (fakes and synthetic fixtures)
         env:
+          TEST_SUITE: ${{ matrix.suite }}
           # Run full proptest and 500-meeting scale coverage on main pushes and
           # manual dispatches; pull requests use the fast default budgets.
           BROSCRIBE_PROPTEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '0' }}
@@ -559,11 +578,12 @@ jobs:
           set -euo pipefail
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
           export PATH="$msvc_bin:$PATH"
-          scripts/build-target.sh x86_64-pc-windows-msvc test --locked --workspace --no-fail-fast
+          scripts/ci-native-tests.sh x86_64-pc-windows-msvc "$TEST_SUITE"
 
       # As on macOS: on pull requests only the Linux arm64 job links with these
       # features. windows-release does on pushes to main and manual runs.
       - name: Check the shipping packages with their own features
+        if: matrix.suite != 'unit'
         run: |
           set -euo pipefail
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
@@ -571,6 +591,7 @@ jobs:
           scripts/build-target.sh x86_64-pc-windows-msvc check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
 
       - name: Verify the Windows third-party licence inventory
+        if: matrix.suite != 'unit'
         run: python scripts/third-party-notices.py --target x86_64-pc-windows-msvc --native-lib-dir third_party/sherpa-onnx/lib-win-x64 --out-dir "$RUNNER_TEMP/broscribe-notices"
 
       - name: Lock file unchanged
