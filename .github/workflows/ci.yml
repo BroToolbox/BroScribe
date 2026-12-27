@@ -238,8 +238,10 @@ jobs:
     permissions:
       contents: read
     env:
-      # Dev/test builds keep line tables only, as on Windows and Linux.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Dev/test builds drop DWARF debug info in CI (Rust panics still report
+      # exact file:line:col), reducing broscribe-app peak RSS and link time on
+      # 7 GiB macOS runners. Local builds and release profiles are unchanged.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Check out the exact commit
         env:
@@ -476,8 +478,8 @@ jobs:
           # Hosted runners have 4 vCPUs and 16 GiB without a Docker VM;
           # local Docker Desktop runs keep the script's lower guidance.
           CARGO_BUILD_JOBS: "4"
-          # Dev/test builds keep line tables only, as on Windows.
-          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          # Dev/test builds drop DWARF debug info in CI, matching macOS and Windows.
+          CARGO_PROFILE_DEV_DEBUG: "0"
           # arm64 links the shipping packages on every run, pull requests too; its
           # saved cache holds what screenshots.yml builds. x64 only checks them on
           # pull requests; main also checks, for the cache those restore.
@@ -516,6 +518,10 @@ jobs:
       contents: read
     env:
       MSBUILDDISABLENODEREUSE: "1"
+      # Dev/test builds drop PDB debug info in CI (Rust panics still report
+      # exact file:line:col), matching macOS and Linux. Release verification in
+      # release.yml keeps line tables, and release builds keep line-table PDBs.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Check out the exact commit
         env:
