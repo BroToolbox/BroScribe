@@ -422,9 +422,6 @@ impl CalendarCache {
         });
         let mut seen = BTreeSet::new();
         if !include_today {
-            if limit == 0 {
-                return Vec::new();
-            }
             // Stop deduplicating once the page is full so off-page future
             // events do not compute SHA-256 policy IDs unnecessarily.
             return upcoming

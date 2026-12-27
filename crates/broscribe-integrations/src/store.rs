@@ -200,17 +200,14 @@ pub(crate) fn write_json_private_if_changed<T: Serialize>(path: &Path, value: &T
 pub(crate) fn write_json_private_changed<T: Serialize>(path: &Path, value: &T) -> Result<bool> {
     let bytes = json_bytes(path, value)?;
     match read_regular_bytes(path) {
-        Ok(existing) if existing == bytes => Ok(false),
-        Ok(_) => {
-            write_private(path, &bytes)?;
-            Ok(true)
+        Ok(existing) if existing == bytes => return Ok(false),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(IntegrationError::io(path, e));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            write_private(path, &bytes)?;
-            Ok(true)
-        }
-        Err(e) => Err(IntegrationError::io(path, e)),
+        _ => {}
     }
+    write_private(path, &bytes)?;
+    Ok(true)
 }
 
 fn json_bytes<T: Serialize>(path: &Path, value: &T) -> Result<Vec<u8>> {
@@ -621,7 +618,6 @@ mod tests {
     fn cached_photo_follows_durable_state_not_leftover_files() {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(cached_photo(tmp.path(), "p-ab0123"), None);
-        assert_eq!(cached_photo(tmp.path(), "../escape"), None);
         assert_eq!(
             account_generation(tmp.path(), IntegrationId::Google).unwrap(),
             0
@@ -646,6 +642,8 @@ mod tests {
         let current = provider_photo_dir(&dir, 4).join("p-ab0123.img");
         write_private(&current, b"img").unwrap();
         assert_eq!(cached_photo(tmp.path(), "p-ab0123"), Some(current.clone()));
+        // An invalid ID must not resolve to the legacy photo above the active generation.
+        assert_eq!(cached_photo(tmp.path(), "../p-ab0123"), None);
         assert_eq!(
             account_generation(tmp.path(), IntegrationId::Google).unwrap(),
             4

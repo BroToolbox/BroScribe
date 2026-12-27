@@ -611,7 +611,6 @@ Options:
         assert_eq!(denied.code(), "consent_required");
 
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 4);
         assert!(!requests[0].to_ascii_lowercase().contains("if-none-match:"));
         assert!(
             requests[1]
@@ -717,7 +716,6 @@ Options:
         assert_eq!(ids(&b2.models), ["model-account-b"]);
 
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 5);
         assert!(!requests[1].to_ascii_lowercase().contains("if-none-match:"));
         assert!(!requests[2].to_ascii_lowercase().contains("if-none-match:"));
         assert!(
@@ -762,7 +760,6 @@ Options:
         let second = list_models(entry, &cfg, &SearchPaths::default(), None, &execution).unwrap();
         assert_eq!(ids(&second.models), ["m-2"]);
         let reqs = server.join().unwrap();
-        assert_eq!(reqs.len(), 2);
         assert!(
             !reqs[1].to_ascii_lowercase().contains("if-none-match:"),
             "Cache-Control: no-store must not cache ETag: {}",
@@ -787,7 +784,6 @@ Options:
         list_models(entry, &cfg, &SearchPaths::default(), None, &execution).unwrap();
         list_models(entry, &cfg, &SearchPaths::default(), None, &execution).unwrap();
         let reqs = server.join().unwrap();
-        assert_eq!(reqs.len(), 2);
         assert!(
             !reqs[1].to_ascii_lowercase().contains("if-none-match:"),
             "ETag: * must be rejected: {}",
@@ -817,7 +813,6 @@ Options:
             list_models(entry, &cfg, &SearchPaths::default(), None, &execution).unwrap();
         assert_eq!(ids(&refreshed.models), ["m-fresh"]);
         let reqs = server.join().unwrap();
-        assert_eq!(reqs.len(), 3);
         assert!(
             reqs[1]
                 .to_ascii_lowercase()

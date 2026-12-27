@@ -18,18 +18,6 @@ impl BrowserLauncher for WaitingBrowser {
     }
 }
 
-/// Another process's view of the same data directory; cancelling needs no configuration.
-fn other_process(dir: &std::path::Path, secrets: Arc<FakeSecretStore>) -> Integrations {
-    Integrations::new(
-        dir,
-        IntegrationsConfig::default(),
-        secrets,
-        Arc::new(FakeBrowserLauncher::default()),
-        Arc::new(|_| {}),
-    )
-    .unwrap()
-}
-
 /// A working Google account with a versioned credential, an explicit selection, a cached
 /// calendar and a cached photo.
 fn working_google(dir: &std::path::Path, secrets: &FakeSecretStore) -> String {
@@ -139,7 +127,7 @@ fn a_sign_in_cancelled_before_its_callback_closes_the_listener_and_keeps_the_wor
         query["redirect_uri"],
         build_query(&[("state", &query["state"]), ("code", "synthetic-late-code")])
     );
-    assert!(Http::new().get(&late, None, &[], &[], None).is_err());
+    assert!(Http::new().get(&late, None, &[], None).is_err());
     assert!(
         server
             .requests
@@ -373,8 +361,9 @@ fn a_dead_process_is_not_presumed_cancelled_and_half_done_commits_resolve_exactl
             .unwrap()
             .state
     };
+    let abandoned = state("crashed");
     assert_eq!(
-        state("crashed"),
+        abandoned,
         LoginAttemptState::Failed {
             code: "login_abandoned".into(),
             message: "the sign-in stopped without finishing and saved nothing".into(),
@@ -384,13 +373,14 @@ fn a_dead_process_is_not_presumed_cancelled_and_half_done_commits_resolve_exactl
     assert_eq!(state("unsaved"), LoginAttemptState::Interrupted);
     assert_eq!(state("old"), LoginAttemptState::NotFound);
     assert_eq!(state("live-0"), LoginAttemptState::Running);
-    // An abandoned attempt can never commit late.
+    // Cancellation preserves the terminal failure in both the reply and the journal.
     assert_eq!(
         i.cancel_login(id, &LoginAttemptId::parse("crashed").unwrap())
             .unwrap()
             .state,
-        state("crashed")
+        abandoned
     );
+    assert_eq!(state("crashed"), abandoned);
     // At most eight sign-ins run at once: with an eighth running elsewhere, another is
     // refused before any browser opens.
     let journal = account_dir(tmp.path(), id).join("login-attempts.json");

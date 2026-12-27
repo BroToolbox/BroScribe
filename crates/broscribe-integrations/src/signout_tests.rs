@@ -40,18 +40,6 @@ fn signed_in(
     )
 }
 
-/// Another process on the same data directory; secret removal needs no configuration.
-fn other_process(dir: &std::path::Path, secrets: Arc<dyn SecretStore>) -> Integrations {
-    Integrations::new(
-        dir,
-        IntegrationsConfig::default(),
-        secrets,
-        Arc::new(FakeBrowserLauncher::default()),
-        Arc::new(|_| {}),
-    )
-    .unwrap()
-}
-
 #[test]
 fn revoking_sign_out_sends_the_stored_refresh_token_once_after_the_local_sign_out() {
     let tmp = tempfile::tempdir().unwrap();

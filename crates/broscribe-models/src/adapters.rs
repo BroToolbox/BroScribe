@@ -2,6 +2,7 @@
 
 use broscribe_core::Result;
 use broscribe_core::config::Profile;
+pub use broscribe_core::identity::l2_normalize;
 
 /// Speech region in seconds from the start of the input.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,9 +180,4 @@ pub trait ModelProvider: Send + Sync {
     /// Loads only one speaker-embedding model, for commands that embed audio
     /// without transcribing or diarizing it (e.g. re-embedding after a switch).
     fn load_embedder(&self, model_id: &str) -> Result<Box<dyn SpeakerEmbedder + Send>>;
-}
-
-/// Scales `v` to unit length (left as is when all zeros).
-pub fn l2_normalize(v: &mut [f32]) {
-    broscribe_core::identity::l2_normalize(v);
 }

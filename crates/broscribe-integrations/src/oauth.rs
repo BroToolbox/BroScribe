@@ -29,6 +29,15 @@ impl Tokens {
     pub fn is_fresh(&self, now: i64) -> bool {
         self.expires_at.saturating_sub(REFRESH_MARGIN_S) > now
     }
+
+    pub(crate) fn actual_scopes(&self) -> Vec<String> {
+        self.scope
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 impl std::fmt::Debug for Tokens {
@@ -70,10 +79,7 @@ fn deserialize_tolerant_string<'de, D>(deserializer: D) -> std::result::Result<S
 where
     D: serde::Deserializer<'de>,
 {
-    Ok(match StringOrIgnore::deserialize(deserializer)? {
-        StringOrIgnore::Str(s) => s,
-        StringOrIgnore::Other(_) => String::new(),
-    })
+    Ok(deserialize_tolerant_opt_string(deserializer)?.unwrap_or_default())
 }
 
 fn deserialize_tolerant_opt_string<'de, D>(

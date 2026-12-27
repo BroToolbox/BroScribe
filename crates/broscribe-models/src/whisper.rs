@@ -317,12 +317,10 @@ pub(crate) fn fit_prompt(
         }
         prompt.push_str(term);
         let tokens = count(&prompt)?;
-        if tokens <= max_tokens {
-            best_tokens = tokens;
-            if best_tokens >= max_tokens {
-                break;
-            }
-        } else {
+        if tokens == max_tokens {
+            break;
+        }
+        if tokens > max_tokens {
             prompt.truncate(len);
         }
     }
@@ -565,12 +563,10 @@ mod tests {
     mod real {
         use std::path::PathBuf;
 
-        use sherpa_onnx as so;
-
         use super::*;
         use crate::pull::{PullOptions, pull};
         use crate::registry::Registry;
-        use crate::sherpa::{SAMPLE_RATE, SherpaProvider};
+        use crate::sherpa::{SAMPLE_RATE, SherpaProvider, en_wav};
         use crate::store::ModelStore;
 
         const WHISPER: &str = "whisper-large-v3-turbo";
@@ -601,28 +597,6 @@ mod tests {
                 .unwrap();
             }
             SherpaProvider::new(registry, &data_dir)
-        }
-
-        /// Parakeet's `test_wavs/en.wav` (24 kHz) resampled to 16 kHz.
-        fn en_wav(p: &SherpaProvider) -> Vec<f32> {
-            let entry = p.registry().get(PARAKEET).unwrap();
-            let path = ModelStore::new(&data_dir())
-                .content_dir(entry)
-                .unwrap()
-                .join("test_wavs/en.wav");
-            let wave = so::Wave::read(path.to_str().unwrap()).expect("read en.wav");
-            let samples = wave.samples();
-            if wave.sample_rate() == SAMPLE_RATE {
-                return samples.to_vec();
-            }
-            let resampler = so::LinearResampler::create(wave.sample_rate(), SAMPLE_RATE)
-                .expect("create resampler");
-            let chunks: Vec<&[f32]> = samples.chunks(4_096).collect();
-            let mut out = Vec::new();
-            for (i, chunk) in chunks.iter().enumerate() {
-                out.extend(resampler.resample(chunk, i + 1 == chunks.len()));
-            }
-            out
         }
 
         fn check(out: &AsrOutput, duration: f32) {

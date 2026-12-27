@@ -248,17 +248,12 @@ impl Default for FakeModelProvider {
 impl ModelProvider for FakeModelProvider {
     fn load(&self, profile: &Profile) -> Result<ModelSet> {
         Ok(ModelSet {
-            vad: Box::new(EnergyVad::default()),
-            asr: Box::new(FakeAsr {
-                words: self.asr_words.clone(),
-            }),
+            vad: self.load_vad(&profile.vad)?,
+            asr: self.load_asr(&profile.asr)?,
             diarizer: Box::new(ScheduleDiarizer {
                 schedule: self.schedule.clone(),
             }),
-            embedder: Box::new(ToneEmbedder::new(
-                profile.speaker_embedding.clone(),
-                self.embed_dim,
-            )),
+            embedder: self.load_embedder(&profile.speaker_embedding)?,
         })
     }
 

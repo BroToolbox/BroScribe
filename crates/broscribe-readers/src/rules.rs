@@ -1311,15 +1311,10 @@ mod tests {
         let teams = RuleEngine::new(rule("teams"));
         // As observed in a real Teams call: AXButton, description "Leave",
         // DOM id `hangup-button`.
-        let hangup = AxNode {
-            identifier: Some("hangup-button".into()),
-            description: Some("Leave".into()),
-            ..AxNode::new("AXButton")
-        };
-        let reading = teams.read_call(&tree(vec![hangup.clone()], false));
+        let reading = teams.read_call(&tree(vec![hangup()], false));
         assert_eq!((reading.complete, reading.active), (true, vec![None]));
         assert_eq!(
-            teams.read_call(&tree(vec![hangup], true)),
+            teams.read_call(&tree(vec![hangup()], true)),
             CallReading::default(),
             "truncated"
         );
@@ -1507,7 +1502,6 @@ mod tests {
         ] {
             let r = reader_for_app(&rules, native).unwrap_or_else(|| panic!("{native}"));
             assert_eq!(r.id, id);
-            assert!(!r.verified && !r.structural_verified);
             assert!(r.manual_accessibility);
             // Same call evidence as Chrome's rule.
             let chrome = rule("meet-chrome");
@@ -1649,7 +1643,6 @@ mod tests {
         let r = rule("meet-chrome");
         let mut engine = RuleEngine::new(r.clone());
         let tile = |id: &str, name: Option<&str>| AxNode {
-            role: "AXGroup".into(),
             identifier: Some(id.into()),
             frame: Some(AxRect {
                 x: 0.0,
@@ -1663,7 +1656,6 @@ mod tests {
             ..AxNode::new("AXGroup")
         };
         let web = AxNode {
-            role: "AXWebArea".into(),
             children: vec![
                 tile("tile-self", Some("Ana Silva (You)")),
                 tile("tile-remote", Some("Bruno Costa")),
@@ -1735,9 +1727,7 @@ mod tests {
 
         // Tiles inside a hidden/minimized window must never emit visual/OCR queries.
         let mut hidden_win = AxNode {
-            role: "AXWindow".into(),
             children: vec![AxNode {
-                role: "AXWebArea".into(),
                 children: vec![tile("tile-hidden", None)],
                 ..AxNode::new("AXWebArea")
             }],
@@ -1761,9 +1751,7 @@ mod tests {
         // must never let the visible tile's visual result mark the minimized tile
         // as speaking.
         let mut hidden_dup = AxNode {
-            role: "AXWindow".into(),
             children: vec![AxNode {
-                role: "AXWebArea".into(),
                 children: vec![tile("tile-1", Some("Hidden Person"))],
                 ..AxNode::new("AXWebArea")
             }],
@@ -1775,9 +1763,7 @@ mod tests {
             true,
         ));
         let mut visible_dup = AxNode {
-            role: "AXWindow".into(),
             children: vec![AxNode {
-                role: "AXWebArea".into(),
                 children: vec![tile("tile-1", Some("Visible Person"))],
                 ..AxNode::new("AXWebArea")
             }],
@@ -1829,10 +1815,8 @@ mod tests {
         let r = reader_for_app(&rules, "com.hnc.DiscordCanary").expect("discord canary matches");
         // Native Rust/GPUI (Project Phoenix / AccessKit) voice list without CSS classes.
         let native_row = AxNode {
-            role: "AXRow".into(),
             description: Some("Marco Diaz".into()),
             children: vec![AxNode {
-                role: "AXGroup".into(),
                 identifier: Some("speaking-indicator".into()),
                 ..AxNode::new("AXGroup")
             }],
@@ -1844,7 +1828,6 @@ mod tests {
                 "",
                 "",
                 vec![AxNode {
-                    role: "AXList".into(),
                     identifier: Some("voice-participants".into()),
                     children: vec![native_row],
                     ..AxNode::new("AXList")

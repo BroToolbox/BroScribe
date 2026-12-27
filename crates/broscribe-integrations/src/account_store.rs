@@ -1,4 +1,5 @@
-//! Durable registry and versioned-secret transactions; caller holds the registry lock.
+//! Durable registry and versioned-secret transactions. Writes and recovery require the registry lock.
+pub(super) use super::super::bump;
 use super::*;
 
 pub(super) const REGISTRY_FILE: &str = "accounts.json";
@@ -67,6 +68,18 @@ impl Registry {
         let index = self.account_index(account)?;
         Ok(&mut self.accounts[index])
     }
+}
+
+pub(super) fn load(dir: &Path) -> Result<Registry> {
+    let mut registry: Registry = read_json_opt(&dir.join(REGISTRY_FILE))?.unwrap_or_default();
+    if registry.version > 1 {
+        return Err(service_error(
+            "account_registry_version",
+            "account registry version is unsupported",
+        ));
+    }
+    registry.version = 1;
+    Ok(registry)
 }
 
 pub(super) fn save(dir: &Path, registry: &Registry) -> Result<()> {
@@ -192,10 +205,4 @@ pub(super) fn secret_version(account: &AccountRef) -> String {
 
 pub(super) fn random_id() -> String {
     format!("{:032x}", rand::random::<u128>())
-}
-
-pub(super) fn bump(value: u64) -> Result<u64> {
-    value
-        .checked_add(1)
-        .ok_or_else(|| IntegrationError::Service("account generation exhausted".into()))
 }

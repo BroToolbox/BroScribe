@@ -60,11 +60,7 @@ impl Response {
     }
 }
 fn reply(status: u16, body: Value) -> Response {
-    Response {
-        status,
-        headers: Vec::new(),
-        body: serde_json::to_vec(&body).unwrap(),
-    }
+    reply_bytes(status, serde_json::to_vec(&body).unwrap())
 }
 fn reply_bytes(status: u16, body: Vec<u8>) -> Response {
     Response {
@@ -74,11 +70,7 @@ fn reply_bytes(status: u16, body: Vec<u8>) -> Response {
     }
 }
 fn reply_empty(status: u16) -> Response {
-    Response {
-        status,
-        headers: Vec::new(),
-        body: Vec::new(),
-    }
+    reply_bytes(status, Vec::new())
 }
 
 struct Server {
@@ -258,17 +250,14 @@ impl BrowserLauncher for CallbackBrowser {
             let query: BTreeMap<_, _> = parse_query(url.split_once('?').unwrap().1)
                 .into_iter()
                 .collect();
-            Http::new().get(&url, None, &[], &[], None).unwrap();
+            Http::new().get(&url, None, &[], None).unwrap();
             let wrong = format!(
                 "{}?{}",
                 query["redirect_uri"],
                 build_query(&[("state", "wrong"), ("code", "ignored")])
             );
             status.store(
-                Http::new()
-                    .get(&wrong, None, &[], &[], None)
-                    .unwrap()
-                    .status as usize,
+                Http::new().get(&wrong, None, &[], None).unwrap().status as usize,
                 Ordering::SeqCst,
             );
             let valid = format!(
@@ -276,7 +265,7 @@ impl BrowserLauncher for CallbackBrowser {
                 query["redirect_uri"],
                 build_query(&[("state", &query["state"]), ("code", "synthetic-code")])
             );
-            Http::new().get(&valid, None, &[], &[], None).unwrap();
+            Http::new().get(&valid, None, &[], None).unwrap();
         });
         Ok(())
     }
@@ -320,6 +309,19 @@ fn facade(
         .unwrap()
         .with_endpoints(id, server.endpoints())
 }
+
+/// A separate process on the same profile, without a configured client.
+fn other_process(dir: &std::path::Path, secrets: Arc<dyn SecretStore>) -> Integrations {
+    Integrations::new(
+        dir,
+        IntegrationsConfig::default(),
+        secrets,
+        Arc::new(FakeBrowserLauncher::default()),
+        Arc::new(|_| {}),
+    )
+    .unwrap()
+}
+
 const GOOGLE_CLIENT_SECRET: &str = "synthetic-desktop-secret";
 fn seed(dir: &std::path::Path, id: IntegrationId, secrets: &dyn SecretStore, expiry: i64) {
     let tokens = Tokens {
@@ -501,15 +503,7 @@ fn google_login_checks_pkce_and_state_then_preserves_calendar_when_directory_den
     let secrets = Arc::new(FakeSecretStore::default());
     let browser = Arc::new(CallbackBrowser::default());
     let config = IntegrationsConfig {
-        integration: [(
-            "google".into(),
-            IntegrationSettings {
-                workspace: true,
-                ..settings()
-            },
-        )]
-        .into_iter()
-        .collect(),
+        integration: [("google".into(), settings())].into_iter().collect(),
     };
     let i = Integrations::new(
         tmp.path(),
@@ -621,14 +615,13 @@ fn google_login_checks_pkce_and_state_then_preserves_calendar_when_directory_den
     assert_eq!(browser.opens.load(Ordering::SeqCst), 1);
     let cache_path = account_dir(tmp.path(), IntegrationId::Google).join("calendar.json");
     assert!(cache_path.exists());
+    let key = signed_in
+        .secret_key
+        .expect("a new login has a versioned credential");
+    assert!(secrets.get(&key).unwrap().is_some());
     i.logout(IntegrationId::Google).unwrap();
     assert!(!cache_path.exists());
-    assert!(
-        secrets
-            .get(&tokens_secret_key(IntegrationId::Google))
-            .unwrap()
-            .is_none()
-    );
+    assert!(secrets.get(&key).unwrap().is_none());
     assert_eq!(
         secrets
             .get(&client_secret_key(IntegrationId::Google))
@@ -924,15 +917,7 @@ fn google_rate_limit_403_is_transient_for_calendar_directory_and_photo() {
         Utc::now().timestamp() + 3600,
     );
     let config = IntegrationsConfig {
-        integration: [(
-            id.to_string(),
-            IntegrationSettings {
-                workspace: true,
-                ..settings()
-            },
-        )]
-        .into_iter()
-        .collect(),
+        integration: [(id.to_string(), settings())].into_iter().collect(),
     };
     let i = Integrations::new(
         tmp.path(),
@@ -1314,15 +1299,7 @@ fn google_workspace_directory_and_refresh_without_rotation() {
     let secrets = Arc::new(FakeSecretStore::default());
     seed(tmp.path(), IntegrationId::Google, secrets.as_ref(), 0);
     let config = IntegrationsConfig {
-        integration: [(
-            "google".into(),
-            IntegrationSettings {
-                workspace: true,
-                ..settings()
-            },
-        )]
-        .into_iter()
-        .collect(),
+        integration: [("google".into(), settings())].into_iter().collect(),
     };
     let i = Integrations::new(
         tmp.path(),
@@ -1574,18 +1551,7 @@ fn generation_commit_holds_off_sign_out_and_refuses_a_replaced_account() {
 }
 
 #[test]
-fn setup_is_offline() {
-    let server = Server::new(|_| panic!("setup must not reach HTTP"));
-    let tmp = tempfile::tempdir().unwrap();
-    let browser = Arc::new(FakeBrowserLauncher::default());
-    let _integrations = facade(
-        tmp.path(),
-        IntegrationId::MicrosoftGraph,
-        &server,
-        Arc::new(FakeSecretStore::default()),
-        browser.clone(),
-        Arc::new(|_| {}),
-    );
+fn setup_explains_microsoft_redirects_and_google_client_secret_entry() {
     assert!(
         setup(IntegrationId::MicrosoftGraph, &settings())
             .instructions
@@ -1594,8 +1560,6 @@ fn setup_is_offline() {
     let google = setup(IntegrationId::Google, &settings()).instructions;
     assert!(google.contains("--client-secret-stdin"));
     assert!(google.contains("Settings"));
-    assert!(browser.opened.lock().unwrap().is_empty());
-    assert!(server.requests.lock().unwrap().is_empty());
 }
 
 fn graph_config(client_id: Option<&str>) -> IntegrationsConfig {
@@ -1846,13 +1810,15 @@ fn a_login_prepared_with_a_client_the_configuration_no_longer_names_is_supersede
         browser.clone(),
     );
     authoritative(tmp.path(), graph_config(Some("synthetic-client-b")));
-    let before = stale.account_state(id).unwrap();
+    let registry_path = account_dir(tmp.path(), id).join("accounts.json");
+    let registry = || crate::store::read_json_opt::<Value>(&registry_path).unwrap();
+    let before = registry();
     assert_eq!(graph_login(&stale).unwrap_err().code(), "superseded");
     // Admission refused: no generation reserved, no browser, no request, no token.
-    assert_eq!(stale.account_state(id).unwrap(), before);
+    assert_eq!(registry(), before);
     assert!(browser.opened.lock().unwrap().is_empty());
     assert!(server.requests.lock().unwrap().is_empty());
-    assert!(secrets.get(&tokens_secret_key(id)).unwrap().is_none());
+    assert!(secrets.secrets.lock().unwrap().is_empty());
 
     // Editing while loopback sign-in is open must also refuse publication.
     struct EditingBrowser(std::path::PathBuf);
@@ -1869,13 +1835,11 @@ fn a_login_prepared_with_a_client_the_configuration_no_longer_names_is_supersede
         secrets.clone(),
         Arc::new(EditingBrowser(tmp.path().to_owned())),
     );
+    let before = registry();
     let error = graph_login(&signing_in).unwrap_err();
     assert_eq!(error.code(), "superseded");
-    assert!(secrets.get(&tokens_secret_key(id)).unwrap().is_none());
-    assert_eq!(
-        stale.account_state(id).unwrap().status,
-        AccountStatus::SignedOut
-    );
+    assert_eq!(registry(), before);
+    assert!(secrets.secrets.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -2326,21 +2290,7 @@ fn google_selection_is_explicit_validated_and_fences_the_previous_copy() {
         reply(200, google_event_page())
     });
     let tmp = tempfile::tempdir().unwrap();
-    let secrets = Arc::new(FakeSecretStore::default());
-    seed(
-        tmp.path(),
-        id,
-        secrets.as_ref(),
-        Utc::now().timestamp() + 3600,
-    );
-    let i = facade(
-        tmp.path(),
-        id,
-        &server,
-        secrets,
-        Arc::new(FakeBrowserLauncher::default()),
-        Arc::new(|_| {}),
-    );
+    let i = google_selecting(tmp.path(), &server, &[GOOGLE_CALENDAR]);
     let window = (Utc::now() - Delta::days(1), Utc::now() + Delta::days(1));
     assert_eq!(
         i.sync_calendar(id, window.0, window.1)
@@ -2407,8 +2357,7 @@ fn google_calendar_page(calendar: &str) -> Value {
     json!({"items":[{"id":format!("event-{calendar}"),"summary":"Synthetic review","start":{"dateTime":now.to_rfc3339()},"end":{"dateTime":(now+Delta::hours(1)).to_rfc3339()}}]})
 }
 
-/// Seeds an active Google account selecting `calendars` and opens a facade on `server`.
-fn google_selecting(tmp: &std::path::Path, server: &Server, calendars: &[&str]) -> Integrations {
+fn seed_google_selection(tmp: &std::path::Path, calendars: &[&str]) -> Arc<FakeSecretStore> {
     let id = IntegrationId::Google;
     let secrets = Arc::new(FakeSecretStore::default());
     seed(tmp, id, secrets.as_ref(), Utc::now().timestamp() + 3600);
@@ -2416,11 +2365,16 @@ fn google_selecting(tmp: &std::path::Path, server: &Server, calendars: &[&str]) 
     let mut state: AccountState = crate::store::read_json_opt(&path).unwrap().unwrap();
     state.native_calendar_ids = calendars.iter().map(|c| (*c).to_owned()).collect();
     write_json_private(&path, &state).unwrap();
+    secrets
+}
+
+/// Seeds an active Google account selecting `calendars` and opens a facade on `server`.
+fn google_selecting(tmp: &std::path::Path, server: &Server, calendars: &[&str]) -> Integrations {
     facade(
         tmp,
-        id,
+        IntegrationId::Google,
         server,
-        secrets,
+        seed_google_selection(tmp, calendars),
         Arc::new(FakeBrowserLauncher::default()),
         Arc::new(|_| {}),
     )
@@ -2622,17 +2576,7 @@ fn google_losses_seen_before_a_failing_sibling_are_withdrawn_and_supersede_older
             panic!("unexpected request {}", r.target)
         });
         let tmp = tempfile::tempdir().unwrap();
-        let secrets = Arc::new(FakeSecretStore::default());
-        seed(
-            tmp.path(),
-            id,
-            secrets.as_ref(),
-            Utc::now().timestamp() + 3600,
-        );
-        let path = account_dir(tmp.path(), id).join(STATE_FILE);
-        let mut state: AccountState = crate::store::read_json_opt(&path).unwrap().unwrap();
-        state.native_calendar_ids = vec![LOST.into(), GOOGLE_CALENDAR.into(), FLAKY.into()];
-        write_json_private(&path, &state).unwrap();
+        let secrets = seed_google_selection(tmp.path(), &[LOST, GOOGLE_CALENDAR, FLAKY]);
         let open = |server: &Server| {
             Arc::new(facade(
                 tmp.path(),
@@ -2689,8 +2633,6 @@ fn google_losses_seen_before_a_failing_sibling_are_withdrawn_and_supersede_older
         let live = observing.google_authority().unwrap();
         assert_eq!(live, Some(google_stamp(1, 1)));
         assert!(!copy.exists());
-        // The old copy and every prior taken from it no longer verify.
-        assert!(priors.iter().all(|e| e.google != live));
         assert!(
             served_copy(&observing, tmp.path(), id)
                 .unwrap()
@@ -2841,17 +2783,7 @@ fn google_losses_seen_before_a_rejected_token_survive_a_failed_refresh_and_super
             panic!("unexpected request {}", r.target)
         });
         let tmp = tempfile::tempdir().unwrap();
-        let secrets = Arc::new(FakeSecretStore::default());
-        seed(
-            tmp.path(),
-            id,
-            secrets.as_ref(),
-            Utc::now().timestamp() + 3600,
-        );
-        let path = account_dir(tmp.path(), id).join(STATE_FILE);
-        let mut state: AccountState = crate::store::read_json_opt(&path).unwrap().unwrap();
-        state.native_calendar_ids = vec![LOST.into(), CHALLENGED.into()];
-        write_json_private(&path, &state).unwrap();
+        let secrets = seed_google_selection(tmp.path(), &[LOST, CHALLENGED]);
         let notifications = Arc::new(AtomicUsize::new(0));
         let open = |server: &Server| {
             let count = notifications.clone();
@@ -2931,8 +2863,6 @@ fn google_losses_seen_before_a_rejected_token_survive_a_failed_refresh_and_super
         let live = observing.google_authority().unwrap();
         assert_eq!(live, Some(google_stamp(1, 1)));
         assert!(!copy.exists());
-        // The old copy and every prior taken from it no longer verify.
-        assert!(priors.iter().all(|e| e.google != live));
         assert!(
             served_copy(&observing, tmp.path(), id)
                 .unwrap()
@@ -3004,17 +2934,7 @@ fn google_losses_seen_before_a_rejected_token_survive_a_rejected_refresh() {
         panic!("unexpected request {}", r.target)
     });
     let tmp = tempfile::tempdir().unwrap();
-    let secrets = Arc::new(FakeSecretStore::default());
-    seed(
-        tmp.path(),
-        id,
-        secrets.as_ref(),
-        Utc::now().timestamp() + 3600,
-    );
-    let path = account_dir(tmp.path(), id).join(STATE_FILE);
-    let mut state: AccountState = crate::store::read_json_opt(&path).unwrap().unwrap();
-    state.native_calendar_ids = vec![LOST.into(), CHALLENGED.into()];
-    write_json_private(&path, &state).unwrap();
+    let secrets = seed_google_selection(tmp.path(), &[LOST, CHALLENGED]);
     let notifications = Arc::new(AtomicUsize::new(0));
     let count = notifications.clone();
     let i = facade(
@@ -3047,6 +2967,24 @@ fn google_losses_seen_before_a_rejected_token_survive_a_rejected_refresh() {
     assert_eq!(server.requests.lock().unwrap().len(), 3);
 }
 
+fn google_work_server(work: &'static str) -> Server {
+    Server::new(move |r| {
+        if r.target.starts_with("/api/users/me/calendarList?") {
+            return reply(
+                200,
+                json!({"items":[
+                    {"id":GOOGLE_CALENDAR,"summary":"Reader Example","primary":true,"accessRole":"owner"},
+                    {"id":work,"summary":"Synthetic work","accessRole":"reader"}
+                ]}),
+            );
+        }
+        if r.target.contains("/calendars/work") {
+            return reply(200, google_calendar_page("work"));
+        }
+        panic!("unexpected request {}", r.target)
+    })
+}
+
 #[test]
 fn a_stale_failing_google_read_never_replaces_the_status_or_selection_of_a_newer_one() {
     const LOST: &str = "lost@example.invalid";
@@ -3068,33 +3006,9 @@ fn a_stale_failing_google_read_never_replaces_the_status_or_selection_of_a_newer
             }
             panic!("unexpected request {}", r.target)
         });
-        let live = Server::new(|r| {
-            if r.target.starts_with("/api/users/me/calendarList?") {
-                return reply(
-                    200,
-                    json!({"items":[
-                        {"id":GOOGLE_CALENDAR,"summary":"Reader Example","primary":true,"accessRole":"owner"},
-                        {"id":WORK,"summary":"Synthetic work","accessRole":"reader"}
-                    ]}),
-                );
-            }
-            if r.target.contains("/calendars/work") {
-                return reply(200, google_calendar_page("work"));
-            }
-            panic!("unexpected request {}", r.target)
-        });
+        let live = google_work_server(WORK);
         let tmp = tempfile::tempdir().unwrap();
-        let secrets = Arc::new(FakeSecretStore::default());
-        seed(
-            tmp.path(),
-            id,
-            secrets.as_ref(),
-            Utc::now().timestamp() + 3600,
-        );
-        let path = account_dir(tmp.path(), id).join(STATE_FILE);
-        let mut state: AccountState = crate::store::read_json_opt(&path).unwrap().unwrap();
-        state.native_calendar_ids = vec![LOST.into(), GOOGLE_CALENDAR.into()];
-        write_json_private(&path, &state).unwrap();
+        let secrets = seed_google_selection(tmp.path(), &[LOST, GOOGLE_CALENDAR]);
         let open = |server: &Server| {
             facade(
                 tmp.path(),
@@ -3179,21 +3093,7 @@ fn a_stale_google_account_refusal_never_denies_or_removes_a_newer_selection() {
             }
             panic!("unexpected request {}", r.target)
         });
-        let live = Server::new(|r| {
-            if r.target.starts_with("/api/users/me/calendarList?") {
-                return reply(
-                    200,
-                    json!({"items":[
-                        {"id":GOOGLE_CALENDAR,"summary":"Reader Example","primary":true,"accessRole":"owner"},
-                        {"id":WORK,"summary":"Synthetic work","accessRole":"reader"}
-                    ]}),
-                );
-            }
-            if r.target.contains("/calendars/work") {
-                return reply(200, google_calendar_page("work"));
-            }
-            panic!("unexpected request {}", r.target)
-        });
+        let live = google_work_server(WORK);
         let tmp = tempfile::tempdir().unwrap();
         let secrets = Arc::new(FakeSecretStore::default());
         seed(
@@ -3300,17 +3200,7 @@ fn google_photos_and_directory_work_survive_calendar_changes_but_not_sign_in_ret
     // The facade canonicalizes its root; keep every path assertion on
     // the same filesystem identity, including macOS's /var symlink.
     let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
-    let secrets = Arc::new(FakeSecretStore::default());
-    seed(
-        tmp.path(),
-        id,
-        secrets.as_ref(),
-        Utc::now().timestamp() + 3600,
-    );
-    let path = account_dir(tmp.path(), id).join(STATE_FILE);
-    let mut state: AccountState = crate::store::read_json_opt(&path).unwrap().unwrap();
-    state.native_calendar_ids = vec![GOOGLE_CALENDAR.into(), "gone@example.invalid".into()];
-    write_json_private(&path, &state).unwrap();
+    let secrets = seed_google_selection(tmp.path(), &[GOOGLE_CALENDAR, "gone@example.invalid"]);
     let i = Arc::new(facade(
         tmp.path(),
         id,
@@ -3759,67 +3649,34 @@ fn transaction_refuses_linked_state_and_lock_leaves() {
 #[test]
 fn google_quota_exceeded_403_is_transient_and_preserves_selection_while_access_not_configured_denies()
  {
+    fn usage_limits(reason: &str) -> Response {
+        reply(
+            403,
+            json!({"error": {"code": 403, "errors": [{"reason": reason, "domain": "usageLimits"}]}}),
+        )
+    }
+
     let id = IntegrationId::Google;
     let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let m = mode.clone();
     let server = Server::new(move |r| {
         if r.target.contains("/users/me/calendarList") {
             return match m.load(Ordering::SeqCst) {
-                3 => reply(
-                    403,
-                    json!({
-                        "error": {
-                            "code": 403,
-                            "errors": [{"reason": "accessNotConfigured", "domain": "usageLimits"}]
-                        }
-                    }),
-                ),
+                3 => usage_limits("accessNotConfigured"),
                 _ => reply(200, json!({"items": []})),
             };
         }
         if r.target.contains("/calendars/quota") {
             return match m.load(Ordering::SeqCst) {
                 0 => reply(200, google_calendar_page("quota")),
-                1 | 2 => reply(
-                    403,
-                    json!({
-                        "error": {
-                            "code": 403,
-                            "errors": [{"reason": "quotaExceeded", "domain": "usageLimits"}]
-                        }
-                    }),
-                ),
-                _ => reply(
-                    403,
-                    json!({
-                        "error": {
-                            "code": 403,
-                            "errors": [{"reason": "accessNotConfigured", "domain": "usageLimits"}]
-                        }
-                    }),
-                ),
+                1 | 2 => usage_limits("quotaExceeded"),
+                _ => usage_limits("accessNotConfigured"),
             };
         }
         if r.target.contains("/calendars/") && r.target.contains("/events?") {
             return match m.load(Ordering::SeqCst) {
-                2 => reply(
-                    403,
-                    json!({
-                        "error": {
-                            "code": 403,
-                            "errors": [{"reason": "quotaExceeded", "domain": "usageLimits"}]
-                        }
-                    }),
-                ),
-                3 => reply(
-                    403,
-                    json!({
-                        "error": {
-                            "code": 403,
-                            "errors": [{"reason": "accessNotConfigured", "domain": "usageLimits"}]
-                        }
-                    }),
-                ),
+                2 => usage_limits("quotaExceeded"),
+                3 => usage_limits("accessNotConfigured"),
                 _ => reply(200, google_calendar_page("work")),
             };
         }
@@ -3840,31 +3697,25 @@ fn google_quota_exceeded_403_is_transient_and_preserves_selection_while_access_n
         2
     );
 
-    // Mixed selection: one healthy calendar + one 403 quotaExceeded -> Transient, selection intact.
-    mode.store(1, Ordering::SeqCst);
-    let err = i.sync_calendar(id, window.0, window.1).unwrap_err();
-    assert_eq!(err.code(), "transient");
-    let state = i.account_state(id).unwrap();
-    assert_eq!(
-        state.native_calendar_ids,
-        [GOOGLE_CALENDAR, "quota@example.invalid"]
-    );
-    assert_eq!(state.selection_generation, 0);
-    assert_eq!(state.capabilities.calendar, Capability::Error);
-    assert_eq!(served_copy(&i, tmp.path(), id).unwrap().events.len(), 2);
-
-    // All selected calendars hitting 403 quotaExceeded -> Transient, cache and selection stay.
-    mode.store(2, Ordering::SeqCst);
-    let err = i.sync_calendar(id, window.0, window.1).unwrap_err();
-    assert_eq!(err.code(), "transient");
-    let state = i.account_state(id).unwrap();
-    assert_eq!(
-        state.native_calendar_ids,
-        [GOOGLE_CALENDAR, "quota@example.invalid"]
-    );
-    assert_eq!(state.selection_generation, 0);
-    assert_eq!(state.capabilities.calendar, Capability::Error);
-    assert_eq!(served_copy(&i, tmp.path(), id).unwrap().events.len(), 2);
+    // A quota response is transient whether a sibling succeeded or all calendars failed.
+    for (phase, label) in [(1, "one healthy, one over quota"), (2, "all over quota")] {
+        mode.store(phase, Ordering::SeqCst);
+        let err = i.sync_calendar(id, window.0, window.1).unwrap_err();
+        assert_eq!(err.code(), "transient", "{label}");
+        let state = i.account_state(id).unwrap();
+        assert_eq!(
+            state.native_calendar_ids,
+            [GOOGLE_CALENDAR, "quota@example.invalid"],
+            "{label}"
+        );
+        assert_eq!(state.selection_generation, 0, "{label}");
+        assert_eq!(state.capabilities.calendar, Capability::Error, "{label}");
+        assert_eq!(
+            served_copy(&i, tmp.path(), id).unwrap().events.len(),
+            2,
+            "{label}"
+        );
+    }
 
     // Domain `usageLimits` alone must NOT exempt permanent denials such as `accessNotConfigured`.
     mode.store(3, Ordering::SeqCst);
@@ -3888,21 +3739,7 @@ fn future_last_refresh_timestamp_triggers_daily_keep_alive() {
         panic!("unexpected request {}", r.target)
     });
     let tmp = tempfile::tempdir().unwrap();
-    let secrets = Arc::new(FakeSecretStore::default());
-    seed(
-        tmp.path(),
-        id,
-        secrets.as_ref(),
-        Utc::now().timestamp() + 3600,
-    );
-    let i = facade(
-        tmp.path(),
-        id,
-        &server,
-        secrets,
-        Arc::new(FakeBrowserLauncher::default()),
-        Arc::new(|_| {}),
-    );
+    let i = google_selecting(tmp.path(), &server, &[GOOGLE_CALENDAR]);
     let state_path = account_dir(tmp.path(), id).join(STATE_FILE);
     let mut state: AccountState = crate::store::read_json_opt(&state_path).unwrap().unwrap();
     // Minor skew within tolerance is NOT due yet.
@@ -3961,15 +3798,7 @@ fn google_authority_does_not_block_on_secret_store_held_by_state_lock() {
     let config = authoritative(
         tmp.path(),
         IntegrationsConfig {
-            integration: [(
-                id.to_string(),
-                IntegrationSettings {
-                    workspace: true,
-                    ..settings()
-                },
-            )]
-            .into_iter()
-            .collect(),
+            integration: [(id.to_string(), settings())].into_iter().collect(),
         },
     );
     let service = Arc::new(

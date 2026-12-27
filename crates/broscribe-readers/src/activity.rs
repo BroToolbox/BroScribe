@@ -13,7 +13,7 @@ use broscribe_core::schema::{
 };
 use broscribe_core::{MeetingId, PersonId, SpeakerId};
 
-use crate::alignment::{RangeEmbeddings, Setup, Track};
+use crate::alignment::{RangeEmbeddings, Setup, Track, remote_candidates};
 use crate::{
     ActiveSpeakerEvent, ActivityMethod, ActivitySignal, RosterMember, SpeakerActivityEvent,
 };
@@ -150,16 +150,8 @@ impl IntervalBuilder {
                 continue;
             }
             match signal {
-                ActivitySignal::Speaking => {
-                    if !speaking.contains(&iv.display_name) {
-                        speaking.push(iv.display_name.clone());
-                    }
-                }
-                ActivitySignal::Active => {
-                    if !active.contains(&iv.display_name) {
-                        active.push(iv.display_name.clone());
-                    }
-                }
+                ActivitySignal::Speaking => speaking.push(iv.display_name.clone()),
+                ActivitySignal::Active => active.push(iv.display_name.clone()),
                 ActivitySignal::Present => {}
             }
         }
@@ -193,6 +185,17 @@ impl IntervalBuilder {
     /// `interval.is_self |= is_self` on continuous speech.
     pub fn clear_open_intervals(&mut self) {
         self.open.clear();
+    }
+
+    // Start at zero so a one-frame flicker never earns presence credit.
+    fn credit_presence(&mut self, key: &str, gap: f64) -> f64 {
+        if let Some(credit) = self.roster_credit_s.get_mut(key) {
+            *credit += gap.min(HOLD_PRESENT_S);
+            *credit
+        } else {
+            self.roster_credit_s.insert(key.to_owned(), 0.0);
+            0.0
+        }
     }
 
     /// Processes one snapshot at `observed_s` (recording timeline seconds)
@@ -274,19 +277,11 @@ impl IntervalBuilder {
             }
         }
 
-        // Update roster credit and silent-selector health metric. Each newly
-        // seen participant starts at 0.0 s credit on its first frame so a
-        // 1-frame flicker never crosses `ROSTER_MIN_CREDIT_S` regardless of
-        // snapshot cadence.
+        // Update roster credit and silent-selector health metric.
         let mut has_remote_present = anon_remote > 0;
         for (key, p) in &by_key {
             if whole_roster {
-                match self.roster_credit_s.get_mut(key) {
-                    Some(credit) => *credit += gap.min(HOLD_PRESENT_S),
-                    None => {
-                        self.roster_credit_s.insert(key.clone(), 0.0);
-                    }
-                }
+                self.credit_presence(key, gap);
             }
             if !p.is_self {
                 has_remote_present = true;
@@ -300,17 +295,8 @@ impl IntervalBuilder {
             (0..anon_remote.min(8))
                 .map(|i| {
                     let key = format!("{ANONYMOUS_OCCUPANT_PREFIX}{i}");
-                    let credit_val = match self.roster_credit_s.get_mut(&key) {
-                        Some(credit) => {
-                            *credit += gap.min(HOLD_PRESENT_S);
-                            *credit
-                        }
-                        None => {
-                            self.roster_credit_s.insert(key.clone(), 0.0);
-                            0.0
-                        }
-                    };
-                    (key, credit_val >= ROSTER_MIN_CREDIT_S)
+                    let credited = self.credit_presence(&key, gap) >= ROSTER_MIN_CREDIT_S;
+                    (key, credited)
                 })
                 .collect()
         } else {
@@ -320,7 +306,6 @@ impl IntervalBuilder {
             self.observe_remote_roster(observed_s);
         }
 
-        let mut seen_signals: HashSet<(ActivitySignal, String)> = HashSet::new();
         let mut events = Vec::new();
         let open = &mut self.open;
         let credits = &self.roster_credit_s;
@@ -335,7 +320,6 @@ impl IntervalBuilder {
                          credited: bool,
                          methods: &BTreeSet<ActivityMethod>| {
             let id = (signal, key.clone());
-            seen_signals.insert(id.clone());
             let hold = Self::hold_for(signal);
             let checkpoint = Self::checkpoint_for(signal);
             // If the interval went unseen longer than `hold` (e.g. long snapshot
@@ -442,8 +426,7 @@ impl IntervalBuilder {
             .iter()
             .filter(|(id, iv)| {
                 (!whole_roster && id.0 == ActivitySignal::Present)
-                    || (!seen_signals.contains(*id)
-                        && (observed_s - iv.last_seen_s) > Self::hold_for(id.0))
+                    || (observed_s - iv.last_seen_s) > Self::hold_for(id.0)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -600,24 +583,7 @@ impl ActivityAligner {
         if event.signal == ActivitySignal::Present
             && event.participant_key.starts_with(ANONYMOUS_OCCUPANT_PREFIX)
         {
-            let start_ms = (event.start_s * 1000.0).round() as i64;
-            let id = (event.participant_key.clone(), start_ms);
-            if let Some(existing) = self.presence.get_mut(&id) {
-                existing.end_s = existing.end_s.max(event.end_s);
-                existing.methods.extend(event.methods);
-                return;
-            }
-            if self.presence.len() < MAX_PRESENCE_INTERVALS {
-                self.presence.insert(
-                    id,
-                    StoredInterval {
-                        methods: event.methods,
-                        participant_key: event.participant_key,
-                        start_s: event.start_s,
-                        end_s: event.end_s,
-                    },
-                );
-            }
+            self.ingest_presence(event, None);
             return;
         }
         let explicit_self = event.is_self || has_self_tag(&event.display_name);
@@ -628,26 +594,11 @@ impl ActivityAligner {
                 && !explicit_self
                 && !event.display_name.trim().is_empty()
             {
-                let anon_key = format!(
+                event.participant_key = format!(
                     "{ANONYMOUS_OCCUPANT_PREFIX}{}",
                     IntervalBuilder::participant_key(&event.display_name)
                 );
-                let start_ms = (event.start_s * 1000.0).round() as i64;
-                let id = (anon_key.clone(), start_ms);
-                if let Some(existing) = self.presence.get_mut(&id) {
-                    existing.end_s = existing.end_s.max(event.end_s);
-                    existing.methods.extend(event.methods);
-                } else if self.presence.len() < MAX_PRESENCE_INTERVALS {
-                    self.presence.insert(
-                        id,
-                        StoredInterval {
-                            methods: event.methods,
-                            participant_key: anon_key,
-                            start_s: event.start_s,
-                            end_s: event.end_s,
-                        },
-                    );
-                }
+                self.ingest_presence(event, None);
             }
             return;
         };
@@ -659,12 +610,12 @@ impl ActivityAligner {
         if key.is_empty() {
             return;
         }
-        let start_ms = (event.start_s * 1000.0).round() as i64;
         if explicit_self {
             self.explicit_self.insert(key.clone());
         }
         match event.signal {
             ActivitySignal::Speaking | ActivitySignal::Active => {
+                let start_ms = (event.start_s * 1000.0).round() as i64;
                 let id = (event.signal, key.clone(), start_ms);
                 if let Some(existing) = self.activity.get_mut(&id) {
                     existing.end_s = existing.end_s.max(event.end_s);
@@ -686,27 +637,37 @@ impl ActivityAligner {
                 );
             }
             ActivitySignal::Present => {
-                let id = (key.clone(), start_ms);
-                if let Some(existing) = self.presence.get_mut(&id) {
-                    existing.end_s = existing.end_s.max(event.end_s);
-                    existing.methods.extend(event.methods);
-                    return;
-                }
-                if self.presence.len() >= MAX_PRESENCE_INTERVALS {
-                    return;
-                }
-                self.display_names.entry(key.clone()).or_insert(clean_name);
-                self.presence.insert(
-                    id,
-                    StoredInterval {
-                        methods: event.methods,
-                        participant_key: key,
-                        start_s: event.start_s,
-                        end_s: event.end_s,
-                    },
-                );
+                event.participant_key = key;
+                self.ingest_presence(event, Some(clean_name));
             }
         }
+    }
+
+    fn ingest_presence(&mut self, event: SpeakerActivityEvent, name: Option<String>) {
+        let start_ms = (event.start_s * 1000.0).round() as i64;
+        let id = (event.participant_key.clone(), start_ms);
+        if let Some(existing) = self.presence.get_mut(&id) {
+            existing.end_s = existing.end_s.max(event.end_s);
+            existing.methods.extend(event.methods);
+            return;
+        }
+        if self.presence.len() >= MAX_PRESENCE_INTERVALS {
+            return;
+        }
+        if let Some(name) = name {
+            self.display_names
+                .entry(event.participant_key.clone())
+                .or_insert(name);
+        }
+        self.presence.insert(
+            id,
+            StoredInterval {
+                methods: event.methods,
+                participant_key: event.participant_key,
+                start_s: event.start_s,
+                end_s: event.end_s,
+            },
+        );
     }
 
     /// Converts a legacy point-in-time [`ActiveSpeakerEvent`] into a short
@@ -1006,9 +967,6 @@ fn select_winner<'a>(scores: &mut [(&'a str, f64)]) -> Option<(&'a str, f64, f64
     }
     scores.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
     let total: f64 = scores.iter().map(|(_, s)| *s).sum();
-    if total <= 0.0 {
-        return None;
-    }
     let (winner, top) = scores[0];
     let second = scores.get(1).map_or(0.0, |(_, s)| *s);
     let dominance = top / total;
@@ -1113,14 +1071,13 @@ fn total_duration(merged: &[(f64, f64)]) -> f64 {
     merged.iter().map(|(a, b)| (b - a).max(0.0)).sum()
 }
 
-fn intersect_intervals(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let mut out = Vec::new();
+fn for_each_intersection(a: &[(f64, f64)], b: &[(f64, f64)], mut visit: impl FnMut(f64, f64)) {
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
         let start = a[i].0.max(b[j].0);
         let end = a[i].1.min(b[j].1);
         if end > start {
-            out.push((start, end));
+            visit(start, end);
         }
         if a[i].1 < b[j].1 {
             i += 1;
@@ -1128,24 +1085,17 @@ fn intersect_intervals(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
             j += 1;
         }
     }
+}
+
+fn intersect_intervals(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for_each_intersection(a, b, |start, end| out.push((start, end)));
     out
 }
 
 fn overlap_duration(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
     let mut total = 0.0;
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        let start = a[i].0.max(b[j].0);
-        let end = a[i].1.min(b[j].1);
-        if end > start {
-            total += end - start;
-        }
-        if a[i].1 < b[j].1 {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
+    for_each_intersection(a, b, |start, end| total += end - start);
     total
 }
 
@@ -1202,42 +1152,12 @@ pub fn match_person_deterministic<'a>(
         return None;
     }
 
-    // 1. Exact normalized name or alias.
-    let exact: Vec<_> = people
-        .iter()
-        .filter(|p| {
-            !p.is_self
-                && (folded_name(&p.name) == folded
-                    || p.aliases.iter().any(|a| folded_name(a) == folded))
-        })
-        .collect();
-    if !exact.is_empty() {
-        return unique(exact);
+    let candidates = remote_candidates(&folded, people, roster);
+    if !candidates.is_empty() {
+        return unique(candidates);
     }
 
-    // 2. Roster e-mail join.
-    let roster_emails: Vec<&str> = roster
-        .iter()
-        .filter(|r| !r.is_self && folded_name(&r.name) == folded)
-        .filter_map(|r| r.email.as_deref())
-        .collect();
-    if !roster_emails.is_empty() {
-        let by_email: Vec<_> = people
-            .iter()
-            .filter(|p| {
-                !p.is_self
-                    && p.emails
-                        .iter()
-                        .any(|e| roster_emails.iter().any(|re| re.eq_ignore_ascii_case(e)))
-            })
-            .collect();
-        if !by_email.is_empty() {
-            return unique(by_email);
-        }
-    }
-
-    // 3. Unique e-mail local-part match (e.g. "j.smith" or "jsmith" ↔
-    //    "j.smith@example.invalid").
+    // Unique e-mail local-part match (e.g. "j.smith" or "jsmith" ↔ "j.smith@example.invalid").
     let key = normalize_local_part(name);
     if key.len() < 3 {
         return None;
@@ -1268,15 +1188,13 @@ pub fn match_person_deterministic<'a>(
     unique(by_local)
 }
 
-/// Applies an [`ActivityNaming`] to `speaker` according to the user's
-/// [`UiSpeakerNaming`] setting. Never overrides confirmed names or remembered
-/// rejections.
-pub fn apply_activity_naming(
-    speaker: &mut Speaker,
-    person: &Person,
+/// Mode allowed by the evidence and existing assignment, before resolving a
+/// person. The caller still checks speaker identity and person rejections.
+pub fn eligible_activity_mode(
+    speaker: &Speaker,
     naming: &ActivityNaming,
     mode: UiSpeakerNaming,
-) -> bool {
+) -> Option<UiSpeakerNaming> {
     // Presence-only fallback stays suggestion-only so a spotlight/pinned call
     // layout never auto-names or enrolls voiceprints without speaking proof.
     let effective_mode = match (mode, naming.source) {
@@ -1294,10 +1212,22 @@ pub fn apply_activity_naming(
         }
         UiSpeakerNaming::Suggest => speaker.assignment != Assignment::None,
     };
-    if speaker.id != naming.speaker_id
-        || blocked_by_existing
-        || speaker.rejected_person_ids.contains(&person.id)
-    {
+    (!blocked_by_existing).then_some(effective_mode)
+}
+
+/// Applies an [`ActivityNaming`] to `speaker` according to the user's
+/// [`UiSpeakerNaming`] setting. Never overrides confirmed names or remembered
+/// rejections.
+pub fn apply_activity_naming(
+    speaker: &mut Speaker,
+    person: &Person,
+    naming: &ActivityNaming,
+    mode: UiSpeakerNaming,
+) -> bool {
+    let Some(effective_mode) = eligible_activity_mode(speaker, naming, mode) else {
+        return false;
+    };
+    if speaker.id != naming.speaker_id || speaker.rejected_person_ids.contains(&person.id) {
         return false;
     }
     match effective_mode {
@@ -1460,11 +1390,16 @@ mod tests {
         let e2 = builder.observe(1.5, true, &speaking(false));
         // Still inside the same open interval (no checkpoint due yet until +5s).
         assert!(e2.iter().all(|e| e.signal != ActivitySignal::Speaking));
+        // At 2.05s of roster credit the first presence interval is published.
+        let credited = builder.observe(3.05, true, &speaking(false));
+        assert!(credited.iter().any(|e| {
+            e.signal == ActivitySignal::Present
+                && e.participant_key == "ana silva"
+                && e.start_s == 1.0
+        }));
         // Continuous 2.05s heartbeat ticks keep the same interval open and emit
         // a checkpoint once past +4s.
-        for t in [3.05, 5.1] {
-            let _ = builder.observe(t, true, &speaking(false));
-        }
+        let _ = builder.observe(5.1, true, &speaking(false));
         let e_ckpt = builder.observe(7.15, true, &speaking(false));
         let spk = e_ckpt
             .iter()
@@ -1487,15 +1422,6 @@ mod tests {
         // Muted participant never emits Speaking.
         let e_muted = builder.observe(13.0, true, &speaking(true));
         assert!(!e_muted.iter().any(|e| e.signal == ActivitySignal::Speaking));
-        // By t=6.5, roster credit >= 2.0s so presence was already emitted.
-        assert!(
-            builder
-                .roster_credit_s
-                .get("ana silva")
-                .copied()
-                .unwrap_or(0.0)
-                >= ROSTER_MIN_CREDIT_S
-        );
 
         // Unavailable snapshot closes open intervals cleanly.
         let _ = builder.observe(14.0, false, &[]);
@@ -1687,7 +1613,21 @@ mod tests {
         );
         // Partial first name not in aliases never matches.
         let p2 = Person::new(PersonId::parse("p-123456").unwrap(), "Marco Costa");
-        assert!(match_person_deterministic("Marco", &[p2], &[], &[]).is_none());
+        assert!(match_person_deterministic("Marco", std::slice::from_ref(&p2), &[], &[]).is_none());
+
+        // A unique local part cannot break an alias or roster e-mail tie.
+        let mut people = [p, p2];
+        for person in &mut people {
+            person.aliases.push("dsolis".into());
+            person.emails.push("shared@example.invalid".into());
+        }
+        assert!(match_person_deterministic("dsolis", &people, &[], &[]).is_none());
+        let roster = [RosterMember {
+            name: "d.solis".into(),
+            email: Some("shared@example.invalid".into()),
+            is_self: false,
+        }];
+        assert!(match_person_deterministic("d.solis", &people, &roster, &[]).is_none());
     }
 
     #[test]

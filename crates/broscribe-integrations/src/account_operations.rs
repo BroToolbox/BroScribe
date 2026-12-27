@@ -83,10 +83,6 @@ impl Integrations {
         });
         let mut tokens = match result {
             Ok(tokens) => tokens,
-            Err(error @ IntegrationError::ReauthRequired(_)) => {
-                self.account_reauth(account, current.view.generation)?;
-                return Err(error);
-            }
             Err(error @ IntegrationError::ConditionalAccessBlocked) => {
                 self.registry(id, |_, r| {
                     let stored = r.account_mut(account)?;
@@ -107,7 +103,8 @@ impl Integrations {
                 return Err(error);
             }
             Err(
-                error @ (IntegrationError::OAuth(_)
+                error @ (IntegrationError::ReauthRequired(_)
+                | IntegrationError::OAuth(_)
                 | IntegrationError::Denied(_)
                 | IntegrationError::Forbidden(_)),
             ) => {
@@ -135,7 +132,7 @@ impl Integrations {
                 "refresh returned another identity",
             ));
         }
-        let grants = actual_scopes(&tokens);
+        let grants = tokens.actual_scopes();
         if !has_base_grants(&grants) {
             self.account_reauth(account, current.view.generation)?;
             return Err(service_error(
@@ -156,10 +153,9 @@ impl Integrations {
             let directory_was_authorized = directory_scope(&settings)
                 .is_some_and(|required| has_scope(&stored.authorized_scopes, required));
             let grants = &stored.view.granted_scopes;
-            stored.authorized_scopes.retain(|scope| {
-                scope == "offline_access"
-                    || has_scope(grants, scope.rsplit('/').next().unwrap_or(scope))
-            });
+            stored
+                .authorized_scopes
+                .retain(|scope| scope == "offline_access" || has_scope(grants, scope_name(scope)));
             if stored.shared_enabled
                 && !(has_scope(grants, "Calendars.Read.Shared")
                     && has_scope(&stored.authorized_scopes, "Calendars.Read.Shared"))
@@ -882,7 +878,6 @@ impl Integrations {
                 "calendar route removed; the other routes' copy waits for the next sync"
             );
             let stored = &mut r.accounts[index];
-            stored.copy_stale = has_readable_siblings;
             for read in &mut stored.view.route_reads {
                 read.copy = RouteCopy::Empty;
                 read.cached_events = 0;

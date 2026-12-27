@@ -195,6 +195,12 @@ mod tests {
         assert!(vad.segments(&[]).unwrap().is_empty());
         let silence = vec![0.0_f32; 3 * SAMPLE_RATE as usize];
         assert!(vad.segments(&silence).unwrap().is_empty());
+
+        // Non-finite samples count as silence even past the minimum speech duration.
+        let non_finite = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        assert!(vad.segments(&non_finite).unwrap().is_empty());
+        let sustained = non_finite.repeat(SAMPLE_RATE as usize);
+        assert!(vad.segments(&sustained).unwrap().is_empty());
     }
 
     #[test]
@@ -301,16 +307,6 @@ mod tests {
             "expected control min_speech_duration=0.0 to detect the voiced 40 ms slice"
         );
         assert!(unsplit_vad.segments(&burst).unwrap().is_empty());
-
-        // Non-finite samples must never propagate NaN or panic.
-        let non_finite = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
-        assert!(
-            unsplit_vad
-                .segments(&non_finite)
-                .unwrap()
-                .iter()
-                .all(|s| s.start_s.is_finite() && s.end_s.is_finite())
-        );
     }
 
     #[test]

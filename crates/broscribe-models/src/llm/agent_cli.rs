@@ -501,33 +501,14 @@ mod tests {
 
     #[test]
     fn codex_features_and_argv_order() {
-        let reg = ProviderRegistry::builtin().unwrap();
-        let codex = reg.get("codex-cli").unwrap();
-        let help: String = codex
-            .args
-            .iter()
-            .map(|a| format!("  {} x\n", a.flag))
-            .chain(["  --disable <FEATURE>\n  -m <MODEL>\n".to_string()])
-            .collect();
-        let mut d = Detection {
-            provider: codex.id.clone(),
-            path: Some("/usr/bin/true".into()),
-            version: None,
-            status: Availability::Ready,
-            reasons: vec![],
-            not_applied: vec![],
-            args: vec![],
-            model_args_supported: true,
-            disabled_features: vec![],
-        };
-        crate::llm::detect::apply_help(codex, &help, &mut d);
+        let (codex, mut d) = codex_detection("  -m <MODEL>\n");
         crate::llm::detect::apply_features(
-            codex,
+            &codex,
             "shell_tool stable true\napps stable true\n",
             &mut d,
         );
         let p = AgentCliProvider::from_detection(
-            codex,
+            &codex,
             &consented(),
             d,
             &SearchPaths::default(),

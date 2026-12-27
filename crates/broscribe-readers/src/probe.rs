@@ -297,7 +297,6 @@ mod tests {
         reader.manual.lock().unwrap().insert(42, false);
         reader.enhanced.lock().unwrap().insert(42, false);
         let tile = AxNode {
-            role: "AXGroup".into(),
             classes: vec!["participant-tile".into()],
             identifier: Some("tile-1".into()),
             frame: Some(AxRect {
@@ -307,7 +306,6 @@ mod tests {
                 height: 180.0,
             }),
             children: vec![AxNode {
-                role: "AXStaticText".into(),
                 value: Some("Ana Silva".into()),
                 ..AxNode::new("AXStaticText")
             }],

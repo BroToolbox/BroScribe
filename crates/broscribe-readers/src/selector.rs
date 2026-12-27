@@ -330,10 +330,7 @@ impl Selector {
     /// Whether the last node of `path` matches, given its ancestors (path
     /// from the outermost considered ancestor to the node).
     fn matches_path(&self, path: &[&AxNode]) -> bool {
-        match path.len() {
-            0 => false,
-            n => self.match_from(self.steps.len() - 1, path, n - 1),
-        }
+        self.match_from(self.steps.len() - 1, path, path.len() - 1)
     }
 
     fn match_from(&self, si: usize, path: &[&AxNode], pi: usize) -> bool {
@@ -643,31 +640,14 @@ mod tests {
 
     #[test]
     fn select_nth_within_matches_select_within_across_indices() {
-        let tree = AxNode {
-            role: "AXGroup".into(),
-            children: vec![
-                AxNode {
-                    role: "AXStaticText".into(),
-                    value: Some("first".into()),
-                    ..Default::default()
-                },
-                AxNode {
-                    role: "AXGroup".into(),
-                    children: vec![AxNode {
-                        role: "AXStaticText".into(),
-                        value: Some("second".into()),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-                AxNode {
-                    role: "AXStaticText".into(),
-                    value: Some("third".into()),
-                    ..Default::default()
-                },
+        let tree = with(
+            n("AXGroup"),
+            vec![
+                text("first"),
+                with(n("AXGroup"), vec![text("second")]),
+                text("third"),
             ],
-            ..Default::default()
-        };
+        );
         let s = Selector::parse("AXStaticText").unwrap();
         let all = s.select_within(&tree);
         assert_eq!(all.len(), 3);

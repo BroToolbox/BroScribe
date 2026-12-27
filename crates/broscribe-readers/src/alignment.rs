@@ -246,44 +246,49 @@ pub fn match_person<'a>(
     people: &'a [Person],
     roster: &[RosterMember],
 ) -> Option<&'a Person> {
-    let unique = |items: Vec<&'a Person>| {
-        if items.len() == 1 {
-            Some(items[0])
-        } else {
-            None
-        }
+    let candidates = if naming.is_self {
+        people.iter().filter(|p| p.is_self).collect()
+    } else {
+        remote_candidates(&folded_name(&naming.name), people, roster)
     };
-    if naming.is_self {
-        return unique(people.iter().filter(|p| p.is_self).collect());
-    }
-    let name = folded_name(&naming.name);
+    (candidates.len() == 1).then(|| candidates[0])
+}
+
+// Only an empty result permits activity matching to try the e-mail local part.
+// Multiple exact matches stay ambiguous, even if a weaker cue is unique.
+pub(super) fn remote_candidates<'a>(
+    folded: &str,
+    people: &'a [Person],
+    roster: &[RosterMember],
+) -> Vec<&'a Person> {
     let exact: Vec<_> = people
         .iter()
         .filter(|p| {
             !p.is_self
-                && (folded_name(&p.name) == name
-                    || p.aliases.iter().any(|a| folded_name(a) == name))
+                && (folded_name(&p.name) == folded
+                    || p.aliases.iter().any(|a| folded_name(a) == folded))
         })
         .collect();
     if !exact.is_empty() {
-        return unique(exact);
+        return exact;
     }
     let emails: Vec<_> = roster
         .iter()
-        .filter(|r| !r.is_self && folded_name(&r.name) == name)
+        .filter(|r| !r.is_self && folded_name(&r.name) == folded)
         .filter_map(|r| r.email.as_ref())
         .collect();
-    unique(
-        people
-            .iter()
-            .filter(|p| {
-                !p.is_self
-                    && p.emails
-                        .iter()
-                        .any(|email| emails.iter().any(|e| e.eq_ignore_ascii_case(email)))
-            })
-            .collect(),
-    )
+    if emails.is_empty() {
+        return Vec::new();
+    }
+    people
+        .iter()
+        .filter(|p| {
+            !p.is_self
+                && p.emails
+                    .iter()
+                    .any(|email| emails.iter().any(|e| e.eq_ignore_ascii_case(email)))
+        })
+        .collect()
 }
 
 /// Does not override confirmed assignments or remembered rejections.
@@ -386,9 +391,7 @@ impl RangeEmbeddings {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries
-            .values()
-            .all(std::collections::HashMap::is_empty)
+        self.entries.is_empty()
     }
 
     /// Records the embedding of `range` on `track` (replacing an earlier one).
@@ -809,6 +812,20 @@ mod tests {
         assert_eq!(vp.source.speaker_id, Some(n.speaker_id));
         assert_eq!(vp.source.speaker_namespace, "current-analysis");
     }
+
+    fn naming(name: &str, is_self: bool) -> CaptionNaming {
+        CaptionNaming {
+            speaker_id: SpeakerId::new(1).unwrap(),
+            name: name.into(),
+            is_self,
+            distinct_spans: 1,
+            purity: 1.0,
+            start_s: 0.0,
+            end_s: 1.0,
+            ranges: vec![[0.0, 1.0]],
+        }
+    }
+
     #[test]
     fn exact_alias_then_roster_email_never_partial_names() {
         let people = [Person {
@@ -816,24 +833,9 @@ mod tests {
             emails: vec!["invented@example.invalid".into()],
             ..Person::new(PersonId::parse("p-abcdef").unwrap(), "Daria Solis")
         }];
-        let naming = CaptionNaming {
-            speaker_id: SpeakerId::new(1).unwrap(),
-            name: "Dária".into(),
-            is_self: false,
-            distinct_spans: 1,
-            purity: 1.0,
-            start_s: 0.0,
-            end_s: 1.0,
-            ranges: vec![[0.0, 1.0]],
-        };
-        assert_eq!(
-            match_person(&naming, &people, &[]).unwrap().id,
-            people[0].id
-        );
-        let other = CaptionNaming {
-            name: "New Label".into(),
-            ..naming
-        };
+        let alias = naming("Dária", false);
+        assert_eq!(match_person(&alias, &people, &[]).unwrap().id, people[0].id);
+        let other = naming("New Label", false);
         assert!(match_person(&other, &people, &[]).is_none());
         assert!(
             match_person(
@@ -858,16 +860,6 @@ mod tests {
         };
         let me = person("p-aaaaaa", "Morgan Example", true);
         let remote = person("p-bbbbbb", "Daria Solis", false);
-        let naming = |name: &str, is_self| CaptionNaming {
-            speaker_id: SpeakerId::new(1).unwrap(),
-            name: name.into(),
-            is_self,
-            distinct_spans: 1,
-            purity: 1.0,
-            start_s: 0.0,
-            end_s: 1.0,
-            ranges: vec![[0.0, 1.0]],
-        };
         let row = |of: &Person, is_self| RosterMember {
             name: "New Label".into(),
             email: of.emails.first().cloned(),

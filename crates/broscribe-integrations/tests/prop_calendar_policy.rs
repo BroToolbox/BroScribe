@@ -96,6 +96,25 @@ struct EventSpec {
     occ_offset_mins: Option<i64>,
 }
 
+fn events_from_specs(base: DateTime<Utc>, specs: &[EventSpec]) -> Vec<CalendarEvent> {
+    specs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let start = base + TimeDelta::minutes(s.start_offset_mins);
+            make_event(
+                format!("ev-{i}"),
+                s.app_idx.map(|a| APPS[a].to_owned()),
+                start,
+                s.duration_mins,
+                s.uid_idx.map(|u| format!("uid-{u}")),
+                s.occ_offset_mins
+                    .map(|m| (base + TimeDelta::minutes(m)).to_rfc3339()),
+            )
+        })
+        .collect()
+}
+
 fn event_spec_strategy() -> impl Strategy<Value = EventSpec> {
     (
         proptest::option::of(0..APPS.len()),
@@ -187,21 +206,7 @@ proptest! {
         let base = base_utc();
         let at = base + TimeDelta::seconds(at_offset_secs);
         let query_app = APPS[query_app_idx];
-        let events: Vec<CalendarEvent> = specs
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let start = base + TimeDelta::minutes(s.start_offset_mins);
-                make_event(
-                    format!("ev-{i}"),
-                    s.app_idx.map(|a| APPS[a].to_owned()),
-                    start,
-                    s.duration_mins,
-                    s.uid_idx.map(|u| format!("uid-{u}")),
-                    s.occ_offset_mins.map(|m| (base + TimeDelta::minutes(m)).to_rfc3339()),
-                )
-            })
-            .collect();
+        let events = events_from_specs(base, &specs);
 
         // Oracle matching docs/design.md §10.4 directly.
         let candidates: Vec<&CalendarEvent> = events
@@ -245,21 +250,7 @@ proptest! {
         limit in 0usize..=10usize,
     ) {
         let now = base_utc();
-        let events: Vec<CalendarEvent> = specs
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let start = now + TimeDelta::minutes(s.start_offset_mins);
-                make_event(
-                    format!("ev-{i}"),
-                    s.app_idx.map(|a| APPS[a].to_owned()),
-                    start,
-                    s.duration_mins,
-                    s.uid_idx.map(|u| format!("uid-{u}")),
-                    s.occ_offset_mins.map(|m| (now + TimeDelta::minutes(m)).to_rfc3339()),
-                )
-            })
-            .collect();
+        let events = events_from_specs(now, &specs);
         let cache = CalendarCache { events };
         let rows = cache.upcoming(now, limit);
         prop_assert!(rows.len() <= limit);

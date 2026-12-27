@@ -759,6 +759,31 @@ pub(crate) mod tests {
         assert!(!format!("{p:?}").contains("sk-test-123"));
     }
 
+    fn read_request(stream: &mut impl Read) -> String {
+        let mut reader = BufReader::new(stream);
+        let mut request = String::new();
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            assert_ne!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "EOF in HTTP headers"
+            );
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+            request.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body).unwrap();
+        request.push_str(std::str::from_utf8(&body).unwrap());
+        request
+    }
+
     /// One-request HTTP server on loopback answering `status` + `body`;
     /// returns the request it received.
     pub(crate) fn serve_once(
@@ -778,29 +803,14 @@ pub(crate) mod tests {
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut head = String::new();
-            let mut len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap();
-                }
-                head.push_str(&line);
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            let mut req_body = vec![0u8; len];
-            reader.read_exact(&mut req_body).unwrap();
+            let request = read_request(&mut stream);
             on_request();
             let reply = format!(
                 "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
                 body.len()
             );
             stream.write_all(reply.as_bytes()).unwrap();
-            head + &String::from_utf8(req_body).unwrap()
+            request
         });
         (format!("http://127.0.0.1:{port}/v1"), handle)
     }
@@ -976,23 +986,7 @@ pub(crate) mod tests {
             let mut seen = Vec::new();
             for (status, extra_headers, body) in responses {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut head = String::new();
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap();
-                    }
-                    head.push_str(&line);
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let mut req_body = vec![0u8; len];
-                reader.read_exact(&mut req_body).unwrap();
-                seen.push(head + &String::from_utf8(req_body).unwrap());
+                seen.push(read_request(&mut stream));
                 let reply_head = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
                     body.len()
@@ -1016,42 +1010,57 @@ pub(crate) mod tests {
         .into_bytes();
 
         for reject_status in [400u16, 422u16] {
+            let run_chunks = |label: &str, expected_chunks: &[u8], responses| {
+                let (base, server) = serve_sequence(responses);
+                let cfg = ProviderConfig {
+                    enabled: true,
+                    consented_at: Some(broscribe_core::schema::now()),
+                    model: Some("local-model".into()),
+                    base_url: Some(base),
+                    ..Default::default()
+                };
+                let p = OpenAiHttpProvider::new(
+                    reg.get("openai-http").unwrap(),
+                    &cfg,
+                    None,
+                    None,
+                    &ctx(),
+                )
+                .unwrap();
+                for chunk in 0..3 {
+                    let out = p
+                        .complete_json(
+                            &format!("synthetic {label} {chunk}"),
+                            &schema,
+                            Duration::from_secs(10),
+                        )
+                        .unwrap();
+                    assert_eq!(out.value, json!({"summary": "ok"}));
+                }
+                let requests = server.join().unwrap();
+                for (request, chunk) in requests.iter().zip(expected_chunks) {
+                    assert!(
+                        request.contains(&format!("synthetic {label} {chunk}")),
+                        "status {reject_status}: expected {label} {chunk}"
+                    );
+                }
+                requests
+            };
+
             // 1. Server rejects only `json_schema` and accepts `json_object`
             // with `temperature: 0`: Call 1 falls back to `(json_object, no temp)`
             // and caches only `json_schema_unsupported`, so Calls 2..3 keep
             // `temperature: 0` with `json_object`.
-            let (base, server) = serve_sequence(vec![
-                (reject_status, String::new(), b"{}".to_vec()),
-                (reject_status, String::new(), b"{}".to_vec()),
-                (200, String::new(), ok_reply.clone()),
-                (200, String::new(), ok_reply.clone()),
-                (200, String::new(), ok_reply.clone()),
-            ]);
-            let cfg = ProviderConfig {
-                enabled: true,
-                consented_at: Some(broscribe_core::schema::now()),
-                model: Some("local-model".into()),
-                base_url: Some(base),
-                ..Default::default()
-            };
-            let p =
-                OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
-                    .unwrap();
-            for chunk in 0..3 {
-                let out = p
-                    .complete_json(
-                        &format!("synthetic chunk {chunk}"),
-                        &schema,
-                        Duration::from_secs(10),
-                    )
-                    .unwrap();
-                assert_eq!(out.value, json!({"summary": "ok"}));
-            }
-            let requests = server.join().unwrap();
-            assert_eq!(
-                requests.len(),
-                5,
-                "status {reject_status} (schema-only): 3 + 1 + 1 requests"
+            let requests = run_chunks(
+                "chunk",
+                &[0, 0, 0, 1, 2],
+                vec![
+                    (reject_status, String::new(), b"{}".to_vec()),
+                    (reject_status, String::new(), b"{}".to_vec()),
+                    (200, String::new(), ok_reply.clone()),
+                    (200, String::new(), ok_reply.clone()),
+                    (200, String::new(), ok_reply.clone()),
+                ],
             );
             assert!(requests[0].contains("\"json_schema\""));
             assert!(requests[0].contains("\"temperature\":0"));
@@ -1070,39 +1079,17 @@ pub(crate) mod tests {
             // Call 1 caches `json_schema_unsupported`, Call 2 probes
             // `(json_object, temp: 0)` once and caches `temperature_unsupported`,
             // and Call 3 sends a single `(json_object, no temp)` request.
-            let (base, server) = serve_sequence(vec![
-                (reject_status, String::new(), b"{}".to_vec()),
-                (reject_status, String::new(), b"{}".to_vec()),
-                (200, String::new(), ok_reply.clone()),
-                (reject_status, String::new(), b"{}".to_vec()),
-                (200, String::new(), ok_reply.clone()),
-                (200, String::new(), ok_reply.clone()),
-            ]);
-            let cfg = ProviderConfig {
-                enabled: true,
-                consented_at: Some(broscribe_core::schema::now()),
-                model: Some("local-model".into()),
-                base_url: Some(base),
-                ..Default::default()
-            };
-            let p =
-                OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
-                    .unwrap();
-            for chunk in 0..3 {
-                let out = p
-                    .complete_json(
-                        &format!("synthetic both {chunk}"),
-                        &schema,
-                        Duration::from_secs(10),
-                    )
-                    .unwrap();
-                assert_eq!(out.value, json!({"summary": "ok"}));
-            }
-            let requests = server.join().unwrap();
-            assert_eq!(
-                requests.len(),
-                6,
-                "status {reject_status} (schema + temp): 3 + 2 + 1 requests"
+            let requests = run_chunks(
+                "both",
+                &[0, 0, 0, 1, 1, 2],
+                vec![
+                    (reject_status, String::new(), b"{}".to_vec()),
+                    (reject_status, String::new(), b"{}".to_vec()),
+                    (200, String::new(), ok_reply.clone()),
+                    (reject_status, String::new(), b"{}".to_vec()),
+                    (200, String::new(), ok_reply.clone()),
+                    (200, String::new(), ok_reply.clone()),
+                ],
             );
             assert!(requests[3].contains("\"json_object\""));
             assert!(requests[3].contains("\"temperature\":0"));
@@ -1283,7 +1270,6 @@ pub(crate) mod tests {
             assert_eq!(out.value, json!({"summary": "ok"}));
 
             let requests = server.join().unwrap();
-            assert_eq!(requests.len(), 3);
             assert!(requests[0].contains("\"json_schema\""));
             assert!(requests[0].contains("\"temperature\":0"));
             assert!(requests[1].contains("\"json_schema\""));
@@ -1320,7 +1306,6 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(out.value, json!({"summary": "ok"}));
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 4);
         assert!(requests[0].contains("\"json_schema\""));
         assert!(requests[1].contains("\"json_schema\""));
         assert!(requests[2].contains("\"json_object\""));

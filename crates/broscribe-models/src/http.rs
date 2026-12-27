@@ -37,21 +37,7 @@ pub(crate) fn header_etag(headers: &ureq::http::HeaderMap) -> Option<String> {
         return None;
     }
     let raw = first.to_str().ok()?.trim();
-    if raw.len() > 512 {
-        return None;
-    }
-    let opaque = raw.strip_prefix("W/").unwrap_or(raw);
-    if opaque.len() >= 2
-        && opaque.starts_with('"')
-        && opaque.ends_with('"')
-        && opaque[1..opaque.len() - 1]
-            .bytes()
-            .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
-    {
-        Some(raw.to_owned())
-    } else {
-        None
-    }
+    broscribe_core::is_valid_http_etag(raw).then(|| raw.to_owned())
 }
 
 /// Reads `body` into UTF-8 text while bounding **both** compressed wire bytes

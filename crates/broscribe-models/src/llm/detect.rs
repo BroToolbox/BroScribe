@@ -434,20 +434,12 @@ fn probe_cli(
     if d.status != Availability::Refused
         && let Some(sw) = &entry.disable_features
     {
-        if !help_has_flag(&help, &sw.flag) {
-            d.status = Availability::Refused;
-            d.reasons.push(format!(
-                "safety flag {} (feature switches) is missing",
-                sw.flag
-            ));
-        } else {
-            match probe(path, &sw.list_args, search, execution) {
-                Ok(table) => apply_features(entry, &table, d),
-                Err(e) => {
-                    d.status = Availability::Refused;
-                    d.reasons
-                        .push(format!("could not establish feature switches: {e}"));
-                }
+        match probe(path, &sw.list_args, search, execution) {
+            Ok(table) => apply_features(entry, &table, d),
+            Err(e) => {
+                d.status = Availability::Refused;
+                d.reasons
+                    .push(format!("could not establish feature switches: {e}"));
             }
         }
     }

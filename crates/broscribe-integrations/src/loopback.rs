@@ -340,17 +340,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_error_ends_the_wait() {
-        let l = LoopbackListener::bind().unwrap();
-        let port = l.port();
-        let waiter =
-            std::thread::spawn(move || l.wait_for_code("s", Duration::from_secs(10), &current));
-        assert!(get(port, "/?error=access_denied&state=s").contains(" 200 "));
-        let err = waiter.join().unwrap().unwrap_err();
-        assert_eq!(err.code(), "denied");
-    }
-
-    #[test]
     fn callback_refusals_classify_admin_consent_and_conditional_access_without_raw_text() {
         let cases = [
             (

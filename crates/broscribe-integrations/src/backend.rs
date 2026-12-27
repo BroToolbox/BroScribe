@@ -133,11 +133,6 @@ fn same_origin(a: &str, b: &str) -> bool {
 /// Graph People search for `query` as one literal: Graph's search language
 /// needs quotes around names with spaces and e-mail addresses (`@`), and URL
 /// encoding alone does not supply them.
-#[cfg(test)]
-fn graph_people_search_url(base: &str, query: &str) -> String {
-    graph_people_search_url_with_top(base, query, 100)
-}
-
 fn graph_people_search_url_with_top(base: &str, query: &str, top: usize) -> String {
     let search = graph_search_literal(query);
     let top = top.to_string();
@@ -191,7 +186,7 @@ impl Backend<'_> {
         let mut headers = Vec::with_capacity(extra.len() + 1);
         headers.push(("Accept", self.json_accept()));
         headers.extend_from_slice(extra);
-        let reply = self.http.get(url, Some(token), &[], &headers, None)?;
+        let reply = self.http.get(url, Some(token), &headers, None)?;
         match reply.status {
             200..=299 => reply.json("provider API"),
             _ => Err(self.response_error(&reply)),
@@ -205,9 +200,7 @@ impl Backend<'_> {
         if_none_match: Option<&str>,
     ) -> Result<(Option<Value>, Option<String>)> {
         let headers = [("Accept", self.json_accept())];
-        let reply = self
-            .http
-            .get(url, Some(token), &[], &headers, if_none_match)?;
+        let reply = self.http.get(url, Some(token), &headers, if_none_match)?;
         match reply.status {
             304 if if_none_match.is_some() => Ok((None, reply.etag)),
             200..=299 => Ok((Some(reply.json("provider API")?), reply.etag)),
@@ -848,7 +841,7 @@ impl Backend<'_> {
             return Err(IntegrationError::Service("unexpected photo origin".into()));
         }
         let bearer = own_origin.then_some(token);
-        let r = self.http.get(url, bearer, &[], &[], None)?;
+        let r = self.http.get(url, bearer, &[], None)?;
         match r.status {
             200 => Ok(Some(r.body)),
             404 => {
@@ -859,7 +852,7 @@ impl Backend<'_> {
                     && let Some(prefix) = url.strip_suffix("/photos/120x120/$value")
                 {
                     let fallback = format!("{prefix}/photo/$value");
-                    let r = self.http.get(&fallback, bearer, &[], &[], None)?;
+                    let r = self.http.get(&fallback, bearer, &[], None)?;
                     return match r.status {
                         200 => Ok(Some(r.body)),
                         404 => Ok(None),
@@ -889,7 +882,7 @@ mod tests {
     #[test]
     fn graph_people_search_sends_quoted_escaped_literals() {
         let base = "https://graph.example.invalid/v1.0";
-        let name = graph_people_search_url(base, "Mira Example");
+        let name = graph_people_search_url_with_top(base, "Mira Example", 100);
         assert_eq!(
             name,
             format!(
@@ -897,10 +890,10 @@ mod tests {
             )
         );
         assert_eq!(search_of(&name), "\"Mira Example\"");
-        let email = graph_people_search_url(base, "mira@example.invalid");
+        let email = graph_people_search_url_with_top(base, "mira@example.invalid", 100);
         assert_eq!(search_of(&email), "\"mira@example.invalid\"");
         assert!(email.contains("%22mira%40example.invalid%22"));
-        let odd = graph_people_search_url(base, r#"Mi"ra \ Ex"#);
+        let odd = graph_people_search_url_with_top(base, r#"Mi"ra \ Ex"#, 100);
         assert_eq!(search_of(&odd), r#""Mi\"ra \\ Ex""#);
     }
 }

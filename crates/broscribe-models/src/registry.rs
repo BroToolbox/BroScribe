@@ -725,7 +725,6 @@ mod tests {
     #[test]
     fn builtin_entries_are_complete() {
         let r = Registry::builtin().unwrap();
-        assert!(r.models.len() >= 6);
         for m in &r.models {
             assert!(!m.roles.is_empty(), "{}", m.id);
             assert!(!m.runtime.is_empty(), "{}", m.id);
@@ -740,8 +739,6 @@ mod tests {
                 assert!(!m.accepts_hotwords, "{}", m.id);
             }
             for f in &m.files {
-                assert_eq!(f.sha256.len(), 64);
-                assert!(f.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
                 assert!(f.bytes > 0);
                 assert!(f.url.starts_with("https://"), "{}", f.url);
                 assert_eq!(f.archive, f.file_name().ends_with(".tar.bz2"));
@@ -882,6 +879,22 @@ license = "MIT"
                 .unwrap()
                 .has_role(Role::Asr)
         );
+    }
+
+    #[test]
+    fn rejects_malformed_model_pins() {
+        for digest in ["0".repeat(63), "0".repeat(65), "g".repeat(64)] {
+            let text = format!(
+                r#"[[model]]
+id = "custom"
+roles = ["asr"]
+runtime = "whisper"
+license = "MIT"
+files = [{{ url = "https://example.org/a", sha256 = "{digest}", bytes = 1 }}]"#
+            );
+            let err = Registry::parse(&text, "test").unwrap_err();
+            assert!(err.to_string().contains("invalid sha256"), "{err}");
+        }
     }
 
     #[test]

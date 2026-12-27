@@ -138,13 +138,7 @@ fn bump(value: u64) -> Result<u64> {
 
 /// The scopes the provider reports granting with `tokens`, else those requested.
 fn granted_scopes(tokens: &Tokens, requested: &[String]) -> Vec<String> {
-    let granted: Vec<String> = tokens
-        .scope
-        .as_deref()
-        .unwrap_or("")
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
+    let granted = tokens.actual_scopes();
     if granted.is_empty() {
         requested.to_vec()
     } else {
@@ -1510,7 +1504,13 @@ impl Integrations {
     /// legacy slot), if any. Access tokens are never used for revocation: an expired one
     /// would be refused while the grant lives on.
     fn stored_refresh_token(&self, state: &AccountState) -> Result<Option<String>> {
-        let id = IntegrationId::Google;
+        Ok(self
+            .stored_tokens(IntegrationId::Google, state)?
+            .and_then(|tokens| tokens.refresh_token)
+            .filter(|token| !token.is_empty()))
+    }
+
+    fn stored_tokens(&self, id: IntegrationId, state: &AccountState) -> Result<Option<Tokens>> {
         let key = state
             .secret_key
             .clone()
@@ -1522,7 +1522,7 @@ impl Integrations {
         let tokens: Tokens = serde_json::from_str(&json).map_err(|_| {
             IntegrationError::Service("stored credential has an invalid format".into())
         })?;
-        Ok(tokens.refresh_token.filter(|token| !token.is_empty()))
+        Ok(Some(tokens))
     }
 
     fn snapshot(&self, id: IntegrationId) -> Result<Grant> {
@@ -1542,18 +1542,9 @@ impl Integrations {
             if !Self::client_matches(s, expected.as_deref()) {
                 return Err(IntegrationError::ReauthRequired(id.to_string()));
             }
-            let key = s
-                .secret_key
-                .clone()
-                .unwrap_or_else(|| tokens_secret_key(id));
-            validate_google_secret_key(&key)?;
-            let json = self
-                .secrets
-                .get(&key)?
+            let tokens = self
+                .stored_tokens(id, s)?
                 .ok_or_else(|| IntegrationError::SignedOut(id.to_string()))?;
-            let tokens = serde_json::from_str(&json).map_err(|_| {
-                IntegrationError::Service("stored credential has an invalid format".into())
-            })?;
             Ok(Grant {
                 generation: s.generation,
                 selection_generation: s.selection_generation,
@@ -1766,24 +1757,6 @@ impl Integrations {
             settings,
             endpoints: self.endpoints(id)?,
             http: &self.http,
-        })
-    }
-
-    fn capability(
-        &self,
-        id: IntegrationId,
-        generation: u64,
-        directory: bool,
-        value: Capability,
-    ) -> Result<()> {
-        self.state(id, |_, s| {
-            Self::fence(id, generation, s)?;
-            if directory {
-                s.capabilities.directory = value;
-            } else {
-                s.capabilities.calendar = value;
-            }
-            Ok(())
         })
     }
 
@@ -2168,7 +2141,11 @@ impl Integrations {
                 if is_revocation(error.code()) {
                     self.revoke_native(id, generation)?;
                 } else {
-                    self.capability(id, generation, false, Capability::Error)?;
+                    self.state(id, |_, s| {
+                        Self::fence(id, generation, s)?;
+                        s.capabilities.calendar = Capability::Error;
+                        Ok(())
+                    })?;
                 }
                 return Err(error);
             }

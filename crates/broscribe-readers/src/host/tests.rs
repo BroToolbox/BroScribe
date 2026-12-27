@@ -1,5 +1,6 @@
 use super::*;
-use broscribe_platform::{AxNode, AxTree, DocumentContext, fakes::FakeAppUiReader};
+use broscribe_platform::fakes::{FakeAppUiReader, FakeVisualTileReader};
+use broscribe_platform::{AxNode, AxRect, AxTree, DocumentContext};
 use std::sync::atomic::AtomicU64;
 
 const PID: u32 = 12345;
@@ -199,13 +200,7 @@ fn in_call() -> AxTree {
 }
 
 fn post_call() -> AxTree {
-    web(vec![
-        AxNode {
-            title: Some("You left the meeting".into()),
-            ..node("AXHeading")
-        },
-        button(None, Some("Rejoin")),
-    ])
+    web(left_page())
 }
 
 /// Chat text naming the post-call surface, without its structure.
@@ -717,20 +712,15 @@ fn record_auto_stop_untrackable_call_windows_never_end() {
     let mut anonymous = call_window("win-call", true);
     anonymous.document = None;
     lock(&reader.destroyed).push("win-call".into());
-    let observed = [
-        teams(vec![main_window(), call_window("win-call", true)]),
-        teams(vec![main_window(), anonymous]),
-        teams(vec![main_window()]),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, tree)| {
-        reader.inner.set_tree(PID, tree);
-        batch(host.poll(SESSION, 2.0 * (i as f64 + 1.0)).unwrap())
-            .call_observation
-            .state
-    })
-    .collect::<Vec<_>>();
+    let observed = states(
+        &mut host,
+        &reader.inner,
+        vec![
+            teams(vec![main_window(), call_window("win-call", true)]),
+            teams(vec![main_window(), anonymous]),
+            teams(vec![main_window()]),
+        ],
+    );
     assert_eq!(
         observed,
         [CallState::Active, CallState::Active, CallState::Unknown]
@@ -981,11 +971,44 @@ fn browser_snapshots_skip_documents_of_other_origins() {
     );
 }
 
+fn meet_with_speaking_tile(
+    name: &str,
+    other_tab: Option<AxNode>,
+) -> (ReaderHost, Arc<FakeVisualTileReader>) {
+    let meet_reader = Arc::new(FakeAppUiReader::default());
+    let tile = AxNode {
+        identifier: Some("tile-1".into()),
+        frame: Some(AxRect {
+            x: 10.0,
+            y: 10.0,
+            width: 300.0,
+            height: 200.0,
+        }),
+        children: vec![text(name)],
+        ..node("AXGroup")
+    };
+    let mut documents = vec![tab("doc-1", CALL, vec![tile])];
+    documents.extend(other_tab);
+    meet_reader.set_tree(PID, tabs(documents));
+    let visual = Arc::new(FakeVisualTileReader {
+        permitted: true,
+        ..Default::default()
+    });
+    visual.set_results(
+        PID,
+        vec![VisualTileResult {
+            tile_id: "tile-1".into(),
+            speaking: true,
+            ocr_name: None,
+        }],
+    );
+    let mut host = ReaderHost::new(meet_reader).with_visual_reader(visual.clone());
+    assert!(host.start(session("meet-chrome")).unwrap());
+    (host, visual)
+}
+
 #[test]
 fn enhanced_ui_lease_and_visual_fallback_lifecycle() {
-    use broscribe_platform::fakes::FakeVisualTileReader;
-    use broscribe_platform::{AxRect, VisualTileResult};
-
     // Teams leases AXEnhancedUserInterface and restores it when the last reader stops.
     let reader = Arc::new(FakeAppUiReader::default());
     reader.manual.lock().unwrap().insert(PID, false);
@@ -1008,40 +1031,10 @@ fn enhanced_ui_lease_and_visual_fallback_lifecycle() {
     // Meet visual fallback reports `visual_fallback_active` only when capture
     // succeeds, respects `set_visual_fallback_enabled(false)`, and clears its
     // cache on stop.
-    let meet_reader = Arc::new(FakeAppUiReader::default());
-    let tile = AxNode {
-        role: "AXGroup".into(),
-        identifier: Some("tile-1".into()),
-        frame: Some(AxRect {
-            x: 10.0,
-            y: 10.0,
-            width: 300.0,
-            height: 200.0,
-        }),
-        children: vec![text("Bruno Costa")],
-        ..node("AXGroup")
-    };
-    meet_reader.set_tree(
-        PID,
-        tabs(vec![
-            tab("doc-1", CALL, vec![tile]),
-            tab("doc-2", "https://other.example.com", vec![]),
-        ]),
+    let (mut host, visual) = meet_with_speaking_tile(
+        "Bruno Costa",
+        Some(tab("doc-2", "https://other.example.com", vec![])),
     );
-    let visual = Arc::new(FakeVisualTileReader {
-        permitted: true,
-        ..Default::default()
-    });
-    visual.set_results(
-        PID,
-        vec![VisualTileResult {
-            tile_id: "tile-1".into(),
-            speaking: true,
-            ocr_name: None,
-        }],
-    );
-    let mut host = ReaderHost::new(meet_reader).with_visual_reader(visual.clone());
-    assert!(host.start(session("meet-chrome")).unwrap());
     let b1 = batch(host.poll(SESSION, 1.0).unwrap());
     assert!(b1.health.visual_fallback_active);
     assert!(b1.events.iter().any(|e| matches!(
@@ -1350,8 +1343,6 @@ fn fast_quiet_heartbeat_due_at_start_emits_while_fast_early_dirty_tick_coalesces
 #[test]
 fn discard_poll_releases_slot_without_mutating_dedup_history_and_reset_clears_self_intervals() {
     use crate::ReaderEvent;
-    use broscribe_platform::fakes::FakeVisualTileReader;
-    use broscribe_platform::{AxRect, VisualTileResult};
 
     let speaking_tree = |speaker: &str| AxTree {
         incomplete: Default::default(),
@@ -1409,34 +1400,7 @@ fn discard_poll_releases_slot_without_mutating_dedup_history_and_reset_clears_se
     // Also verify end-to-end through ReaderHost that continuous speaking
     // activity drops a previous library's `is_self == true` flag when
     // `reset_self_classification` runs mid-speech.
-    let meet_reader = Arc::new(FakeAppUiReader::default());
-    let tile = AxNode {
-        role: "AXGroup".into(),
-        identifier: Some("tile-1".into()),
-        frame: Some(AxRect {
-            x: 10.0,
-            y: 10.0,
-            width: 300.0,
-            height: 200.0,
-        }),
-        children: vec![text("Bob Override")],
-        ..node("AXGroup")
-    };
-    meet_reader.set_tree(PID, tabs(vec![tab("doc-1", CALL, vec![tile])]));
-    let visual = Arc::new(FakeVisualTileReader {
-        permitted: true,
-        ..Default::default()
-    });
-    visual.set_results(
-        PID,
-        vec![VisualTileResult {
-            tile_id: "tile-1".into(),
-            speaking: true,
-            ocr_name: None,
-        }],
-    );
-    let mut act_host = ReaderHost::new(meet_reader).with_visual_reader(visual);
-    assert!(act_host.start(session("meet-chrome")).unwrap());
+    let (mut act_host, _) = meet_with_speaking_tile("Bob Override", None);
     act_host.set_self_aliases(SESSION, vec!["Bob Override".into()]);
     let first_act = batch(act_host.poll(SESSION, 1.0).unwrap());
     assert!(

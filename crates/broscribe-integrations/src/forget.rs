@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -223,7 +222,6 @@ pub fn sweep_profile_caches_at(
         {
             log(&error, &dir);
         }
-        let referenced = BTreeSet::new();
         for dir in photos {
             if dir
                 .parent()
@@ -235,7 +233,7 @@ pub fn sweep_profile_caches_at(
             {
                 continue;
             }
-            let result = sweep_files(&dir, &referenced, |name| {
+            let result = sweep_files(&dir, |name| {
                 name.strip_suffix(".img")
                     .and_then(|stem| PersonId::parse(stem).ok())
                     .is_some_and(|id| {
@@ -387,19 +385,13 @@ fn playback_dir(cache_dir: &Path) -> Result<Option<PathBuf>> {
     )
 }
 
-fn sweep_files(
-    dir: &Path,
-    referenced: &BTreeSet<PathBuf>,
-    stale: impl Fn(&str) -> bool,
-) -> Result<()> {
+fn sweep_files(dir: &Path, stale: impl Fn(&str) -> bool) -> Result<()> {
     let mut first_error = None;
     for entry in cleanup::entries(dir)? {
         let path = entry.path();
         if entry.file_name().to_str().is_some_and(&stale)
             && let Err(error) = (|| {
-                if cleanup::regular_file(&path)?
-                    && cleanup::canonical_if_present(&path)?
-                        .is_some_and(|identity| !referenced.contains(&identity))
+                if cleanup::regular_file(&path)? && cleanup::canonical_if_present(&path)?.is_some()
                 {
                     cleanup::remove_file(&path)?;
                 }
