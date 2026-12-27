@@ -486,21 +486,18 @@ impl Edit {
 pub(in crate::views) fn write(lib: &Library, edit: Edit) -> Result<Edit> {
     let key = &edit.key;
     if let Some(revision) = &edit.revision {
-        let updated = ops::with_index(lib, |tx, index| {
-            use broscribe_core::manual_actions;
-            match edit.next {
-                StatusChange::Set(status) => {
-                    manual_actions::set_status(tx, index, &key.id, status, Some(revision))
-                }
-                StatusChange::Restore(previous) => manual_actions::restore_status(
-                    tx,
-                    index,
-                    &key.id,
-                    previous.status,
-                    revision,
-                    previous.updated,
-                ),
+        let updated = ops::with_index(lib, |tx, index| match edit.next {
+            StatusChange::Set(status) => {
+                manual_actions::set_status(tx, index, &key.id, status, Some(revision))
             }
+            StatusChange::Restore(previous) => manual_actions::restore_status(
+                tx,
+                index,
+                &key.id,
+                previous.status,
+                revision,
+                previous.updated,
+            ),
         })?;
         return Ok(Edit {
             next: StatusChange::Restore(edit.shown),

@@ -3,6 +3,7 @@ use crate::ui::a11y_tree::draw_and_read;
 use crate::ui::kit::dialog_gate::{click, draw};
 use broscribe_core::config::ReadingSize;
 use broscribe_core::ops::playback_cache_path;
+use broscribe_core::queue::Queue;
 use broscribe_core::schema::{Meeting, ProcessingStatus, RecordingState, Source, VoiceprintSource};
 use broscribe_platform::fakes::{FakeAudioPlayer, FakeMicCapture, FakeSystemInfo};
 use gpui::component::Root;
@@ -151,7 +152,6 @@ fn r38_forget_reports_retained_items_in_a_single_pane(cx: &mut TestAppContext) {
     forget_reports_retained_items(cx, ReadingSize::Largest);
 }
 
-#[cfg(test)]
 fn forget_reports_retained_items(cx: &mut TestAppContext, size: ReadingSize) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("library")).unwrap();
@@ -350,7 +350,6 @@ fn largest_people_list_shows_two_complete_profiles(cx: &mut TestAppContext) {
     assert!(second.right() <= viewport.right() - track);
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn selected_people_row_clears_the_scrollbar_at_capture_size(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -1407,10 +1406,41 @@ fn forgetting_keeps_voice_focus_and_selects_the_next_or_previous_person(cx: &mut
     });
 }
 
+fn finish_recheck_job(
+    lib: &Library,
+    meeting: &Meeting,
+    request: &broscribe_core::learning::LearningRequest,
+) {
+    use broscribe_core::learning::{AffectedMeeting, LearningReport, ReidentifyInput};
+    use broscribe_core::queue::{JOB_JSON, JobState};
+
+    let queue = Queue::open(lib.root()).unwrap();
+    let mut job = queue.get(&request.job_id).unwrap();
+    let mut input = ReidentifyInput::of(&job).unwrap();
+    input.processed = request.generation;
+    input.report = Some(LearningReport {
+        generation: input.processed,
+        newly_named: 1,
+        meetings: vec![AffectedMeeting {
+            meeting_id: meeting.id.clone(),
+            source: false,
+            newly_named: 1,
+            replaced: 0,
+            demoted: 0,
+            suggested: 0,
+            cleared: 0,
+            changes: Vec::new(),
+        }],
+        ..Default::default()
+    });
+    job.state = JobState::Done;
+    job.input = input.to_value().unwrap();
+    broscribe_core::fsutil::write_json_atomic(&queue.job_dir(&request.job_id).join(JOB_JSON), &job)
+        .unwrap();
+}
+
 #[gpui::test]
 fn durable_forget_recheck_shows_links_and_dismisses(cx: &mut TestAppContext) {
-    use broscribe_core::learning::{AffectedMeeting, LearningReport, ReidentifyInput};
-    use broscribe_core::queue::{JOB_JSON, JobState, Queue};
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("library")).unwrap();
     let person = Person::new(PersonId::random(), "Amira Fiction");
@@ -1466,32 +1496,7 @@ fn durable_forget_recheck_shows_links_and_dismisses(cx: &mut TestAppContext) {
             assert_eq!(tree.read(tree.find("people-recheck-line-0")).0, "Label");
         });
 
-        let queue = Queue::open(lib.root()).unwrap();
-        let mut job = queue.get(&request.job_id).unwrap();
-        let mut input = ReidentifyInput::of(&job).unwrap();
-        input.processed = request.generation;
-        input.report = Some(LearningReport {
-            generation: input.processed,
-            newly_named: 1,
-            meetings: vec![AffectedMeeting {
-                meeting_id: meeting.id.clone(),
-                source: false,
-                newly_named: 1,
-                replaced: 0,
-                demoted: 0,
-                suggested: 0,
-                cleared: 0,
-                changes: Vec::new(),
-            }],
-            ..Default::default()
-        });
-        job.state = JobState::Done;
-        job.input = input.to_value().unwrap();
-        broscribe_core::fsutil::write_json_atomic(
-            &queue.job_dir(&request.job_id).join(JOB_JSON),
-            &job,
-        )
-        .unwrap();
+        finish_recheck_job(&lib, &meeting, &request);
         state.update(&mut visual, |state, cx| state.refresh_recheck(cx));
         visual.run_until_parked();
         click(&mut visual, "people-recheck-open-0", Role::Link);
@@ -1510,8 +1515,6 @@ fn durable_forget_recheck_shows_links_and_dismisses(cx: &mut TestAppContext) {
 fn switching_speaker_model_hides_active_forget_recheck_and_keeps_older_model_forget(
     cx: &mut TestAppContext,
 ) {
-    use broscribe_core::learning::{AffectedMeeting, LearningReport, ReidentifyInput};
-    use broscribe_core::queue::{JOB_JSON, JobState, Queue};
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("library")).unwrap();
     let person = Person::new(PersonId::random(), "Amira Fiction");
@@ -1530,34 +1533,6 @@ fn switching_speaker_model_hides_active_forget_recheck_and_keeps_older_model_for
     let mut visual = VisualTestContext::from_window(window.into(), cx);
     visual.simulate_resize(gpui::size(gpui::px(1150.), gpui::px(1050.)));
 
-    let finish_job = |request: &broscribe_core::learning::LearningRequest| {
-        let queue = Queue::open(lib.root()).unwrap();
-        let mut job = queue.get(&request.job_id).unwrap();
-        let mut input = ReidentifyInput::of(&job).unwrap();
-        input.processed = request.generation;
-        input.report = Some(LearningReport {
-            generation: input.processed,
-            newly_named: 1,
-            meetings: vec![AffectedMeeting {
-                meeting_id: meeting.id.clone(),
-                source: false,
-                newly_named: 1,
-                replaced: 0,
-                demoted: 0,
-                suggested: 0,
-                cleared: 0,
-                changes: Vec::new(),
-            }],
-            ..Default::default()
-        });
-        job.state = JobState::Done;
-        job.input = input.to_value().unwrap();
-        broscribe_core::fsutil::write_json_atomic(
-            &queue.job_dir(&request.job_id).join(JOB_JSON),
-            &job,
-        )
-        .unwrap();
-    };
     let switch_model = |next_model: &str, visual: &mut VisualTestContext| {
         state.update(visual, |state, cx| {
             let mut config = state.config().clone();
@@ -1596,7 +1571,7 @@ fn switching_speaker_model_hides_active_forget_recheck_and_keeps_older_model_for
             cx,
         );
     });
-    finish_job(&req_a);
+    finish_recheck_job(&lib, &meeting, &req_a);
     state.update(&mut visual, |state, cx| state.refresh_recheck(cx));
     visual.run_until_parked();
     visual.update(|window, cx| {
@@ -1662,7 +1637,7 @@ fn switching_speaker_model_hides_active_forget_recheck_and_keeps_older_model_for
             cx,
         );
     });
-    finish_job(&req_x);
+    finish_recheck_job(&lib, &meeting, &req_x);
     state.update(&mut visual, |state, cx| state.refresh_recheck(cx));
     visual.run_until_parked();
     switch_model("synthetic-model-c", &mut visual);
@@ -2046,7 +2021,6 @@ fn directory_popover_names_the_account_and_uses_add_email(cx: &mut TestAppContex
     });
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn people_row_menu_uses_the_selected_person_and_opens_the_shared_alert(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -2678,7 +2652,6 @@ fn r16_people_row_menu_is_one_named_menu_by_keyboard_and_right_click(cx: &mut Te
     assert_open(&mut visual, "Actions for Ada Fiction", "a right click");
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn r76_people_draft_blocks_main_window_close_paths(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -2774,14 +2747,14 @@ fn r76_people_draft_blocks_main_window_close_paths(cx: &mut TestAppContext) {
     assert_eq!(lib.load_person(&person.id).unwrap().name, "Aster Example");
 }
 
-#[cfg(test)]
-#[gpui::test]
-fn r76_people_quit_explains_save_and_open_dialog(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let lib = Library::open(dir.path().join("library")).unwrap();
-    let person = Person::new(PersonId::random(), "Beryl Example");
-    save_people(&lib, &[&person]);
-    let app = state(dir.path(), lib, dir.path().join("unused"), cx);
+fn people_with_draft<'a>(
+    dir: &Path,
+    lib: Library,
+    person: &Person,
+    cx: &'a mut TestAppContext,
+) -> (Entity<AppState>, &'a mut VisualTestContext) {
+    save_people(&lib, &[person]);
+    let app = state(dir, lib, dir.join("unused"), cx);
     let visual = people_window(&app, ReadingSize::Standard, cx);
     app.update(visual, |state, cx| {
         state.navigate(
@@ -2796,6 +2769,15 @@ fn r76_people_quit_explains_save_and_open_dialog(cx: &mut TestAppContext) {
     click(visual, "person-edit", Role::Button);
     visual.simulate_input(" Draft");
     draw(visual);
+    (app, visual)
+}
+
+#[gpui::test]
+fn r76_people_quit_explains_save_and_open_dialog(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let person = Person::new(PersonId::random(), "Beryl Example");
+    let (_app, visual) = people_with_draft(dir.path(), lib, &person, cx);
 
     let assert_blocked = |visual: &mut VisualTestContext, words| {
         assert!(!visual.update(|_, cx| prepare_to_quit(|_| panic!("Quit resumed"), cx)));
@@ -2838,28 +2820,12 @@ fn r76_people_quit_explains_save_and_open_dialog(cx: &mut TestAppContext) {
     });
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn r77_people_editor_keeps_its_width_while_saving_and_confirming(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("library")).unwrap();
     let person = Person::new(PersonId::random(), "Synthetic person");
-    save_people(&lib, &[&person]);
-    let app = state(dir.path(), lib, dir.path().join("unused"), cx);
-    let visual = people_window(&app, ReadingSize::Standard, cx);
-    app.update(visual, |state, cx| {
-        state.navigate(
-            crate::state::Route::People {
-                person: Some(person.id.clone()),
-            },
-            cx,
-        );
-    });
-    visual.run_until_parked();
-    draw(visual);
-    click(visual, "person-edit", Role::Button);
-    visual.simulate_input(" Draft");
-    draw(visual);
+    let (app, visual) = people_with_draft(dir.path(), lib, &person, cx);
     let limit = visual.update(|window, _| window.rem_size() * 45.);
     let width = visual.debug_bounds("person-editor").unwrap().size.width;
     assert!(width <= limit && width > limit * 0.8);
@@ -2905,7 +2871,6 @@ fn r77_people_editor_keeps_its_width_while_saving_and_confirming(cx: &mut TestAp
     assert!(form.size.width < largest);
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn r76_people_discard_question_is_not_clipped_at_largest(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -2950,7 +2915,6 @@ fn r76_people_discard_question_is_not_clipped_at_largest(cx: &mut TestAppContext
     );
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut TestAppContext) {
     use broscribe_core::schema::{
@@ -3124,7 +3088,6 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
         people.read_with(&visual, |view, _| view.undo.is_none()),
         "installing identity_undo must clear older profile-edit undo"
     );
-    // Focus detail pane and dispatch keyboard Undo action.
     people.update_in(&mut visual, |view, window, cx| {
         view.detail_focus.focus(window, cx);
     });

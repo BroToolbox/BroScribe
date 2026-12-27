@@ -465,8 +465,7 @@ impl ReviewView {
         self.focus.as_ref()
     }
 
-    /// The voices in scope with their index in the queue. Lazy, so that a
-    /// redraw reads the queue only up to the voice it shows.
+    /// Voices in scope with their original queue indices.
     fn scoped_rows(&self) -> impl Iterator<Item = (usize, &ReviewRow)> {
         let scope = self.focus.as_ref().and_then(|focus| focus.scope.as_ref());
         self.rows[..self.primary_len]
@@ -926,7 +925,6 @@ impl ReviewView {
         }
     }
 
-    /// Chooses the `ix`-th one-key option for the current voice.
     fn focus_choose(&mut self, option: FocusOption, cx: &mut Context<Self>) {
         let Some(row) = self.focus_row() else {
             return;
@@ -1144,7 +1142,6 @@ mod tests {
     fn skipping_moves_to_the_next_voice_then_the_finish_and_can_be_revisited() {
         let mut focus = FocusMode::new(None);
         focus.observe(&rows(&[1, 2]));
-        // A redraw reads the queue only up to the voice it shows.
         let first_only = indexed(&[1, 2]).inspect(|(ix, _)| assert_eq!(*ix, 0));
         assert_eq!(focus.phase(true, first_only, &[]), Phase::Voice(0));
         focus.skip(&key(1));
@@ -1226,7 +1223,7 @@ mod tests {
             Locale::EnUs,
         );
         assert_eq!(options.len(), 1);
-        assert_eq!(options[0].why, crate::views::meeting::live_name_source(1));
+        assert_eq!(options[0].why, "Named while recording on 1 line");
         assert_eq!(options[0].score, None);
         assert!(options[0].suggested);
     }
@@ -1967,12 +1964,12 @@ mod tests {
             tree.find(&format!("identify-reference/{}", s.ana_other));
         }
 
-        #[gpui::test]
-        fn r21_neon_escape_cancels_the_choice_before_leaving_identify(cx: &mut TestAppContext) {
-            let (window, app, lib, fixture, _dir) = open_review(cx);
-            app.update(cx, |state, cx| state.open_identify(None, cx));
-            cx.run_until_parked();
-            press(&window, cx, "");
+        fn pick_silva(
+            window: &gpui::WindowHandle<ReviewView>,
+            cx: &mut TestAppContext,
+            target: &PersonId,
+        ) {
+            press(window, cx, "");
             window
                 .update(cx, |view, window, cx| {
                     let picker = view.picker().unwrap().clone();
@@ -1980,12 +1977,20 @@ mod tests {
                         picker.set_query("silva", window, cx);
                         let index = picker
                             .candidates()
-                            .position(|person| person.id == fixture.ana)
+                            .position(|person| &person.id == target)
                             .unwrap();
                         picker.pick(index, cx);
                     });
                 })
                 .unwrap();
+        }
+
+        #[gpui::test]
+        fn r21_neon_escape_cancels_the_choice_before_leaving_identify(cx: &mut TestAppContext) {
+            let (window, app, lib, fixture, _dir) = open_review(cx);
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            cx.run_until_parked();
+            pick_silva(&window, cx, &fixture.ana);
             window
                 .update(cx, |view, _, _| assert!(view.staged_name.is_some()))
                 .unwrap();
@@ -2010,28 +2015,10 @@ mod tests {
             cx: &mut TestAppContext,
         ) {
             use super::super::super::tests::open_review_with;
-            use broscribe_core::schema::Source;
 
             let other = MeetingId::random();
             let (window, app, lib, fixture, _dir) = open_review_with(cx, |lib, fixture| {
-                let mut first = lib.load_meeting(&fixture.meeting).unwrap();
-                fixtures::set_voice(&mut first, 1, &[1., 0.]);
-                first.speakers[0].talk_s = 45.;
-                first.speakers[0].assignment = first.speakers[1].assignment;
-                first.speakers[0].suggestion = first.speakers[1].suggestion.clone();
-                let mut second = Meeting::new(other.clone(), Source::Import, first.started_at);
-                second.processing = first.processing.clone();
-                second.speakers = vec![first.speakers[0].clone()];
-                second.speakers[0].talk_s = 5.;
-                second.segments = vec![first.segments[0].clone()];
-                ops::with_index(lib, |tx, index| {
-                    tx.save_meeting(&first)?;
-                    index.upsert_meeting(tx, &first)?;
-                    tx.create_meeting_dir(&second)?;
-                    tx.save_meeting(&second)?;
-                    index.upsert_meeting(tx, &second)
-                })
-                .unwrap();
+                suggested_in_two_meetings(lib, &fixture.meeting, &other);
             });
             app.update(cx, |state, cx| state.open_identify(None, cx));
             cx.run_until_parked();
@@ -2062,20 +2049,7 @@ mod tests {
             app.update(cx, |state, cx| state.open_identify(None, cx));
             cx.run_until_parked();
             assert_eq!(current(&window, cx), sid(1));
-            press(&window, cx, "");
-            window
-                .update(cx, |view, window, cx| {
-                    let picker = view.picker().unwrap().clone();
-                    picker.update(cx, |picker, cx| {
-                        picker.set_query("silva", window, cx);
-                        let ix = picker
-                            .candidates()
-                            .position(|person| person.id == s.ana)
-                            .unwrap();
-                        picker.pick(ix, cx);
-                    });
-                })
-                .unwrap();
+            pick_silva(&window, cx, &s.ana);
             let before = lib.load_meeting(&s.meeting).unwrap();
             window
                 .update(cx, |view, _, _| assert!(view.staged_name.is_some()))

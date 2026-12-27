@@ -11,11 +11,6 @@ pub(crate) fn render(view: Option<&Entity<ReviewView>>) -> gpui::AnyElement {
     div().size_full().children(view.cloned()).into_any_element()
 }
 
-/// The focused mode currently shares Review's entity and identity session.
-pub(crate) fn render_identify(view: Option<&Entity<ReviewView>>) -> AnyElement {
-    render(view)
-}
-
 impl ReviewView {
     /// What the last decision did, including Undo for a dismissal.
     pub(super) fn render_activity(
@@ -696,13 +691,7 @@ impl ReviewView {
             (QueueSection::Waiting, &self.focus_handle, self.primary_len)
         };
         let rows = self.queue_rows(dismissed, focus.contains_focused(window, cx), window, cx);
-        let list = self.review_list(
-            rows,
-            count > 0,
-            kind,
-            count == 0 && focus.is_focused(window),
-            cx,
-        );
+        let list = self.review_list(rows, kind, count == 0 && focus.is_focused(window), cx);
         let page = div().flex().flex_col().gap(kit::SPACE_3).child(list);
         if dismissed {
             return page

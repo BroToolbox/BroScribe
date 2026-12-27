@@ -23,51 +23,8 @@ use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 use crate::ui::{brand, format, icons, kit, text_line};
 
 use super::actions::Operation;
-use super::model::{self, ActivityGroup, ActivitySummary, ButtonIdKind, Row, SemanticText};
+use super::model::{self, ActivityGroup, ActivitySummary, Row, SemanticText};
 use super::{ActivityController, CleanupDismissKind, CopiedTarget};
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ActivityCounts {
-    pub failed: usize,
-    pub partial: usize,
-    pub confirmations: usize,
-    pub running: usize,
-    pub waiting: usize,
-}
-
-#[cfg(test)]
-impl ActivityCounts {
-    pub(super) fn from_items<'a>(items: impl IntoIterator<Item = &'a ActivityItem>) -> Self {
-        let mut counts = Self::default();
-        for item in items {
-            match item.state {
-                ActivityState::Failed if foreign_removal_needs_attention(item) => {
-                    counts.partial += 1;
-                }
-                ActivityState::Failed => counts.failed += 1,
-                ActivityState::DoneWithProblems => counts.partial += 1,
-                ActivityState::Queued if is_confirmation(item) => counts.confirmations += 1,
-                ActivityState::Queued => counts.waiting += 1,
-                ActivityState::Running => counts.running += 1,
-                ActivityState::Stopped | ActivityState::DoneRecently => {}
-            }
-        }
-        counts
-    }
-
-    pub(super) fn from_rows(rows: &[Row]) -> Self {
-        Self::from_items(rows.iter().map(|row| &row.item))
-    }
-
-    pub fn needs_attention(self) -> usize {
-        self.partial + self.confirmations
-    }
-
-    pub fn total(self) -> usize {
-        self.failed + self.partial + self.confirmations + self.running + self.waiting
-    }
-}
 
 pub(super) fn is_confirmation(item: &ActivityItem) -> bool {
     item.confirmation.is_some()
@@ -445,7 +402,6 @@ pub(super) fn render_page(
             feed,
             restarting_notice.as_ref(),
             unavailable_notice.as_ref(),
-            summary,
             locale,
         )
     };
@@ -471,12 +427,10 @@ pub(super) fn render_page(
             .id("activity-jobs")
             .role(Role::List)
             .aria_label(i18n::t_in(locale, Key::ActivityListAria))
-            .debug_selector(|| "activity-page".into())
     } else {
-        div()
-            .id("activity-empty-region")
-            .debug_selector(|| "activity-page".into())
+        div().id("activity-empty-region")
     }
+    .debug_selector(|| "activity-page".into())
     .flex_1()
     .min_h_0()
     .min_w_0()
@@ -614,7 +568,6 @@ fn build_list_items(
     feed: &crate::jobs::activity::ActivityFeed,
     restarting_notice: Option<&WorkerNotice>,
     unavailable_notice: Option<&WorkerNotice>,
-    summary: ActivitySummary,
     locale: Locale,
 ) -> (Vec<ActivityListItem>, Vec<ActivityListKey>, Vec<bool>) {
     let mut items = Vec::new();
@@ -649,35 +602,12 @@ fn build_list_items(
     keys.reserve(capacity);
     tab_flags.reserve(capacity);
 
-    if !needs_you.is_empty() || unavailable_notice.is_some() {
-        let count = summary.needs_you_count;
-        let title = i18n::t_in(locale, Key::ActivityGroupNeedsYou);
-        let heading_a11y = group_heading_a11y(title, count, locale);
-        items.push(ActivityListItem::GroupHeader {
-            group: ActivityGroup::NeedsYou,
-            title,
-            count,
-            heading_a11y,
-        });
-        keys.push(ActivityListKey::GroupHeader(ActivityGroup::NeedsYou));
-        tab_flags.push(false);
-
-        if let Some(notice) = unavailable_notice {
-            items.push(ActivityListItem::WorkerUnavailable(notice.clone()));
-            keys.push(ActivityListKey::WorkerUnavailable);
-            tab_flags.push(true);
-        }
-
-        let divided_first = unavailable_notice.is_some();
-        for (idx, row_ix) in needs_you.into_iter().enumerate() {
-            let row = &rows[row_ix];
-            items.push(job_list_item(row_ix, row, divided_first || idx != 0, feed));
-            keys.push(ActivityListKey::Job(row.item.id.clone()));
-            tab_flags.push(true);
-        }
-    }
-
     for (group, heading_key, group_rows) in [
+        (
+            ActivityGroup::NeedsYou,
+            Key::ActivityGroupNeedsYou,
+            needs_you,
+        ),
         (
             ActivityGroup::InProgress,
             Key::ActivityGroupInProgress,
@@ -690,11 +620,12 @@ fn build_list_items(
             done_today,
         ),
     ] {
-        if group_rows.is_empty() {
+        let worker = unavailable_notice.filter(|_| group == ActivityGroup::NeedsYou);
+        let count = group_rows.len() + usize::from(worker.is_some());
+        if count == 0 {
             continue;
         }
         let title = i18n::t_in(locale, heading_key);
-        let count = group_rows.len();
         let heading_a11y = group_heading_a11y(title, count, locale);
         items.push(ActivityListItem::GroupHeader {
             group,
@@ -705,9 +636,15 @@ fn build_list_items(
         keys.push(ActivityListKey::GroupHeader(group));
         tab_flags.push(false);
 
+        if let Some(notice) = worker {
+            items.push(ActivityListItem::WorkerUnavailable(notice.clone()));
+            keys.push(ActivityListKey::WorkerUnavailable);
+            tab_flags.push(true);
+        }
         for (idx, row_ix) in group_rows.into_iter().enumerate() {
             let row = &rows[row_ix];
-            items.push(job_list_item(row_ix, row, idx != 0, feed));
+            let divided = worker.is_some() || idx != 0;
+            items.push(job_list_item(row_ix, row, divided, feed));
             keys.push(ActivityListKey::Job(row.item.id.clone()));
             tab_flags.push(true);
         }
@@ -913,25 +850,13 @@ fn row_icon_colour(item: &ActivityItem, cx: &App) -> gpui::Hsla {
 }
 
 fn row_status_badge(item: &ActivityItem, locale: Locale) -> Option<(kit::BadgeTone, &'static str)> {
-    match item.state {
-        ActivityState::Failed if foreign_removal_needs_attention(item) => Some((
-            kit::BadgeTone::Attention,
-            i18n::t_in(locale, Key::ActivityBadgeAttention),
-        )),
-        ActivityState::Failed => Some((
-            kit::BadgeTone::Failed,
-            i18n::t_in(locale, Key::ActivityBadgeFailed),
-        )),
-        ActivityState::DoneWithProblems => Some((
-            kit::BadgeTone::Attention,
-            i18n::t_in(locale, Key::ActivityBadgeAttention),
-        )),
-        ActivityState::Queued if is_confirmation(item) => Some((
-            kit::BadgeTone::Attention,
-            i18n::t_in(locale, Key::ActivityBadgeConfirm),
-        )),
-        _ => None,
-    }
+    let tone = match item.state {
+        ActivityState::Failed if !foreign_removal_needs_attention(item) => kit::BadgeTone::Failed,
+        ActivityState::Failed | ActivityState::DoneWithProblems => kit::BadgeTone::Attention,
+        ActivityState::Queued if is_confirmation(item) => kit::BadgeTone::Attention,
+        _ => return None,
+    };
+    Some((tone, row_status_words(item, locale)))
 }
 
 fn row_status_words(item: &ActivityItem, locale: Locale) -> &'static str {
@@ -1183,8 +1108,8 @@ fn buttons(
             cx,
         ));
     }
-    if older_notice && has_folder {
-        actions.push(row_button(
+    let show_folder = || {
+        row_button(
             RowButtonKind::ShowFolder,
             row,
             Operation::ShowFolder,
@@ -1192,7 +1117,10 @@ fn buttons(
             false,
             locale,
             cx,
-        ));
+        )
+    };
+    if older_notice && has_folder {
+        actions.push(show_folder());
     }
     let mut durable_dismiss = None;
     for action in &item.actions {
@@ -1287,15 +1215,7 @@ fn buttons(
         ));
     }
     if !older_notice && has_folder {
-        actions.push(row_button(
-            RowButtonKind::ShowFolder,
-            row,
-            Operation::ShowFolder,
-            true,
-            false,
-            locale,
-            cx,
-        ));
+        actions.push(show_folder());
     }
     if has_details {
         let copied = view.copied_target.as_ref() == Some(&CopiedTarget::Row(item.id.clone()));
@@ -1368,28 +1288,28 @@ enum RowButtonKind {
 
 impl RowButtonKind {
     fn id(self) -> ElementId {
-        let id_kind = match self {
-            Self::Ok => ButtonIdKind::Ok,
-            Self::CleanupDismiss(kind) => match kind {
-                CleanupDismissKind::KeepRecording => ButtonIdKind::KeepRecording,
-                CleanupDismissKind::Foreign => ButtonIdKind::DismissForeign,
-                CleanupDismissKind::Legacy => ButtonIdKind::DismissLegacy,
-                CleanupDismissKind::DiscardRecording => ButtonIdKind::DiscardRecording,
-            },
-            Self::Dismiss => ButtonIdKind::Dismiss,
-            Self::Cancel => ButtonIdKind::Cancel,
-            Self::ReviewDiscard => ButtonIdKind::ReviewDiscard,
-            Self::TryAgain => ButtonIdKind::TryAgain,
-            Self::OpenMeeting => ButtonIdKind::OpenMeeting,
-            Self::OpenRecording => ButtonIdKind::OpenRecording,
-            Self::DiscardRecording => ButtonIdKind::DiscardRecording,
-            Self::ShowImport => ButtonIdKind::ShowImport,
-            Self::OpenModels => ButtonIdKind::OpenModels,
-            Self::OpenRelated(index) => ButtonIdKind::OpenRelated(index),
-            Self::ShowFolder => ButtonIdKind::ShowFolder,
-            Self::CopyDetails { .. } => ButtonIdKind::CopyDetails,
-        };
-        model::button_element_id(id_kind)
+        match self {
+            Self::Ok => "job-ok".into(),
+            Self::CleanupDismiss(CleanupDismissKind::KeepRecording) => "job-keep-recording".into(),
+            Self::CleanupDismiss(CleanupDismissKind::Foreign) => {
+                "job-dismiss-request-from-another-profile".into()
+            }
+            Self::CleanupDismiss(CleanupDismissKind::Legacy) => "job-dismiss-older-request".into(),
+            Self::CleanupDismiss(CleanupDismissKind::DiscardRecording) | Self::DiscardRecording => {
+                "job-discard-recording".into()
+            }
+            Self::Dismiss => "job-dismiss".into(),
+            Self::Cancel => "job-cancel".into(),
+            Self::ReviewDiscard => "job-review-discard".into(),
+            Self::TryAgain => "job-try-again".into(),
+            Self::OpenMeeting => "job-open-meeting".into(),
+            Self::OpenRecording => "job-open-recording".into(),
+            Self::ShowImport => "job-show-import".into(),
+            Self::OpenModels => "job-models".into(),
+            Self::OpenRelated(index) => format!("job-open-related-{index}").into(),
+            Self::ShowFolder => "job-show-folder".into(),
+            Self::CopyDetails { .. } => "job-copy-details".into(),
+        }
     }
 
     fn label_in(self, locale: Locale) -> String {
@@ -1543,24 +1463,6 @@ mod tests {
     use super::{AnnouncementKey, format_announcement};
     use crate::i18n::Locale;
 
-    fn row(id: &str, meeting: Option<&str>) -> ActivityItem {
-        ActivityItem {
-            meeting: meeting.map(|title| ActivityMeeting {
-                id: broscribe_core::MeetingId::parse(id).unwrap(),
-                title: title.into(),
-            }),
-            failure_attempt: Some("digest".into()),
-            ..ActivityItem::new(
-                format!("cleanup-recording:{id}"),
-                ActivityKind::Other,
-                "Recording deletion needs attention",
-                ActivityState::Failed,
-                "1 item may still be in use. Move the listed items…",
-                broscribe_core::schema::now(),
-            )
-        }
-    }
-
     #[gpui::test]
     fn only_setup_ocr_can_retry_without_a_download_callback(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
@@ -1648,30 +1550,28 @@ mod tests {
     /// apart.
     #[test]
     fn a_pending_removal_alert_names_what_and_which_meeting_first() {
-        let first_item = row("m-000001", Some("Synthetic sync"));
-        let second_item = row("m-000002", Some("Synthetic review"));
-        let first = format_announcement(
-            &AnnouncementKey::Failed {
-                is_cleanup: true,
-                label: super::SemanticText::Raw(first_item.label),
-                subject: first_item
-                    .meeting
-                    .map(|m| super::SemanticText::Raw(m.title)),
-                detail: super::SemanticText::Raw(first_item.progress.words),
-            },
-            Locale::EnUs,
-        );
-        let second = format_announcement(
-            &AnnouncementKey::Failed {
-                is_cleanup: true,
-                label: super::SemanticText::Raw(second_item.label),
-                subject: second_item
-                    .meeting
-                    .map(|m| super::SemanticText::Raw(m.title)),
-                detail: super::SemanticText::Raw(second_item.progress.words),
-            },
-            Locale::EnUs,
-        );
+        let alert = |id: &str, title: &str| {
+            let mut row = make(
+                &format!("cleanup-recording:{id}"),
+                ActivityState::Failed,
+                None,
+                "Recording deletion needs attention",
+                vec![],
+            );
+            row.item.meeting = Some(ActivityMeeting {
+                id: broscribe_core::MeetingId::parse(id).unwrap(),
+                title: title.into(),
+            });
+            row.item.failure_attempt = Some("digest".into());
+            row.item.progress.words = "1 item may still be in use. Move the listed items…".into();
+            row.announcement_failure_detail =
+                super::SemanticText::Raw(row.item.progress.words.clone());
+            let (_, kind, key) = super::announcement_key(&row).unwrap();
+            assert_eq!(kind, super::AnnouncementKind::Alert);
+            format_announcement(&key, Locale::EnUs)
+        };
+        let first = alert("m-000001", "Synthetic sync");
+        let second = alert("m-000002", "Synthetic review");
         assert!(
             first.starts_with("Recording deletion needs attention: Synthetic sync. 1 item"),
             "{first}"
@@ -1766,7 +1666,7 @@ mod tests {
                 "--from-other-profile".into(),
             ]),
         };
-        let rows = vec![
+        let rows = [
             make("f-1", ActivityState::Failed, None, "Failed job", vec![]),
             make(
                 "cleanup-recording:foreign",
@@ -1794,14 +1694,20 @@ mod tests {
             make("d-1", ActivityState::DoneRecently, None, "Done", vec![]),
             make("s-1", ActivityState::Stopped, None, "Stopped", vec![]),
         ];
-        let counts = super::ActivityCounts::from_rows(&rows);
-        assert_eq!(counts.failed, 1);
-        assert_eq!(counts.partial, 2);
-        assert_eq!(counts.confirmations, 1);
-        assert_eq!(counts.running, 1);
-        assert_eq!(counts.waiting, 1);
-        assert_eq!(counts.needs_attention(), 3);
-        assert_eq!(counts.total(), 6);
+        let counts = super::ActivitySummary::from_items(
+            rows.iter().map(|row| &row.item),
+            &super::WorkerState::Idle,
+        );
+        assert_eq!(
+            counts,
+            super::ActivitySummary {
+                needs_you_count: 4,
+                failure_count: 1,
+                in_progress_count: 1,
+                queued_count: 1,
+                done_today_count: 2,
+            }
+        );
     }
 
     #[test]

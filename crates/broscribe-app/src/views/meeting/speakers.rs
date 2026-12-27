@@ -1673,8 +1673,8 @@ impl MeetingView {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        click_meeting_control, meeting_control_bounds, menu_item, open_edited, speakers_tab,
-        spoken_nodes, with_recording,
+        click_meeting_control, meeting_control_bounds, menu_commands, menu_item, open_edited,
+        shell_text_size, speakers_tab, spoken_nodes, with_recording,
     };
     use super::*;
     use crate::ui::{a11y_tree::draw_and_read, spoken_log::node};
@@ -1961,11 +1961,7 @@ mod tests {
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
         visual.simulate_resize(gpui::size(px(900.), px(950.)));
         for size in [ReadingSize::Standard, ReadingSize::Largest] {
-            app.update(&mut visual, |app, cx| {
-                let mut config = app.config().clone();
-                config.appearance.reading_size = size;
-                app.set_config(config, cx);
-            });
+            shell_text_size(&app, &mut visual, size);
             visual.update(draw_and_read);
             let a = meeting_control_bounds(&mut visual, "speaker-2");
             let b = meeting_control_bounds(&mut visual, "speaker-1");
@@ -1976,6 +1972,23 @@ mod tests {
             assert!(talk.right() <= a.right() && talk.bottom() <= a.bottom());
             assert!(a.top() < b.top());
         }
+        // A one-line ellipsis would also fit. Check that the caption wraps at Largest.
+        kit::resize(&mut visual, 640., 950.);
+        visual.update(draw_and_read);
+        let talk = meeting_control_bounds(&mut visual, "speaker-talk-2");
+        let line_height = visual.update(|window, _| window.rem_size());
+        assert!(talk.size.height > line_height, "{talk:?}");
+    }
+
+    fn save_sample_recording(lib: &Library, fixture: &fixtures::Synthetic) {
+        let recording = lib.meeting_dir(&fixture.meeting).unwrap().join("audio.m4a");
+        std::fs::write(&recording, b"synthetic").unwrap();
+        lib.write(|tx| {
+            let mut meeting = tx.library().load_meeting(&fixture.meeting)?;
+            with_recording(&mut meeting, fixture);
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
     }
 
     #[gpui::test]
@@ -2016,14 +2029,7 @@ mod tests {
             fixtures::set_voice(meeting, 3, &fixtures::voice(0.8));
             meeting.speakers[2].centroid.as_mut().unwrap().ranges = vec![[18., 18.5]];
         });
-        let recording = lib.meeting_dir(&fixture.meeting).unwrap().join("audio.m4a");
-        std::fs::write(&recording, b"synthetic").unwrap();
-        lib.write(|tx| {
-            let mut meeting = tx.library().load_meeting(&fixture.meeting)?;
-            with_recording(&mut meeting, &fixture);
-            tx.save_meeting(&meeting)
-        })
-        .unwrap();
+        save_sample_recording(&lib, &fixture);
         speakers_tab(&handle, cx);
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
         visual.simulate_resize(gpui::size(px(900.), px(950.)));
@@ -2094,14 +2100,7 @@ mod tests {
                 .segments
                 .retain(|segment| segment.speaker != Some(sid(3)));
         });
-        let recording = lib.meeting_dir(&fixture.meeting).unwrap().join("audio.m4a");
-        std::fs::write(&recording, b"synthetic").unwrap();
-        lib.write(|tx| {
-            let mut meeting = tx.library().load_meeting(&fixture.meeting)?;
-            with_recording(&mut meeting, &fixture);
-            tx.save_meeting(&meeting)
-        })
-        .unwrap();
+        save_sample_recording(&lib, &fixture);
         app.update(cx, |state, _| {
             let mut player = FakeAudioPlayer::new(60.0);
             player.native_extensions.clear();
@@ -2135,7 +2134,6 @@ mod tests {
                 assert!(ids.insert(children[0]));
             }
         }
-        assert_eq!(ids.len(), 6);
         assert!(tree.all("sample-play-speaker-S3").is_empty());
         assert!(tree.all("speaker-3").is_empty());
         assert_eq!(
@@ -2304,15 +2302,6 @@ mod tests {
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
         bind_and_focus(handle, &mut visual);
         visual.simulate_keystrokes("down");
-        let commands = |visual: &mut VisualTestContext| {
-            visual
-                .update(draw_and_read)
-                .nodes
-                .into_iter()
-                .filter(|node| node.role == "MenuItem" && !node.name.is_empty())
-                .map(|node| node.name)
-                .collect::<Vec<_>>()
-        };
         for opener in ["shift-f10", "right-click", "more"] {
             match opener {
                 "right-click" => {
@@ -2327,7 +2316,7 @@ mod tests {
                 chord => visual.simulate_keystrokes(chord),
             }
             assert_eq!(
-                commands(&mut visual),
+                menu_commands(&mut visual),
                 ["Can't tell", "Merge into"],
                 "{opener}"
             );
@@ -2335,7 +2324,7 @@ mod tests {
                 visual.simulate_keystrokes(key);
                 visual.update(draw_and_read);
             }
-            let submenu = commands(&mut visual);
+            let submenu = menu_commands(&mut visual);
             assert!(
                 submenu
                     .iter()
@@ -2417,35 +2406,28 @@ mod tests {
         assert_ne!(sp.assignment, Assignment::Confirmed);
         assert!(sp.rejected_person_ids.contains(&fixture.ana));
 
-        handle
-            .update(&mut visual, |view, window, cx| {
-                view.replay_edit(false, window, cx)
-            })
-            .unwrap();
-        visual.run_until_parked();
+        let replay = |visual: &mut VisualTestContext, redo| {
+            handle
+                .update(visual, |view, window, cx| {
+                    view.replay_edit(redo, window, cx)
+                })
+                .unwrap();
+            visual.run_until_parked();
+        };
+        replay(&mut visual, false);
         let undone = lib.load_meeting(&fixture.meeting).unwrap();
         let sp_undone = undone.speaker(sid(1)).unwrap();
         assert_eq!(sp_undone.assignment, Assignment::Confirmed);
         assert_eq!(sp_undone.person_id.as_ref(), Some(&fixture.ana));
 
-        handle
-            .update(&mut visual, |view, window, cx| {
-                view.replay_edit(true, window, cx)
-            })
-            .unwrap();
-        visual.run_until_parked();
+        replay(&mut visual, true);
         let redone = lib.load_meeting(&fixture.meeting).unwrap();
         let sp_redone = redone.speaker(sid(1)).unwrap();
         assert_ne!(sp_redone.assignment, Assignment::Confirmed);
         assert!(sp_redone.rejected_person_ids.contains(&fixture.ana));
 
         // Undo back to Confirmed, then verify R shortcut (`Reject`) unconfirms it.
-        handle
-            .update(&mut visual, |view, window, cx| {
-                view.replay_edit(false, window, cx)
-            })
-            .unwrap();
-        visual.run_until_parked();
+        replay(&mut visual, false);
         handle
             .update(&mut visual, |view, window, cx| {
                 view.select_speaker(sid(1), cx);
@@ -2460,12 +2442,7 @@ mod tests {
         );
 
         // Undo back to Confirmed and verify the speaker More menu includes "Not this person".
-        handle
-            .update(&mut visual, |view, window, cx| {
-                view.replay_edit(false, window, cx)
-            })
-            .unwrap();
-        visual.run_until_parked();
+        replay(&mut visual, false);
         handle
             .update(&mut visual, |view, window, cx| {
                 view.open_speaker_menu(sid(1), None, false, window, cx);

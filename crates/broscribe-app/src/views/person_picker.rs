@@ -759,12 +759,7 @@ impl PersonPicker {
     /// arrive; the same target keeps them when they are already shown and
     /// is requested again when a reload dropped its request.
     pub fn set_voice_target(&mut self, target: Option<Arc<VoiceTarget>>, cx: &mut Context<Self>) {
-        let same = match (&self.voice_target, &target) {
-            (Some(old), Some(new)) => old == new,
-            (None, None) => true,
-            _ => false,
-        };
-        if same && (self.voices_ready || target.is_none()) {
+        if self.voice_target == target && (self.voices_ready || target.is_none()) {
             return;
         }
         self.voice_target = target;
@@ -1044,7 +1039,6 @@ impl PersonPicker {
 
     /// Whether the search field has the keyboard focus.
     pub(crate) fn search_focused(&self, window: &Window, cx: &gpui::App) -> bool {
-        use gpui::Focusable as _;
         self.input.focus_handle(cx).is_focused(window)
     }
 
@@ -1067,7 +1061,6 @@ impl PersonPicker {
     }
 
     pub(crate) fn search_focus(&self, cx: &gpui::App) -> gpui::FocusHandle {
-        use gpui::Focusable as _;
         self.input.focus_handle(cx)
     }
 
@@ -1411,8 +1404,9 @@ impl Render for PersonPicker {
         let focused = self.search_focused(window, cx);
         // Identify already displays its numbered voice matches above this
         // picker. Open the rest of the directory when the search is in use.
-        let show_results =
-            self.external_voice_options.is_none() || focused || !self.query.trim().is_empty();
+        let external = self.external_voice_options.is_some();
+        let blank = self.query.trim().is_empty();
+        let show_results = !external || focused || !blank;
         let mut options: Vec<AnyElement> = self
             .matches
             .shown
@@ -1440,24 +1434,16 @@ impl Render for PersonPicker {
             }
             options = groups;
         }
-        if self.external_voice_options.is_some() && self.query.trim().is_empty() {
-            if !options.is_empty() {
-                options = vec![option_group(
-                    "person-picker-others",
-                    i18n::t(Key::ReviewPickerOthers, cx),
-                    options,
-                    muted,
-                )];
-            }
-        } else if self.voices_loading() && self.query.trim().is_empty() {
-            if !options.is_empty() {
-                options = vec![option_group(
-                    "person-picker-others",
-                    i18n::t(Key::ReviewPickerOthers, cx),
-                    options,
-                    muted,
-                )];
-            }
+        let loading = self.voices_loading();
+        if blank && (external || loading) && !options.is_empty() {
+            options = vec![option_group(
+                "person-picker-others",
+                i18n::t(Key::ReviewPickerOthers, cx),
+                options,
+                muted,
+            )];
+        }
+        if blank && loading && !external {
             options.insert(
                 0,
                 option_group(

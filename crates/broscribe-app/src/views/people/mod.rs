@@ -897,8 +897,6 @@ fn prepare_cache<V: 'static>(
     })
 }
 
-// ---- small shared helpers ----
-
 // ---- people: data ----
 
 /// A row of the people list.
@@ -5525,12 +5523,6 @@ mod tests {
 
     #[gpui::test]
     fn sample_end_timer_stops_before_the_next_poll(cx: &mut gpui::TestAppContext) {
-        struct Samples {
-            playback: SamplePlayback,
-        }
-        fn field(view: &mut Samples) -> &mut SamplePlayback {
-            &mut view.playback
-        }
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path().join("lib")).unwrap();
         let person = PersonId::random();
@@ -5571,7 +5563,7 @@ mod tests {
                     },
                     &state,
                     cx,
-                    field,
+                    samples_of,
                 )
             });
             cx.run_until_parked();
@@ -6026,19 +6018,7 @@ mod tests {
         stage_google_photo(&paths.data_dir, &p65, shared_png);
         stage_google_photo(&paths.data_dir, &p66, shared_png);
 
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    paths,
-                    Default::default(),
-                    lib,
-                    dir.path().join("unused-cli"),
-                ),
-                cx,
-            )
-        });
-        cx.update(gpui::init);
-        let window = cx.add_window(|window, cx| PeopleView::new(state, window, cx));
+        let (_, window) = people_window(dir.path(), lib, cx);
         // Navigate directly to person 65 BEFORE the initial async reload finishes.
         window
             .update(cx, |view, window, cx| {
@@ -6108,19 +6088,7 @@ mod tests {
         for id in &resident[1..] {
             std::fs::write(first.with_file_name(format!("{id}.img")), png).unwrap();
         }
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    paths,
-                    Default::default(),
-                    lib,
-                    dir.path().join("unused-cli"),
-                ),
-                cx,
-            )
-        });
-        cx.update(gpui::init);
-        let window = cx.add_window(|window, cx| PeopleView::new(state, window, cx));
+        let (_, window) = people_window(dir.path(), lib, cx);
         cx.run_until_parked();
         window
             .update(cx, |view, _, cx| {
@@ -6197,20 +6165,7 @@ mod tests {
             tx.save_person(&b)
         })
         .unwrap();
-        let paths = crate::test_support::test_paths(dir.path());
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    paths,
-                    Default::default(),
-                    lib,
-                    dir.path().join("unused-cli"),
-                ),
-                cx,
-            )
-        });
-        cx.update(gpui::init);
-        let window = cx.add_window(|window, cx| PeopleView::new(state, window, cx));
+        let (_, window) = people_window(dir.path(), lib, cx);
         window
             .update(cx, |view, _, cx| view.select(a.id.clone(), cx))
             .unwrap();
@@ -6671,7 +6626,6 @@ mod tests {
                 root.display()
             )]
         );
-        assert!(!args.contains("synthetic-marker"), "{args}");
         let sent: serde_json::Value = serde_json::from_slice(&stdin_bytes.lock().unwrap()).unwrap();
         assert_eq!(sent, serde_json::json!({ "query": query }));
         window

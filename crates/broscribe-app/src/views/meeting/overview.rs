@@ -2090,6 +2090,29 @@ mod tests {
         closed_on_opener(&mut visual);
     }
 
+    fn assert_action_menu(visual: &mut VisualTestContext, how: &str) {
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.assert_menu("Options for Draft the plan"),
+            [
+                "Mark as done",
+                "Change owner…",
+                "Change due date…",
+                "Show in transcript at 0:10",
+                "Drop"
+            ],
+            "{how}"
+        );
+        assert_eq!(
+            tree.nodes
+                .iter()
+                .filter(|node| node.role == "Splitter")
+                .count(),
+            1,
+            "{how}: {tree:?}"
+        );
+    }
+
     /// Round 16 (focus part 6): an action's options are one named menu
     /// from its options button or a right click on the action, counted
     /// from 0 with a separator between its groups.
@@ -2108,30 +2131,8 @@ mod tests {
             .unwrap();
         visual.run_until_parked();
         draw(&mut visual);
-        let assert_open = |visual: &mut VisualTestContext, how: &str| {
-            let tree = visual.update(draw_and_read);
-            assert_eq!(
-                tree.assert_menu("Options for Draft the plan"),
-                [
-                    "Mark as done",
-                    "Change owner…",
-                    "Change due date…",
-                    "Show in transcript at 0:10",
-                    "Drop"
-                ],
-                "{how}"
-            );
-            assert_eq!(
-                tree.nodes
-                    .iter()
-                    .filter(|node| node.role == "Splitter")
-                    .count(),
-                1,
-                "{how}: {tree:?}"
-            );
-        };
         click(&mut visual, "action-menu-a1", Role::Button);
-        assert_open(&mut visual, "its options button");
+        assert_action_menu(&mut visual, "its options button");
         visual.simulate_keystrokes("escape");
         draw(&mut visual);
         let text = visual
@@ -2151,7 +2152,7 @@ mod tests {
             click_count: 1,
         });
         visual.run_until_parked();
-        assert_open(&mut visual, "a right click");
+        assert_action_menu(&mut visual, "a right click");
     }
 
     #[gpui::test]
@@ -2174,35 +2175,13 @@ mod tests {
             .unwrap();
         visual.run_until_parked();
         draw(&mut visual);
-        let assert_open = |visual: &mut VisualTestContext, how: &str| {
-            let tree = visual.update(draw_and_read);
-            assert_eq!(
-                tree.assert_menu("Options for Draft the plan"),
-                [
-                    "Mark as done",
-                    "Change owner…",
-                    "Change due date…",
-                    "Show in transcript at 0:10",
-                    "Drop"
-                ],
-                "{how}"
-            );
-            assert_eq!(
-                tree.nodes
-                    .iter()
-                    .filter(|node| node.role == "Splitter")
-                    .count(),
-                1,
-                "{how}: {tree:?}"
-            );
-        };
         click(&mut visual, "action-menu-a1", Role::Button);
-        assert_open(&mut visual, "its options button");
+        assert_action_menu(&mut visual, "its options button");
         visual.simulate_keystrokes("escape");
         draw(&mut visual);
         for key in ["shift-f10", "menu"] {
             visual.simulate_keystrokes(key);
-            assert_open(&mut visual, key);
+            assert_action_menu(&mut visual, key);
             visual.simulate_keystrokes("escape");
             draw(&mut visual);
         }
@@ -2316,13 +2295,7 @@ mod tests {
             checkbox(&mut visual, "action-done-a1").focused(),
             Some(true)
         );
-        let space = gpui::Keystroke::parse("space").unwrap();
-        visual.simulate_event(gpui::KeyDownEvent {
-            keystroke: space.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        visual.simulate_event(gpui::KeyUpEvent { keystroke: space });
+        super::super::tests::press_key(&mut visual, "space");
         visual.run_until_parked();
         draw(&mut visual);
         assert_eq!(checked(&mut visual, "action-done-a1"), Some(true));

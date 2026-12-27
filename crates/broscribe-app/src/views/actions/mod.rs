@@ -480,7 +480,6 @@ impl ActionsView {
     ) {
         self.set_pane(Pane::Actions);
         self.advanced = advanced;
-        self.copy_notice = None;
         self.resume_focus = None;
         self.results = None;
         self.rows = Default::default();
@@ -759,9 +758,6 @@ impl ActionsView {
     }
 
     fn save(&mut self, edit: Edit, undoing: bool, cx: &mut Context<Self>) {
-        if self.write.is_some() {
-            return;
-        }
         let library = self.state.read(cx).library().clone();
         let root = library.root().to_path_buf();
         let next = edit.next_status();
@@ -878,9 +874,6 @@ impl ActionsView {
                 format_visible_decisions(self.locale, &results.decisions, &results.catalog),
             ),
         };
-        if count == 0 || text.is_empty() {
-            return;
-        }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copy_notice = Some((self.pane, count));
         cx.notify();
@@ -920,9 +913,6 @@ fn format_visible_actions(
 ) -> String {
     use broscribe_core::follow_up::{TaskDraft, format_task_list_with};
 
-    if actions.is_empty() {
-        return String::new();
-    }
     let drafts: Vec<TaskDraft> = actions
         .iter()
         .map(|item| TaskDraft {
@@ -964,10 +954,8 @@ fn format_visible_actions(
             };
             if item.meeting_id.is_some() {
                 let meeting = one_line(data::meeting_title(item.meeting_title.as_deref(), locale));
-                if !meeting.is_empty() {
-                    line.push_str(" — ");
-                    line.push_str(&meeting);
-                }
+                line.push_str(" — ");
+                line.push_str(&meeting);
             }
             line
         })
@@ -980,9 +968,6 @@ fn format_visible_decisions(
     decisions: &[Arc<broscribe_core::index::DecisionItem>],
     catalog: &Catalog,
 ) -> String {
-    if decisions.is_empty() {
-        return String::new();
-    }
     let mut out = String::new();
     let mut previous: Option<&MeetingId> = None;
     for item in decisions {

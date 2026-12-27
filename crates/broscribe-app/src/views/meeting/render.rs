@@ -9,8 +9,6 @@ use crate::views::speaker_review::{
 use gpui::base::ElementExt as _;
 
 impl MeetingView {
-    // ---- rendering ----
-
     pub(super) fn chip(&self, text: impl Into<SharedString>, cx: &Context<Self>) -> Div {
         crate::ui::kit::badge(crate::ui::kit::BadgeTone::Neutral, text, cx)
     }
@@ -58,15 +56,6 @@ impl MeetingView {
         {
             return None;
         }
-        self.comparison_status(id, key, cx)
-    }
-
-    fn comparison_status(
-        &self,
-        id: impl Into<ElementId>,
-        key: &str,
-        cx: &Context<Self>,
-    ) -> Option<Stateful<Div>> {
         playback_status_line(id, key, &self.samples, cx)
     }
 
@@ -482,9 +471,10 @@ impl MeetingView {
             crate::views::review::conflict_message(speaker, conflict, |id| names[id].clone(), cx);
         let playback_status = samples.status(("voice-review-play-status", id), &self.samples, cx);
         let line_status = play_lines.iter().find_map(|(segment_id, _, _)| {
-            self.comparison_status(
+            playback_status_line(
                 ("voice-review-line-status", id),
                 &voice_review_line_key(speaker, *segment_id),
+                &self.samples,
                 cx,
             )
         });
@@ -1183,32 +1173,26 @@ impl Render for MeetingView {
                     window.viewport_size().height >= window.rem_size() * 35.,
                     |row| row.pt(kit::SPACE_2).pb(kit::SPACE_3),
                 )
-                .when(
-                    !rail_only && self.primary_tab == MeetingTab::Overview,
-                    |row| row.child(self.about_card(window, cx)),
-                )
-                .when(!rail_only && self.primary_tab == MeetingTab::Notes, |row| {
+                .when(self.primary_tab == MeetingTab::Overview, |row| {
+                    row.child(self.about_card(window, cx))
+                })
+                .when(self.primary_tab == MeetingTab::Notes, |row| {
                     row.child(self.notes_card(cx))
                 })
-                .when(
-                    !rail_only && self.primary_tab == MeetingTab::Transcript,
-                    |row| {
-                        row.child(
-                            kit::desk_card("meeting-transcript-card", cx)
-                                .role(Role::Region)
-                                .aria_label(i18n::t(Key::ShortcutsGroupTranscript, cx))
-                                .debug_selector(|| "meeting-transcript-card".into())
-                                .min_w_0()
-                                .min_h_0()
-                                .flex_1()
-                                .child(self.transcript_start(data, cx))
-                                .child(self.transcript(cx)),
-                        )
-                    },
-                )
-                .when(!self.stacked || rail_only, |row| {
-                    row.child(self.section_card(true, window, cx))
-                }),
+                .when(self.primary_tab == MeetingTab::Transcript, |row| {
+                    row.child(
+                        kit::desk_card("meeting-transcript-card", cx)
+                            .role(Role::Region)
+                            .aria_label(i18n::t(Key::ShortcutsGroupTranscript, cx))
+                            .debug_selector(|| "meeting-transcript-card".into())
+                            .min_w_0()
+                            .min_h_0()
+                            .flex_1()
+                            .child(self.transcript_start(data, cx))
+                            .child(self.transcript(cx)),
+                    )
+                })
+                .child(self.section_card(true, window, cx)),
         )
     }
 }

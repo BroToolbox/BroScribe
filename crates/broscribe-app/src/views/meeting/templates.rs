@@ -1115,6 +1115,15 @@ pub struct Inline {
 }
 
 impl Inline {
+    fn mark_ranges(&self) -> impl Iterator<Item = &Range<usize>> {
+        self.struck
+            .iter()
+            .chain(&self.strong)
+            .chain(&self.emphasis)
+            .chain(&self.code)
+            .chain(self.links.iter().map(|(range, _)| range))
+    }
+
     /// Text without marks.
     pub fn plain(text: impl Into<String>) -> Self {
         Self {
@@ -1405,12 +1414,12 @@ fn table_block(table: &mdast::Table, definitions: &Definitions) -> Option<Result
 fn list_item(item: &mdast::ListItem, definitions: &Definitions) -> ResultItem {
     let mut blocks = Vec::new();
     push_blocks(&item.children, definitions, &mut blocks);
-    let mut text = match blocks.first() {
-        Some(ResultBlock::Paragraph(_)) => match blocks.remove(0) {
-            ResultBlock::Paragraph(text) => text,
-            _ => Inline::default(),
-        },
-        _ => Inline::default(),
+    let mut text = if let Some(ResultBlock::Paragraph(first)) = blocks.first_mut() {
+        let text = std::mem::take(first);
+        blocks.remove(0);
+        text
+    } else {
+        Inline::default()
     };
     if let Some(done) = item.checked {
         text = text.after(&format!("[{}] ", if done { 'x' } else { ' ' }));
@@ -1435,16 +1444,7 @@ fn inline_text(nodes: &[mdast::Node], definitions: &Definitions) -> Inline {
     let mut out = walk.out;
     if walk.after_comment {
         // Nor does a comment at the end leave the space before it.
-        let marked = out
-            .struck
-            .iter()
-            .chain(&out.strong)
-            .chain(&out.emphasis)
-            .chain(&out.code)
-            .chain(out.links.iter().map(|(range, _)| range))
-            .map(|range| range.end)
-            .max()
-            .unwrap_or(0);
+        let marked = out.mark_ranges().map(|range| range.end).max().unwrap_or(0);
         let len = out.text.trim_end_matches(' ').len().max(marked);
         out.text.truncate(len);
     }
@@ -1475,11 +1475,10 @@ impl InlineWalk<'_> {
     }
 
     fn link(&mut self, url: &str, children: &[mdast::Node]) {
-        let start = self.out.text.len();
-        self.push(children);
-        let end = self.out.text.len();
-        if end > start && check_web_url(url).is_ok() {
-            self.out.links.push((start..end, url.to_owned()));
+        if let Some(range) = self.marked(children)
+            && check_web_url(url).is_ok()
+        {
+            self.out.links.push((range, url.to_owned()));
         }
     }
 
@@ -1561,12 +1560,7 @@ type FontRanges = Vec<(Range<usize>, SharedString)>;
 /// span's muted background) and the monospace ranges of its code spans.
 fn inline_styles(inline: &Inline, colors: &ResultColors) -> (Highlights, FontRanges) {
     let mut cuts: Vec<usize> = inline
-        .struck
-        .iter()
-        .chain(&inline.strong)
-        .chain(&inline.emphasis)
-        .chain(&inline.code)
-        .chain(inline.links.iter().map(|(range, _)| range))
+        .mark_ranges()
         .flat_map(|range| [range.start, range.end])
         .collect();
     cuts.sort_unstable();
@@ -4061,13 +4055,7 @@ mod tests {
             control(&mut visual, "template-toggle-0").focused(),
             Some(true)
         );
-        let keystroke = gpui::Keystroke::parse("enter").unwrap();
-        visual.simulate_event(gpui::KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        visual.simulate_event(gpui::KeyUpEvent { keystroke });
+        crate::ui::transient_editors::check::press(&mut visual, "enter");
         draw(&mut visual);
         assert_eq!(
             control(&mut visual, "template-toggle-0").expanded(),
@@ -4174,31 +4162,22 @@ mod tests {
             "Label",
             &format!("{} of 4,000 characters", draft.chars().count()),
         );
-        visual.update(|window, cx| {
-            panel.update(cx, |panel, cx| {
-                panel.instructions_input().update(cx, |input, cx| {
-                    input.set_value("é".repeat(3600), window, cx);
+        let set_instructions = |visual: &mut gpui::VisualTestContext, text: String| {
+            visual.update(|window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.instructions_input().update(cx, |input, cx| {
+                        input.set_value(text, window, cx);
+                    });
                 });
             });
-        });
+        };
+        set_instructions(&mut visual, "é".repeat(3600));
         draw(&mut visual);
         count(&mut visual, "Status", "3,600 of 4,000 characters");
-        visual.update(|window, cx| {
-            panel.update(cx, |panel, cx| {
-                panel.instructions_input().update(cx, |input, cx| {
-                    input.set_value("é".repeat(4001), window, cx);
-                });
-            });
-        });
+        set_instructions(&mut visual, "é".repeat(4001));
         draw(&mut visual);
         assert_eq!(control(&mut visual, "generate").disabled(), Some(true));
-        visual.update(|window, cx| {
-            panel.update(cx, |panel, cx| {
-                panel.instructions_input().update(cx, |input, cx| {
-                    input.set_value(draft, window, cx);
-                });
-            });
-        });
+        set_instructions(&mut visual, draft.to_owned());
         click(&mut visual, "instructions-toggle", Role::Button);
         assert_eq!(
             control(&mut visual, "instructions-toggle").label(),

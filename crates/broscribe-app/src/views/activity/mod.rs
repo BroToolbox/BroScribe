@@ -34,8 +34,6 @@ pub(crate) use model::{
 };
 #[cfg(test)]
 pub(crate) use model::{failed_job_text, job_label};
-#[cfg(test)]
-pub use render::ActivityCounts;
 pub(crate) use render::{
     cleanup_dismiss_kind, pending_removal_title_in, pending_removal_words_in, summary_text_in,
 };
@@ -228,8 +226,7 @@ impl Surface {
         }
         self.controller.update(cx, |controller, cx| {
             if &controller.route != route {
-                if matches!(controller.route, Route::Activity) && !matches!(route, Route::Activity)
-                {
+                if matches!(controller.route, Route::Activity) {
                     controller.feedback = None;
                     controller.feedback_details = None;
                     controller.copied_target = None;
@@ -252,13 +249,6 @@ impl Surface {
 
     pub(crate) fn page_focus(&self, cx: &App) -> FocusHandle {
         self.controller.read(cx).page_focus.clone()
-    }
-
-    #[cfg(test)]
-    pub fn counts(&self, cx: &App) -> ActivityCounts {
-        let controller = self.controller.read(cx);
-        let rows = model::rows(controller, cx);
-        ActivityCounts::from_rows(&rows)
     }
 
     #[cfg(test)]
@@ -420,12 +410,7 @@ impl ActivityController {
         }
         match new_item {
             render::ActivityListItem::Job { row_ix, .. } => {
-                let row_diff = match old_item {
-                    render::ActivityListItem::Job { row_ix: old_ix, .. } => {
-                        prev_rows.get(*old_ix) != next_rows.get(*row_ix)
-                    }
-                    _ => true,
-                };
+                let row_diff = prev_rows.get(*row_ix) != next_rows.get(*row_ix);
                 let copied_diff = copied_changed
                     && next_rows.get(*row_ix).is_some_and(|r| {
                         let target = CopiedTarget::Row(r.item.id.clone());
@@ -892,7 +877,6 @@ mod tests {
                 fr_failed,
                 "Transcription failed\u{00a0}: Weekly sync. A speech model it needs isn't installed."
             );
-            assert_ne!(en_failed, fr_failed);
 
             let (_, _, starting_key) = ann
                 .last

@@ -650,6 +650,16 @@ impl ActionsView {
         let Some(row) = rows.get(index) else {
             return div().into_any_element();
         };
+        let group_header = || {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(kit::SPACE_2)
+                .bg(brand(cx).surface_inset)
+                .px(kit::SPACE_4)
+                .py(kit::SPACE_2)
+        };
         match *row {
             Row::Footer => self.footer(cx).into_any_element(),
             Row::ActionGroup(group) => {
@@ -663,14 +673,7 @@ impl ActionsView {
                     .aria_level(2);
                 #[cfg(test)]
                 let heading = heading.test_support();
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .bg(brand(cx).surface_inset)
-                    .px(kit::SPACE_4)
-                    .py(kit::SPACE_2)
+                group_header()
                     .child(heading)
                     .child(metadata(
                         ("action-group-count", index),
@@ -683,14 +686,7 @@ impl ActionsView {
             Row::DecisionMeeting(item) => {
                 let decision = &self.results.as_ref().expect("populated rows").decisions[item];
                 let meeting = decision.meeting_id.clone();
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .bg(brand(cx).surface_inset)
-                    .px(kit::SPACE_4)
-                    .py(kit::SPACE_2)
+                group_header()
                     .child(
                         kit::text_action(
                             ("decision-meeting", item),

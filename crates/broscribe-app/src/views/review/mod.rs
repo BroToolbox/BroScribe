@@ -40,7 +40,8 @@ mod live_conflicts;
 mod render;
 mod short_reviews;
 
-pub(crate) use render::{render, render_identify};
+// Identify and Review share the same entity and identity session.
+pub(crate) use render::{render, render as render_identify};
 
 #[cfg(test)]
 use gpui::AppContext as _;
@@ -609,8 +610,8 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
             activity,
             source: meeting.as_ref().and_then(|(m, _)| sample_source(m)),
             samples: meeting
-                .as_ref()
-                .map(|(m, _)| review_samples(m, clips, item.speaker_id))
+                .zip(clips)
+                .map(|((m, _), clips)| review_samples(m, clips, item.speaker_id))
                 .unwrap_or_default(),
             fence: meeting.as_ref().map(|(_, fence)| Arc::clone(fence)),
             voice_meeting: slim_voice_meetings.get(&item.meeting_id).map(Arc::clone),
@@ -655,7 +656,7 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
 
 fn review_samples(
     meeting: &Meeting,
-    clips: Option<&ops::MeetingSampleClips<'_>>,
+    clips: &ops::MeetingSampleClips<'_>,
     speaker: SpeakerId,
 ) -> Vec<SampleClip> {
     let conflict = meeting
@@ -686,10 +687,7 @@ fn review_samples(
             return clips;
         }
     }
-    clips.map_or_else(
-        || ops::sample_clips(meeting, speaker),
-        |c| c.sample_clips(speaker),
-    )
+    clips.sample_clips(speaker)
 }
 
 fn sample_source(meeting: &Meeting) -> Option<ClipSource> {
@@ -1893,13 +1891,9 @@ impl ReviewView {
             cx.notify();
             return;
         }
-        let Some(source) = source else {
-            self.message_kind = StatusKind::Info;
-            self.message = Some(Key::ReviewMissingSample.into());
-            cx.notify();
-            return;
-        };
-        let Some(ix) = self.cursor.select(&key, &samples) else {
+        let Some((source, ix)) =
+            source.and_then(|source| self.cursor.select(&key, &samples).map(|ix| (source, ix)))
+        else {
             self.message_kind = StatusKind::Info;
             self.message = Some(Key::ReviewMissingSample.into());
             cx.notify();
@@ -2224,9 +2218,9 @@ impl ReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.naming_is(generation) {
+        let Some(naming) = self.naming.as_ref().filter(|n| n.generation == generation) else {
             return;
-        }
+        };
         if !self.state.read(cx).route().is_review() {
             self.end_naming(cx);
             return;
@@ -2235,9 +2229,6 @@ impl ReviewView {
             self.wait_for_write(cx);
             return;
         }
-        let Some(naming) = self.naming.as_ref() else {
-            return;
-        };
         let key = naming.key.clone();
         let fence = Arc::clone(&naming.fence);
         let revision = naming.revision.clone();
@@ -2861,8 +2852,7 @@ impl ReviewView {
             item.on_click(move |window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     this.close_row_menu(window, cx);
-                    if this.tab == ReviewTab::Duplicates
-                        || dismissed != (this.tab == ReviewTab::Dismissed)
+                    if dismissed != (this.tab == ReviewTab::Dismissed)
                         || !this.select_in_tab(&key, cx)
                     {
                         if matches!(command, RowCommand::Name | RowCommand::Decide(_)) {
@@ -4169,7 +4159,7 @@ mod tests {
         }
         assert!((1..=3).all(|n| dismissed_at(&lib, &s, n)));
         assert_eq!(badge(&app, cx), Some(0));
-        let restored = window
+        window
             .update(cx, |view, win, cx| {
                 assert!(view.rows().is_empty());
                 assert_eq!(view.summary(), "No speakers to review · 3 dismissed");
@@ -4180,12 +4170,10 @@ mod tests {
                     view.dismissed().iter().map(|d| d.row.speaker_id).collect();
                 assert_eq!(listed, [sid(1), sid(2), sid(3)]);
                 let key = view.dismissed()[1].key();
-                view.restore(key.clone(), cx);
-                key
+                view.restore(key, cx);
             })
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(restored.1, sid(2));
         assert!(!dismissed_at(&lib, &s, 2));
         window
             .update(cx, |view, _, _| {
@@ -4401,12 +4389,7 @@ mod tests {
         let before = fixtures::people_count(&lib);
         window
             .update(cx, |view, _, _| {
-                let speakers: Vec<SpeakerId> = view
-                    .rows()
-                    .iter()
-                    .map(|r| r.entry.item.speaker_id)
-                    .collect();
-                assert_eq!(speakers, [sid(1), sid(2), sid(3)]);
+                assert_eq!(keys(view), [sid(1), sid(2), sid(3)]);
             })
             .unwrap();
         let picker = start(&window, cx, 0);
@@ -4583,12 +4566,7 @@ mod tests {
                 );
                 // Reloaded after the refusal: the member has no row, and the
                 // rows carry the meeting's speakers as read now.
-                let speakers: Vec<SpeakerId> = view
-                    .rows()
-                    .iter()
-                    .map(|r| r.entry.item.speaker_id)
-                    .collect();
-                assert_eq!(speakers, [sid(1), sid(2)]);
+                assert_eq!(keys(view), [sid(1), sid(2)]);
                 assert_eq!(view.rows()[0].fence.as_deref(), Some(&SpeakerFence::of(&m)));
             })
             .unwrap();

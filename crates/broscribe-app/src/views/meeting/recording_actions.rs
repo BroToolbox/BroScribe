@@ -2666,12 +2666,41 @@ pub(crate) mod tests {
         );
     }
 
+    fn fail_final_save(lib: &Library, meeting: &Meeting, session: &str, journal: &Path) {
+        use broscribe_core::lifecycle::RECORD_MEETING_ID_FILE;
+        use broscribe_core::queue::RECORD_FINAL_KIND;
+        use broscribe_platform::fakes::FakeProcessProbe;
+
+        let queue = Queue::open(lib.root()).unwrap();
+        let job = lib
+            .write(|tx| {
+                tx.save_meeting(meeting)?;
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    json!({"session_id": session, "journal_dir": journal}),
+                )
+            })
+            .unwrap();
+        let lease = queue
+            .claim(lib, &job, &FakeProcessProbe::new(100))
+            .unwrap()
+            .unwrap();
+        std::fs::write(
+            lease.job_dir().join(RECORD_MEETING_ID_FILE),
+            meeting.id.as_str(),
+        )
+        .unwrap();
+        lease
+            .fail_terminal(lib, "synthetic final save failure")
+            .unwrap();
+        lease.release(lib).unwrap();
+    }
+
     #[gpui::test]
     fn r86_restored_folder_confirmation_uses_plan_not_cached_missing_view(cx: &mut TestAppContext) {
-        use broscribe_core::lifecycle::{RECORD_MEETING_ID_FILE, journal_root};
-        use broscribe_core::queue::{Queue, RECORD_FINAL_KIND};
-        use broscribe_core::schema::Source;
-        use broscribe_platform::fakes::FakeProcessProbe;
+        use broscribe_core::lifecycle::journal_root;
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2691,27 +2720,7 @@ pub(crate) mod tests {
         meeting.source_id = Some(format!("recording:{session}"));
         let audio = folder.join(&meeting.recording.as_ref().unwrap().path);
         std::fs::write(&audio, b"synthetic primary audio").unwrap();
-        let queue = Queue::open(lib.root()).unwrap();
-        let job = lib
-            .write(|tx| {
-                tx.save_meeting(&meeting)?;
-                queue.enqueue(
-                    tx,
-                    RECORD_FINAL_KIND,
-                    session,
-                    json!({"session_id": session, "journal_dir": journal}),
-                )
-            })
-            .unwrap();
-        let lease = queue
-            .claim(&lib, &job, &FakeProcessProbe::new(100))
-            .unwrap()
-            .unwrap();
-        std::fs::write(lease.job_dir().join(RECORD_MEETING_ID_FILE), id.as_str()).unwrap();
-        lease
-            .fail_terminal(&lib, "synthetic final save failure")
-            .unwrap();
-        lease.release(&lib).unwrap();
+        fail_final_save(&lib, &meeting, session, &journal);
 
         let backup = dir.path().join("meeting-backup");
         std::fs::create_dir_all(&backup).unwrap();
@@ -2802,23 +2811,20 @@ pub(crate) mod tests {
         click(visual, "delete-recording-cancel", Role::Button);
     }
 
-    #[gpui::test]
-    fn r86_kept_recording_with_failed_transcription_shows_close_only_refusal(
+    fn kept_recording(
         cx: &mut TestAppContext,
-    ) {
-        use broscribe_core::schema::ProcessingStatus;
-        use serde_json::json;
-
-        let dir = tempfile::tempdir().unwrap();
+        dir: &Path,
+        status: ProcessingStatus,
+    ) -> (Entity<MeetingView>, VisualTestContext, Library, Meeting) {
         let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
-            dir.path(),
-            fixture::fake_cli(dir.path()),
+            dir,
+            fixture::fake_cli(dir),
         );
         let id = &synthetic.meeting;
         let mut meeting = lib.load_meeting(id).unwrap();
         fixture::with_recording(&mut meeting, &synthetic);
-        meeting.processing.status = ProcessingStatus::Failed;
+        meeting.processing.status = status;
         let rec = meeting.recording.as_mut().unwrap();
         rec.retention_override = Some(RetentionOverride::Keep);
         std::fs::write(lib.meeting_dir(id).unwrap().join(&rec.path), b"synthetic").unwrap();
@@ -2827,8 +2833,21 @@ pub(crate) mod tests {
         let (shell, window) =
             fixture::meeting_test_shell(cx, app, gpui::size(1440_u32.into(), 900_u32.into()));
         let view = shell.read_with(cx, |s, _| s.meeting_view().unwrap().clone());
-        let visual = &mut VisualTestContext::from_window(window, cx);
+        let visual = VisualTestContext::from_window(window, cx);
         visual.run_until_parked();
+        (view, visual, lib, meeting)
+    }
+
+    #[gpui::test]
+    fn r86_kept_recording_with_failed_transcription_shows_close_only_refusal(
+        cx: &mut TestAppContext,
+    ) {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (view, mut visual, lib, meeting) =
+            kept_recording(cx, dir.path(), ProcessingStatus::Failed);
+        let visual = &mut visual;
 
         let blocked = "Transcription failed for this recording, so it can’t be deleted now. Retry transcription, then delete it after it finishes.";
         fixture::reply(
@@ -2865,24 +2884,9 @@ pub(crate) mod tests {
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
-            cx,
-            dir.path(),
-            fixture::fake_cli(dir.path()),
-        );
-        let id = &synthetic.meeting;
-        let mut meeting = lib.load_meeting(id).unwrap();
-        fixture::with_recording(&mut meeting, &synthetic);
-        let rec = meeting.recording.as_mut().unwrap();
-        rec.retention_override = Some(RetentionOverride::Keep);
-        std::fs::write(lib.meeting_dir(id).unwrap().join(&rec.path), b"synthetic").unwrap();
-        lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
-        app.update(cx, |s, cx| s.open_meeting(id.clone(), cx));
-        let (shell, window) =
-            fixture::meeting_test_shell(cx, app, gpui::size(1440_u32.into(), 900_u32.into()));
-        let view = shell.read_with(cx, |s, _| s.meeting_view().unwrap().clone());
-        let visual = &mut VisualTestContext::from_window(window, cx);
-        visual.run_until_parked();
+        let (view, mut visual, _lib, meeting) =
+            kept_recording(cx, dir.path(), ProcessingStatus::Done);
+        let visual = &mut visual;
 
         let blocked = "BroScribe is briefly using this recording’s job folder. Try Delete recording again shortly.";
         let reply = json!({
@@ -3320,9 +3324,7 @@ pub(crate) mod tests {
 
     #[gpui::test]
     fn keep_recording_menu_explains_missing_audio_after_failed_final_save(cx: &mut TestAppContext) {
-        use broscribe_core::lifecycle::{RECORD_MEETING_ID_FILE, journal_root};
-        use broscribe_core::queue::RECORD_FINAL_KIND;
-        use broscribe_platform::fakes::FakeProcessProbe;
+        use broscribe_core::lifecycle::journal_root;
 
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
@@ -3341,27 +3343,7 @@ pub(crate) mod tests {
         meeting.source = Source::Recording;
         meeting.source_id = Some(format!("recording:{session}"));
         meeting.processing.status = ProcessingStatus::Done;
-        let queue = Queue::open(lib.root()).unwrap();
-        let job = lib
-            .write(|tx| {
-                tx.save_meeting(&meeting)?;
-                queue.enqueue(
-                    tx,
-                    RECORD_FINAL_KIND,
-                    session,
-                    serde_json::json!({ "session_id": session, "journal_dir": journal }),
-                )
-            })
-            .unwrap();
-        let lease = queue
-            .claim(&lib, &job, &FakeProcessProbe::new(100))
-            .unwrap()
-            .unwrap();
-        std::fs::write(lease.job_dir().join(RECORD_MEETING_ID_FILE), id.as_str()).unwrap();
-        lease
-            .fail_terminal(&lib, "synthetic final save failure")
-            .unwrap();
-        lease.release(&lib).unwrap();
+        fail_final_save(&lib, &meeting, session, &journal);
 
         app.update(cx, |state, cx| state.open_meeting(id, cx));
         let (_, window) =
@@ -3426,15 +3408,19 @@ pub(crate) mod tests {
                     .name
                     .contains("There is no recording to keep or delete.")
         }));
-        let retention_command = menu
-            .nodes
-            .iter()
-            .find(|node| node.name == "When the recording is deleted")
-            .unwrap()
-            .element_id
-            .as_deref()
-            .unwrap();
-        click(visual, retention_command, Role::MenuItem);
+        let click_retention = |visual: &mut VisualTestContext,
+                               menu: &crate::ui::a11y_tree::Tree| {
+            let retention_command = menu
+                .nodes
+                .iter()
+                .find(|node| node.name == "When the recording is deleted")
+                .unwrap()
+                .element_id
+                .as_deref()
+                .unwrap();
+            click(visual, retention_command, Role::MenuItem);
+        };
+        click_retention(visual, &menu);
         let button_bounds = |visual: &mut VisualTestContext, id: &str| {
             visual.update(|window, _| {
                 gpui::base::test_support::snapshots(window)
@@ -3532,15 +3518,7 @@ pub(crate) mod tests {
             });
             click(visual, "meeting-more", Role::Button);
             let menu = draw(visual);
-            let retention_command = menu
-                .nodes
-                .iter()
-                .find(|node| node.name == "When the recording is deleted")
-                .unwrap()
-                .element_id
-                .as_deref()
-                .unwrap();
-            click(visual, retention_command, Role::MenuItem);
+            click_retention(visual, &menu);
             let more = button_bounds(visual, "meeting-more");
             let panel = visual.debug_bounds("kit-popover-panel").unwrap();
             let aligned = (panel.right() - more.right()).abs() <= 1_u32.into();

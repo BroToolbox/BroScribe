@@ -180,7 +180,6 @@ impl ReviewView {
     pub(in crate::views::review) fn review_list(
         &self,
         content: impl IntoIterator<Item = AnyElement>,
-        has_rows: bool,
         kind: QueueSection,
         show_focus: bool,
         cx: &Context<Self>,
@@ -231,7 +230,7 @@ impl ReviewView {
             .flex()
             .flex_col()
             .flex_none()
-            .when(has_rows, |list| {
+            .when(rows > 0, |list| {
                 list.on_action(cx.listener(move |this, _: &OpenRowMenu, window, cx| {
                     if this.require_displayed_snapshot(snapshot, cx) {
                         this.open_selected_menu(window, cx);

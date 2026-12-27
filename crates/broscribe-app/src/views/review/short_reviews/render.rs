@@ -77,7 +77,6 @@ impl ReviewView {
                         )
                         .child(self.review_list(
                             rows,
-                            end > self.primary_len,
                             super::super::render::QueueSection::Short,
                             false,
                             cx,

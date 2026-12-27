@@ -1091,7 +1091,6 @@ mod tests {
 
     #[gpui::test]
     fn merge_comparison_keeps_the_reviewed_profiles_across_a_refresh(cx: &mut TestAppContext) {
-        use crate::ui::kit::dialog_gate::click;
         use gpui::component::Root;
 
         let dir = tempfile::tempdir().unwrap();
