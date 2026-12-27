@@ -36,6 +36,9 @@ if (Test-Path (Join-Path $ninjaDir 'ninja.exe')) {
   'CMAKE_GENERATOR=Ninja' | Add-Content $env:GITHUB_ENV
 }
 "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'bs')" | Add-Content $env:GITHUB_ENV
-# Dev/test builds keep line tables only: readable backtraces, much smaller
-# objects and PDBs, faster MSVC links. The release profile is unchanged.
-'CARGO_PROFILE_DEV_DEBUG=line-tables-only' | Add-Content $env:GITHUB_ENV
+# Default dev/test builds to line tables when the workflow did not specify
+# CARGO_PROFILE_DEV_DEBUG (release.yml keeps line tables; ci.yml sets 0).
+# The release profile is unchanged and keeps line-table PDBs for packaging.
+if ([string]::IsNullOrEmpty($env:CARGO_PROFILE_DEV_DEBUG)) {
+  'CARGO_PROFILE_DEV_DEBUG=line-tables-only' | Add-Content $env:GITHUB_ENV
+}

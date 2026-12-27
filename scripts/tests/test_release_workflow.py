@@ -471,6 +471,14 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("x86_64-pc-windows-msvc build --locked --workspace --release\n", win_rel)
         self.assertNotIn("CARGO_BUILD_JOBS", ci.split("\n  merge-gate:\n", 1)[0])
 
+    def test_ci_dev_debug_zero_stays_scoped_to_ci(self):
+        ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        parts = re.split(r"^  ([a-z-]+):\n", ci.split("\njobs:\n", 1)[1], flags=re.MULTILINE)
+        jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
+        for name in ("macos", "linux", "windows"):
+            self.assertRegex(jobs[name], r'(?m)^\s+CARGO_PROFILE_DEV_DEBUG: "0"$')
+        self.assertRegex(self.jobs["verify"], r"(?m)^\s+CARGO_PROFILE_DEV_DEBUG: line-tables-only$")
+
     def test_windows_timestamp_is_optional_and_a_missing_requested_timestamp_fails(self):
         signing = self.jobs["build"].split("        id: windows_sign", 1)[1].split("      - name:", 1)[0]
         self.assertIn("WINDOWS_TIMESTAMP_SERVER: ${{ vars.WINDOWS_TIMESTAMP_SERVER }}", signing)
