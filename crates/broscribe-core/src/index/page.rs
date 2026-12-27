@@ -520,23 +520,6 @@ impl Index {
     /// its own key. One row more than the page size is read, so a full page
     /// has a next cursor exactly when another row follows; that cursor
     /// carries the request's anchor on.
-    pub(super) fn read_page<T>(
-        &self,
-        kind: PageKind,
-        request: &CursorRequest,
-        uses_vectors: bool,
-        fingerprint: impl FnOnce(&mut QueryFingerprint) -> Result<()>,
-        read: impl FnOnce(Option<&PageKey>, usize) -> Result<Vec<(T, PageKey)>>,
-    ) -> Result<Page<T>> {
-        self.read_page_with_snapshot(
-            kind,
-            request,
-            uses_vectors,
-            fingerprint,
-            |_, after, take| read(after, take),
-        )
-    }
-
     pub(super) fn read_page_with_snapshot<T>(
         &self,
         kind: PageKind,
@@ -592,10 +575,7 @@ impl Index {
             let mut rows = read(&snap, after.as_ref().map(|s| &s.key), size + 1)?;
             let next_cursor = if rows.len() > size {
                 rows.truncate(size);
-                let key = rows
-                    .last()
-                    .map(|(_, key)| key.clone())
-                    .ok_or_else(|| Error::Internal("empty page with more rows".into()))?;
+                let key = rows[size - 1].1.clone();
                 let state = CursorState {
                     v: CURSOR_FORMAT,
                     kind,

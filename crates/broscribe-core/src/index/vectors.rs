@@ -58,6 +58,9 @@ pub const COMPACT_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
 const F32_MIGRATION_KEY: &str = "f32_migration";
 const F32_MIGRATION_ROWS: &str = "rows";
 const F32_MIGRATION_COMPACT: &str = "compact";
+const F32_BATCH_AFTER: &str = "SELECT model, text_sha256, vector FROM vectors
+    WHERE (model, text_sha256) > (?1, ?2) AND dim > 0 AND length(vector) = dim * 4
+    ORDER BY model, text_sha256 LIMIT ?3";
 
 /// Outcome of [`VectorCache::compact_migrated_cache`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,14 +130,9 @@ impl VectorCache {
         let dir = lib_root.join(paths::INDEX_DIR);
         fs::create_dir_all(&dir).map_err(|e| Error::io_at(&dir, e))?;
         let path = Self::path(lib_root);
-        match open_conn(&path, true, max_payload_bytes) {
+        match open_conn(&path, max_payload_bytes) {
             Ok(conn) => Ok(Self { conn }),
-            Err(e)
-                if matches!(
-                    e.sqlite_error_code(),
-                    Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
-                ) =>
-            {
+            Err(e) if super::is_corrupt_sqlite(&e) => {
                 for p in [path.clone(), journal_path_for(&path)] {
                     match fs::remove_file(&p) {
                         Ok(()) => {}
@@ -142,7 +140,7 @@ impl VectorCache {
                         Err(e) => return Err(Error::io_at(&p, e)),
                     }
                 }
-                open_conn(&path, true, max_payload_bytes)
+                open_conn(&path, max_payload_bytes)
                     .map(|conn| Self { conn })
                     .map_err(db)
             }
@@ -154,22 +152,7 @@ impl VectorCache {
     /// or initializing a zero-byte file. Replays any hot rollback journal;
     /// returns `Ok(None)` when absent or empty (`page_count == 0`).
     fn open_existing(lib_root: &Path) -> Result<Option<Self>> {
-        let path = Self::path(lib_root);
-        let len = match fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => meta.len(),
-            _ => return Ok(None),
-        };
-        if len == 0 {
-            return Ok(None);
-        }
-        match open_existing_conn(&path) {
-            Ok(Some(conn)) => Ok(Some(Self { conn })),
-            Ok(None) => Ok(None),
-            Err(e) if e.sqlite_error_code() == Some(ErrorCode::CannotOpen) && !path.is_file() => {
-                Ok(None)
-            }
-            Err(e) => Err(db(e)),
-        }
+        Self::probe_existing(lib_root).map_err(db)
     }
 
     /// Opens an existing initialized cache read-write without creating `.index/`
@@ -178,27 +161,23 @@ impl VectorCache {
     /// [`Self::open_for_batch`] once the first accepted batch is ready so its
     /// page size fits the model.
     pub(crate) fn open_if_initialized(lib_root: &Path) -> Result<Option<Self>> {
+        match Self::probe_existing(lib_root) {
+            Err(e) if super::is_corrupt_sqlite(&e) => Ok(None),
+            result => result.map_err(db),
+        }
+    }
+
+    fn probe_existing(lib_root: &Path) -> rusqlite::Result<Option<Self>> {
         let path = Self::path(lib_root);
-        let len = match fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => meta.len(),
-            _ => return Ok(None),
-        };
-        if len == 0 {
+        if !fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
             return Ok(None);
         }
         match open_existing_conn(&path) {
-            Ok(Some(conn)) => Ok(Some(Self { conn })),
-            Ok(None) => Ok(None),
-            Err(e)
-                if matches!(
-                    e.sqlite_error_code(),
-                    Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
-                ) || (e.sqlite_error_code() == Some(ErrorCode::CannotOpen)
-                    && !path.is_file()) =>
-            {
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::CannotOpen) && !path.is_file() => {
                 Ok(None)
             }
-            Err(e) => Err(db(e)),
+            Ok(cache) => Ok(cache.map(|conn| Self { conn })),
+            Err(e) => Err(e),
         }
     }
 
@@ -245,11 +224,7 @@ impl VectorCache {
             }
             Err(e) => return Err(db(e)),
         };
-        let compatible = matches!(
-            version.as_deref().and_then(|v| v.parse::<u32>().ok()),
-            Some(CACHE_SCHEMA_VERSION | LEGACY_F32_SCHEMA_VERSION)
-        );
-        if !compatible {
+        if !version.as_deref().is_some_and(is_readable_schema_version) {
             return Ok(HashSet::new());
         }
         let mut stmt =
@@ -525,12 +500,7 @@ impl VectorCache {
         let mut rows: Vec<(String, String, Vec<u8>)> = {
             // Two queries so SQLite uses a PRIMARY KEY seek instead of a scan.
             let (sql, params): (&str, Vec<&dyn rusqlite::ToSql>) = match cursor.as_ref() {
-                Some((cm, ch)) => (
-                    "SELECT model, text_sha256, vector FROM vectors
-                     WHERE (model, text_sha256) > (?1, ?2) AND dim > 0 AND length(vector) = dim * 4
-                     ORDER BY model, text_sha256 LIMIT ?3",
-                    vec![cm, ch, &fetch_limit],
-                ),
+                Some((cm, ch)) => (F32_BATCH_AFTER, vec![cm, ch, &fetch_limit]),
                 None => (
                     "SELECT model, text_sha256, vector FROM vectors
                      WHERE dim > 0 AND length(vector) = dim * 4
@@ -925,10 +895,7 @@ impl VectorCache {
                 .unwrap();
             for (model, hash, mut v) in entries.iter().cloned() {
                 normalize(&mut v);
-                let mut blob = Vec::with_capacity(v.len() * 4);
-                for x in &v {
-                    blob.extend_from_slice(&x.to_le_bytes());
-                }
+                let blob = encode_f32_vector(&v);
                 stmt.execute(params![model, hash, v.len() as i64, blob])
                     .unwrap();
             }
@@ -1098,7 +1065,7 @@ fn encode_vector(v: &[f32]) -> Vec<u8> {
 }
 
 /// Legacy v1 little-endian `f32` encoding, kept for migration tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn encode_f32_vector(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);
     for x in v {
@@ -1621,15 +1588,12 @@ fn open_existing_conn(path: &Path) -> rusqlite::Result<Option<Connection>> {
     init_open_conn(conn, pages, 0).map(Some)
 }
 
-/// Opens the cache database (creating when `create` is true) and brings its
-/// layout up to date.
-fn open_conn(path: &Path, create: bool, max_payload_bytes: usize) -> rusqlite::Result<Connection> {
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+/// Opens or creates the cache database and brings its layout up to date.
+fn open_conn(path: &Path, max_payload_bytes: usize) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
-    if create {
-        flags |= OpenFlags::SQLITE_OPEN_CREATE;
-    }
     let conn = Connection::open_with_flags(path, flags)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -1794,10 +1758,10 @@ mod tests {
         assert_eq!(readonly_uri(path), "file:/a/%FF/idx.sqlite?mode=ro");
     }
 
-    #[test]
-    fn prune_against_index_removes_unreferenced_without_buffering_hashes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = Library::open(tmp.path()).unwrap();
+    fn pruning_fixture(
+        lib: &Library,
+        text: &str,
+    ) -> (crate::MeetingId, crate::index::Index, String) {
         let mut meeting = crate::schema::Meeting::new(
             crate::MeetingId::parse("m-000001").unwrap(),
             crate::schema::Source::Recording,
@@ -1809,7 +1773,7 @@ mod tests {
             speaker: None,
             start: 0.0,
             end: 2.0,
-            text: "Hello world from synthetic test".into(),
+            text: text.into(),
             original_text: None,
             words: vec![],
             speech_overlap: vec![],
@@ -1820,7 +1784,7 @@ mod tests {
         })
         .unwrap();
         lib.write(|tx| crate::index::Index::rebuild(tx)).unwrap();
-        let mut idx = crate::index::Index::open(lib.root()).unwrap();
+        let idx = crate::index::Index::open(lib.root()).unwrap();
         let kept_hash = idx
             .pending_windows("m", None)
             .unwrap()
@@ -1828,6 +1792,14 @@ mod tests {
             .next()
             .unwrap()
             .text_sha256;
+        (meeting.id, idx, kept_hash)
+    }
+
+    #[test]
+    fn prune_against_index_removes_unreferenced_without_buffering_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let (_, mut idx, kept_hash) = pruning_fixture(&lib, "Hello world from synthetic test");
 
         let mut cache = VectorCache::open(lib.root()).unwrap();
         lib.write(|tx| {
@@ -1890,36 +1862,8 @@ mod tests {
             Err(e) => panic!("unexpected create_dir error: {e}"),
         }
         let lib = Library::open(&non_utf8_root).unwrap();
-        let mut meeting = crate::schema::Meeting::new(
-            crate::MeetingId::parse("m-000001").unwrap(),
-            crate::schema::Source::Recording,
-            crate::schema::now(),
-        );
-        meeting.segments.push(crate::schema::Segment {
-            id: 1,
-            track: "system".into(),
-            speaker: None,
-            start: 0.0,
-            end: 2.0,
-            text: "Hello from non-UTF-8 library".into(),
-            original_text: None,
-            words: vec![],
-            speech_overlap: vec![],
-        });
-        lib.write(|tx| {
-            tx.create_meeting_dir(&meeting)?;
-            tx.save_meeting(&meeting)
-        })
-        .unwrap();
-        lib.write(|tx| crate::index::Index::rebuild(tx)).unwrap();
-        let mut idx = crate::index::Index::open(lib.root()).unwrap();
-        let kept_hash = idx
-            .pending_windows("m", None)
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap()
-            .text_sha256;
+        let (meeting_id, mut idx, kept_hash) =
+            pruning_fixture(&lib, "Hello from non-UTF-8 library");
         let mut cache = VectorCache::open(lib.root()).unwrap();
         lib.write(|tx| {
             cache.insert(
@@ -1936,7 +1880,7 @@ mod tests {
         assert_eq!(report.vectors_pruned, 1);
         assert_eq!(cache.count(None).unwrap(), 1);
         lib.write(|tx| {
-            idx.remove_meeting(tx, &meeting.id)?;
+            idx.remove_meeting(tx, &meeting_id)?;
             idx.prune_vectors(tx)
         })
         .unwrap();
@@ -2312,12 +2256,8 @@ mod tests {
         let plan: String = cache
             .conn
             .query_row(
-                "EXPLAIN QUERY PLAN
-                 SELECT model, text_sha256, dim, vector FROM vectors
-                 WHERE (model, text_sha256) > ('m', '0000')
-                   AND dim > 0 AND length(vector) = dim * 4
-                 ORDER BY model, text_sha256 LIMIT 3",
-                [],
+                &format!("EXPLAIN QUERY PLAN {F32_BATCH_AFTER}"),
+                params!["m", "0000", 3_i64],
                 |r| r.get(3),
             )
             .unwrap();
@@ -2503,34 +2443,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
-        let mut m = crate::schema::Meeting::new(
-            crate::MeetingId::parse("m-000001").unwrap(),
-            crate::schema::Source::Import,
-            crate::schema::now(),
-        );
-        m.segments.push(crate::schema::Segment {
-            id: 1,
-            track: "system".into(),
-            speaker: None,
-            start: 0.0,
-            end: 2.0,
-            text: "Budget discussion for product roadmap.".into(),
-            original_text: None,
-            words: vec![],
-            speech_overlap: vec![],
-        });
-        lib.write(|tx| {
-            tx.create_meeting_dir(&m)?;
-            tx.save_meeting(&m)?;
-            Index::rebuild(tx)
-        })
-        .unwrap();
-        let hash = Index::open_readonly(lib.root())
-            .unwrap()
-            .pending_windows("m", None)
-            .unwrap()[0]
-            .text_sha256
-            .clone();
+        let (meeting_id, hash) = seed_single_meeting_with_window(&lib);
 
         // Store a 4-d f16 vector (8 bytes); a 2-d query (whose f32 len is also 8 bytes)
         // must NOT match it in either unfiltered or filtered semantic search.
@@ -2549,7 +2462,7 @@ mod tests {
         };
         assert!(idx.search(&q2).unwrap().is_empty());
         let mut q2_filtered = q2.clone();
-        q2_filtered.meeting = Some(m.id.clone());
+        q2_filtered.meeting = Some(meeting_id.clone());
         assert!(idx.search(&q2_filtered).unwrap().is_empty());
 
         // Vice versa: a 2-d legacy f32 vector (8 bytes) must NOT match a 4-d query.
@@ -2568,7 +2481,7 @@ mod tests {
         };
         assert!(idx.search(&q4).unwrap().is_empty());
         let mut q4_filtered = q4.clone();
-        q4_filtered.meeting = Some(m.id);
+        q4_filtered.meeting = Some(meeting_id);
         assert!(idx.search(&q4_filtered).unwrap().is_empty());
     }
 
@@ -2589,12 +2502,9 @@ mod tests {
 
     fn staged_temps_in(lib_root: &Path) -> Vec<String> {
         let dir = lib_root.join(paths::INDEX_DIR);
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return Vec::new();
-        };
-        entries
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
             .filter(|name| name.starts_with(".vectors.sqlite.tmp-"))
             .collect()
     }
@@ -2705,6 +2615,28 @@ mod tests {
         assert!(!VectorCache::path(lib.root()).exists());
     }
 
+    fn cache_for_compaction(path: &Path, instance_digit: &str, revision: &str) -> Connection {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = DELETE;
+             PRAGMA synchronous = OFF;",
+        )
+        .unwrap();
+        conn.execute_batch(DDL).unwrap();
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES
+                ('schema_version', '2'),
+                ('instance', ?1),
+                ('revision', ?2),
+                ('f32_migration', 'compact')",
+            params![instance_digit.repeat(32), revision],
+        )
+        .unwrap();
+        conn
+    }
+
     #[test]
     fn compaction_checks_headroom_shrinks_upgrades_page_size_and_preserves_cursors() {
         use crate::index::{CursorRequest, Index, QueryVector, SearchMode, SearchQuery};
@@ -2748,25 +2680,8 @@ mod tests {
 
         // Build a 4 KiB-page v2 cache with freed/half-empty pages waiting for compaction.
         let path = VectorCache::path(lib.root());
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
         {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "PRAGMA page_size = 4096;
-                 PRAGMA journal_mode = DELETE;
-                 PRAGMA synchronous = OFF;",
-            )
-            .unwrap();
-            conn.execute_batch(DDL).unwrap();
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES
-                    ('schema_version', '2'),
-                    ('instance', ?1),
-                    ('revision', '7'),
-                    ('f32_migration', 'compact')",
-                ["b".repeat(32)],
-            )
-            .unwrap();
+            let conn = cache_for_compaction(&path, "b", "7");
             let mut stmt = conn
                 .prepare("INSERT INTO vectors(model, text_sha256, dim, vector) VALUES (?1, ?2, 1024, ?3)")
                 .unwrap();
@@ -2964,6 +2879,14 @@ mod tests {
         assert!(staged_temps_in(lib.root()).is_empty());
     }
 
+    fn seed_v1_model_m(lib: &Library, owned: &[(String, Vec<f32>)]) {
+        let borrowed: Vec<(&str, &str, Vec<f32>)> = owned
+            .iter()
+            .map(|(h, v)| ("m", h.as_str(), v.clone()))
+            .collect();
+        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+    }
+
     #[test]
     fn compaction_defers_for_active_writer_and_preserves_pre_handoff_writes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2975,11 +2898,7 @@ mod tests {
                 (format!("h-{i:04}"), v)
             })
             .collect();
-        let borrowed: Vec<(&str, &str, Vec<f32>)> = owned
-            .iter()
-            .map(|(h, v)| ("m", h.as_str(), v.clone()))
-            .collect();
-        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+        seed_v1_model_m(&lib, &owned);
         VectorCache::convert_f32_in_turns(&lib, None, &mut None, || false).unwrap();
         assert!(VectorCache::needs_compaction(lib.root()).unwrap());
 
@@ -3029,11 +2948,7 @@ mod tests {
         let owned: Vec<(String, Vec<f32>)> = (0..total_rows)
             .map(|i| (format!("h-{i:05}"), vec![1.0, 0.0]))
             .collect();
-        let borrowed: Vec<(&str, &str, Vec<f32>)> = owned
-            .iter()
-            .map(|(h, v)| ("m", h.as_str(), v.clone()))
-            .collect();
-        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+        seed_v1_model_m(&lib, &owned);
 
         let mut cursor = None;
         let first =
@@ -3122,25 +3037,8 @@ mod tests {
         let tmp2 = tempfile::tempdir().unwrap();
         let lib2 = Library::open(tmp2.path()).unwrap();
         let path2 = VectorCache::path(lib2.root());
-        fs::create_dir_all(path2.parent().unwrap()).unwrap();
         {
-            let conn = Connection::open(&path2).unwrap();
-            conn.execute_batch(
-                "PRAGMA page_size = 4096;
-                 PRAGMA journal_mode = DELETE;
-                 PRAGMA synchronous = OFF;",
-            )
-            .unwrap();
-            conn.execute_batch(DDL).unwrap();
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES
-                    ('schema_version', '2'),
-                    ('instance', ?1),
-                    ('revision', '9'),
-                    ('f32_migration', 'compact')",
-                ["d".repeat(32)],
-            )
-            .unwrap();
+            let conn = cache_for_compaction(&path2, "d", "9");
             let small_blob = encode_vector(&[0.5f32; 16]);
             conn.execute(
                 "INSERT INTO vectors(model, text_sha256, dim, vector) VALUES ('m', 's-1', 16, ?1)",
@@ -3176,11 +3074,7 @@ mod tests {
         let owned: Vec<(String, Vec<f32>)> = (0..5usize)
             .map(|i| (format!("h-{i:04}"), vec![1.0, 0.0, 0.0, 0.0]))
             .collect();
-        let borrowed: Vec<(&str, &str, Vec<f32>)> = owned
-            .iter()
-            .map(|(h, v)| ("m", h.as_str(), v.clone()))
-            .collect();
-        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+        seed_v1_model_m(&lib, &owned);
 
         let guard = crate::lock::LibraryLock::acquire(lib.root(), Duration::ZERO).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3245,11 +3139,7 @@ mod tests {
                 (format!("h-{i:05}"), v.to_vec())
             })
             .collect();
-        let borrowed: Vec<(&str, &str, Vec<f32>)> = owned
-            .iter()
-            .map(|(h, v)| ("m", h.as_str(), v.clone()))
-            .collect();
-        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+        seed_v1_model_m(&lib, &owned);
         VectorCache::convert_f32_in_turns(&lib, None, &mut None, || false).unwrap();
         assert!(VectorCache::needs_compaction(lib.root()).unwrap());
         let page_size: i64 = Connection::open(VectorCache::path(lib.root()))
@@ -3326,25 +3216,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
         let path = VectorCache::path(lib.root());
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
         {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "PRAGMA page_size = 4096;
-                 PRAGMA journal_mode = DELETE;
-                 PRAGMA synchronous = OFF;",
-            )
-            .unwrap();
-            conn.execute_batch(DDL).unwrap();
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES
-                    ('schema_version', '2'),
-                    ('instance', ?1),
-                    ('revision', '7'),
-                    ('f32_migration', 'compact')",
-                ["e".repeat(32)],
-            )
-            .unwrap();
+            let conn = cache_for_compaction(&path, "e", "7");
             let blob = encode_vector(&[1.0, 0.0, 0.0, 0.0]);
             conn.execute_batch("BEGIN IMMEDIATE").unwrap();
             {

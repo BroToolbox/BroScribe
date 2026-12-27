@@ -457,7 +457,7 @@ fn windows_find_their_own_lines_without_an_index_on_them() {
 #[test]
 fn layout_13_answers_while_its_meetings_are_indexed_in_steps() {
     let (_tmp, lib) = setup();
-    let first = with_enrichment(
+    let mut m = with_enrichment(
         with_notes(),
         "fake",
         None,
@@ -470,7 +470,6 @@ fn layout_13_answers_while_its_meetings_are_indexed_in_steps() {
         at_s: 1.0,
         label: Some("Zebra date".into()),
     }];
-    let mut m = first.clone();
     m.enrichment.as_mut().unwrap().summary = "{{S2}} spoke".into();
     lib.write(|tx| {
         tx.save_meeting(&m)?;

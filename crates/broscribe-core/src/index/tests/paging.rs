@@ -1030,15 +1030,7 @@ fn search_page_cached_reuses_ranking_across_pages_and_invalidates_on_mismatch() 
     let r = reader(&lib);
 
     for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
-        let q = SearchQuery {
-            text: Some("budget".into()),
-            mode,
-            query_vector: Some(QueryVector {
-                model: "m".into(),
-                vector: vec![1.0, 0.0],
-            }),
-            ..SearchQuery::default()
-        };
+        let q = budget(mode);
         let expected = r.search(&q).unwrap();
         assert!(expected.len() >= 4);
 
@@ -1083,15 +1075,7 @@ fn search_page_cached_reuses_ranking_across_pages_and_invalidates_on_mismatch() 
     }
 
     // Mutating the vector cache invalidates the cached ranking on a fresh page 1.
-    let q = SearchQuery {
-        text: Some("budget".into()),
-        mode: SearchMode::Semantic,
-        query_vector: Some(QueryVector {
-            model: "m".into(),
-            vector: vec![1.0, 0.0],
-        }),
-        ..SearchQuery::default()
-    };
+    let q = budget(SearchMode::Semantic);
     reset_fused_ranking_calls();
     let (_, ranking) = r
         .search_page_cached(&q, &CursorRequest::first(2), None)

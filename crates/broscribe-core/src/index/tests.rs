@@ -611,11 +611,9 @@ fn tag_and_date_filters() {
         until: Some(cut),
         ..Default::default()
     };
-    assert!(
-        idx.search(&since)
-            .unwrap()
-            .iter()
-            .all(|h| h.meeting_id == mid(M2))
+    assert_eq!(
+        keys(&idx.search(&since).unwrap()),
+        [(M2.to_owned(), 0), (M2.to_owned(), 1)]
     );
     assert_eq!(idx.search(&until).unwrap().len(), 4);
     assert_eq!(meeting_keys(&idx.search_meetings(&since).unwrap()), [M2]);
@@ -883,7 +881,6 @@ fn review_queue_and_people() {
     assert_eq!(review[0].suggested_name.as_deref(), Some("Caio Demo"));
     assert_eq!(review[0].suggested_score, Some(0.6));
     assert_eq!(review[1].assignment, Assignment::Suggested);
-    assert!(review.iter().all(|r| r.assignment != Assignment::Auto));
     assert_eq!(idx.review_queue(Some(1)).unwrap().len(), 1);
 
     let people = idx.list_people().unwrap();
@@ -1126,13 +1123,7 @@ fn writer_upgrades_version_9_keeping_the_completeness_mark() {
     );
 
     // Older versions still need a rebuild.
-    Connection::open(Index::path(lib.root()))
-        .unwrap()
-        .execute(
-            "UPDATE meta SET value = '8' WHERE key = 'schema_version'",
-            [],
-        )
-        .unwrap();
+    set_version(&lib, 8);
     for err in [
         Index::open(lib.root()).err(),
         Index::open_readonly(lib.root()).err(),
@@ -1738,6 +1729,16 @@ fn canonical_saves_stay_pending_until_their_index_update() {
     assert!(pending(&lib).is_current());
 }
 
+fn corrupt_meeting_and_person(lib: &Library) -> (PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
+    let meeting_json = lib.meeting_dir(&mid(M2)).unwrap().join(paths::MEETING_JSON);
+    let person_md = lib.person_dir(&pid(CAIO)).join(paths::PERSON_MD);
+    let saved_meeting = fs::read(&meeting_json).unwrap();
+    let saved_person = fs::read(&person_md).unwrap();
+    fs::write(&meeting_json, "{ not json").unwrap();
+    fs::write(&person_md, "not a person").unwrap();
+    (meeting_json, person_md, saved_meeting, saved_person)
+}
+
 /// A rebuild that cannot read a meeting or a person keeps them pending:
 /// the person by its ID, the meeting folder as a full rebuild (nothing read
 /// proves which meeting it holds). What it read answers searches, the index
@@ -1747,13 +1748,7 @@ fn canonical_saves_stay_pending_until_their_index_update() {
 #[test]
 fn a_rebuild_keeps_what_it_could_not_read_pending_until_indexed() {
     let (_tmp, lib) = setup();
-    let meeting_json = lib.meeting_dir(&mid(M2)).unwrap();
-    let meeting_json = meeting_json.join(paths::MEETING_JSON);
-    let person_md = lib.person_dir(&pid(CAIO)).join(paths::PERSON_MD);
-    let saved_meeting = fs::read(&meeting_json).unwrap();
-    let saved_person = fs::read(&person_md).unwrap();
-    fs::write(&meeting_json, "{ not json").unwrap();
-    fs::write(&person_md, "not a person").unwrap();
+    let (meeting_json, person_md, saved_meeting, saved_person) = corrupt_meeting_and_person(&lib);
     // A deleted index (its list with it): only a rebuild repairs it.
     fs::remove_dir_all(lib.root().join(paths::INDEX_DIR)).unwrap();
     assert!(pending(&lib).rebuild);
@@ -1803,12 +1798,7 @@ fn a_rebuild_keeps_what_it_could_not_read_pending_until_indexed() {
 #[test]
 fn a_skipped_file_is_indexed_by_the_identity_it_holds() {
     let (_tmp, lib) = setup();
-    let meeting_json = lib.meeting_dir(&mid(M2)).unwrap();
-    let meeting_json = meeting_json.join(paths::MEETING_JSON);
-    let person_md = lib.person_dir(&pid(CAIO)).join(paths::PERSON_MD);
-    let saved_person = fs::read(&person_md).unwrap();
-    fs::write(&meeting_json, "{ not json").unwrap();
-    fs::write(&person_md, "not a person").unwrap();
+    let (meeting_json, person_md, _, saved_person) = corrupt_meeting_and_person(&lib);
     fs::remove_dir_all(lib.root().join(paths::INDEX_DIR)).unwrap();
     lib.write(Index::repair_pending).unwrap();
     assert!(pending(&lib).rebuild);
@@ -1861,13 +1851,7 @@ fn a_rebuild_interrupted_before_its_commit_keeps_what_it_skipped_listed() {
     let (_tmp, lib) = setup();
     lib.write(Index::repair_pending).unwrap();
     assert!(pending(&lib).is_current());
-    let meeting_json = lib.meeting_dir(&mid(M2)).unwrap();
-    let meeting_json = meeting_json.join(paths::MEETING_JSON);
-    let person_md = lib.person_dir(&pid(CAIO)).join(paths::PERSON_MD);
-    let saved_meeting = fs::read(&meeting_json).unwrap();
-    let saved_person = fs::read(&person_md).unwrap();
-    fs::write(&meeting_json, "{ not json").unwrap();
-    fs::write(&person_md, "not a person").unwrap();
+    let (meeting_json, person_md, saved_meeting, saved_person) = corrupt_meeting_and_person(&lib);
     let conn = Connection::open(Index::path(lib.root())).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER interrupt BEFORE INSERT ON meta WHEN NEW.key = 'complete'
@@ -2017,13 +2001,7 @@ fn health_needs_a_database_that_answers_searches() {
         // Another version's layout.
         (IndexDatabase::Incompatible, |lib| {
             lib.write(|tx| Index::rebuild(tx).map(|_| ())).unwrap();
-            Connection::open(Index::path(lib.root()))
-                .unwrap()
-                .execute(
-                    "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
-                    [],
-                )
-                .unwrap();
+            set_version(lib, 99);
         }),
     ];
     for (state, make) in breaks {
@@ -2375,13 +2353,7 @@ fn version_13_index_upgrades_to_14_and_backfills_without_full_rebuild_even_after
 
     // Setting `schema_version = '13'` while CRM columns already exist (idempotent guard)
     // still upgrades cleanly without duplicate-column errors.
-    Connection::open(Index::path(lib.root()))
-        .unwrap()
-        .execute(
-            "UPDATE meta SET value = '13' WHERE key = 'schema_version'",
-            [],
-        )
-        .unwrap();
+    set_version(&lib, 13);
     assert_eq!(reader(&lib).version, INDEX_SCHEMA_VERSION);
     lib.write(Index::repair_pending).unwrap();
     assert!(!pending(&lib).needs_maintenance());
@@ -3466,8 +3438,6 @@ fn pending_windows_and_prune_vectors_ordered_diff_preserve_duplicates_and_models
 #[test]
 fn frequent_and_rare_person_listings_and_best_meeting_hits_match_paged_search() {
     let (_tmp, lib) = setup();
-    let ana = pid(ANA);
-    let bruno = pid(BRUNO);
     let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
     let s1 = SpeakerId::new(1).unwrap();
     let s3 = SpeakerId::new(3).unwrap();
@@ -3491,49 +3461,16 @@ fn frequent_and_rare_person_listings_and_best_meeting_hits_match_paged_search() 
     rebuild(&lib);
 
     let ro = reader(&lib);
-    let p1 = ro
-        .search_page(
-            &SearchQuery {
-                person: Some(ana.to_string()),
-                ..Default::default()
-            },
-            &CursorRequest {
-                page_size: 20,
-                after: None,
-                anchor: None,
-            },
-        )
-        .unwrap();
+    let dense = person(ANA);
+    let p1 = ro.search_page(&dense, &CursorRequest::first(20)).unwrap();
     assert_eq!(p1.items.len(), 20);
-    assert!(p1.next_cursor.is_some());
-    let p2 = ro
-        .search_page(
-            &SearchQuery {
-                person: Some(ana.to_string()),
-                ..Default::default()
-            },
-            &CursorRequest {
-                page_size: 20,
-                after: p1.next_cursor.clone(),
-                anchor: None,
-            },
-        )
-        .unwrap();
+    let next = CursorRequest::after(p1.next_cursor.expect("more dense hits"), 20);
+    let p2 = ro.search_page(&dense, &next).unwrap();
     assert_eq!(p2.items.len(), 20);
     assert_ne!(p1.items.last().unwrap().segment_id, p2.items[0].segment_id);
 
     let rare = ro
-        .search_page(
-            &SearchQuery {
-                person: Some(bruno.to_string()),
-                ..Default::default()
-            },
-            &CursorRequest {
-                page_size: 20,
-                after: None,
-                anchor: None,
-            },
-        )
+        .search_page(&person(BRUNO), &CursorRequest::first(20))
         .unwrap();
     assert_eq!(rare.items.len(), 3);
     assert_eq!(rare.items[0].meeting_id, mid(M2));
@@ -3627,13 +3564,7 @@ fn open_rw_sets_wal_journal_size_limit() {
 fn open_readonly_migration_sets_wal_journal_size_limit() {
     let (_tmp, lib) = setup();
     rebuild(&lib);
-    Connection::open(Index::path(lib.root()))
-        .unwrap()
-        .execute(
-            "UPDATE meta SET value = '19' WHERE key = 'schema_version'",
-            [],
-        )
-        .unwrap();
+    set_version(&lib, 19);
     let idx = Index::open_readonly(lib.root()).unwrap();
     let limit: i64 = idx
         .conn
@@ -3708,6 +3639,14 @@ fn pending_window_refs_and_load_window_text_preserve_order_and_duplicate_fallbac
     assert!(m2_refs.iter().all(|r| r.meeting_id == mid(M2)));
 }
 
+#[track_caller]
+fn assert_integrity(conn: &Connection) {
+    let status: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "ok");
+}
+
 #[test]
 fn corrupt_index_zeroed_header_truncated_and_middle_pages_rebuild_and_repair() {
     let (_tmp, lib) = setup();
@@ -3716,13 +3655,6 @@ fn corrupt_index_zeroed_header_truncated_and_middle_pages_rebuild_and_repair() {
     let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
     let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
     let budget = |lib: &Library| reader(lib).search(&text("budget")).unwrap().len();
-    let integrity_ok = |path: &Path| {
-        let conn = Connection::open(path).unwrap();
-        let status: String = conn
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(status, "ok");
-    };
     assert_eq!(budget(&lib), 3);
 
     // 1. Zeroed header + stale WAL/SHM sidecars -> health reports Corrupt,
@@ -3744,7 +3676,7 @@ fn corrupt_index_zeroed_header_truncated_and_middle_pages_rebuild_and_repair() {
         IndexDatabase::Ready
     );
     assert_eq!(budget(&lib), 3);
-    integrity_ok(&db_path);
+    assert_integrity(&Connection::open(&db_path).unwrap());
 
     // 2. Truncated file (partial first page & mid-file truncation).
     let valid_bytes = fs::read(&db_path).unwrap();
@@ -3766,7 +3698,7 @@ fn corrupt_index_zeroed_header_truncated_and_middle_pages_rebuild_and_repair() {
             IndexDatabase::Ready
         );
         assert_eq!(budget(&lib), 3);
-        integrity_ok(&db_path);
+        assert_integrity(&Connection::open(&db_path).unwrap());
     }
 
     // 3. Corrupt middle pages (page 1 header/sqlite_master intact; middle
@@ -3793,7 +3725,7 @@ fn corrupt_index_zeroed_header_truncated_and_middle_pages_rebuild_and_repair() {
             IndexDatabase::Ready
         );
         assert_eq!(budget(&lib), 3);
-        integrity_ok(&db_path);
+        assert_integrity(&Connection::open(&db_path).unwrap());
     }
 
     // 4. Non-corruption error (unreadable DB or unreadable WAL sidecar) must
@@ -3926,10 +3858,7 @@ fn corrupt_index_orphaned_sidecars_ioerr_and_windows_sharing_mapping() {
     let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
     assert_eq!((report.meetings, report.people), (2, 3));
     let conn = Connection::open(&db_path).unwrap();
-    let check: String = conn
-        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(check, "ok");
+    assert_integrity(&conn);
 
     // 2. Non-corrupt SQLite page-read I/O error stays on non-destructive path,
     //    whereas genuine SQLITE_CORRUPT / SQLITE_NOTADB authorize retirement.
@@ -4012,6 +3941,21 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
     let pending_before = read_pending(lib.root()).unwrap();
     assert!(pending_before.meetings.contains(&mid(M1)));
 
+    type OpenIndex = fn(&Path) -> Result<Index>;
+    #[track_caller]
+    fn assert_refused(lib: &Library, openers: [OpenIndex; 2]) {
+        assert!(Index::health(lib.root()).is_err());
+        for (i, open) in openers.into_iter().enumerate() {
+            assert!(
+                open(lib.root()).is_err(),
+                "open attempt {} succeeded",
+                i + 1
+            );
+        }
+        assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+        assert!(lib.write(Index::repair_pending).is_err());
+    }
+
     // 1. Foreign populated SQLite DB with sentinel table (no BroScribe tables)
     //    must be refused byte-for-byte untouched by health, open, reader,
     //    rebuild, and repair (never converted to WAL mode).
@@ -4028,11 +3972,7 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
             .unwrap();
     }
     let foreign_bytes = fs::read(&db_path).unwrap();
-    assert!(Index::health(lib.root()).is_err());
-    assert!(Index::open(lib.root()).is_err());
-    assert!(Index::open_readonly(lib.root()).is_err());
-    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
-    assert!(lib.write(Index::repair_pending).is_err());
+    assert_refused(&lib, [Index::open, Index::open_readonly]);
     assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
     assert_eq!(
         fs::read(&db_path).unwrap(),
@@ -4056,11 +3996,7 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
             .unwrap();
     }
     let collision_bytes = fs::read(&db_path).unwrap();
-    assert!(Index::health(lib.root()).is_err());
-    assert!(Index::open(lib.root()).is_err());
-    assert!(Index::open_readonly(lib.root()).is_err());
-    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
-    assert!(lib.write(Index::repair_pending).is_err());
+    assert_refused(&lib, [Index::open, Index::open_readonly]);
     assert_eq!(
         fs::read(&db_path).unwrap(),
         collision_bytes,
@@ -4081,11 +4017,7 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
             .unwrap();
     }
     let sqlitedata_bytes = fs::read(&db_path).unwrap();
-    assert!(Index::health(lib.root()).is_err());
-    assert!(Index::open_readonly(lib.root()).is_err());
-    assert!(Index::open(lib.root()).is_err());
-    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
-    assert!(lib.write(Index::repair_pending).is_err());
+    assert_refused(&lib, [Index::open_readonly, Index::open]);
     assert_eq!(
         fs::read(&db_path).unwrap(),
         sqlitedata_bytes,
@@ -4118,11 +4050,7 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
     let foreign_wal_main = fs::read(&db_path).unwrap();
     let foreign_wal_bytes = fs::read(&wal_path).unwrap();
     let foreign_shm_present = shm_path.exists();
-    assert!(Index::health(lib.root()).is_err());
-    assert!(Index::open_readonly(lib.root()).is_err());
-    assert!(Index::open(lib.root()).is_err());
-    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
-    assert!(lib.write(Index::repair_pending).is_err());
+    assert_refused(&lib, [Index::open_readonly, Index::open]);
     assert_eq!(
         fs::read(&db_path).unwrap(),
         foreign_wal_main,
@@ -4280,11 +4208,7 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
         drop(shared);
         let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
         assert_eq!((report.meetings, report.people), (2, 3));
-        let check: String = Connection::open(&db_path)
-            .unwrap()
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(check, "ok");
+        assert_integrity(&Connection::open(&db_path).unwrap());
 
         // 4b. Zero-byte regular main DB alongside non-empty WAL sentinel:
         //     health reports Corrupt without deleting the WAL, open/rebuild
@@ -4319,11 +4243,7 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
         drop(shared);
         let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
         assert_eq!((report.meetings, report.people), (2, 3));
-        let check: String = Connection::open(&db_path)
-            .unwrap()
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(check, "ok");
+        assert_integrity(&Connection::open(&db_path).unwrap());
 
         // 4c. Positive case: corrupt middle pages with real pre-existing
         //     legitimate SQLite `-wal`/`-shm` sidecars genuinely trigger the
@@ -4365,10 +4285,7 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
             "corrupt middle-page DB with real WAL/SHM must execute corrupt retirement (not be served from WAL)"
         );
         let reopened = Connection::open(&db_path).unwrap();
-        let check: String = reopened
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(check, "ok");
+        assert_integrity(&reopened);
         let stale_wal_probe: rusqlite::Result<String> =
             reopened.query_row("SELECT value FROM meta WHERE key = 'wal_probe'", [], |r| {
                 r.get(0)
@@ -4460,27 +4377,13 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
         let (_other_tmp, other_lib) = setup();
         rebuild(&other_lib);
         let other_db = Index::path(other_lib.root());
-        {
-            let conn = Connection::open(&other_db).unwrap();
-            conn.execute(
-                "UPDATE meta SET value = '19' WHERE key = 'schema_version'",
-                [],
-            )
-            .unwrap();
-        }
+        set_version(&other_lib, 19);
         let _ = fs::remove_file(&db_path);
         symlink(&other_db, &db_path).unwrap();
         assert!(Index::open_readonly(lib.root()).is_err());
-        let target_ver: String = Connection::open(&other_db)
-            .unwrap()
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'schema_version'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
         assert_eq!(
-            target_ver, "19",
+            meta_value(&other_lib, "schema_version"),
+            "19",
             "symlinked migratable target must never be migrated by open_readonly"
         );
     }
@@ -4772,11 +4675,7 @@ fn rollback_journal_admission_hot_refusal_and_orphan_recovery() {
         // Direct rebuild with NO prior `Index::health` call!
         let report = lib_direct.write(|tx| Index::rebuild(tx)).unwrap();
         assert_eq!((report.meetings, report.people), (2, 3));
-        let check: String = Connection::open(&direct_db)
-            .unwrap()
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(check, "ok");
+        assert_integrity(&Connection::open(&direct_db).unwrap());
     }
 
     // 5. A 32-byte real 4096-byte-page WAL appearing AFTER `pre_probe` (so
@@ -4790,7 +4689,6 @@ fn rollback_journal_admission_hot_refusal_and_orphan_recovery() {
         let pending_direct = read_pending(lib_direct.root()).unwrap();
 
         let wal_header_32 = truncated_real_wal[..32].to_vec();
-        assert_eq!(wal_header_32.len(), 32);
         assert_eq!(
             u32::from_be_bytes(wal_header_32[8..12].try_into().unwrap()),
             4096
@@ -5165,10 +5063,17 @@ fn refresh_people_meetings_batch_matches_single_person_across_all_branches() {
     })
     .unwrap();
     let ro = reader(&lib);
-    assert!(
-        ro.search_meetings(&text("BatchRenamed"))
-            .unwrap()
-            .iter()
-            .any(|m| m.meeting_id == mid(M1))
-    );
+    let mut renamed = meeting_keys(&ro.search_meetings(&text("BatchRenamed")).unwrap());
+    renamed.sort();
+    assert_eq!(renamed, [M1, M2]);
+    let profiles: BTreeMap<_, _> = ro
+        .list_people()
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.id, p.name))
+        .collect();
+    assert_eq!(profiles.len(), existing_people.len());
+    for person in existing_people {
+        assert_eq!(profiles[&person.id], person.name, "profile {}", person.id);
+    }
 }

@@ -486,11 +486,13 @@ fn layout_10_refreshes_review_evidence_and_discards_the_old_tally() {
 
     let reads = crate::library::meeting_reads();
     assert!(Index::review_upgrade_pending(lib.root()).unwrap());
+    let legacy = Index::open_unmigrated(lib.root())
+        .unwrap()
+        .search_meetings(&q)
+        .unwrap();
+    assert_eq!(meeting_keys(&legacy), meeting_keys(&expected));
     assert!(
-        Index::open_unmigrated(lib.root())
-            .unwrap()
-            .search_meetings(&q)
-            .unwrap()
+        legacy
             .iter()
             .all(|hit| hit.row.unnamed_voice_count.is_none())
     );
@@ -690,11 +692,7 @@ fn new_filters_bind_transcript_and_meeting_cursors() {
         has_summary: Some(false),
         ..text("budget")
     };
-    let page = CursorRequest {
-        page_size: 1,
-        after: None,
-        anchor: Some(Utc::now()),
-    };
+    let page = CursorRequest::first_at(1, Utc::now());
     let hits = index.search_page(&q, &page).unwrap();
     let listing = SearchQuery {
         text: None,

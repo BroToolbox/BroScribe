@@ -399,12 +399,7 @@ pub(super) fn stored_version_raw(conn: &Connection) -> rusqlite::Result<Option<u
             |r| r.get(0),
         )
         .optional()?;
-    Ok(Some(
-        value
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(0),
-    ))
+    Ok(Some(value.and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)))
 }
 
 pub(super) fn stored_version(conn: &Connection) -> Result<Option<u32>> {
@@ -580,8 +575,7 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
              DROP INDEX IF EXISTS meetings_status_started;
              ALTER TABLE meetings DROP COLUMN started_unix;
              ALTER TABLE meetings ADD COLUMN started_unix TEXT NOT NULL DEFAULT '';
-             UPDATE meetings SET started_unix = meeting_start_key(started_at);
-             CREATE INDEX meetings_started ON meetings(started_unix);",
+             UPDATE meetings SET started_unix = meeting_start_key(started_at);",
         )?;
     }
     if from < REVIEW_EVIDENCE_VERSION {
@@ -667,8 +661,7 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
             [MEETINGS_BACKFILL],
         )?;
     }
-    create_indexes(conn, MEETING_INDEXES)?;
-    create_indexes(conn, MANUAL_ACTION_INDEXES)?;
+    ensure_secondary_indexes_raw(conn)?;
     conn.execute(
         "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
         [INDEX_SCHEMA_VERSION.to_string()],

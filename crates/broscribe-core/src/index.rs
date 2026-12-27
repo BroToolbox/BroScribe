@@ -597,16 +597,7 @@ impl Index {
 
     fn open_read(lib_root: &Path, migrate: bool) -> Result<Self> {
         let path = Self::path(lib_root);
-        let access_lock = match admit_existing_shared(lib_root)? {
-            ExistingIndexGuard::Missing => return Err(missing_index()),
-            ExistingIndexGuard::OrphanedSidecars => {
-                return Err(Error::Internal(
-                    "index: damaged search index with orphaned sidecars; run `broscribe index rebuild`"
-                        .into(),
-                ));
-            }
-            ExistingIndexGuard::Ready(guard) => guard,
-        };
+        let access_lock = require_existing_shared(lib_root)?;
         let mut conn = open_reader(&path)?;
         let version = match schema::stored_version(&conn)? {
             None => return Err(missing_index()),
@@ -725,9 +716,6 @@ impl Index {
         if let Some(attached) = self.vectors.get() {
             return attached;
         }
-        if !self.read_only {
-            return false;
-        }
         if !self.conn.is_autocommit() {
             tracing::warn!(
                 "vector cache requested inside an open read transaction before attachment"
@@ -833,11 +821,9 @@ impl Index {
                         // Now under exclusive lock with zero live SQLite connections:
                         // validate any metadata-only probe sidecar candidates by
                         // exact identity + bounded header bytes before phase-1 removal.
-                        let expected = pre_probe
-                            .map(|pre| {
-                                resolve_probe_sidecars_under_exclusive(lib.root(), pre, &probe)
-                            })
-                            .transpose()?;
+                        let expected = pre_probe.map(|pre| {
+                            resolve_probe_sidecars_under_exclusive(lib.root(), pre, &probe)
+                        });
                         retire_index_files(lib.root(), expected.as_ref())?;
                         let (report, conn) =
                             Self::rebuild_db_once(tx, review_backfill, &unfinished, None)
@@ -1036,7 +1022,14 @@ impl Index {
                     continue;
                 }
                 let utterances = item.meeting.segments.len();
-                report.windows += write_prepared_meeting_bulk(&t, &item, &people_names)?;
+                report.windows += write_meeting_rows(
+                    &t,
+                    &item.meeting,
+                    &item.data,
+                    WriteMode::Bulk {
+                        people_names: &people_names,
+                    },
+                )?;
                 report.meetings += 1;
                 report.utterances += utterances;
             }
@@ -1099,21 +1092,7 @@ impl Index {
     /// Upgrades the Review layout, backfilling from canonical files when it
     /// lacks evidence. Another client may have finished while we waited.
     pub fn upgrade_review_evidence(tx: &WriteTx<'_>) -> Result<()> {
-        let pending = {
-            let _access = match admit_existing_shared(tx.root())? {
-                ExistingIndexGuard::Missing | ExistingIndexGuard::OrphanedSidecars => {
-                    return Ok(());
-                }
-                ExistingIndexGuard::Ready(guard) => guard,
-            };
-            let path = Self::path(tx.root());
-            match open_reader_raw(&path).and_then(|conn| review_upgrade_pending_raw(&conn)) {
-                Ok(pending) => pending,
-                Err(e) if is_corrupt_sqlite(&e) => return Ok(()),
-                Err(e) => return Err(db(e)),
-            }
-        };
-        if !pending {
+        if !Self::review_upgrade_pending(tx.root())? {
             return Ok(());
         }
         Self::rebuild_from_files(tx, true)?;
@@ -1718,7 +1697,7 @@ impl Index {
     pub fn remove_person(&mut self, tx: &WriteTx<'_>, id: &PersonId) -> Result<bool> {
         let t = self.write_tx()?;
         let removed = delete_person_rows(&t, id.as_str()).map_err(db)?;
-        refresh_person_meetings(&t, id.as_str())?;
+        refresh_people_meetings(&t, &[id.as_str()])?;
         schema::bump_revision(&t)?;
         t.commit().map_err(db)?;
         tx.index_synced(&IndexItem::Person(id.clone()));
@@ -1961,16 +1940,7 @@ fn manually_removed_meetings(
         return Ok(ids);
     }
     let path = Index::path(root);
-    let _access = match admit_existing_shared(root)? {
-        ExistingIndexGuard::Missing => return Err(missing_index()),
-        ExistingIndexGuard::OrphanedSidecars => {
-            return Err(Error::Internal(
-                "index: damaged search index with orphaned sidecars; run `broscribe index rebuild`"
-                    .into(),
-            ));
-        }
-        ExistingIndexGuard::Ready(guard) => guard,
-    };
+    let _access = require_existing_shared(root)?;
     let conn = open_reader(&path)?;
     let mut indexed = conn
         .prepare("SELECT dir FROM meetings WHERE id = ?1")
@@ -2144,6 +2114,17 @@ enum ExistingIndexGuard {
     Ready(crate::lock::LockGuard),
 }
 
+fn require_existing_shared(lib_root: &Path) -> Result<crate::lock::LockGuard> {
+    match admit_existing_shared(lib_root)? {
+        ExistingIndexGuard::Missing => Err(missing_index()),
+        ExistingIndexGuard::OrphanedSidecars => Err(Error::Internal(
+            "index: damaged search index with orphaned sidecars; run `broscribe index rebuild`"
+                .into(),
+        )),
+        ExistingIndexGuard::Ready(guard) => Ok(guard),
+    }
+}
+
 /// Admits a read-only or probe operation on an existing index. Acquires the
 /// shared `IndexAccessLock` BEFORE any SQLite access (including the rollback
 /// journal preflight), rechecks the file set under that guard, and returns
@@ -2315,7 +2296,7 @@ fn resolve_probe_sidecars_under_exclusive(
     lib_root: &Path,
     mut pre: VerifiedIndexPaths,
     probe: &CorruptProbe,
-) -> Result<VerifiedIndexPaths> {
+) -> VerifiedIndexPaths {
     let files = index_db_files(&Index::path(lib_root));
     let db_page_size = probe
         .page_size
@@ -2343,7 +2324,7 @@ fn resolve_probe_sidecars_under_exclusive(
         pre.lens[2] = Some(len);
     }
 
-    Ok(pre)
+    pre
 }
 
 fn valid_sqlite_page_size(size: u32) -> bool {
@@ -3233,7 +3214,7 @@ struct PreparedMeetingData {
     attribution: Vec<crate::ops::SegmentAttribution>,
     windows: Vec<Window>,
     window_rev: String,
-    attr_rev: Option<String>,
+    attr_rev: String,
     speakers: Vec<PreparedSpeaker>,
     review_audio_json: Option<String>,
     has_live_review: bool,
@@ -3276,11 +3257,7 @@ fn shown_speakers_with_segments(m: &Meeting) -> HashSet<SpeakerId> {
     set
 }
 
-fn prepare_meeting_data(
-    m: &Meeting,
-    rel_dir: String,
-    with_attr_rev: bool,
-) -> Result<PreparedMeetingData> {
+fn prepare_meeting_data(m: &Meeting, rel_dir: String) -> Result<PreparedMeetingData> {
     let mut attribution = crate::ops::effective_attribution(m);
     for (who, seg) in attribution.iter_mut().zip(&m.segments) {
         // As the transcript shows it. The windows stay the same ones.
@@ -3290,8 +3267,11 @@ fn prepare_meeting_data(
     }
     let windows = windows::attributed_windows(m, &attribution);
     let window_rev = window_revision(&windows);
-    let attr_rev = (with_attr_rev && (!m.template_results.is_empty() || m.enrichment.is_some()))
-        .then(|| crate::ops::attribution_revision(m));
+    let attr_rev = if m.template_results.is_empty() && m.enrichment.is_none() {
+        String::new()
+    } else {
+        crate::ops::attribution_revision(m)
+    };
     let has_seg = shown_speakers_with_segments(m);
     let user_evidence = crate::ops::UserSpeakerEvidence::of_with_attribution(m, &attribution);
     let mut needs_audio_presence = false;
@@ -3341,28 +3321,15 @@ fn prepare_meeting_data(
 
 fn prepare_bulk_meeting(lib: &Library, dir: &Path) -> Result<PreparedBulkMeeting> {
     let meeting = lib.load_meeting_without_words_at(dir)?;
-    let data = prepare_meeting_data(&meeting, rel_dir(lib, dir), true)?;
+    let data = prepare_meeting_data(&meeting, rel_dir(lib, dir))?;
     Ok(PreparedBulkMeeting { meeting, data })
-}
-
-fn write_prepared_meeting_bulk(
-    conn: &Connection,
-    prepared: &PreparedBulkMeeting,
-    people_names: &HashMap<PersonId, (String, String)>,
-) -> std::result::Result<usize, RebuildAttemptError> {
-    write_meeting_rows(
-        conn,
-        &prepared.meeting,
-        &prepared.data,
-        WriteMode::Bulk { people_names },
-    )
 }
 
 /// Writes every row of the meeting; returns its window count. The
 /// transcript rows (windows, utterances, their full text) are rewritten
 /// only when they differ from what is stored.
 fn write_meeting(conn: &Connection, m: &Meeting, dir: &str) -> Result<usize> {
-    let data = prepare_meeting_data(m, dir.to_owned(), false)?;
+    let data = prepare_meeting_data(m, dir.to_owned())?;
     write_meeting_rows(conn, m, &data, WriteMode::Incremental)
         .map_err(RebuildAttemptError::into_error)
 }
@@ -3531,27 +3498,17 @@ fn write_meeting_rows(
     {
         let tags = m.effective_tags();
         if !tags.is_empty() {
-            let mut seen_folds: HashSet<String> = if is_bulk {
-                HashSet::with_capacity(tags.len())
-            } else {
-                HashSet::new()
-            };
             let mut tag_stmt = conn.prepare_cached(
                 "INSERT OR IGNORE INTO tags(meeting_id, tag, tag_fold) VALUES (?1, ?2, ?3)",
             )?;
-            for tag in &tags {
-                let folded = fold(tag);
-                if !folded.is_empty() {
-                    let trimmed = tag.trim();
-                    tag_stmt.execute(params![id, trimmed, folded])?;
-                    if is_bulk && seen_folds.insert(folded.clone()) {
-                        fts_tags.push((folded, trimmed.to_owned()));
-                    }
+            for tag in tags {
+                let folded = fold(&tag);
+                tag_stmt.execute(params![id, tag, folded])?;
+                if is_bulk {
+                    fts_tags.push((folded, tag));
                 }
             }
-            if !fts_tags.is_empty() {
-                fts_tags.sort_by(|a, b| a.0.cmp(&b.0));
-            }
+            fts_tags.sort_by(|a, b| a.0.cmp(&b.0));
         }
     }
 
@@ -3695,28 +3652,19 @@ fn write_meeting_rows(
                 .map(|(_, tag)| tag.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
-            conn.prepare_cached(
-                "INSERT INTO meetings_fts(meeting_id, title, tags, participants)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?
-            .execute(params![
+            insert_meeting_fts(
+                conn,
                 id,
-                m.title.as_deref().unwrap_or_default(),
-                tags_joined,
-                fts_participants.join(" "),
-            ])?;
-            let rowid = conn.last_insert_rowid();
-            conn.prepare_cached(
-                "INSERT INTO meeting_fts_rowids(kind, meeting_id, fts_rowid)
-                 VALUES ('meeting', ?1, ?2)",
-            )?
-            .execute(params![id, rowid])?;
+                m.title.as_deref(),
+                &tags_joined,
+                &fts_participants.join(" "),
+            )?;
         }
         // This meeting's relations were written above.
         WriteMode::Incremental => refresh_meeting_fts(conn, id, false)?,
     }
 
-    enrichment::write_rows(conn, m, &data.window_rev, data.attr_rev.as_deref())?;
+    enrichment::write_rows(conn, m, &data.window_rev, &data.attr_rev)?;
     Ok(data.windows.len())
 }
 
@@ -3750,26 +3698,34 @@ fn refresh_meeting_fts(conn: &Connection, id: &str, delete_existing: bool) -> Re
         .into_iter()
         .map(|(.., text)| text)
         .collect();
+    insert_meeting_fts(
+        conn,
+        id,
+        title.as_deref(),
+        &tags.join(" "),
+        &participants.join(" "),
+    )
+    .map_err(db)
+}
+
+fn insert_meeting_fts(
+    conn: &Connection,
+    id: &str,
+    title: Option<&str>,
+    tags: &str,
+    participants: &str,
+) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "INSERT INTO meetings_fts(meeting_id, title, tags, participants)
          VALUES (?1, ?2, ?3, ?4)",
-    )
-    .map_err(db)?
-    .execute(params![
-        id,
-        title.unwrap_or_default(),
-        tags.join(" "),
-        participants.join(" ")
-    ])
-    .map_err(db)?;
+    )?
+    .execute(params![id, title.unwrap_or_default(), tags, participants])?;
     let rowid = conn.last_insert_rowid();
     conn.prepare_cached(
         "INSERT INTO meeting_fts_rowids(kind, meeting_id, fts_rowid)
          VALUES ('meeting', ?1, ?2)",
-    )
-    .map_err(db)?
-    .execute(params![id, rowid])
-    .map_err(db)?;
+    )?
+    .execute(params![id, rowid])?;
     Ok(())
 }
 
@@ -3779,14 +3735,6 @@ fn collect_strings(conn: &Connection, sql: &str, id: &str) -> Result<Vec<String>
         .map_err(db)?
         .collect::<rusqlite::Result<_>>()
         .map_err(db)
-}
-
-/// Refreshes `meetings_fts` and `enrichment_fts` for every meeting that
-/// names or lists `person`, attributes a line to them, or refers to them
-/// in its enrichment or template-result rows (`{{<person ID>}}`, see
-/// `enrichment::write_rows`). Writers only (current layout).
-fn refresh_person_meetings(conn: &Connection, person: &str) -> Result<()> {
-    refresh_people_meetings(conn, &[person])
 }
 
 /// Canonical byte length of a person ID (`p-` + 6 lowercase hex digits).
@@ -3922,9 +3870,10 @@ fn affected_meetings_for_people(conn: &Connection, people: &[&str]) -> Result<BT
     Ok(unique)
 }
 
-/// Union-batched counterpart of [`refresh_person_meetings`] across multiple
-/// changed people: deletes and re-inserts each affected meeting's FTS rows at
-/// most once.
+/// Refreshes `meetings_fts` and `enrichment_fts` once per meeting that
+/// names or lists any changed person, attributes a line to them, or refers
+/// to them in enrichment or template results (`{{<person ID>}}`, see
+/// `enrichment::write_rows`). Writers only (current layout).
 fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     let unique = affected_meetings_for_people(conn, people)?;
     if unique.is_empty() {

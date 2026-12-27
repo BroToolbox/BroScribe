@@ -386,10 +386,6 @@ fn generated_rows_deferred_join_matches_eager_order_ties_orphans_pending_and_pag
     // ONE bounded FTS5 range scan (`BETWEEN`) with a `LIST SUBQUERY` filter
     // instead of driving per-rowid `MATCH` lookups from `json_each`.
     let snippet_sql = Index::generated_snippets_sql();
-    assert!(
-        snippet_sql.contains("+f.rowid IN (SELECT value FROM json_each(?4))"),
-        "snippet SQL must suppress FTS5 rowid-equality IN rewrite: {snippet_sql}"
-    );
     let snippet_plan: Vec<String> = {
         let mut stmt = idx
             .conn

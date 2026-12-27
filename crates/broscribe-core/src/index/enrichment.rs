@@ -29,8 +29,8 @@ use super::page::{
     CursorRequest, Dir, Page, PageKey, PageKind, after_sql, invalid_key, unpaged_limit,
 };
 use super::search::{
-    CatalogCursor, CatalogKey, CatalogPage, bad_row, fts_terms, open_word, parse_enum, timestamp,
-    typed_fts_query,
+    CatalogCursor, CatalogKey, CatalogPage, Sql, bad_row, fts_terms, open_word, parse_enum,
+    timestamp, typed_fts_query,
 };
 use super::{
     Index, PendingRepair, RebuildAttemptError, action_status_str, db, enum_str, fold,
@@ -260,19 +260,10 @@ pub(super) fn write_rows(
     conn: &Connection,
     m: &Meeting,
     window_rev: &str,
-    attr_rev: Option<&str>,
+    attr_rev: &str,
 ) -> std::result::Result<(), RebuildAttemptError> {
     let id = m.id.as_str();
     write_notes(conn, m)?;
-    let computed_attr;
-    let attr = match attr_rev {
-        Some(a) => a,
-        None if !m.template_results.is_empty() || m.enrichment.is_some() => {
-            computed_attr = crate::ops::attribution_revision(m);
-            &computed_attr
-        }
-        None => "",
-    };
     if !m.template_results.is_empty() {
         let mut stmt = conn.prepare_cached(
             "INSERT OR REPLACE INTO template_results(meeting_id, template_id, template_name,
@@ -284,7 +275,7 @@ pub(super) fn write_rows(
                 id,
                 r.template_id,
                 r.template_name,
-                crate::ops::generated_is_stale(r, || window_rev, || attr),
+                crate::ops::generated_is_stale(r, || window_rev, || attr_rev),
                 r.revision,
                 shown_speakers(m, &line_tokens(&r.line_people, &r.markdown)),
             ])?;
@@ -312,7 +303,7 @@ pub(super) fn write_rows(
             e.provider,
             e.model,
             e.created_at.to_rfc3339(),
-            crate::ops::generated_is_stale(e, || window_rev, || attr),
+            crate::ops::generated_is_stale(e, || window_rev, || attr_rev),
             e.revision,
             summary,
             e.requested_model,
@@ -522,16 +513,6 @@ impl Names {
     /// prose and stored names, whose person tokens (line references) are
     /// resolved too. `words`: for the voice tokens that `style` can write;
     /// `None` leaves them, as the FTS rows store them.
-    fn load<'t>(
-        conn: &Connection,
-        ids: &BTreeSet<&str>,
-        texts: impl IntoIterator<Item = &'t str>,
-        style: render::NameStyle,
-        words: Option<&VoiceWords>,
-    ) -> Result<HashMap<String, Self>> {
-        Self::load_raw(conn, ids, texts, style, words).map_err(RebuildAttemptError::into_error)
-    }
-
     fn load_raw<'t>(
         conn: &Connection,
         ids: &BTreeSet<&str>,
@@ -733,42 +714,7 @@ fn marked_snippet(snippet: &str) -> String {
     render::NameStyle::Plain.apply(&line)
 }
 
-/// Query text with its positional parameters.
-pub(super) struct Sql {
-    pub(super) text: String,
-    pub(super) params: Vec<Value>,
-}
-
 impl Sql {
-    fn bind(&mut self, v: impl Into<Value>) -> usize {
-        self.params.push(v.into());
-        self.params.len()
-    }
-
-    fn push(&mut self, s: &str) {
-        self.text.push_str(s);
-    }
-
-    fn meeting_filters(
-        &mut self,
-        since: Option<&DateTime<FixedOffset>>,
-        until: Option<&DateTime<FixedOffset>>,
-        meeting: Option<&MeetingId>,
-    ) {
-        if let Some(since) = since {
-            let n = self.bind(super::schema::start_key(since));
-            self.push(&format!(" AND m.started_unix >= ?{n}"));
-        }
-        if let Some(until) = until {
-            let n = self.bind(super::schema::start_key(until));
-            self.push(&format!(" AND m.started_unix < ?{n}"));
-        }
-        if let Some(id) = meeting {
-            let n = self.bind(id.as_str().to_owned());
-            self.push(&format!(" AND m.id = ?{n}"));
-        }
-    }
-
     /// Restricts item alias `x` (kind `kind`) to FTS matches of `text`; `false`
     /// when the text has no searchable term (nothing matches).
     fn text_filter(
@@ -792,13 +738,6 @@ impl Sql {
                   WHERE f.enrichment_fts MATCH ?{n} AND f.kind = ?{k})"
         ));
         true
-    }
-
-    fn limit(&mut self, limit: Option<usize>) {
-        if let Some(limit) = limit {
-            let n = self.bind(i64::try_from(limit).unwrap_or(i64::MAX));
-            self.push(&format!(" LIMIT ?{n}"));
-        }
     }
 }
 
@@ -915,7 +854,7 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
         Some(Due::Unset) => sql.push(" AND m.due IS NULL"),
         None => {}
     }
-    sql.meeting_filters(q.since.as_ref(), q.until.as_ref(), q.meeting.as_ref());
+    sql.date_and_meeting_filters(q.since.as_ref(), q.until.as_ref(), q.meeting.as_ref());
     Ok(Some(sql))
 }
 
@@ -1362,7 +1301,7 @@ impl Index {
         page: &CursorRequest,
     ) -> Result<Page<ActionItem>> {
         unpaged_limit(q.limit)?;
-        self.read_page(
+        self.read_page_with_snapshot(
             PageKind::Actions,
             page,
             false,
@@ -1393,7 +1332,7 @@ impl Index {
                 fp.text("text", text.as_deref());
                 Ok(())
             },
-            |after, take| {
+            |_, after, take| {
                 let Some(mut sql) = action_sql(q, self.version, self.dated_meetings())? else {
                     return Ok(Vec::new());
                 };
@@ -1491,7 +1430,8 @@ impl Index {
     ) -> Result<HashMap<String, Names>> {
         let words = self.voice_words.as_ref();
         let style = words.map_or(render::NameStyle::Json, |_| render::NameStyle::Token);
-        Names::load(&self.conn, &ids, texts.flatten(), style, words)
+        Names::load_raw(&self.conn, &ids, texts.flatten(), style, words)
+            .map_err(RebuildAttemptError::into_error)
     }
 
     /// The item of an [`action_sql`] row, names resolved through `names`
@@ -1566,7 +1506,7 @@ impl Index {
                       AND instr(t.topic_fold, ?{n}) > 0)"
             ));
         }
-        sql.meeting_filters(q.since.as_ref(), q.until.as_ref(), q.meeting.as_ref());
+        sql.date_and_meeting_filters(q.since.as_ref(), q.until.as_ref(), q.meeting.as_ref());
         if !sql.text_filter(q.text.as_deref(), q.prefix, "decision", "decision_id") {
             return Ok(Vec::new());
         }
