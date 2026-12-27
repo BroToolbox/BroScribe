@@ -2002,14 +2002,18 @@ impl AgentsView {
                     .as_ref()
                     .is_some_and(AgentsAction::is_skill_action)
             {
-                if !self.status_loading {
-                    switch_row = switch_row.child(kit::retry_line(
-                        "agents-skill-status",
-                        i18n::t_in(locale, Key::SettingsAiToolsSkillUnreadable),
-                        cx,
-                        |this, _, cx| this.reload(cx),
-                    ));
-                }
+                // Removing the button during the read strands keyboard focus
+                // if the folder is still unreadable when the result arrives.
+                switch_row = switch_row.child(kit::retry_line(
+                    "agents-skill-status",
+                    i18n::t_in(locale, Key::SettingsAiToolsSkillUnreadable),
+                    cx,
+                    |this, _, cx| {
+                        if !this.status_loading {
+                            this.reload(cx);
+                        }
+                    },
+                ));
             } else if !checking {
                 switch_row = switch_row.child(self.skill_status_line(locale, status, cx));
             }
