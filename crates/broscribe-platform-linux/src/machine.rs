@@ -95,50 +95,20 @@ pub(crate) fn config_dir() -> PathBuf {
     xdg_dir("XDG_CONFIG_HOME", home_dir().join(".config"))
 }
 pub(crate) fn home_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME")
+    std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-    {
-        return home;
-    }
-    // getpwuid_r is reentrant; unlike getpwuid its backing memory is ours.
-    let mut size = 4096;
-    loop {
-        let mut buffer = vec![0u8; size];
-        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut result = std::ptr::null_mut();
-        // SAFETY: all output pointers and backing storage remain live until copied.
-        let rc = unsafe {
-            libc::getpwuid_r(
-                libc::getuid(),
-                pwd.as_mut_ptr(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                &mut result,
-            )
-        };
-        if rc == libc::ERANGE {
-            size *= 2;
-            continue;
-        }
-        if rc == 0 && !result.is_null() {
-            // SAFETY: libc returned a populated passwd and NUL-terminated pw_dir.
-            let path = unsafe { std::ffi::CStr::from_ptr((*result).pw_dir) };
-            let path = PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes()));
-            if path.is_absolute() {
-                return path;
-            }
-        }
-        // AppPaths cannot return an error. A process without HOME or a passwd
-        // entry gets a per-user private location, never another user's home.
-        let path = PathBuf::from(format!(
-            "/tmp/broscribe-{}",
-            broscribe_platform_unix::current_uid()
-        ));
-        broscribe_platform_unix::ensure_private_dir(&path)
-            .expect("cannot establish a private Linux home fallback");
-        return path;
-    }
+        .or_else(broscribe_platform_unix::dirs::account_home)
+        .unwrap_or_else(|| {
+            // AppPaths cannot return an error. Keep the fallback private to this user.
+            let path = PathBuf::from(format!(
+                "/tmp/broscribe-{}",
+                broscribe_platform_unix::current_uid()
+            ));
+            broscribe_platform_unix::ensure_private_dir(&path)
+                .expect("cannot establish a private Linux home fallback");
+            path
+        })
 }
 
 #[derive(Default)]

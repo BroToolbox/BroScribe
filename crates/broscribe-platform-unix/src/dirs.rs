@@ -72,11 +72,16 @@ pub fn account_home() -> Option<PathBuf> {
             buffer.resize(buffer.len().checked_mul(2)?, 0);
             continue;
         }
-        if status != 0 || result.is_null() {
+        if status != 0 || result != pwd.as_mut_ptr() {
             return None;
         }
-        // SAFETY: a successful lookup supplies a NUL-terminated home directory.
-        let home = unsafe { CStr::from_ptr((*result).pw_dir) };
+        // SAFETY: getpwuid_r reported success and returned our initialized record.
+        let dir = unsafe { pwd.assume_init() }.pw_dir;
+        if dir.is_null() {
+            return None;
+        }
+        // SAFETY: the NUL-terminated directory is backed by the still-live buffer.
+        let home = unsafe { CStr::from_ptr(dir) };
         let path = PathBuf::from(OsStr::from_bytes(home.to_bytes()));
         return path.is_absolute().then_some(path);
     }

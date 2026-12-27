@@ -176,7 +176,7 @@ impl MacAutostart {
     fn change_service(&self, enabled: bool) -> Result<()> {
         autoreleasepool(|_| {
             let service = self.service();
-            let mut error: *mut NSError = std::ptr::null_mut();
+            let mut error: Option<Retained<NSError>> = None;
             // SAFETY: documented BOOL registerAndReturnError:/unregisterAndReturnError:
             // selectors with a valid autoreleasing NSError out-pointer.
             let ok: bool = unsafe {
@@ -189,11 +189,10 @@ impl MacAutostart {
             if ok {
                 return Ok(());
             }
-            let detail = if error.is_null() {
-                "service registration failed".into()
-            } else {
-                unsafe { &*error }.localizedDescription().to_string()
-            };
+            let detail = error.map_or_else(
+                || "service registration failed".into(),
+                |error| error.localizedDescription().to_string(),
+            );
             Err(Error::Unsupported(detail))
         })
     }
