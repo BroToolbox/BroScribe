@@ -487,6 +487,10 @@ fn counts_are_real_identical_over_cli_and_mcp_and_carry_no_private_data() {
     let (code, human) = diagnostics(&deps, Some(&lib_dir), false);
     assert_eq!(code, 0, "{human}");
     assert!(human.contains("BroScribe"), "{human}");
+    for role in roles {
+        let role = role["role"].as_str().unwrap();
+        assert!(human.contains(&format!("{role} missing")), "{human}");
+    }
     assert!(!human.contains(MARK), "{human}");
 
     // MCP runs the same collector on the same library and data folder.

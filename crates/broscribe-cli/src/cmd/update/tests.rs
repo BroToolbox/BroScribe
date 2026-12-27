@@ -656,12 +656,31 @@ impl World {
         fence
     }
 
+    /// The synthetic agent keeps its holds in memory. Give the detached
+    /// runner the agent's actual state, even when it differs from the handoff.
+    fn persist_agent_admission(&self) {
+        use broscribe_ipc::install_admission::Persisted;
+        let admission = {
+            let model = self.agent().model();
+            Persisted {
+                last_fence: model.last_fence,
+                held: model
+                    .held
+                    .map(|(fence, durable, _)| broscribe_ipc::InstallHold { fence, durable }),
+            }
+        };
+        let path = Persisted::path(&self.data_dir());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        broscribe_core::fsutil::write_json_atomic(&path, &admission).unwrap();
+    }
+
     /// Runs the handoff the command left, as the runner process does, with
     /// `probe` telling which processes it waits for still run.
     fn run_runner(&self, probe: &FakeProcessProbe) -> (RunnerReport, RunnerService) {
         let handoff = Handoff::load(&self.data_dir())
             .unwrap()
             .expect("a handed-off step");
+        self.persist_agent_admission();
         let service = RunnerService {
             model: Arc::clone(&self.agent().model),
             platform: Arc::clone(&self.platform),
@@ -1794,6 +1813,7 @@ fn stopped_windows_run_library_is_protected_by_cli_and_rediscovered_by_runner() 
     let (status, value) = world.run(&["update", "install", "--yes"]);
     assert_eq!(status, 0, "{value}");
     let handoff = Handoff::load(&world.data_dir()).unwrap().unwrap();
+    world.persist_agent_admission();
     let report = run_handoff(
         &handoff,
         &RunnerDeps {
@@ -2547,24 +2567,6 @@ fn refused_legacy_rollback_preserves_confirmation_and_releases_recording_on_conf
             }));
             world.platform.set_fault(None);
             assert!(crashed.is_err());
-            if detached {
-                // The simulated agent keeps holds in memory. Persist the one
-                // the detached runner needs while that agent is stopped.
-                use broscribe_ipc::install_admission::Persisted;
-                let path = Persisted::path(&world.data_dir());
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                broscribe_core::fsutil::write_json_atomic(
-                    &path,
-                    &Persisted {
-                        last_fence: fence,
-                        held: Some(broscribe_ipc::InstallHold {
-                            fence,
-                            durable: true,
-                        }),
-                    },
-                )
-                .unwrap();
-            }
         }
         let library = broscribe_core::Library::open(world.agent().model().library.clone()).unwrap();
         let mut person =
@@ -3295,6 +3297,73 @@ fn discard_removes_the_download_and_release_keys_show_public_halves_only() {
     ]);
     assert_eq!(status, 1);
     assert_eq!(code(&value), "update_signing_key_exists");
+}
+
+#[test]
+fn manual_admission_keeps_its_owner_through_confirmation_and_cleanup() {
+    const ACQUIRE: &[&str] = &["update", "admission", "acquire"];
+    for enabled in [true, false] {
+        let mut world = World::new();
+        world.start_agent();
+        if enabled {
+            world.enable();
+        } else {
+            Config::update(&world.data_dir(), |config| {
+                config.updates.enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let compete = |at| {
+            let deps = world.deps(true);
+            let data = world.data_dir();
+            race_at(at, move || {
+                if at == Pause::ManualRecorded {
+                    // Lose the unconfirmed fence before the agent confirms it.
+                    let record = super::AdmissionRecord::load(&data).unwrap().unwrap();
+                    super::release(&data, record.fence).unwrap();
+                }
+                vec![run_cli(&deps, ACQUIRE)]
+            })
+        };
+        let owner = || {
+            super::AdmissionRecord::load(&world.data_dir())
+                .unwrap()
+                .map(|r| r.fence)
+        };
+
+        let refused = compete(Pause::ManualRecorded);
+        let (status, error) = world.run(ACQUIRE);
+        assert_eq!(status, 1, "{error}");
+        assert_eq!(code(&error), super::codes::ADMISSION_LOST);
+        assert_eq!(owner(), None);
+        assert_eq!(world.agent().hold(), None);
+
+        let idle = compete(Pause::ManualIdle);
+        let (status, value) = world.run(ACQUIRE);
+        assert_eq!(status, 0, "{value}");
+        let fence = value["fence"].as_u64().unwrap();
+        world.assert_held(fence);
+        assert_eq!(owner(), Some(fence));
+
+        let released = compete(Pause::ManualReleased);
+        let (status, value) = world.run(&[
+            "update",
+            "admission",
+            "release",
+            "--fence",
+            &fence.to_string(),
+        ]);
+        assert_eq!(status, 0, "{value}");
+        assert_eq!(owner(), None);
+        assert_eq!(world.agent().hold(), None);
+        for attempts in [refused, idle, released] {
+            let attempts = attempts.borrow();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].0, 1);
+            assert_eq!(code(&attempts[0].1), IpcError::BUSY);
+        }
+    }
 }
 
 /// The manual upgrade's admission: durable before the command exits,

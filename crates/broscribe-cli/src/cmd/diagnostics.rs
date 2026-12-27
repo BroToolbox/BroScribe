@@ -22,7 +22,7 @@
 //! as passing.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use broscribe_capture::journal::{self, SessionManifest, SessionState, TrackJournal};
@@ -635,27 +635,28 @@ fn known_kind(kind: &str) -> &'static str {
         .unwrap_or("other")
 }
 
+/// Both health reports distinguish a missing library from an unusable path.
+pub(super) fn open_library(path: &Path) -> Result<Library> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Library::open_existing(path),
+        Ok(_) => Err(Error::InvalidInput(format!(
+            "{} is not a directory",
+            path.display()
+        ))),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(Error::NotFound(format!("library {}", path.display())))
+        }
+        Err(e) => Err(Error::io_at(path, e)),
+    }
+}
+
 fn library(path: Option<&Path>, profile: Option<&Profile>, data_dir: &Path) -> Part<LibraryCounts> {
     let Some(path) = path else {
         return Part::Unknown {
             reason: UnknownReason::ConfigUnreadable,
         };
     };
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return Part::Unreadable {
-                code: Error::InvalidInput(String::new()).code(),
-            };
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Part::Absent,
-        Err(e) => {
-            return Part::Unreadable {
-                code: Error::io("reading the library", e).code(),
-            };
-        }
-    }
-    let lib = match Library::open_existing(path) {
+    let lib = match open_library(path) {
         Ok(lib) => lib.with_cleanup_profile(data_dir),
         Err(Error::NotFound(_)) => return Part::Absent,
         Err(e) => return Part::Unreadable { code: e.code() },
@@ -744,6 +745,7 @@ fn journals(data_dir: &Path) -> Part<JournalCounts> {
     let mut counts = JournalCounts::default();
     for entry in entries {
         let dir = match entry {
+            Ok(entry) if entry.file_name() == broscribe_core::ledger::JOURNAL_DIR => continue,
             Ok(entry) => entry.path(),
             Err(e) => {
                 *counts
@@ -753,8 +755,19 @@ fn journals(data_dir: &Path) -> Part<JournalCounts> {
                 continue;
             }
         };
-        if !dir.join(journal::MANIFEST_FILE).is_file() {
-            continue;
+        match std::fs::metadata(dir.join(journal::MANIFEST_FILE)) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                continue;
+            }
+            Err(e) => {
+                *counts
+                    .unreadable
+                    .entry(Error::io("checking the journal manifest", e).code())
+                    .or_insert(0) += 1;
+                continue;
+            }
         }
         if matches!(lifecycle::retained_journal_is_finished(&dir), Ok(true)) {
             continue;
@@ -1611,8 +1624,10 @@ fn human(out: &mut dyn Write, r: &DiagnosticsReport) -> std::io::Result<()> {
                 .iter()
                 .map(|r| {
                     let state = match r.state {
+                        ModelState::Installed => "installed".into(),
+                        ModelState::Missing => "missing".into(),
+                        ModelState::Corrupt => "corrupt".into(),
                         ModelState::Unreadable { code } => format!("unreadable ({code})"),
-                        state => name(&state),
                     };
                     format!("{} {state}", name(&r.role))
                 })
@@ -1920,6 +1935,27 @@ mod tests {
         ] {
             assert!(!text.contains(private), "{private} leaked: {text}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journals_counts_failed_manifest_lookups_but_skips_non_sessions() {
+        let data = tempfile::tempdir().unwrap();
+        let root = lifecycle::journal_root(data.path());
+        let dir = root.join("s-loop");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = root.join(broscribe_core::ledger::JOURNAL_DIR);
+        std::fs::create_dir(&ledger).unwrap();
+        std::fs::write(ledger.join(journal::MANIFEST_FILE), b"not a session").unwrap();
+        std::fs::write(root.join("unrelated"), b"").unwrap();
+        // A loop makes metadata fail even for accounts that bypass permission bits.
+        std::os::unix::fs::symlink(journal::MANIFEST_FILE, dir.join(journal::MANIFEST_FILE))
+            .unwrap();
+        let Part::Available(counts) = journals(data.path()) else {
+            panic!("expected available journal counts");
+        };
+        assert_eq!(counts.sessions, 0);
+        assert_eq!(counts.unreadable, BTreeMap::from([("io", 1)]));
     }
 
     #[test]

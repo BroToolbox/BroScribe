@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use broscribe_core::config::{CONFIG_STALE, Config, UpdateSettings};
+use broscribe_core::lock::{DaemonStartupLock, LockGuard};
 use broscribe_core::{Error, Result, fsutil};
 use broscribe_ipc::install_admission::Persisted;
 use broscribe_ipc::{AgentBuild, Call, DaemonState, InstallHold, IpcError, PROTOCOL_VERSION};
@@ -1619,6 +1620,12 @@ enum Pause {
     Locked,
     /// [`settings_set`]: checked against the update state, not yet saved.
     SettingsChecked,
+    /// The agent reported no hold, before stale owner cleanup.
+    ManualIdle,
+    /// The manual owner is on disk, before confirmation.
+    ManualRecorded,
+    /// The agent dropped the hold, before removing its owner.
+    ManualReleased,
 }
 
 #[cfg(test)]
@@ -2120,6 +2127,17 @@ fn end_stale_admission(ctx: &mut Ctx<'_>) -> Result<Value> {
 
 // ---- admission for a replacement made outside the updater ----
 
+/// Serialize each agent observation and change with its owner record, even
+/// with signed updates off. The manual upgrade script takes this profile
+/// reservation only between the two commands, never while calling either.
+fn lock_manual_admission(data_dir: &Path) -> Result<LockGuard> {
+    DaemonStartupLock::try_acquire(data_dir)?.ok_or_else(|| Error::Service {
+        code: IpcError::BUSY,
+        message: "BroScribe Agent is starting, stopping or changing install admission. Try again."
+            .into(),
+    })
+}
+
 /// Refuses while the signed updater has a replacement under way or
 /// awaiting confirmation: that step holds (and ends) its own admission.
 fn refuse_pending_replacement(ctx: &Ctx<'_>) -> Result<()> {
@@ -2223,6 +2241,7 @@ fn admission_acquire(ctx: &mut Ctx<'_>) -> Result<()> {
         });
     }
     refuse_pending_replacement(ctx)?;
+    let reservation = lock_manual_admission(&data_dir)?;
     let installed = ctx.deps.updates.platform.installation()?.identity;
     let mut client = connect(&data_dir)?.ok_or_else(agent_required)?;
     let before = daemon_state(&mut client)?;
@@ -2242,6 +2261,8 @@ fn admission_acquire(ctx: &mut Ctx<'_>) -> Result<()> {
         });
     }
     // The agent holds nothing: a record left by an earlier acquire is stale.
+    #[cfg(test)]
+    pause(Pause::ManualIdle);
     AdmissionRecord::remove(&data_dir)?;
     // An agent that cannot say which build it runs could never prove the
     // replacement, so the admission would never end.
@@ -2262,6 +2283,8 @@ fn admission_acquire(ctx: &mut Ctx<'_>) -> Result<()> {
         installed: installed.clone(),
     }
     .save(&data_dir)?;
+    #[cfg(test)]
+    pause(Pause::ManualRecorded);
     if let Err(error) = lease.confirm() {
         // Refused: nothing is held. Answer lost: it may be held; end this
         // fence if the agent answers, otherwise the record keeps it owned.
@@ -2270,6 +2293,7 @@ fn admission_acquire(ctx: &mut Ctx<'_>) -> Result<()> {
         }
         return Err(error);
     }
+    drop(reservation);
     let value = json!({
         "state": "held",
         "fence": lease.fence,
@@ -2287,6 +2311,7 @@ fn admission_acquire(ctx: &mut Ctx<'_>) -> Result<()> {
 /// was acquired. Otherwise the admission and its record stay.
 fn admission_release(ctx: &mut Ctx<'_>, fence: u64) -> Result<()> {
     let data_dir = ctx.data_dir().to_path_buf();
+    let reservation = lock_manual_admission(&data_dir)?;
     let record = AdmissionRecord::load(&data_dir)?
         .filter(|record| record.fence == fence)
         .ok_or_else(|| Error::Service {
@@ -2314,7 +2339,10 @@ fn admission_release(ctx: &mut Ctx<'_>, fence: u64) -> Result<()> {
     };
     let agent = agent_identity(&state, build);
     release(&data_dir, fence)?;
+    #[cfg(test)]
+    pause(Pause::ManualReleased);
     AdmissionRecord::remove(&data_dir)?;
+    drop(reservation);
     emit(
         ctx,
         json!({ "state": "released", "fence": fence, "agent": agent }),
