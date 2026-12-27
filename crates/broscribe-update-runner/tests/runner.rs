@@ -416,8 +416,7 @@ fn a_handed_off_install_replaces_after_exit_and_restarts_the_agent() {
     let handoff = world.handoff(HandoffAction::Install {
         expected: world.staged_expectation(),
     });
-    let agent = Arc::clone(&world.agent);
-    let listening = move |_: &Path| -> Listening { Ok(agent.listening.load(Ordering::SeqCst)) };
+    let listening = |_: &Path| -> Listening { Ok(world.agent.listening.load(Ordering::SeqCst)) };
     let report = world.run(&handoff, &listening);
 
     assert_eq!(
@@ -518,8 +517,7 @@ fn a_handoff_for_another_update_installs_nothing() {
             ..world.staged_expectation()
         },
     });
-    let agent = Arc::clone(&world.agent);
-    let listening = move |_: &Path| -> Listening { Ok(agent.listening.load(Ordering::SeqCst)) };
+    let listening = |_: &Path| -> Listening { Ok(world.agent.listening.load(Ordering::SeqCst)) };
     let report = world.run(&handoff, &listening);
     match &report.outcome {
         RunnerOutcome::Failed { code, .. } => assert_eq!(code, "update_changed"),
@@ -564,8 +562,7 @@ fn the_runner_waits_for_every_process_running_from_the_installation() {
         pid: 4_100,
         image: world.root.join("BroScribe.exe"),
     }]);
-    let agent = Arc::clone(&world.agent);
-    let listening = move |_: &Path| -> Listening { Ok(agent.listening.load(Ordering::SeqCst)) };
+    let listening = |_: &Path| -> Listening { Ok(world.agent.listening.load(Ordering::SeqCst)) };
     let expected = world.staged_expectation();
     let handoff = world.handoff(HandoffAction::Install {
         expected: expected.clone(),

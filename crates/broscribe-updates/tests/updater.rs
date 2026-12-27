@@ -541,14 +541,13 @@ fn signed_update_installs_under_admission_and_confirms() {
 fn envelope_signatures_must_come_from_a_pinned_key() {
     let world = World::new();
     let (bytes, count, installed) = zip_bytes(&payload(&identity("1.1.0", 11), SIGNER));
-    let manifest = manifest(
+    let mut manifest = manifest(
         world.now,
         "1.1.0",
         11,
         artifact_for(&bytes, count, installed),
     );
 
-    let mut manifest = manifest;
     manifest["release_notes"] = json!("A synthetic improvement.");
     let signed = envelope(&world.key, &manifest);
     world.transport.serve(FEED, signed.clone());
@@ -569,8 +568,7 @@ fn envelope_signatures_must_come_from_a_pinned_key() {
     );
 
     // A flipped signature bit.
-    let mut envelope_value: Value =
-        serde_json::from_slice(&envelope(&world.key, &manifest)).unwrap();
+    let mut envelope_value: Value = serde_json::from_slice(&signed).unwrap();
     let signature = envelope_value["signatures"][0]["ed25519"]
         .as_str()
         .unwrap()
@@ -582,7 +580,7 @@ fn envelope_signatures_must_come_from_a_pinned_key() {
     );
     envelope_value["signatures"][0]["ed25519"] = json!(flipped);
     // The manifest edited after signing.
-    let mut edited: Value = serde_json::from_slice(&envelope(&world.key, &manifest)).unwrap();
+    let mut edited: Value = serde_json::from_slice(&signed).unwrap();
     edited["manifest"] = json!(
         edited["manifest"]
             .as_str()
@@ -705,18 +703,24 @@ fn nightly_channel_uses_nightly_feed_handles_404_and_offers_higher_build_on_same
     }
 }
 
-#[test]
-fn an_authenticated_release_without_this_target_still_fences_older_releases() {
-    let world = World::new();
+fn publish_other_target(world: &World) -> (UpdateSettings, Value) {
     let mut settings = world.settings.clone();
     settings.feed_url = None;
     let (bytes, count, installed) = zip_bytes(&payload(&identity("1.2.0", 12), SIGNER));
-    let mut other = artifact_for(&bytes, count, installed);
+    let artifact = artifact_for(&bytes, count, installed);
+    let mut other = artifact.clone();
     other["target"] = json!("x86_64-apple-darwin");
     world.transport.serve(
         RELEASE_FEED,
         envelope(&world.key, &manifest(world.now, "1.2.0", 12, other)),
     );
+    (settings, artifact)
+}
+
+#[test]
+fn an_authenticated_release_without_this_target_still_fences_older_releases() {
+    let world = World::new();
+    let (settings, artifact) = publish_other_target(&world);
     let mut updater =
         Updater::open(&world.state, &settings, &world.platform, &world.transport).unwrap();
     assert!(matches!(
@@ -731,15 +735,7 @@ fn an_authenticated_release_without_this_target_still_fences_older_releases() {
 
     world.transport.serve(
         RELEASE_FEED,
-        envelope(
-            &world.key,
-            &manifest(
-                world.now,
-                "1.1.0",
-                11,
-                artifact_for(&bytes, count, installed),
-            ),
-        ),
+        envelope(&world.key, &manifest(world.now, "1.1.0", 11, artifact)),
     );
     let mut updater =
         Updater::open(&world.state, &settings, &world.platform, &world.transport).unwrap();
@@ -755,15 +751,7 @@ fn install_discards_a_stage_superseded_by_a_release_without_this_target() {
         let world = World::new();
         let staged = staged_elsewhere(&world);
         let expected = UpdateExpectation::from(&staged);
-        let mut settings = world.settings.clone();
-        settings.feed_url = None;
-        let (bytes, count, installed) = zip_bytes(&payload(&identity("1.2.0", 12), SIGNER));
-        let mut other = artifact_for(&bytes, count, installed);
-        other["target"] = json!("x86_64-apple-darwin");
-        world.transport.serve(
-            RELEASE_FEED,
-            envelope(&world.key, &manifest(world.now, "1.2.0", 12, other)),
-        );
+        let (settings, _) = publish_other_target(&world);
         let mut updater =
             Updater::open(&world.state, &settings, &world.platform, &world.transport).unwrap();
         assert!(matches!(
@@ -810,10 +798,7 @@ fn prepare_install_refuses_changed_staging_and_discard_moves_it_aside() {
     );
     assert!(!world.staging().exists());
     assert_eq!(updater.status().unwrap(), UpdateStatus::Idle);
-    let offer = offer(&mut updater, world.now);
-    updater
-        .download(&offer, &Cancel::new(), &mut |_| {})
-        .unwrap();
+    stage(&world, &mut updater);
 }
 
 #[test]
@@ -1022,10 +1007,7 @@ fn zip_sets_payload_and_parent_directory_modes_under_umask_002() {
     entries.push(file("BroScribe.app/implicit/nested/item", "test"));
     world.publish("1.1.0", 11, &entries);
     let mut updater = world.updater();
-    let offer = offer(&mut updater, world.now);
-    let staged = updater
-        .download(&offer, &Cancel::new(), &mut |_| {})
-        .unwrap();
+    let staged = stage(&world, &mut updater);
     for dir in [&world.state, &world.staging()] {
         let mode = std::fs::metadata(dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
@@ -1108,12 +1090,8 @@ fn redirects_are_refused() {
     assert_eq!(download_error(&world), codes::REDIRECT_REFUSED);
 }
 
-/// Publishes a release whose archive is large and incompressible, so its
-/// download takes many reads.
-fn publish_noisy(world: &World) {
-    let mut entries = payload(&identity("1.1.0", 11), SIGNER);
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let noise: Vec<u8> = (0..200_000)
+fn deterministic_noise(mut state: u64, len: usize) -> Vec<u8> {
+    (0..len)
         .map(|_| {
             // xorshift64*: incompressible for deflate.
             state ^= state >> 12;
@@ -1121,7 +1099,14 @@ fn publish_noisy(world: &World) {
             state ^= state >> 27;
             (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
         })
-        .collect();
+        .collect()
+}
+
+/// Publishes a release whose archive is large and incompressible, so its
+/// download takes many reads.
+fn publish_noisy(world: &World) {
+    let mut entries = payload(&identity("1.1.0", 11), SIGNER);
+    let noise = deterministic_noise(0x9e37_79b9_7f4a_7c15, 200_000);
     entries.push(file("BroScribe.app/noise.bin", noise));
     world.publish("1.1.0", 11, &entries);
 }
@@ -1471,14 +1456,7 @@ fn updaters_of_other_state_folders_never_share_an_installation() {
     world.publish("1.1.0", 11, &payload(&identity("1.1.0", 11), SIGNER));
 
     // Another user's updater (other state folder, same installation).
-    let other_state = world.state.with_file_name("other-state");
-    let mut other = Updater::open(
-        &other_state,
-        &world.settings,
-        &world.platform,
-        &world.transport,
-    )
-    .unwrap();
+    let mut other = other_updater(&world);
     let offer = offer(&mut other, world.now);
     let mut first = world.updater();
     let staged = stage(&world, &mut first);
@@ -1649,7 +1627,7 @@ fn an_installed_update_can_be_rolled_back_until_confirmed() {
 
 #[test]
 fn rollback_after_interrupted_confirmation_keeps_committed_phase_retryable() {
-    for mode in ["retired_slot", "removed_stage"] {
+    for (mode, remove_stage) in [("retired_slot", false), ("removed_stage", true)] {
         let world = World::new();
         world.publish("1.1.0", 11, &payload(&identity("1.1.0", 11), SIGNER));
         let mut updater = world.updater();
@@ -1663,15 +1641,10 @@ fn rollback_after_interrupted_confirmation_keeps_committed_phase_retryable() {
         // (either moved to `deleting-previous` or after removing staging) but
         // before clearing `journal.json`.
         let staging = world.staging();
-        match mode {
-            "retired_slot" => {
-                std::fs::rename(staging.join("previous"), staging.join("deleting-previous"))
-                    .unwrap();
-            }
-            "removed_stage" => {
-                std::fs::remove_dir_all(&staging).unwrap();
-            }
-            _ => unreachable!(),
+        if remove_stage {
+            std::fs::remove_dir_all(&staging).unwrap();
+        } else {
+            std::fs::rename(staging.join("previous"), staging.join("deleting-previous")).unwrap();
         }
 
         let mut updater = world.updater();
@@ -1709,7 +1682,6 @@ fn rollback_after_interrupted_confirmation_keeps_committed_phase_retryable() {
             "{mode}: journal left AwaitingConfirmation"
         );
 
-        // Retrying confirmation now finishes cleanup cleanly and returns to Idle.
         assert_eq!(updater.confirm().unwrap(), identity("1.1.0", 11));
         assert_eq!(world.installed(), identity("1.1.0", 11));
         assert!(!staging.exists(), "{mode}: staging should be cleaned up");
@@ -2592,21 +2564,23 @@ fn read_only_status_accepts_legacy_modes_and_refuses_world_writable_records() {
     assert!(staged.payload.is_dir());
 }
 
+fn install_confirmed_fixture(world: &World) {
+    let staged = staged_elsewhere(world);
+    let mut updater = world.updater();
+    let lease = world.admission.acquire().unwrap();
+    updater
+        .install(&expect(&staged), &*lease, &Cancel::new())
+        .unwrap();
+    drop(lease);
+    updater.confirm().unwrap();
+}
+
 #[test]
 fn confirmed_inventory_crosses_profiles_and_explains_manual_overwrites() {
     let mut world = World::new();
     let profile_a = world.temp.path().join("profile-a");
     world.state = profile_a.join("updates");
-    let first = staged_elsewhere(&world);
-    {
-        let mut updater = world.updater();
-        let lease = world.admission.acquire().unwrap();
-        updater
-            .install(&expect(&first), &*lease, &Cancel::new())
-            .unwrap();
-        drop(lease);
-        updater.confirm().unwrap();
-    }
+    install_confirmed_fixture(&world);
     let profile_b = world.temp.path().join("profile-b");
     let state_b = profile_b.join("updates");
     let mut updater =
@@ -2652,16 +2626,7 @@ fn inventory_selection_prefers_recorded_at_and_skips_unusable_secondary_state() 
     let mut world = World::new();
     let profile = world.temp.path().join("current");
     world.state = profile.join("updates");
-    let staged = staged_elsewhere(&world);
-    {
-        let mut updater = world.updater();
-        let lease = world.admission.acquire().unwrap();
-        updater
-            .install(&expect(&staged), &*lease, &Cancel::new())
-            .unwrap();
-        drop(lease);
-        updater.confirm().unwrap();
-    }
+    install_confirmed_fixture(&world);
     let current_path = world.state.join("installed-inventory.json");
     let original = fs::read(&current_path).unwrap();
     let current: Value = serde_json::from_slice(&original).unwrap();
@@ -2742,15 +2707,7 @@ fn recorded_windows_verbatim_root_and_plain_uninstall_paths_share_inventory_and_
     let mut world = World::new();
     world.root = std::fs::canonicalize(&world.root).unwrap();
     world.platform = FakeUpdatePlatform::new(world.root.clone(), TARGET);
-    let staged = staged_elsewhere(&world);
-    let mut updater = world.updater();
-    let lease = world.admission.acquire().unwrap();
-    updater
-        .install(&expect(&staged), &*lease, &Cancel::new())
-        .unwrap();
-    drop(lease);
-    updater.confirm().unwrap();
-    drop(updater);
+    install_confirmed_fixture(&world);
     let plain = broscribe_platform::plain_verbatim(&world.root);
     assert_ne!(plain, world.root);
     assert!(
@@ -3195,15 +3152,7 @@ fn feed_cache_reuses_304_respects_feed_scope_rollback_and_uninstall_cleanup() {
 fn interrupted_download_resumes_in_call_and_cleans_up_on_exhaustion_or_cancel() {
     let world = World::new();
     let mut entries = payload(&identity("1.1.0", 11), SIGNER);
-    let mut state = 0x1234_5678_9abc_def0_u64;
-    let noise: Vec<u8> = (0..180_000)
-        .map(|_| {
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
-        })
-        .collect();
+    let noise = deterministic_noise(0x1234_5678_9abc_def0, 180_000);
     entries.push(file("BroScribe.app/noise.bin", noise));
     let (archive, count, installed_size) = zip_bytes(&entries);
     let total = archive.len() as u64;

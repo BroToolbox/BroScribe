@@ -514,36 +514,31 @@ impl<'a> Updater<'a> {
             cached.as_ref().and_then(|c| c.last_modified.as_deref()),
             cached.as_ref().and_then(|c| c.resource_id.as_deref()),
         );
-        if let Ok(FetchOutcome::NotModified) = outcome {
-            if let Some(cache) = cached {
-                match verify_envelope(cache.envelope.as_bytes(), &self.config.anchors, limits, now)
-                {
-                    Ok(manifest) => {
-                        if manifest_has_query_urls(&manifest) {
-                            let _ = self.state.clear_feed_cache(self.platform);
-                        }
-                        return Ok(Some(manifest));
-                    }
-                    Err(error) if error.code() == codes::EXPIRED => return Ok(None),
-                    Err(_) => {
-                        // Tampered or corrupt cached envelope: discard and fall back once
-                        // to an unconditional fetch.
+        if let Ok(FetchOutcome::NotModified) = outcome
+            && let Some(cache) = cached
+        {
+            match verify_envelope(cache.envelope.as_bytes(), &self.config.anchors, limits, now) {
+                Ok(manifest) => {
+                    if manifest_has_query_urls(&manifest) {
                         let _ = self.state.clear_feed_cache(self.platform);
-                        let (fallback_outcome, fallback_body) = fetch_once(None, None, None);
-                        return self.verify_and_cache_fetched(
-                            fallback_outcome,
-                            &fallback_body,
-                            scope,
-                            limits,
-                            now,
-                        );
                     }
+                    return Ok(Some(manifest));
+                }
+                Err(error) if error.code() == codes::EXPIRED => return Ok(None),
+                Err(_) => {
+                    // Tampered or corrupt cached envelope: discard and fall back once
+                    // to an unconditional fetch.
+                    let _ = self.state.clear_feed_cache(self.platform);
+                    let (fallback_outcome, fallback_body) = fetch_once(None, None, None);
+                    return self.verify_and_cache_fetched(
+                        fallback_outcome,
+                        &fallback_body,
+                        scope,
+                        limits,
+                        now,
+                    );
                 }
             }
-            return Err(fail(
-                codes::TRANSFER_FAILED,
-                "the server answered 304 without a conditional request",
-            ));
         }
         self.verify_and_cache_fetched(outcome, &body, scope, limits, now)
     }
@@ -591,7 +586,6 @@ impl<'a> Updater<'a> {
             && resource_id.is_some()
             && (etag.is_some() || last_modified.is_some())
             && let Ok(envelope) = std::str::from_utf8(body)
-            && !envelope.is_empty()
         {
             let cache = FeedCache {
                 schema: FEED_CACHE_SCHEMA,
@@ -637,7 +631,6 @@ impl<'a> Updater<'a> {
                 "the installation changed since the update was offered",
             ));
         }
-        self.check_location(&installation.root)?;
         self.lock_installation(&installation.root)?;
         self.check_location(&installation.root)?;
         let staging = staging_dir(&installation.root)?;
@@ -880,7 +873,6 @@ impl<'a> Updater<'a> {
         expected: Option<&UpdateExpectation>,
     ) -> Result<StagedUpdate> {
         let journal = self.journal_in(Phase::Staged)?;
-        self.check_location(&journal.install_root)?;
         self.lock_installation(&journal.install_root)?;
         self.check_stage(&journal)?;
         self.check_release_tree(&journal.install_root, &journal, &journal.from)?;
@@ -949,7 +941,6 @@ impl<'a> Updater<'a> {
         cancel: &Cancel,
     ) -> Result<InstallOutcome> {
         let mut journal = self.journal_in(Phase::Staged)?;
-        self.check_location(&journal.install_root)?;
         self.lock_installation(&journal.install_root)?;
         self.check_stage(&journal)?;
         check_expected(expected, &journal)?;
@@ -960,12 +951,7 @@ impl<'a> Updater<'a> {
         journal.preserved_files = self.platform.preserved_files(&root)?;
         cancel.check()?;
         lease.confirm()?;
-        if let Err(error) = self.verify_inventory(&journal, &incoming, cancel) {
-            if cancel.check().is_err() {
-                return Err(error);
-            }
-            return self.discard_changed_stage(&journal, error);
-        }
+        self.verify_inventory(&journal, &incoming, cancel)?;
         if let Err(error) = self.copy_preserved_files(&journal, &incoming) {
             return self.discard_changed_stage(&journal, error);
         }
@@ -1277,7 +1263,7 @@ impl<'a> Updater<'a> {
     /// in an active staging slot and passes release-tree validation before a
     /// requested rollback stops the agent, confirms the lease, or switches the
     /// journal out of `Committed`.
-    fn require_restorable_from(&self, journal: &Journal) -> Result<PathBuf> {
+    fn require_restorable_from(&self, journal: &Journal) -> Result<()> {
         let old = self.find_previous_slot(journal).ok_or_else(|| {
             fail(
                 codes::RECOVERY_FAILED,
@@ -1288,8 +1274,7 @@ impl<'a> Updater<'a> {
                 ),
             )
         })?;
-        self.check_release_tree(&old, journal, &journal.from)?;
-        Ok(old)
+        self.check_release_tree(&old, journal, &journal.from)
     }
 
     /// Puts `journal.from` back at the installation root from wherever it
@@ -1565,21 +1550,7 @@ impl<'a> Updater<'a> {
             Ok(incoming) => incoming,
             Err(error) => return self.discard_changed_stage(journal, error),
         };
-        if journal.inventory.is_none() {
-            return self.discard_changed_stage(
-                journal,
-                fail(
-                    codes::VERIFICATION_FAILED,
-                    "the staged update must be downloaded again to verify its contents",
-                ),
-            );
-        }
-        if let Err(error) = self.verify_inventory(journal, &incoming, cancel) {
-            if cancel.check().is_err() {
-                return Err(error);
-            }
-            return self.discard_changed_stage(journal, error);
-        }
+        self.verify_inventory(journal, &incoming, cancel)?;
         self.verify_staged_payload(journal, incoming)
     }
 
@@ -1618,15 +1589,27 @@ impl<'a> Updater<'a> {
     }
 
     fn verify_inventory(&self, journal: &Journal, incoming: &Path, cancel: &Cancel) -> Result<()> {
-        if let Some(expected) = &journal.inventory
-            && inventory::capture(incoming, &self.config.limits, cancel)? == *expected
-        {
-            return Ok(());
+        let Some(expected) = &journal.inventory else {
+            return self.discard_changed_stage(
+                journal,
+                fail(
+                    codes::VERIFICATION_FAILED,
+                    "the staged update must be downloaded again to verify its contents",
+                ),
+            );
+        };
+        let error = match inventory::capture(incoming, &self.config.limits, cancel) {
+            Ok(actual) if actual == *expected => return Ok(()),
+            Ok(_) => fail(
+                codes::VERIFICATION_FAILED,
+                "the staged update no longer matches the verified download; review the staged files before retrying",
+            ),
+            Err(error) => error,
+        };
+        if cancel.check().is_err() {
+            return Err(error);
         }
-        Err(fail(
-            codes::VERIFICATION_FAILED,
-            "the staged update no longer matches the verified download; review the staged files before retrying",
-        ))
+        self.discard_changed_stage(journal, error)
     }
 
     fn check_no_retired_installation(&self, journal: &Journal) -> Result<()> {

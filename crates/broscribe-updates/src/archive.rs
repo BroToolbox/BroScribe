@@ -548,7 +548,6 @@ fn link_target(raw: &[u8], link: &[String]) -> Result<PathBuf> {
         .ok_or_else(|| unsafe_entry(format!("link {shown} has an absolute or non-ASCII target")))?;
     let mut climbing = true;
     let mut ups = 0usize;
-    let mut names = 0usize;
     for part in target.split('/') {
         if climbing && part == ".." {
             ups += 1;
@@ -558,11 +557,10 @@ fn link_target(raw: &[u8], link: &[String]) -> Result<PathBuf> {
         if !valid_component(part) {
             return Err(unsafe_entry(format!("link {shown} has an unsafe target")));
         }
-        names += 1;
     }
     // The link's folder is `link[..len-1]`; `link[0]` is the root itself.
     let folder_depth = link.len() - 2;
-    if ups > folder_depth || (names == 0 && ups == 0) {
+    if ups > folder_depth {
         return Err(unsafe_entry(format!(
             "link {shown} points outside the payload"
         )));

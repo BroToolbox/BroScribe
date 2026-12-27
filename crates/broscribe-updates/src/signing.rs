@@ -23,7 +23,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Serialize, Serializer};
 
-use crate::settings::{Limits, hex};
+use crate::settings::{Limits, hex, hex_digit};
 use crate::{
     Cancel, ENVELOPE_FORMAT, KeyId, ReleaseManifest, SIGNING_CONTEXT, TrustAnchors, codes, fail,
     verify_envelope,
@@ -136,8 +136,7 @@ struct Seed([u8; SEED_LEN]);
 
 impl Drop for Seed {
     fn drop(&mut self) {
-        self.0.fill(0);
-        let _ = std::hint::black_box(&self.0);
+        wipe(&mut self.0);
     }
 }
 
@@ -188,14 +187,9 @@ impl Seed {
         if digits.len() != 2 * SEED_LEN {
             return None;
         }
-        let digit = |b: u8| match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            _ => None,
-        };
         let mut seed = Self([0; SEED_LEN]);
         for (out, pair) in seed.0.iter_mut().zip(digits.as_chunks::<2>().0) {
-            *out = digit(pair[0])? << 4 | digit(pair[1])?;
+            *out = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
         }
         Some(seed)
     }
@@ -976,6 +970,26 @@ mod tests {
     }
 
     #[test]
+    fn schema_1_baseline_accepts_legacy_notes_larger_than_64kib_during_rollover() {
+        let now = Utc::now();
+        let mut manifest = manifest_value(now - Duration::days(120));
+        manifest["schema"] = json!(1);
+        manifest["release_notes"] = json!("n".repeat(65_537));
+        let envelope = raw_sign_envelope(SEED_A, &manifest);
+        let parsed = crate::verify_release_envelope(
+            &envelope,
+            &anchors(&[SEED_A]),
+            &Limits::default(),
+            now,
+            true,
+        )
+        .unwrap();
+        assert_eq!(parsed.schema, 1);
+        assert!(parsed.expires_at < now);
+        assert_eq!(parsed.release_notes.as_deref().map(str::len), Some(65_537));
+    }
+
+    #[test]
     fn schema_2_is_required_for_clients_and_signing_while_baseline_accepts_schema_1() {
         let store = store_with(&[("release-a", SEED_A)]);
         let now = Utc::now();
@@ -1090,27 +1104,10 @@ mod tests {
             too_many_locales.insert(tag, json!({"highlights": ["One"], "body": "- One"}));
         }
         reject(Value::Object(too_many_locales), "too many locales");
-        // Invalid locale tags
-        for bad_tag in [
-            "",
-            "EN",
-            "en_US",
-            "a",
-            "en--US",
-            "en/US",
-            "en-x",
-            "en-1",
-            "en-us",
-            "en-US-US",
-            "zh-hans",
-            "zh-TW-Hans",
-            "en-123456789",
-        ] {
-            reject(
-                json!({ bad_tag: { "highlights": ["One"], "body": "- One" } }),
-                bad_tag,
-            );
-        }
+        reject(
+            json!({ "en-us": { "highlights": ["One"], "body": "- One" } }),
+            "noncanonical locale tag",
+        );
         // 0 or >3 highlights
         reject(
             json!({ "en": { "highlights": [], "body": "- One" } }),

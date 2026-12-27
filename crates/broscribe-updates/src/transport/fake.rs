@@ -156,6 +156,7 @@ impl Read for CancellingReader<'_> {
         {
             cancel.cancel();
         }
+        let mut n = buf.len().min(self.body.len()).min(4096);
         if let Some(at) = self.drop_at {
             if self.sent >= at {
                 return Err(io::Error::new(
@@ -164,13 +165,8 @@ impl Read for CancellingReader<'_> {
                 ));
             }
             let remaining = (at - self.sent).min(usize::MAX as u64) as usize;
-            let n = buf.len().min(self.body.len()).min(4096).min(remaining);
-            buf[..n].copy_from_slice(&self.body[..n]);
-            self.body = &self.body[n..];
-            self.sent += n as u64;
-            return Ok(n);
+            n = n.min(remaining);
         }
-        let n = buf.len().min(self.body.len()).min(4096);
         buf[..n].copy_from_slice(&self.body[..n]);
         self.body = &self.body[n..];
         self.sent += n as u64;

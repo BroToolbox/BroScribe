@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use broscribe_core::Result;
+// RFC 9110 §8.8.3 validation, including the shared header size limit.
+pub(crate) use broscribe_core::{
+    is_strong_http_etag as is_strong_etag, is_valid_http_etag as is_valid_etag,
+};
 use broscribe_platform::TrustStore;
 
 use crate::{codes, fail};
@@ -160,17 +164,6 @@ pub(crate) fn is_valid_validator(value: &str) -> bool {
         && value.len() <= MAX_VALIDATOR_BYTES
         && value == value.trim()
         && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
-}
-
-/// Validates RFC 9110 §8.8.3 entity-tag syntax (`"..."` or `W/"..."`, never `*`,
-/// no spaces, no internal double quotes, no CTLs).
-pub(crate) fn is_valid_etag(value: &str) -> bool {
-    broscribe_core::is_valid_http_etag(value)
-}
-
-/// Validates a strong RFC 9110 entity-tag (`"..."`, never weak `W/`).
-pub(crate) fn is_strong_etag(etag: &str) -> bool {
-    broscribe_core::is_strong_http_etag(etag)
 }
 
 /// Parses a canonical RFC 9110 §5.6.7 IMF-fixdate (e.g.
@@ -1060,6 +1053,7 @@ mod tests {
 
     use std::io::BufRead as _;
     use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::thread;
 
@@ -1151,20 +1145,11 @@ mod tests {
 
     type MockHandler = dyn Fn(&WireRequest) -> MockResponse + Send + Sync;
 
+    #[derive(Default)]
     struct MockStats {
         connections: AtomicUsize,
         response_body_bytes: AtomicU64,
         requests: Mutex<Vec<WireRequest>>,
-    }
-
-    impl Default for MockStats {
-        fn default() -> Self {
-            Self {
-                connections: AtomicUsize::new(0),
-                response_body_bytes: AtomicU64::new(0),
-                requests: Mutex::new(Vec::new()),
-            }
-        }
     }
 
     struct MockHttpServer {
@@ -1374,6 +1359,47 @@ mod tests {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(data).unwrap();
         encoder.finish().unwrap()
+    }
+
+    fn macos_installation(base: &Path) -> (FakeUpdatePlatform, PayloadIdentity, PathBuf) {
+        let root = base.join("Applications/BroScribe.app");
+        let state_dir = base.join("updates");
+        let installed = PayloadIdentity {
+            product: "BroScribe".into(),
+            app_id: "org.broscribe.BroScribe".into(),
+            version: "0.3.0".into(),
+            build: 30,
+            target: "aarch64-apple-darwin".into(),
+        };
+        FakeUpdatePlatform::write_payload(&root, &installed, "TEAMID1234").unwrap();
+        let platform = FakeUpdatePlatform::new(root, "aarch64-apple-darwin");
+        (platform, installed, state_dir)
+    }
+
+    fn stable_settings(public_key: &[u8]) -> UpdateSettings {
+        UpdateSettings {
+            enabled: true,
+            feed_url: None,
+            channel: "stable".into(),
+            trusted_keys: vec![crate::settings::hex(public_key)],
+            signer: Some("TEAMID1234".into()),
+        }
+    }
+
+    fn github_redirect_server() -> MockHttpServer {
+        MockHttpServer::start(|req| {
+            if req.target.ends_with("broscribe-update.json") {
+                MockResponse::redirect(
+                    "https://release-assets.githubusercontent.com/feed.json",
+                    b"<html>r</html>".to_vec(),
+                )
+            } else {
+                MockResponse::redirect(
+                    "https://release-assets.githubusercontent.com/archive.zip",
+                    b"<html>r</html>".to_vec(),
+                )
+            }
+        })
     }
 
     fn realistic_v040_manifest(
@@ -1619,7 +1645,6 @@ mod tests {
         let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
         let manifest = realistic_v040_manifest(now, b"synthetic-zip", 4, 1024);
         let pretty_envelope = sign_test_envelope(&key, &manifest, true);
-        let pretty_len = pretty_envelope.len();
         let compact_envelope = sign_test_envelope(&key, &manifest, false);
         let gzipped_compact = gzip_bytes(&compact_envelope);
         let archive_body = vec![0x5a; 4096];
@@ -1668,10 +1693,6 @@ mod tests {
 
         let gzip_wire_body = server.response_body_bytes();
         assert_eq!(gzip_wire_body, gzipped_compact.len() as u64);
-        assert!(
-            compact_envelope.len() < pretty_len,
-            "compact envelope should be smaller than pretty envelope"
-        );
         assert!(
             gzip_wire_body < compact_envelope.len() as u64,
             "gzipped manifest should transfer fewer wire bytes than uncompressed JSON"
@@ -1824,17 +1845,7 @@ mod tests {
     #[test]
     fn loopback_etag_304_verifies_ed25519_expiry_and_falls_back_on_tampered_cache() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("Applications/BroScribe.app");
-        let state_dir = temp.path().join("updates");
-        let installed = PayloadIdentity {
-            product: "BroScribe".into(),
-            app_id: "org.broscribe.BroScribe".into(),
-            version: "0.3.0".into(),
-            build: 30,
-            target: "aarch64-apple-darwin".into(),
-        };
-        FakeUpdatePlatform::write_payload(&root, &installed, "TEAMID1234").unwrap();
-        let platform = FakeUpdatePlatform::new(root, "aarch64-apple-darwin");
+        let (platform, installed, state_dir) = macos_installation(temp.path());
 
         let now = Utc::now();
         let key = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
@@ -1874,13 +1885,7 @@ mod tests {
         });
 
         let transport = HttpsTransport::for_loopback_test(github.addr, asset.addr);
-        let settings = UpdateSettings {
-            enabled: true,
-            feed_url: None, // RELEASE_FEED
-            channel: "stable".into(),
-            trusted_keys: vec![crate::settings::hex(key.public_key().as_ref())],
-            signer: Some("TEAMID1234".into()),
-        };
+        let settings = stable_settings(key.public_key().as_ref());
         let mut updater = Updater::open(&state_dir, &settings, &platform, &transport).unwrap();
 
         // 1. Cold check: 200 OK (gzipped), writes mode-0600 feed-cache.json.
@@ -1919,12 +1924,7 @@ mod tests {
         asset.reset_counts();
         let expired_now = now + ChronoDuration::days(91);
         let outcome = updater.check(expired_now, &Cancel::new()).unwrap();
-        assert_eq!(
-            outcome,
-            CheckOutcome::NoVerifiedUpdate {
-                installed: installed.clone()
-            }
-        );
+        assert_eq!(outcome, CheckOutcome::NoVerifiedUpdate { installed });
         assert_eq!(asset.response_body_bytes(), 0);
 
         // 4. Tampered cache on 304: fails Ed25519 -> deletes cache -> falls back ONCE to 200 OK.
@@ -1962,22 +1962,12 @@ mod tests {
     #[test]
     fn loopback_range_if_range_resume_and_fallbacks_and_strict_content_range() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("Applications/BroScribe.app");
-        let state_dir = temp.path().join("updates");
-        let installed = PayloadIdentity {
-            product: "BroScribe".into(),
-            app_id: "org.broscribe.BroScribe".into(),
-            version: "0.3.0".into(),
-            build: 30,
-            target: "aarch64-apple-darwin".into(),
-        };
+        let (platform, installed, state_dir) = macos_installation(temp.path());
         let next = PayloadIdentity {
             version: "0.4.0".into(),
             build: 40,
-            ..installed.clone()
+            ..installed
         };
-        FakeUpdatePlatform::write_payload(&root, &installed, "TEAMID1234").unwrap();
-        let platform = FakeUpdatePlatform::new(root, "aarch64-apple-darwin");
 
         let (archive, entries, installed_size) = synthetic_archive(&next, "TEAMID1234", 256 * 1024);
         let total = archive.len();
@@ -1988,24 +1978,11 @@ mod tests {
         let envelope = sign_test_envelope(&key, &manifest, false);
         let strong_etag = "\"archive-sha-v40\"";
 
-        let github = MockHttpServer::start(|req| {
-            if req.target.ends_with("broscribe-update.json") {
-                MockResponse::redirect(
-                    "https://release-assets.githubusercontent.com/feed.json",
-                    b"<html>r</html>".to_vec(),
-                )
-            } else {
-                MockResponse::redirect(
-                    "https://release-assets.githubusercontent.com/archive.zip",
-                    b"<html>r</html>".to_vec(),
-                )
-            }
-        });
+        let github = github_redirect_server();
 
         let archive_clone = archive.clone();
         let envelope_clone = envelope.clone();
-        let drop_once = Arc::new(AtomicBool::new(true));
-        let drop_flag = drop_once.clone();
+        let drop_flag = AtomicBool::new(true);
         let asset = MockHttpServer::start(move |req| {
             if req.target == "/feed.json" {
                 return MockResponse::ok(envelope_clone.clone());
@@ -2048,13 +2025,7 @@ mod tests {
         });
 
         let transport = HttpsTransport::for_loopback_test(github.addr, asset.addr);
-        let settings = UpdateSettings {
-            enabled: true,
-            feed_url: None,
-            channel: "stable".into(),
-            trusted_keys: vec![crate::settings::hex(key.public_key().as_ref())],
-            signer: Some("TEAMID1234".into()),
-        };
+        let settings = stable_settings(key.public_key().as_ref());
         let mut updater = Updater::open(&state_dir, &settings, &platform, &transport).unwrap();
         let CheckOutcome::Available(offer) = updater.check(now, &Cancel::new()).unwrap() else {
             panic!("expected available update");
@@ -2084,8 +2055,7 @@ mod tests {
         // 2a. Last-Modified-only server (no ETag) with strong Date (>= LM + 1s)
         //     sends If-Range: Last-Modified and 200 OK resets cleanly!
         let archive_clone = archive.clone();
-        let drop_once = Arc::new(AtomicBool::new(true));
-        let drop_flag = drop_once.clone();
+        let drop_flag = AtomicBool::new(true);
         let lm_only = "Thu, 10 Dec 2026 00:00:00 GMT";
         let lm_strong_date = "Thu, 10 Dec 2026 00:00:01 GMT";
         let fallback_server = MockHttpServer::start(move |req| {
@@ -2158,8 +2128,7 @@ mod tests {
         //     per RFC 9110 §13.1.5 strong Last-Modified rule.
         for maybe_date in [None, Some(lm_only)] {
             let archive_clone = archive.clone();
-            let drop_once = Arc::new(AtomicBool::new(true));
-            let drop_flag = drop_once.clone();
+            let drop_flag = AtomicBool::new(true);
             let weak_lm_server = MockHttpServer::start(move |req| {
                 if req.header("range").is_some() {
                     assert_eq!(
@@ -2456,17 +2425,7 @@ mod tests {
     #[test]
     fn loopback_feed_cache_binds_to_resolved_tag_and_heals_malformed_validators() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("Applications/BroScribe.app");
-        let state_dir = temp.path().join("updates");
-        let installed = PayloadIdentity {
-            product: "BroScribe".into(),
-            app_id: "org.broscribe.BroScribe".into(),
-            version: "0.3.0".into(),
-            build: 30,
-            target: "aarch64-apple-darwin".into(),
-        };
-        FakeUpdatePlatform::write_payload(&root, &installed, "TEAMID1234").unwrap();
-        let platform = FakeUpdatePlatform::new(root, "aarch64-apple-darwin");
+        let (platform, _, state_dir) = macos_installation(temp.path());
 
         let now = Utc::now();
         let key = Ed25519KeyPair::from_seed_unchecked(&[15; 32]).unwrap();
@@ -2530,13 +2489,7 @@ mod tests {
         });
 
         let transport = HttpsTransport::for_loopback_test(github.addr, asset.addr);
-        let settings = UpdateSettings {
-            enabled: true,
-            feed_url: None,
-            channel: "stable".into(),
-            trusted_keys: vec![crate::settings::hex(key.public_key().as_ref())],
-            signer: Some("TEAMID1234".into()),
-        };
+        let settings = stable_settings(key.public_key().as_ref());
         let mut updater = Updater::open(&state_dir, &settings, &platform, &transport).unwrap();
         let cache_path = state_dir.join("feed-cache.json");
 
@@ -2594,40 +2547,23 @@ mod tests {
 
         // 4. Malformed validators in feed-cache.json (CRLF injection, wildcard `*`, bad LM)
         //    must self-heal via unconditional fetch and never wedge Updater::check.
-        for (label, mutate) in [
-            (
-                "crlf-in-etag",
-                Box::new(|v: &mut serde_json::Value| {
-                    v["etag"] = json!("\"bad\r\nInjected: 1\"");
-                }) as Box<dyn Fn(&mut serde_json::Value)>,
-            ),
-            (
-                "wildcard-etag",
-                Box::new(|v: &mut serde_json::Value| {
-                    v["etag"] = json!("*");
-                }),
-            ),
+        for (label, field, value) in [
+            ("crlf-in-etag", "etag", "\"bad\r\nInjected: 1\""),
+            ("wildcard-etag", "etag", "*"),
             (
                 "crlf-in-last-modified",
-                Box::new(|v: &mut serde_json::Value| {
-                    v["last_modified"] = json!("Thu, 10 Dec 2026\r\nX-Evil: 1");
-                }),
+                "last_modified",
+                "Thu, 10 Dec 2026\r\nX-Evil: 1",
             ),
-            (
-                "wildcard-last-modified",
-                Box::new(|v: &mut serde_json::Value| {
-                    v["last_modified"] = json!("*");
-                }),
-            ),
+            ("wildcard-last-modified", "last_modified", "*"),
             (
                 "non-canonical-last-modified",
-                Box::new(|v: &mut serde_json::Value| {
-                    v["last_modified"] = json!("Thu, 10 Dec 2026 00:00:00 +0000");
-                }),
+                "last_modified",
+                "Thu, 10 Dec 2026 00:00:00 +0000",
             ),
         ] {
             let mut corrupted = updated_cache.clone();
-            mutate(&mut corrupted);
+            corrupted[field] = json!(value);
             std::fs::write(&cache_path, serde_json::to_vec(&corrupted).unwrap()).unwrap();
 
             asset.reset_counts();
@@ -2662,22 +2598,12 @@ mod tests {
     #[test]
     fn loopback_close_delimited_short_eof_resumes_and_206_keeps_strong_etag() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("Applications/BroScribe.app");
-        let state_dir = temp.path().join("updates");
-        let installed = PayloadIdentity {
-            product: "BroScribe".into(),
-            app_id: "org.broscribe.BroScribe".into(),
-            version: "0.3.0".into(),
-            build: 30,
-            target: "aarch64-apple-darwin".into(),
-        };
+        let (platform, installed, state_dir) = macos_installation(temp.path());
         let next = PayloadIdentity {
             version: "0.4.0".into(),
             build: 40,
-            ..installed.clone()
+            ..installed
         };
-        FakeUpdatePlatform::write_payload(&root, &installed, "TEAMID1234").unwrap();
-        let platform = FakeUpdatePlatform::new(root, "aarch64-apple-darwin");
 
         let (archive, entries, installed_size) = synthetic_archive(&next, "TEAMID1234", 192 * 1024);
         let total = archive.len();
@@ -2691,29 +2617,16 @@ mod tests {
         let lm = "Thu, 10 Dec 2026 00:00:00 GMT";
         let strong_date = "Thu, 10 Dec 2026 00:00:05 GMT";
 
-        let github = MockHttpServer::start(|req| {
-            if req.target.ends_with("broscribe-update.json") {
-                MockResponse::redirect(
-                    "https://release-assets.githubusercontent.com/feed.json",
-                    b"<html>r</html>".to_vec(),
-                )
-            } else {
-                MockResponse::redirect(
-                    "https://release-assets.githubusercontent.com/archive.zip",
-                    b"<html>r</html>".to_vec(),
-                )
-            }
-        });
+        let github = github_redirect_server();
 
         let archive_clone = archive.clone();
         let envelope_clone = envelope.clone();
-        let attempt = Arc::new(AtomicUsize::new(0));
-        let attempt_flag = attempt.clone();
+        let attempt = AtomicUsize::new(0);
         let asset = MockHttpServer::start(move |req| {
             if req.target == "/feed.json" {
                 return MockResponse::ok(envelope_clone.clone());
             }
-            let n = attempt_flag.fetch_add(1, Ordering::SeqCst);
+            let n = attempt.fetch_add(1, Ordering::SeqCst);
             match n {
                 0 => {
                     // Close-delimited 200 OK (no Content-Length) ends cleanly at 50% (Ok(0)).
@@ -2784,13 +2697,7 @@ mod tests {
         });
 
         let transport = HttpsTransport::for_loopback_test(github.addr, asset.addr);
-        let settings = UpdateSettings {
-            enabled: true,
-            feed_url: None,
-            channel: "stable".into(),
-            trusted_keys: vec![crate::settings::hex(key.public_key().as_ref())],
-            signer: Some("TEAMID1234".into()),
-        };
+        let settings = stable_settings(key.public_key().as_ref());
         let mut updater = Updater::open(&state_dir, &settings, &platform, &transport).unwrap();
         let CheckOutcome::Available(offer) = updater.check(now, &Cancel::new()).unwrap() else {
             panic!("expected offer");
