@@ -721,6 +721,14 @@ pub(crate) fn repair_publication(
         .cloned()
         .collect();
     if applied.is_empty() {
+        // Dissolving a group can change the indexed speakers without
+        // changing an assignment. The window hash alone misses that case.
+        if flight.changes.is_empty()
+            && let Some(publication) = &flight.publication
+            && *publication == TranscriptRevision::capture(&meeting)?
+        {
+            Index::repair_meeting(tx, &meeting, &tx.meeting_dir(&meeting.id)?)?;
+        }
         return Ok(Repaired::Applied(applied, None));
     }
     let mut index = Index::open(tx.root())?;
@@ -3213,6 +3221,54 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn interrupted_group_only_publication_repairs_only_the_saved_revision() {
+        use broscribe_core::schema::{GroupOrigin, Speaker, SpeakerGroup};
+        let fx = sweep(1, false);
+        let id = fx.lib.list_meeting_ids().unwrap().remove(0);
+        let mut meeting = fx.lib.load_meeting(&id).unwrap();
+        let second = SpeakerId::new(2).unwrap();
+        meeting.speakers.push(Speaker::new(second, "t0"));
+        meeting.speaker_groups.push(SpeakerGroup::new(
+            meeting.speakers[0].id,
+            [second],
+            GroupOrigin::Auto { score: 0.99 },
+        ));
+        fx.lib
+            .write(|tx| {
+                tx.save_meeting(&meeting)?;
+                Index::rebuild(tx)?;
+                Ok(())
+            })
+            .unwrap();
+        let grouped = super::TranscriptRevision::capture(&meeting).unwrap();
+        meeting.speaker_groups.clear();
+        fx.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+        let current = super::TranscriptRevision::capture(&meeting).unwrap();
+        assert_eq!(grouped.windows(), current.windows());
+        assert_ne!(grouped, current);
+        let pending = || Index::health_for(&fx.lib).unwrap().meetings.contains(&id);
+        assert!(pending());
+        for (publication, still_pending) in [(grouped, true), (current, false)] {
+            let flight = super::InFlight {
+                meeting_id: id.clone(),
+                source: false,
+                changes: Vec::new(),
+                search_confirmation: None,
+                search_revision: Some(publication.windows().into()),
+                publication: Some(publication),
+            };
+            fx.lib
+                .write(|tx| {
+                    super::fsutil::write_json_atomic(&super::in_flight_path(tx.root()), &flight)?;
+                    assert!(super::repair_interrupted(tx)?.is_none());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(pending(), still_pending);
+        }
     }
 
     #[test]

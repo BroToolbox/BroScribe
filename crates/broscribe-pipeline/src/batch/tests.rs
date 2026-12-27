@@ -389,6 +389,38 @@ fn speaker_confirmed_between_phases_2_and_3_keeps_assignment_and_id() {
 }
 
 #[test]
+fn resuming_reports_forgotten_hints_only_for_the_affected_batch() {
+    let fx = Fixture::new();
+    let mut first = two_meetings(&fx);
+    let mut second = manifest(Vec::new(), vec![first.meetings.remove(0)]);
+    second.id = "test-batch-b".into();
+    for batch in [&first, &second] {
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(&fx.env(), &mut models(), batch, &BatchOptions::default()).unwrap_err();
+    }
+    // A checkpoint restored after a forget still has the old hint.
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let job = JobId::for_key(MANIFEST_KIND, "other-tool-1");
+    let (bytes, _) = queue.read_metadata(&job, HINTS_JSON).unwrap().unwrap();
+    ops::with_index(&fx.lib, |tx, index| {
+        ops::forget_person(tx, index, "Ana Example")
+    })
+    .unwrap();
+    queue.write_metadata(&job, HINTS_JSON, &bytes).unwrap();
+    let summary = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
+    assert_eq!(summary.resolved, 2);
+    assert_eq!(summary.forgotten, 1);
+    assert_eq!(
+        summary
+            .notes
+            .iter()
+            .filter(|n| n.contains("forgotten"))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn forgetting_a_person_scrubs_an_interrupted_batch() {
     let fx = Fixture::new();
     let man = two_meetings(&fx);
@@ -1589,6 +1621,55 @@ fn hints_replaced_after_the_readiness_check_are_not_enrolled() {
 }
 
 #[test]
+fn a_rerun_uses_only_the_current_audio_even_after_interrupted_analysis() {
+    for missing in [false, true] {
+        let fx = Fixture::new();
+        let file = fx.wav("source.wav", &[(Some(1), 4.0)]);
+        let mut item = entry(
+            0,
+            &file,
+            1,
+            vec![hint(Some("Ana Example"), false, &[(0.0, 4.0)])],
+        );
+        item.source_id = None;
+        let man = manifest(Vec::new(), vec![item]);
+        let opts = BatchOptions {
+            handling: Some(Handling::Copy),
+            ..Default::default()
+        };
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(&fx.env(), &mut models(), &man, &opts).unwrap_err();
+        if missing {
+            // Another batch still owns the original checkpoint.
+            let mut peer = man.clone();
+            peer.id = "peer".into();
+            FAIL_AT.set(Some(FailPoint::AfterPhase1));
+            import_manifest(&fx.env(), &mut models(), &peer, &opts).unwrap_err();
+            std::fs::remove_file(file).unwrap();
+        } else {
+            fx.wav("source.wav", &[(Some(2), 4.0)]);
+        }
+
+        let summary = import_manifest(&fx.env(), &mut models(), &man, &opts).unwrap();
+        if missing {
+            assert_eq!(summary.failed.len(), 1);
+            assert_eq!(summary.resolved, 0);
+            assert!(summary.people.is_empty());
+            assert!(fx.lib.find_person_by_name("Ana Example").unwrap().is_none());
+            assert_eq!(queue_jobs(&fx.lib), 1);
+            let resumed = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
+            assert_eq!(resumed.resolved, 1);
+            assert_eq!(resumed.people.len(), 1);
+        } else {
+            assert!(summary.failed.is_empty(), "{summary:?}");
+            assert_eq!(summary.resolved, 1);
+            assert_eq!(summary.people[0].meetings, 1);
+        }
+        assert_eq!(queue_jobs(&fx.lib), 0);
+    }
+}
+
+#[test]
 fn duplicate_recording_without_source_id_is_reported_per_entry() {
     let fx = Fixture::new();
     let a = fx.wav("a.wav", &[(Some(1), 4.0), (Some(2), 4.0)]);
@@ -1617,6 +1698,8 @@ fn duplicate_recording_without_source_id_is_reported_per_entry() {
     assert_eq!(s.failed.len(), 1, "{:?}", s.failed);
     assert_eq!(s.failed[0].index, 1);
     assert_eq!(s.failed[0].code, "invalid_manifest");
+    assert!(s.failed[0].message.contains("merge their hints"));
+    assert!(!s.failed[0].message.contains("source_id"));
     assert!(
         s.failed[0].message.contains("entry 0"),
         "{}",
@@ -1674,6 +1757,51 @@ fn sources_entry(fx: &Fixture, track: Option<usize>) -> ManifestMeeting {
     e.source_id = None;
     e.sources = vec![source(&a, 0.0), source(&b, 2.0)];
     e
+}
+
+#[test]
+fn simultaneous_hints_keep_the_first_agreeing_track_once_per_voiceprint() {
+    let fx = Fixture::new();
+    let mut e = sources_entry(&fx, None);
+    let mut parallel = e.sources[0].clone();
+    parallel.path = fx.wav("parallel.wav", &[(Some(1), 4.0)]);
+    e.sources.push(parallel);
+    for (source, name) in e
+        .sources
+        .iter_mut()
+        .zip(["Ana Example", "Bea Example", "Ana Example"])
+    {
+        source.person_hint = Some(crate::manifest::SourcePersonHint {
+            name: Some(name.into()),
+            email: None,
+            is_self: false,
+        });
+    }
+    let opts = BatchOptions {
+        handling: Some(Handling::Reference),
+        ..Default::default()
+    };
+    let summary = import_manifest(
+        &fx.env(),
+        &mut models(),
+        &manifest(Vec::new(), vec![e]),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(summary.voiceprints_added, 4, "{summary:?}");
+    let ana = fx.lib.find_person_by_name("Ana Example").unwrap().unwrap();
+    let prints = fx.lib.load_voiceprints(&ana.id).unwrap();
+    let hints: Vec<_> = prints
+        .embeddings
+        .iter()
+        .filter(|v| v.source.kind == VoiceprintKind::Hint)
+        .collect();
+    assert_eq!(hints.len(), 2);
+    assert!(
+        hints
+            .iter()
+            .all(|v| v.source.speaker_track.as_deref() == Some("t0"))
+    );
 }
 
 /// Without its track, a hint of several files stays on the old voice model

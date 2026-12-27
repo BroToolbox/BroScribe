@@ -458,7 +458,13 @@ fn import_among(
     }
     // Every completed recovery is handed over before anything else can
     // fail: its job is gone, so nothing else would give it its follow-ups.
-    let start = completed.len();
+    // A folder's earlier file may already have recovered this one and
+    // removed its source. Only that folder shares a single recovery list.
+    let start = if matches!(request, Request::Direct(_, true, _)) {
+        0
+    } else {
+        completed.len()
+    };
     if recover_interrupted_moves {
         completed.extend(
             recover_moves_preserving(env, Some(&source), matches!(request, Request::Resume(..)))?
@@ -842,30 +848,45 @@ fn discard_setup_imports_where(
 ) -> Result<SetupDiscards> {
     let queue = Queue::open(lib.root())?;
     let mut out = SetupDiscards::default();
-    for job in import_jobs(&queue)? {
-        if !lib.can_run_job(&job) || job.state == JobState::Done || !is_setup_import(&job.input) {
-            continue;
+    let mut selected = |job: &Job| {
+        if !lib.can_run_job(job) || job.state == JobState::Done || !is_setup_import(&job.input) {
+            return false;
         }
         match select(&job.input) {
-            Ok(true) => {}
-            Ok(false) => continue,
+            Ok(discard) => discard,
             Err(e) => {
                 tracing::warn!(
                     job = %job.id,
                     code = e.code(),
                     "setup recording import kept: whether it was abandoned could not be checked"
                 );
-                out.unchecked.push((job.id, e.code()));
-                continue;
+                out.unchecked.push((job.id.clone(), e.code()));
+                false
             }
         }
-        match queue.claim_for_cleanup(lib, &job.id, probe)? {
-            Some(lease) => discard_setup_import(lib, &queue, lease, probe, sources)?,
-            None => {
+    };
+    for job in import_jobs(&queue)? {
+        if !selected(&job) {
+            continue;
+        }
+        // A direct import can reuse this kind and hash after another sweep.
+        // Only the current job can authorize its own removal.
+        match queue.claim_for_cleanup(lib, &job.id, probe) {
+            Err(Error::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+            Ok(Some(lease)) => {
+                if !selected(lease.claimed_job()) {
+                    lease.release(lib)?;
+                    continue;
+                }
+                discard_setup_import(lib, &queue, lease, probe, sources)?;
+            }
+            Ok(None) => {
                 let closed = lib.write(|tx| match queue.get(&job.id) {
                     Ok(j)
                         if j.state == JobState::Failed
                             && j.attempts >= MAX_ATTEMPTS
+                            && selected(&j)
                             && !queue.holder_may_write(
                                 &j,
                                 probe,
@@ -5538,6 +5559,35 @@ mod tests {
     }
 
     #[test]
+    fn folder_consumes_a_move_recovered_while_importing_an_earlier_file() {
+        let fx = Fixture::new();
+        fx.wav("a.wav", &[(Some(0), 3.0)]);
+        let moved = fx.wav("b.wav", &[(Some(1), 3.0)]);
+        let source = absolute(&moved).unwrap();
+        FORCE_COPY.set(true);
+        MOVE_FAIL_AT.set(Some(MoveStep::Committed));
+        let result = import_file(&fx.env(), &mut models(), &moved, &move_opts());
+        FORCE_COPY.set(false);
+        assert!(is_move_failpoint(&result.unwrap_err()));
+        assert!(moved.is_file());
+
+        let report = import_folder(
+            &fx.env(),
+            &mut models(),
+            &fx.input,
+            &ImportOptions::default(),
+        )
+        .unwrap();
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(report.completed_moves.is_empty());
+        assert_eq!(report.imported.len(), 2);
+        assert_eq!(report.imported[1].source_path, source);
+        assert!(report.imported[1].recovered);
+        assert!(report.imported[1].publication.is_some());
+        assert!(!moved.exists());
+    }
+
+    #[test]
     fn folder_import_makes_one_meeting_per_media_file() {
         let fx = Fixture::new();
         fx.wav("a.wav", &[(Some(0), 3.0)]);
@@ -5841,6 +5891,39 @@ mod retry_tests {
         assert!(queue.job_dir(&other).join("audio.wav").is_file());
         // No import followed: nothing else was needed.
         assert!(fixture.lib.list_meeting_dirs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_setup_sweep_preserves_a_replacement_import_with_the_same_key() {
+        for exhausted in [false, true] {
+            let fx = Fixture::new();
+            let id = killed_setup_import(&fx, "try.wav", 3.0, "ended");
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let swept = discard_setup_imports_where(&fx.lib, &fx.probe, &[], |input| {
+                // Another sweep retires the setup job between selection and claim.
+                discard_session_imports(&fx.lib, &fx.probe, "ended")?;
+                let mut ordinary = input.clone();
+                ordinary["setup_session"] = serde_json::Value::Null;
+                let replacement = fx.lib.write(|tx| {
+                    queue.enqueue(tx, IMPORT_KIND, input["sha256"].as_str().unwrap(), ordinary)
+                })?;
+                assert_eq!(replacement, id);
+                if exhausted {
+                    for pid in 4242..=4242 + MAX_ATTEMPTS {
+                        let child = broscribe_platform::fakes::FakeProcessProbe::new(pid);
+                        drop(queue.claim(&fx.lib, &id, &child)?);
+                    }
+                }
+                Ok(true)
+            })
+            .unwrap();
+            assert!(swept.discarded.is_empty());
+            let kept = queue.get(&id).unwrap();
+            assert!(!is_setup_import(&kept.input));
+            assert!(kept.lease.is_none());
+            assert_eq!(kept.claimable_state(), !exhausted);
+            assert_ne!(kept.state, JobState::Done);
+        }
     }
 
     #[test]

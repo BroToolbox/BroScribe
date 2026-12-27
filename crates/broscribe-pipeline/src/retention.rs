@@ -1767,8 +1767,8 @@ enum Action {
 
 impl Action {
     fn removes_files(&self) -> bool {
-        matches!(self, Self::Delete { outcome: RecordingOutcome::Removed, removal, .. }
-            | Self::Leftovers(removal) if removal.is_proven() && removal.file_count() > 0)
+        matches!(self, Self::Delete { removal, .. } | Self::Leftovers(removal)
+            if removal.file_count() > 0)
     }
 }
 
@@ -2335,6 +2335,16 @@ fn remove_enrollments(
         Some(person) => vec![person.clone()],
         None => person_folders(lib)?,
     };
+    // A folder lost since admission would otherwise skip its locked plan check.
+    if let PolicySource::Confirmed { removals, .. } = source {
+        for key in removals.keys() {
+            if let Target::Readings(id) = Target::parse(key)?
+                && people.binary_search(&id).is_err()
+            {
+                source.check_removal(&Target::Readings(id), None)?;
+            }
+        }
+    }
     #[cfg(test)]
     if !dry_run && let Some(hook) = BEFORE_ENROLLMENT_LOCK.take() {
         hook();
@@ -2392,7 +2402,10 @@ fn remove_enrollments(
                     cleanup::pending_entry(lib.root(), &Target::Readings(id.clone()))?
                 {
                     source.check_removal(&entry.target, None)?;
-                    return Ok(scan);
+                    return Ok(ReadingsScan {
+                        removed: Removed::Pending { entry, files: 0 },
+                        ..scan
+                    });
                 }
                 let planned = cleanup::decide(|| {
                     let mut fresh = None;
@@ -2544,7 +2557,7 @@ fn plan_readings(
             return Ok(scan);
         }
     };
-    let committed = match lib.load_voiceprints(&person.id) {
+    let committed = match lib.load_own_voiceprints(&person.id) {
         Ok(prints) => prints
             .embeddings
             .iter()
@@ -3206,6 +3219,41 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_retention_stops_before_readings_if_an_approved_folder_disappears() {
+        let mut fx = Fixture::new();
+        let meeting = import(&fx, "recording.wav", 0, Handling::Copy, None);
+        let mut readings = [add_kept_reading(&fx), add_kept_reading(&fx)];
+        readings.sort();
+        let [(kept, wav), (missing, _)] = readings;
+        let folder = fx.lib.person_dir(&missing);
+        let data = fx.input.join("data");
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        fx.config.save(&data).unwrap();
+        let opts = RetentionOptions::default();
+        let preview = confirmation(&fx.lib, &fx.config, &fx.probe, &opts).unwrap();
+        assert_eq!(preview.label.enrollment_files_removed, 2);
+        AFTER_MEETING_COMMIT.set(Some(Box::new(move || {
+            fs::remove_dir_all(folder).unwrap();
+        })));
+
+        let (_, report) =
+            apply_confirmed(&fx.lib, &data, None, &preview.token, &fx.probe, &opts).unwrap();
+        assert_eq!(report.deleted[0].meeting_id, meeting);
+        assert_eq!(report.enrollment_files_removed, 0);
+        assert_eq!(
+            report.interruption,
+            Some(Interruption {
+                reason: StopReason::TargetChanged,
+                changed_target: Some(Target::Readings(missing).key()),
+                untouched_targets: vec![Target::Readings(kept).key()],
+            })
+        );
+        assert!(wav.is_file());
+    }
+
+    #[test]
     fn r54_scheduled_partial_retention_has_an_activity_receipt() {
         busy_retention_receipt(true);
     }
@@ -3262,6 +3310,43 @@ mod tests {
                 .contains(empty.id.as_str())
         );
         assert!(reading.is_file());
+    }
+
+    #[test]
+    fn scheduled_retention_reports_untouched_cache_when_recording_is_absent() {
+        let mut fx = Fixture::new();
+        let id = import(&fx, "missing.wav", 0, Handling::Copy, None);
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        let cache = fx.input.join("cache");
+        let sha = meeting.recording.unwrap().sha256;
+        let cached = ops::playback_cache_candidate(&cache, meeting.started_at, &sha, 1).unwrap();
+        fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        fs::write(&cached, b"synthetic playback").unwrap();
+        list_cache(&fx, &cache, &id, &cached);
+        fs::remove_file(audio(&fx, &id)).unwrap();
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        let data = fx.input.join("data");
+        fx.config.save(&data).unwrap();
+        let preview = run(&fx, Some(&cache), true);
+        assert_eq!(preview.recording_count(RecordingOutcome::AlreadyAbsent), 1);
+        assert!(preview.recording_files > 0);
+
+        let opts = RetentionOptions {
+            cache_dir: Some(cache),
+            ..Default::default()
+        };
+        let busy = fx.lib.clone().with_lock_wait(std::time::Duration::ZERO);
+        let report = fx
+            .lib
+            .write(|_| apply_current(&busy, &data, &fx.probe, &opts))
+            .unwrap();
+        assert_eq!(
+            report.interruption.unwrap().untouched_targets,
+            [Target::Recording(id).key()]
+        );
+        assert!(cached.is_file());
     }
 
     #[test]
@@ -4014,9 +4099,9 @@ mod tests {
         assert!(!wav.exists());
         fs::write(&wav, b"synthetic").unwrap();
         fx.config.retention = Retention::DeleteAfterDays { days: 30 };
-        let created =
-            chrono::DateTime::<chrono::Utc>::from(fs::metadata(&wav).unwrap().created().unwrap())
-                .fixed_offset();
+        let metadata = fs::metadata(&wav).unwrap();
+        let recorded = recorded_at(metadata.created(), || metadata.modified()).unwrap();
+        let created = chrono::DateTime::<chrono::Utc>::from(recorded).fixed_offset();
         let before = RetentionOptions {
             now: Some(created + TimeDelta::days(29)),
             ..Default::default()
@@ -4046,6 +4131,14 @@ mod tests {
         fx.config.retention = Retention::DeleteImmediately {
             wait_until_named: false,
         };
+        let (id, wav) = add_kept_reading(fx);
+        let dry = run(fx, None, true);
+        assert_eq!(dry.enrollment_files_removed, 1);
+        assert_eq!(dry.unreadable_people, 0);
+        (fx.lib.person_dir(&id), wav)
+    }
+
+    fn add_kept_reading(fx: &Fixture) -> (PersonId, PathBuf) {
         let person = broscribe_core::schema::Person::new(fx.lib.new_person_id(), "Ari Example");
         fx.lib.write(|tx| tx.save_person(&person)).unwrap();
         let mut prints = schema::Voiceprints::empty(person.id.clone());
@@ -4064,11 +4157,53 @@ mod tests {
         fs::create_dir_all(folder.join("enrollment")).unwrap();
         let wav = folder.join("enrollment/synthetic.wav");
         fs::write(&wav, b"synthetic").unwrap();
-        // Readable, the reading is due.
-        let dry = run(fx, None, true);
-        assert_eq!(dry.enrollment_files_removed, 1);
-        assert_eq!(dry.unreadable_people, 0);
-        (folder, wav)
+        (person.id, wav)
+    }
+
+    #[test]
+    fn misplaced_enrollment_prints_do_not_authorize_reading_removal() {
+        let mut fx = Fixture::new();
+        let (folder, wav) = person_with_kept_reading(&mut fx);
+        let (other, other_wav) = add_kept_reading(&fx);
+        fs::remove_file(other_wav).unwrap();
+        let prints = folder.join(paths::VOICEPRINTS_JSON);
+        fs::copy(
+            fx.lib.person_dir(&other).join(paths::VOICEPRINTS_JSON),
+            &prints,
+        )
+        .unwrap();
+        for dry_run in [true, false] {
+            let report = run(&fx, None, dry_run);
+            assert_eq!(report.enrollment_files_removed, 0);
+            assert_eq!(report.pending[0].items[0].path, prints);
+            assert!(wav.is_file());
+        }
+    }
+
+    #[test]
+    fn scheduled_retention_reports_a_reading_request_saved_after_the_snapshot() {
+        let mut fx = Fixture::new();
+        let (_, wav) = person_with_kept_reading(&mut fx);
+        let id = person_folders(&fx.lib).unwrap().remove(0);
+        let mut removal = Removal::new(Target::Readings(id), None, wav.parent().unwrap());
+        removal.doubt(&wav, Doubt::NotRemoved);
+        let entry = removal.pending().unwrap();
+        let data = fx.input.join("data");
+        fx.config.save(&data).unwrap();
+        let writer = fx.lib.clone();
+        BEFORE_ENROLLMENT_LOCK.set(Some(Box::new(move || {
+            writer.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
+        })));
+
+        let report =
+            apply_current(&fx.lib, &data, &fx.probe, &RetentionOptions::default()).unwrap();
+        assert_eq!(report.pending.len(), 1);
+        assert_eq!(
+            report.pending,
+            cleanup::pending_entries(fx.lib.root()).unwrap()
+        );
+        assert_eq!(report.enrollment_files_removed, 0);
+        assert!(wav.is_file());
     }
 
     /// A person folder with valid enrollment voiceprints and a kept reading

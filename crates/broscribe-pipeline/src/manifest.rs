@@ -336,7 +336,9 @@ pub fn parse(text: &str) -> Result<Manifest> {
                         if name.is_none() && email.is_none() {
                             issues.push(issue("person has neither name nor email".into()));
                         } else {
-                            people.push(ManifestPerson { name, email });
+                            let person = ManifestPerson { name, email };
+                            person_name(i, &person)?;
+                            people.push(person);
                         }
                     }
                     Err(e) => issues.push(issue(format!("people[{i}]: {e}"))),
@@ -347,10 +349,6 @@ pub fn parse(text: &str) -> Result<Manifest> {
             return Err(Error::InvalidManifest("\"people\" must be an array".into()));
         }
     }
-    // A person this list would create under an invalid name refuses the
-    // whole manifest, before any person is written.
-    people_names(&people)?;
-
     let mut out = Vec::new();
     let mut source_ids = std::collections::BTreeSet::new();
     for (i, v) in meetings.iter().enumerate() {
@@ -556,19 +554,22 @@ fn new_person_name<'a>(
         .transpose()
 }
 
+fn person_name(i: usize, person: &ManifestPerson) -> Result<&str> {
+    new_person_name(person.name.as_deref(), person.email.as_deref(), false)
+        .map_err(|reason| Error::InvalidManifest(format!("people[{i}]: {reason}")))?
+        .ok_or_else(|| {
+            Error::InvalidManifest(format!("people[{i}]: person has neither name nor email"))
+        })
+}
+
 /// The names `people` create their persons under ([`new_person_name`]), in
 /// order. One invalid name, or an entry naming nobody, refuses them all.
 pub(crate) fn people_names(people: &[ManifestPerson]) -> Result<Vec<&str>> {
-    let mut names = Vec::with_capacity(people.len());
-    for (i, p) in people.iter().enumerate() {
-        let name = new_person_name(p.name.as_deref(), p.email.as_deref(), false)
-            .map_err(|reason| Error::InvalidManifest(format!("people[{i}]: {reason}")))?
-            .ok_or_else(|| {
-                Error::InvalidManifest(format!("people[{i}]: person has neither name nor email"))
-            })?;
-        names.push(name);
-    }
-    Ok(names)
+    people
+        .iter()
+        .enumerate()
+        .map(|(i, p)| person_name(i, p))
+        .collect()
 }
 
 /// Whether one meeting's speaker hints and source `person_hint`s would
@@ -645,6 +646,17 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, b"synthetic media").unwrap();
         path
+    }
+
+    #[test]
+    fn invalid_person_name_uses_the_original_index_after_a_skipped_row() {
+        let text = serde_json::json!({
+            "format": FORMAT, "version": 1, "meetings": [],
+            "people": [{}, {"name": "a\nb"}],
+        });
+        let error = parse(&text.to_string()).unwrap_err();
+        assert_eq!(error.code(), "invalid_manifest");
+        assert!(error.to_string().contains("people[1]"), "{error}");
     }
 
     #[test]

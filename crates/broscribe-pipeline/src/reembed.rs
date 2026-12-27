@@ -358,16 +358,16 @@ fn reembed_in(
                 if !ops::voiceprints_match(person, &vps) {
                     continue;
                 }
-                let known: BTreeSet<String> = vps.embeddings.iter().map(|e| e.id.clone()).collect();
+                let mut known: BTreeSet<_> = vps.embeddings.iter().map(|e| e.id.clone()).collect();
                 // A print corrected away (or changed) during inference must
                 // not come back under the new model.
                 let fresh: Vec<Voiceprint> = list
                     .iter()
                     .filter(|(old, new)| {
-                        !known.contains(&new.id)
-                            && !vps.explicitly_removed(new)
+                        !vps.explicitly_removed(new)
                             && vps.embeddings.iter().any(|e| e == old)
                             && user.allows_voiceprint(&meeting, old, person)
+                            && known.insert(new.id.clone())
                     })
                     .map(|(_, new)| new.clone())
                     .collect();
@@ -420,7 +420,24 @@ fn reembed_in(
             None => continue,
         }
         let wanted: Vec<_> = clip_vps.iter().flat_map(turns_of).collect();
-        let decoded = decode_ranges_16k(decoders, &path, &wanted);
+        // Verify the stored reading through the library root and reject
+        // a file replaced while the decoder was reading it.
+        let decoded = cleanup::StoreRoot::open(lib.root()).and_then(|root| {
+            let changed = || ops::recording_changed(&path);
+            let root = root.ok_or_else(changed)?;
+            let version = root
+                .verified_audio_version(&path, &sha.to_ascii_lowercase(), 0)?
+                .ok_or_else(changed)?;
+            let samples = decode_ranges_16k(decoders, &path, &wanted)?;
+            if root.file_version(&path) != Some(version) {
+                return Err(changed());
+            }
+            Ok(samples)
+        });
+        if decoded.as_ref().is_err_and(ops::is_recording_changed) {
+            report.voiceprints_kept += clip_vps.len();
+            continue;
+        }
         let Some(samples) = attempt(&mut failed, decoded) else {
             continue;
         };
@@ -536,7 +553,7 @@ fn new_id(person: &PersonId, model: &str, vp: &Voiceprint, origin: VoiceprintOri
 mod tests {
     use super::*;
     use crate::import::{ImportOptions, import_file};
-    use crate::testutil::{Fixture, conversation, models, write_wav};
+    use crate::testutil::{Fixture, conversation, models};
     use broscribe_core::paths;
     use broscribe_core::schema::Person;
     use broscribe_core::schema::{
@@ -633,6 +650,20 @@ mod tests {
         // Running again changes nothing.
         let r2 = reembed(&fx.lib, &fx.chain, &small).unwrap();
         assert_eq!(r2.speakers_recomputed + r2.voiceprints_added, 0);
+
+        // Both prior models still carry this hint, but the next model
+        // learns it just once.
+        let third = ToneEmbedder::new("third", 8);
+        assert_eq!(
+            reembed(&fx.lib, &fx.chain, &third)
+                .unwrap()
+                .voiceprints_added,
+            1
+        );
+        assert_eq!(
+            fx.lib.load_voiceprints(&ana.id).unwrap().embeddings.len(),
+            3
+        );
     }
 
     /// Runs `hook` once, on the first embedding, then defers to `inner`.
@@ -798,7 +829,8 @@ mod tests {
             let out =
                 import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
             let id = &out.meeting_id;
-            let sha = "a".repeat(64);
+            let reading = fx.wav("reading.wav", &[(Some(0), 3.0)]);
+            let sha = crate::audio::file_sha256(&reading).unwrap().0;
             let clip = source(VoiceprintKind::Enrollment, None, Some(sha.clone()));
             let sample = source(VoiceprintKind::Hint, Some(id.clone()), None);
             let person = save_prints(
@@ -827,11 +859,7 @@ mod tests {
             let profile = fx.lib.person_dir(&person.id);
             let clips = profile.join("enrollment");
             std::fs::create_dir_all(&clips).unwrap();
-            write_wav(
-                &clips.join(format!("{sha}.wav")),
-                16_000,
-                &conversation(&[(Some(0), 3.0)]),
-            );
+            std::fs::copy(reading, clips.join(format!("{sha}.wav"))).unwrap();
             let folder = match blocked {
                 "recording" => fx.input.clone(),
                 "meeting" => fx.lib.meeting_dir(id).unwrap(),
@@ -1150,14 +1178,15 @@ mod tests {
     fn enrollment_prints_reembed_from_sha_addressed_wav_ranges() {
         let fx = crate::testutil::Fixture::new();
         let person = Person::new(fx.lib.new_person_id(), "Ari Example");
-        let sha = "a".repeat(64);
+        let reading = fx.wav(
+            "reading.wav",
+            &[(Some(0), 3.0), (None, 6.0), (Some(1), 3.0)],
+        );
+        let sha = crate::audio::file_sha256(&reading).unwrap().0;
         let dir = fx.lib.person_dir(&person.id).join("enrollment");
         std::fs::create_dir_all(&dir).unwrap();
-        write_wav(
-            &dir.join(format!("{sha}.wav")),
-            16_000,
-            &conversation(&[(Some(0), 3.0), (None, 6.0), (Some(1), 3.0)]),
-        );
+        let path = dir.join(format!("{sha}.wav"));
+        std::fs::copy(&reading, &path).unwrap();
         let vp = Voiceprint {
             id: "passage".into(),
             model: "old".into(),
@@ -1183,6 +1212,22 @@ mod tests {
             })
             .unwrap();
         let small = ToneEmbedder::new("new", 8);
+        let other = fx.wav("other.wav", &[(Some(1), 12.0)]);
+        let replaced = DecoderChain::new(vec![Box::new(crate::testutil::ReplacedOnRead(other))]);
+        for chain in [&replaced, &fx.chain] {
+            let report = reembed(&fx.lib, chain, &small).unwrap();
+            assert_eq!(report.voiceprints_added, 0);
+            assert_eq!(report.voiceprints_kept, 2);
+            assert_eq!(
+                fx.lib
+                    .load_voiceprints(&person.id)
+                    .unwrap()
+                    .embeddings
+                    .len(),
+                2
+            );
+        }
+        std::fs::copy(&reading, &path).unwrap();
         assert_eq!(
             reembed(&fx.lib, &fx.chain, &small)
                 .unwrap()

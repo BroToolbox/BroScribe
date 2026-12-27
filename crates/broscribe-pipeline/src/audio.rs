@@ -285,6 +285,9 @@ pub fn playback_clip_checked(
     if stop() {
         return Err(clip_cancelled());
     }
+    if clip.start > clip.end || (clamp_end && clip.start == clip.end) {
+        return Ok(None);
+    }
     let tracks = meeting_tracks(meeting);
     let [source] = tracks.as_slice() else {
         if let [a, b] = tracks.as_slice()
@@ -356,9 +359,9 @@ pub fn playback_clip_checked(
 
 fn clip_end(clip: &Part<usize>, available: usize, clamp: bool) -> Option<usize> {
     if clamp {
-        (clip.start < available && !clip.is_empty()).then_some(clip.end.min(available))
+        (clip.start < available).then_some(clip.end.min(available))
     } else {
-        (clip.start <= clip.end && clip.end <= available).then_some(clip.end)
+        (clip.end <= available).then_some(clip.end)
     }
 }
 
@@ -1062,6 +1065,8 @@ mod tests {
         loud[..4_800].fill(-2.0);
         let decoder = |samples| Box::new(FakeDecoder::new("loud", 48_000, samples));
         let chain = DecoderChain::new(vec![decoder(loud)]);
+        let reversed = Part { start: 4, end: 2 };
+        assert_eq!(playback_clip(&lib, &chain, &m, reversed).unwrap(), None);
         for offset_s in [0.0, 0.250_04, -0.05, -0.250_04, -2.0] {
             m.recording.as_mut().unwrap().sources[0].offset_s = offset_s;
             let mix = playback_mix(&lib, &chain, &m).unwrap();

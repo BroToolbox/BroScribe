@@ -55,6 +55,10 @@ pub(super) struct Pending {
     meeting: MeetingId,
     original: String,
     writes: Vec<ProfileWrite>,
+    /// Only in memory, before the first profile change. A receipt on disk
+    /// always has the hash of the original meeting.json bytes.
+    #[serde(skip)]
+    deferred_at: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,7 +85,25 @@ fn read_profile(path: &Path) -> Result<Option<String>> {
 }
 
 impl WriteTx<'_> {
+    /// Journal profile changes made by `publish`, which must save the meeting last.
+    /// On failure, restore them only if the original record is still current.
+    pub fn with_profile_recovery<T>(
+        &mut self,
+        meeting: &MeetingId,
+        publish: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        // Most reprocessing changes no profiles. Hash the original file only
+        // if a profile is about to change, while the writer still owns it.
+        self.begin_profile_recovery(meeting, true)?;
+        let result = publish(self);
+        self.finish_transcript_merge(result)
+    }
+
     pub(crate) fn begin_transcript_merge(&self, meeting: &MeetingId) -> Result<()> {
+        self.begin_profile_recovery(meeting, false)
+    }
+
+    fn begin_profile_recovery(&self, meeting: &MeetingId, defer_hash: bool) -> Result<()> {
         if self.state().merge.is_some() {
             return Err(Error::Internal(
                 "nested transcript merge recovery receipt is not allowed".into(),
@@ -90,11 +112,16 @@ impl WriteTx<'_> {
         if Library::transcript_merge_pending(self.root())? {
             recover(self, None)?;
         }
-        let original = meeting_hash(self, meeting)?;
+        let (original, deferred_at) = if defer_hash {
+            (String::new(), Some(self.record_writes()))
+        } else {
+            (meeting_hash(self, meeting)?, None)
+        };
         self.state().merge = Some(Pending {
             meeting: meeting.clone(),
             original,
             writes: Vec::new(),
+            deferred_at,
         });
         Ok(())
     }
@@ -131,12 +158,30 @@ impl WriteTx<'_> {
         bytes: Option<&[u8]>,
     ) -> Result<()> {
         let mut state = self.state();
-        let Some(pending) = &mut state.merge else {
+        let Some(pending) = &state.merge else {
             return Ok(());
         };
         let before = read_profile(&self.lib.person_dir(person).join(file))?;
         if before.as_deref().map(str::as_bytes) == bytes {
             return Ok(());
+        }
+        let mut original = None;
+        if let Some(writes) = pending.deferred_at {
+            if writes != state.record_writes {
+                return Err(Error::Internal(
+                    "profile recovery must start before publishing the meeting".into(),
+                ));
+            }
+            // meeting_hash looks up the folder through this same transaction.
+            let meeting = pending.meeting.clone();
+            drop(state);
+            original = Some(meeting_hash(self, &meeting)?);
+            state = self.state();
+        }
+        let pending = state.merge.as_mut().expect("active profile recovery");
+        if let Some(original) = original {
+            pending.original = original;
+            pending.deferred_at = None;
         }
         pending.writes.push(ProfileWrite {
             person: person.clone(),

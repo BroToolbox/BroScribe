@@ -607,8 +607,7 @@ fn import_manifest_inner(
             let key = e.source_id.clone().unwrap_or_else(|| hash.sha256.clone());
             if let Some(first) = keys.get(&key) {
                 return Err(Error::InvalidManifest(format!(
-                    "entry {} is the same recording as entry {first}; give each a distinct \
-                     source_id or merge them into one entry",
+                    "entry {} is the same recording as entry {first}; merge their hints into one entry",
                     e.index
                 )));
             }
@@ -630,6 +629,11 @@ fn import_manifest_inner(
             owner: None,
             reembed: BTreeSet::new(),
         });
+        // The audio can change while the manifest ID stays the same.
+        // Keep superseded jobs only for cleanup, which protects other batches.
+        batch.failed_jobs.append(&mut batch.jobs);
+        batch.entries.clear();
+        batch.fingerprints.clear();
         for (entry, input) in manifest.meetings.iter().zip(&inputs) {
             let job = if let Ok(hash) = input {
                 let key = entry.source_id.as_deref().unwrap_or(&hash.sha256);
@@ -649,8 +653,9 @@ fn import_manifest_inner(
             } else {
                 None
             };
-            batch.jobs.extend(job.clone());
             if let Some(job) = &job {
+                batch.failed_jobs.remove(job);
+                batch.jobs.insert(job.clone());
                 batch
                     .fingerprints
                     .insert(job.clone(), entry_fingerprint(entry));
@@ -659,7 +664,6 @@ fn import_manifest_inner(
         }
         batch.sealed = true;
         batch.phase1_complete = false;
-        batch.failed_jobs.clear();
         batch.owner = Some(owner);
         fsutil::write_json_atomic(&batch_path(&queue, &manifest.id), &batch)?;
         Ok(batch)
@@ -2102,11 +2106,21 @@ impl Run<'_, '_> {
         if let Some(hook) = BEFORE_PHASE2.take() {
             hook();
         }
+        // A direct run already counted this batch's phase-1 drops. A worker
+        // shares its summary across batches and starts here at phase 2.
+        let earlier = if resuming { summary.forgotten } else { 0 };
         if !self.phase2(&ready, &batch.fingerprints, summary)? {
             return Ok(Phase3Outcome {
                 failed_by_job,
                 ..Phase3Outcome::default()
             });
+        }
+        let forgotten = summary.forgotten - earlier;
+        if forgotten > 0 {
+            summary.notes.push(format!(
+                "{forgotten} hinted people were forgotten while this batch ran; their hints were not used \
+                 (a new manifest run may enroll them again)"
+            ));
         }
         failpoint(FailPoint::AfterPhase2)?;
         self.env.say("resolving speakers");
@@ -2285,13 +2299,6 @@ impl Run<'_, '_> {
         };
         summary.voiceprints_added += added;
         summary.forgotten += forgotten;
-        if summary.forgotten > 0 {
-            summary.notes.push(format!(
-                "{} hinted people were forgotten while this batch ran; their hints were not used \
-                 (a new manifest run may enroll them again)",
-                summary.forgotten
-            ));
-        }
         if other_model > 0 {
             summary.notes.push(format!(
                 "{other_model} meeting(s) of this batch were analyzed with another embedding \
@@ -2484,13 +2491,15 @@ impl Run<'_, '_> {
                 let meetings: BTreeSet<&MeetingId> = samples.iter().map(|s| &s.meeting).collect();
                 if agreement.enrolled && person.is_some() {
                     let mut vps = lib.load_own_voiceprints(pid)?;
-                    let known: BTreeSet<String> =
+                    // Simultaneous tracks can share a recording hint's ID.
+                    // Keep the saved sample or the first agreeing track.
+                    let mut known: BTreeSet<String> =
                         vps.embeddings.iter().map(|e| e.id.clone()).collect();
                     let new: Vec<Voiceprint> = agreement
                         .kept
                         .iter()
                         .map(|&i| hint_voiceprint(pid, model, &samples[i]))
-                        .filter(|v| !known.contains(&v.id))
+                        .filter(|v| known.insert(v.id.clone()))
                         .collect();
                     if !new.is_empty() {
                         added += new.len();
@@ -2794,7 +2803,8 @@ impl Run<'_, '_> {
                     continue;
                 }
                 let job = match self.queue.get(&id) {
-                    Ok(job) => job,
+                    Ok(job) if job.kind == MANIFEST_KIND && lib.can_run_job(&job) => job,
+                    Ok(_) => continue,
                     Err(Error::NotFound(_)) => {
                         deleted.insert(id);
                         continue;

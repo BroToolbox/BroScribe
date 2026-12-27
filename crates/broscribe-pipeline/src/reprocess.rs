@@ -797,41 +797,49 @@ fn reprocess_published(
             json_roundtrip(&mut segments)?;
             cur.segments = segments;
             let used = speech_models_used(&env.config.profile);
-            let dropped = if let Some(model) = speaker_model {
-                cur.models.vad = used.vad;
-                cur.models.asr = used.asr;
-                let dropped = reapply_utterance_people(&mut cur);
-                let _ = ops::withdraw_line_samples(tx, &published.utterance_people, &cur, None)?;
-                cur.add_review_notes(ReviewSource::Reprocess, dropped.iter().cloned());
-                crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
-                ops::guard_automatic_names(&mut cur);
-                ops::reconcile_live_speakers(tx.library(), &mut cur, &env.config.live)?;
-                ops::sync_weak_samples(
-                    tx,
-                    &cur,
-                    &crate::caption_replay::speaker_changes(
-                        &cur,
-                        crate::caption_replay::speaker_states(&published),
-                    ),
-                )?;
-                ops::sync_live_promotions(tx, Some(&published), &cur, model)?;
-                dropped
-            } else {
-                cur.models = used;
-                cur.processing.status = ProcessingStatus::Done;
-                cur.processing.error = None;
-                Vec::new()
-            };
-            opts.apply_language(cur.duration_s, &mut cur);
-            cur.translations.clear();
-            json_roundtrip(&mut cur.languages)?;
-            let after = meeting_window_revision(&cur);
-            let (changed, stale) = mark_stale(&mut cur, &published, &before, &after);
-            cur.updated_at = broscribe_core::schema::now();
+            let (dropped, changed, stale, revision) =
+                tx.with_profile_recovery(meeting_id, |tx| {
+                    let dropped = if let Some(model) = speaker_model {
+                        cur.models.vad = used.vad;
+                        cur.models.asr = used.asr;
+                        let dropped = reapply_utterance_people(&mut cur);
+                        ops::withdraw_line_samples(tx, &published.utterance_people, &cur, None)?;
+                        cur.add_review_notes(ReviewSource::Reprocess, dropped.iter().cloned());
+                        crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
+                        ops::guard_automatic_names(&mut cur);
+                        ops::reconcile_live_speakers(tx.library(), &mut cur, &env.config.live)?;
+                        ops::sync_weak_samples(
+                            tx,
+                            &cur,
+                            &crate::caption_replay::speaker_changes(
+                                &cur,
+                                crate::caption_replay::speaker_states(&published),
+                            ),
+                        )?;
+                        ops::sync_live_promotions(tx, Some(&published), &cur, model)?;
+                        dropped
+                    } else {
+                        cur.models = used;
+                        cur.processing.status = ProcessingStatus::Done;
+                        cur.processing.error = None;
+                        Vec::new()
+                    };
+                    opts.apply_language(cur.duration_s, &mut cur);
+                    cur.translations.clear();
+                    json_roundtrip(&mut cur.languages)?;
+                    let after = meeting_window_revision(&cur);
+                    let (changed, stale) = mark_stale(&mut cur, &published, &before, &after);
+                    cur.updated_at = broscribe_core::schema::now();
+                    let revision = TranscriptRevision::capture(&cur)?;
+                    broscribe_core::queue::narrow_pending_vectors(
+                        tx,
+                        &revision,
+                        search_confirmation,
+                    )?;
+                    tx.save_meeting(&cur)?;
+                    Ok((dropped, changed, stale, revision))
+                })?;
             let segments = cur.segments.len();
-            let revision = TranscriptRevision::capture(&cur)?;
-            broscribe_core::queue::narrow_pending_vectors(tx, &revision, search_confirmation)?;
-            tx.save_meeting(&cur)?;
             let mut index = Index::open(tx.root())?;
             index.upsert_meeting(tx, &cur)?;
             let revision = committed_publication(&published, &cur, revision)?;
@@ -1000,9 +1008,7 @@ fn reprocess_published(
             cur.set_review_notes(ReviewSource::Reprocess, plan.review.iter().cloned());
             // Line corrections follow their text to the new segments.
             let dropped = reapply_utterance_people(&mut cur);
-            let _ = ops::withdraw_line_samples(tx, &old.utterance_people, &cur, None)?;
             cur.add_review_notes(ReviewSource::Reprocess, dropped.iter().cloned());
-            crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
 
             // Displayed references follow the raw one-to-one mapping, else the
             // shown (grouped) speaker's.
@@ -1043,26 +1049,30 @@ fn reprocess_published(
             // group's mapping; ambiguous or vanished → cleared.
             let sample_speaker = |s: SpeakerId| successor(&plan.raw_links, &plan.eff_map, &old, s);
             let published: Vec<_> = old.speakers.iter().map(|s| s.id).collect();
-            ops::migrate_sample_speakers(tx, &mut cur, &published, sample_speaker)?;
-            opts.apply_language(cur.duration_s, &mut cur);
-            json_roundtrip(&mut cur.languages)?;
-            cur.translations.clear();
-            let after = meeting_window_revision(&cur);
-            let (changed, stale) = mark_stale(&mut cur, &old, &before, &after);
-            // Durable checkpoint before opening the index or mutating people
-            // and voiceprints: a failed meeting write, Index::open, or
-            // FinishBeforeIndex stops cleanly before creating profiles or
-            // leaving meeting.json stuck on old.speaker_namespace.
-            cur.processing.status = ProcessingStatus::Done;
-            cur.processing.error = None;
-            cur.updated_at = broscribe_core::schema::now();
-            let checkpoint_revision = TranscriptRevision::capture(&cur)?;
-            broscribe_core::queue::narrow_pending_vectors(
-                tx,
-                &checkpoint_revision,
-                search_confirmation,
-            )?;
-            tx.save_meeting(&cur)?;
+            // Withdrawals and renumbering belong to the new transcript only
+            // once its first meeting.json replacement has committed.
+            let (changed, stale, checkpoint_revision) =
+                tx.with_profile_recovery(meeting_id, |tx| {
+                    ops::withdraw_line_samples(tx, &old.utterance_people, &cur, None)?;
+                    crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
+                    ops::migrate_sample_speakers(tx, &mut cur, &published, sample_speaker)?;
+                    opts.apply_language(cur.duration_s, &mut cur);
+                    json_roundtrip(&mut cur.languages)?;
+                    cur.translations.clear();
+                    let after = meeting_window_revision(&cur);
+                    let (changed, stale) = mark_stale(&mut cur, &old, &before, &after);
+                    cur.processing.status = ProcessingStatus::Done;
+                    cur.processing.error = None;
+                    cur.updated_at = broscribe_core::schema::now();
+                    let checkpoint_revision = TranscriptRevision::capture(&cur)?;
+                    broscribe_core::queue::narrow_pending_vectors(
+                        tx,
+                        &checkpoint_revision,
+                        search_confirmation,
+                    )?;
+                    tx.save_meeting(&cur)?;
+                    Ok((changed, stale, checkpoint_revision))
+                })?;
             let checkpoint = cur.clone();
             let mut index = Index::open(tx.root())?;
             let people = ops::load_person_samples_with_meeting(tx.library(), &model, Some(&cur))?;
@@ -2089,6 +2099,24 @@ mod tests {
             index.upsert_meeting(tx, &m)
         })
         .unwrap();
+
+        // Block save_meeting's output preflight after sample migration.
+        // Before retry, both files must still describe the original speakers.
+        let before = fx.lib.load_meeting(&id).unwrap();
+        let prints = fx.lib.load_voiceprints(&ana).unwrap();
+        let md = fx
+            .lib
+            .meeting_dir(&id)
+            .unwrap()
+            .join(broscribe_core::paths::MEETING_MD);
+        std::fs::remove_file(&md).unwrap();
+        std::fs::create_dir(&md).unwrap();
+        let error =
+            reprocess(&fx.env(), &mut models(), &id, ReprocessOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("meeting.md"), "{error}");
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), before);
+        assert_eq!(fx.lib.load_voiceprints(&ana).unwrap(), prints);
+        std::fs::remove_dir(&md).unwrap();
 
         reprocess(&fx.env(), &mut models(), &id, ReprocessOptions::default()).unwrap();
         let speaker_of = |sample: &str| {
