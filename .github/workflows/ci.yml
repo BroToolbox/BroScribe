@@ -484,29 +484,32 @@ jobs:
           command -v bzip2 >/dev/null
           command -v powershell.exe >/dev/null
 
-      - name: Cleanup matcher (Windows PowerShell 5.1)
-        shell: powershell
-        run: powershell.exe -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
-
-      - name: Cleanup matcher (PowerShell 7)
-        shell: pwsh
-        run: pwsh -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
-
       - name: Native Windows prerequisites
         shell: pwsh
         run: ./scripts/windows-msvc-env.ps1
 
-      - name: Install the pinned Rust toolchain (MSVC host)
+      # Four independent tasks on one runner: both cleanup matcher suites, the
+      # toolchain and the native libraries. The prebuilt Windows libraries are
+      # MSVC /MT objects; they do not link with the GNU target (docs/design.md §13).
+      - name: Cleanup matchers, pinned Rust toolchain and sherpa-onnx (win-x64)
         run: |
           set -euo pipefail
+          tests=crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
+          log="$RUNNER_TEMP/setup-logs"
+          mkdir -p "$log"
+          powershell.exe -NoProfile -File "$tests" > "$log/powershell-5.1" 2>&1 & ps5=$!
+          pwsh -NoProfile -File "$tests" > "$log/powershell-7" 2>&1 & ps7=$!
+          third_party/sherpa-onnx/fetch.sh --target win-x64 > "$log/sherpa-onnx" 2>&1 & sherpa=$!
           # rust-toolchain.toml lists both components; install them so no implicit install runs.
-          scripts/install-rust.sh rustfmt clippy
-          rustc -vV | grep -Fx 'host: x86_64-pc-windows-msvc'
-
-      # The prebuilt Windows libraries are MSVC /MT objects; they do not link with
-      # the GNU target (docs/design.md §13).
-      - name: Fetch and verify sherpa-onnx (win-x64)
-        run: third_party/sherpa-onnx/fetch.sh --target win-x64
+          { scripts/install-rust.sh rustfmt clippy && rustc -vV | grep -Fx 'host: x86_64-pc-windows-msvc'; } \
+            > "$log/rust" 2>&1 & rust=$!
+          result=0
+          wait "$ps5" || { echo "::error::Cleanup matcher failed in Windows PowerShell 5.1"; result=1; }
+          wait "$ps7" || { echo "::error::Cleanup matcher failed in PowerShell 7"; result=1; }
+          wait "$sherpa" || { echo "::error::sherpa-onnx fetch or verification failed"; result=1; }
+          wait "$rust" || { echo "::error::Rust toolchain setup failed"; result=1; }
+          tail -n +1 "$log"/*
+          exit "$result"
 
       - name: Restore shared Cargo registry cache
         id: registry-cache
@@ -562,16 +565,20 @@ jobs:
           scripts/build-target.sh x86_64-pc-windows-msvc test --locked --workspace --no-fail-fast
 
       # As on macOS: on pull requests only the Linux arm64 job links with these
-      # features. windows-release does on pushes to main and manual runs.
-      - name: Check the shipping packages with their own features
+      # features. windows-release does on pushes to main and manual runs. The licence
+      # inventory reads offline metadata, so it runs beside the compile check.
+      - name: Check the shipping packages with their own features and licence inventory
         run: |
           set -euo pipefail
+          notices="$RUNNER_TEMP/broscribe-notices"
+          python scripts/third-party-notices.py --target x86_64-pc-windows-msvc --native-lib-dir third_party/sherpa-onnx/lib-win-x64 --out-dir "$notices" > "$notices.log" 2>&1 & licences=$!
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
           export PATH="$msvc_bin:$PATH"
           scripts/build-target.sh x86_64-pc-windows-msvc check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
-
-      - name: Verify the Windows third-party licence inventory
-        run: python scripts/third-party-notices.py --target x86_64-pc-windows-msvc --native-lib-dir third_party/sherpa-onnx/lib-win-x64 --out-dir "$RUNNER_TEMP/broscribe-notices"
+          result=0
+          wait "$licences" || { echo "::error::Third-party licence inventory failed"; result=1; }
+          cat "$notices.log"
+          exit "$result"
 
       - name: Lock file unchanged
         run: git diff --exit-code -- Cargo.lock
