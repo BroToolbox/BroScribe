@@ -664,29 +664,60 @@ fn edits_at_one_span_rekey_the_original_name_once_and_reject_collisions() {
     assert_eq!(names[1].line_person(), None);
 }
 
+fn edit_segment(lib: &Library, m: &Meeting, i: usize, text: &str) -> Result<ReviewEdit> {
+    let change = SegmentTextEdit {
+        fingerprint: segment_fingerprint(&m.segments[i]),
+        text: text.into(),
+    };
+    let (_, edit) = with_index(lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            edit_transcript_text(tx, index, &m.id, &[change], None, None)
+        })
+    })?;
+    Ok(edit.expect("a changed segment records history"))
+}
+
+#[test]
+fn spelling_edits_refuse_indistinguishable_segments() {
+    let mut m = meeting(MA, 1, vec![spk(1, None)]);
+    m.segments = vec![seg(1, 1, 0.0, "Same"), seg(2, 1, 0.0, "Same")];
+    let (_tmp, lib) = setup(vec![], vec![m.clone()]);
+    assert!(matches!(
+        edit_segment(&lib, &m, 1, "Second"),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(lib.load_meeting(&m.id).unwrap().segments, m.segments);
+}
+
+#[test]
+fn redo_cannot_empty_a_line_after_its_remaining_words_were_edited_away() {
+    let mut m = meeting(MA, 1, vec![spk(1, None), spk(2, None)]);
+    m.segments = vec![
+        seg(1, 1, 0.0, "Alpha"),
+        seg(2, 1, 2.0, "Bravo"),
+        seg(3, 2, 4.0, "Other line"),
+    ];
+    let (_tmp, lib) = setup(vec![], vec![m.clone()]);
+    let mut first = edit_segment(&lib, &m, 0, "").unwrap();
+    first.replay(&lib, false).unwrap();
+    edit_segment(&lib, &m, 1, "").unwrap();
+    let before = lib.load_meeting(&m.id).unwrap();
+    assert_eq!(
+        first.replay(&lib, true).unwrap_err().code(),
+        "identity_edit_changed"
+    );
+    assert_eq!(lib.load_meeting(&m.id).unwrap().segments, before.segments);
+}
+
 #[test]
 fn spelling_history_refuses_a_name_collision_after_an_independent_edit() {
     for redo in [false, true] {
         let (_tmp, lib, m) = shared_span(&[1]);
-        let edit = |i: usize, text: &str| {
-            let change = SegmentTextEdit {
-                fingerprint: segment_fingerprint(&m.segments[i]),
-                text: text.into(),
-            };
-            with_index(&lib, |tx, index| {
-                record_review_edit(tx, index, MODEL, |tx, index| {
-                    edit_transcript_text(tx, index, &m.id, &[change], None, None)
-                })
-            })
-            .unwrap()
-            .1
-            .unwrap()
-        };
-        let mut history = edit(0, "Charlie");
+        let mut history = edit_segment(&lib, &m, 0, "Charlie").unwrap();
         if redo {
             history.replay(&lib, false).unwrap();
         }
-        edit(1, if redo { "Charlie" } else { "Alpha" });
+        edit_segment(&lib, &m, 1, if redo { "Charlie" } else { "Alpha" }).unwrap();
         let before = lib.load_meeting(&m.id).unwrap();
         assert_eq!(
             history.replay(&lib, redo).unwrap_err().code(),

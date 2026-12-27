@@ -431,6 +431,25 @@ fn chronological_line_runs(meeting: &Meeting, include_empty: bool) -> Vec<Vec<us
     runs
 }
 
+/// A cleared segment needs another piece of its displayed line to carry the
+/// words. Check the whole batch against the current grouping, including on replay.
+pub(super) fn empties_line(meeting: &Meeting, edits: &BTreeMap<u32, &str>) -> bool {
+    if edits.values().all(|text| !text.trim().is_empty()) {
+        return false;
+    }
+    chronological_line_runs(meeting, true)
+        .into_iter()
+        .any(|run| {
+            run.iter()
+                .any(|&i| edits.contains_key(&meeting.segments[i].id))
+                && run.into_iter().all(|i| {
+                    let s = &meeting.segments[i];
+                    let text = edits.get(&s.id).copied().unwrap_or(&s.text);
+                    text.trim().is_empty()
+                })
+        })
+}
+
 /// Plans fingerprints of every edited segment belonging to the displayed
 /// merged line `segment_ids`, including adjacent segments in the same
 /// chronological turn that were emptied by an earlier edit, rejecting
@@ -820,36 +839,25 @@ fn apply_transcript_text_edits_inner(
         });
     }
 
-    // Allow emptying a segment only when its merged displayed line still has at
-    // least one non-empty segment after all restores and edits in this call apply.
-    let new_text_by_idx: BTreeMap<usize, &str> = resolved_plan
+    let new_text: BTreeMap<_, _> = resolved_plan
         .iter()
-        .map(|(idx, text)| (*idx, text.as_str()))
+        .map(|(i, text)| (meeting.segments[*i].id, text.as_str()))
         .collect();
-    let empties_text = new_text_by_idx.values().any(|text| text.is_empty());
-    if empties_text {
-        for run in chronological_line_runs(&meeting, true) {
-            let empties_here = run
-                .iter()
-                .any(|idx| new_text_by_idx.get(idx).is_some_and(|t| t.is_empty()));
-            if !empties_here {
-                continue;
-            }
-            let any_non_empty = run.iter().any(|idx| {
-                let text = new_text_by_idx
-                    .get(idx)
-                    .copied()
-                    .unwrap_or_else(|| meeting.segments[*idx].text.trim());
-                !text.is_empty()
-            });
-            if !any_non_empty {
-                return Err(Error::InvalidInput(
-                    "Transcript text can't be empty.".into(),
-                ));
-            }
-        }
+    if empties_line(&meeting, &new_text) {
+        return Err(Error::InvalidInput(
+            "Transcript text can't be empty.".into(),
+        ));
     }
 
+    // Fingerprints cannot tell two existing copies apart, even if the
+    // requested replacement would give one of them a unique spelling.
+    let sources: HashMap<_, _> = resolved_plan
+        .iter()
+        .map(|(i, _)| {
+            let s = &meeting.segments[*i];
+            (text_position(s, &s.text), *i)
+        })
+        .collect();
     // Edits can exchange words at one span, but their final fingerprints
     // must still distinguish each changed segment from every other one.
     let destinations: HashMap<_, _> = resolved_plan
@@ -857,10 +865,16 @@ fn apply_transcript_text_edits_inner(
         .filter(|(i, text)| meeting.segments[*i].text != *text)
         .map(|(i, text)| (text_position(&meeting.segments[*i], text), *i))
         .collect();
-    let mut has_non_empty_result = false;
     for (i, s) in meeting.segments.iter().enumerate() {
-        let text = new_text_by_idx.get(&i).copied().unwrap_or(&s.text);
-        has_non_empty_result |= !text.trim().is_empty();
+        if sources
+            .get(&text_position(s, &s.text))
+            .is_some_and(|&other| other != i)
+        {
+            return Err(Error::InvalidInput(
+                "cannot distinguish identical transcript segments at the same timestamps".into(),
+            ));
+        }
+        let text = new_text.get(&s.id).copied().unwrap_or(&s.text);
         if destinations
             .get(&text_position(s, text))
             .is_some_and(|&other| other != i)
@@ -870,14 +884,8 @@ fn apply_transcript_text_edits_inner(
             ));
         }
     }
-    if !has_non_empty_result {
-        return Err(Error::InvalidInput(
-            "Transcript text can't be empty.".into(),
-        ));
-    }
-
     // Emptied text also withdraws samples of the meeting's other lines.
-    if empties_text {
+    if new_text.values().any(|text| text.is_empty()) {
         super::check_sample_owners(&lib, &meeting)?;
     }
     // Preflight voiceprint ownership for any person with line attributions on

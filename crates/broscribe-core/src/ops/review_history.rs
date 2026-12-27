@@ -15,7 +15,7 @@ use crate::{
 
 use super::{
     person_merge::{self, MergePeople, PersonPair},
-    transcript_edits::text_position,
+    transcript_edits::{empties_line, text_position},
     *,
 };
 
@@ -783,6 +783,18 @@ impl MeetingChange {
                     .ok_or_else(changed)?;
                 change.replace(action, redo, retry)?;
             }
+        }
+        let spellings = self
+            .segments
+            .iter()
+            .filter_map(|(&id, change)| {
+                let (from, to) = change.sides(redo);
+                let (from, to) = (from.as_ref()?, to.as_ref()?);
+                (!change.moves_speech() && from.text != to.text).then_some((id, to.text.as_str()))
+            })
+            .collect();
+        if empties_line(meeting, &spellings) {
+            return Err(changed());
         }
         let mut destinations = HashMap::new();
         for (seg_id, change) in &self.segments {
