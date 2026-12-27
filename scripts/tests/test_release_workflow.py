@@ -399,13 +399,13 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("'CMAKE_GENERATOR=Ninja'", (REPO / "scripts/windows-msvc-env.ps1").read_text(encoding="utf-8"))
         dev_builds = re.findall(r'msvc_bin="\$\(cygpath -u "\$BROSCRIBE_MSVC_BIN"\)"\n'
                                 r' +export PATH="\$msvc_bin:\$PATH"\n'
-                                r' +scripts/build-target.sh x86_64-pc-windows-msvc (\w+)', win_dev)
+                                r' +scripts/(?:build-target|ci-native-tests)\.sh x86_64-pc-windows-msvc (\w+|"\$TEST_SUITE")', win_dev)
         rel_builds = re.findall(r'msvc_bin="\$\(cygpath -u "\$BROSCRIBE_MSVC_BIN"\)"\n'
                                 r' +export PATH="\$msvc_bin:\$PATH"\n'
                                 r' +scripts/build-target.sh x86_64-pc-windows-msvc (\w+)', win_rel)
         # Dev lane: Clippy, tests (with examples), and the shipping package check.
         # Release lane: the shipped libraries and executables only.
-        self.assertEqual(dev_builds, ["clippy", "test", "check"])
+        self.assertEqual(dev_builds, ["clippy", '"$TEST_SUITE"', "check"])
         self.assertEqual(rel_builds, ["build"])
         self.assertIn("x86_64-pc-windows-msvc build --locked --workspace --release\n", win_rel)
         self.assertNotIn("CARGO_BUILD_JOBS", ci.split("\n  merge-gate:\n", 1)[0])

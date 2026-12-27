@@ -22,7 +22,11 @@ def run_data(event, sha):
 
 
 def jobs(suffix=""):
-    states = dict.fromkeys(ci.COMMON | {ci.MAC + suffix, ci.WINDOWS + suffix}, "success")
+    native = {ci.MAC, ci.WINDOWS}
+    if suffix:
+        native = {f"{platform} ({suite}){suffix}" for platform in ("macOS arm64", "Windows x86-64 MSVC")
+                  for suite in ("unit", "integration")}
+    states = dict.fromkeys(ci.COMMON | native, "success")
     states[ci.WINDOWS_RELEASE] = "skipped" if suffix else "success"
     return {"total_count": len(states), "jobs": [{"name": k, "conclusion": v} for k, v in states.items()]}
 
@@ -62,6 +66,12 @@ class PlanTests(unittest.TestCase):
             self.assertEqual("full", select())
         with patch.dict(proof, **jobs(f" [PR 7 tree {SHA}]")):
             self.assertEqual("full", select())
+        for job in proof["jobs"]:
+            if " [PR " in job["name"]:
+                with patch.dict(job, conclusion="skipped"):
+                    self.assertEqual("full", select())
+                with patch.dict(job, name=job["name"].replace(TREE, SHA)):
+                    self.assertEqual("full", select())
         proof["jobs"][0]["conclusion"] = "cancelled"
         self.assertEqual("full", select())
 

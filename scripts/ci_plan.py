@@ -10,6 +10,8 @@ import subprocess
 
 MAC = "macOS arm64 (clippy, tests)"
 WINDOWS = "Windows x86-64 MSVC (clippy and tests)"
+PR_NATIVE = {f"{platform} ({suite})" for platform in ("macOS arm64", "Windows x86-64 MSVC")
+             for suite in ("unit", "integration")}
 WINDOWS_RELEASE = "Windows x86-64 MSVC (release build)"
 COMMON = {
     "Lock age, script tests and formatting",
@@ -38,7 +40,7 @@ def verified_run(slug: str, sha: str, *, pr: int | None = None, tree: str = "") 
         # GitHub indexes PR runs by head SHA, but CI checks out the synthetic merge.
         # Its tree, recorded by the native jobs, must match the actual squash exactly.
         suffix = f" [PR {pr} tree {tree}]"
-        required = COMMON | {MAC + suffix, WINDOWS + suffix}
+        required = COMMON | {name + suffix for name in PR_NATIVE}
     else:
         required = COMMON | {MAC, WINDOWS, WINDOWS_RELEASE}
     for run in runs["workflow_runs"]:

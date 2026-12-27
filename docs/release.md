@@ -21,7 +21,7 @@ An unknown plan, a missing result, a failure or a cancellation blocks the gate.
   change also touches `docs/design.md`, which a Rust MCP test reads.
 - **Reuse** applies only to a single squash on `main` with eligible Rust,
   translation or editorial changes. The workflow finds the merged same-repo
-  PR and requires a successful run of `ci.yml` at its head. Both native job
+  PR and requires a successful run of `ci.yml` at its head. All four native PR job
   names must carry the PR number and the exact Git tree ID of the squash,
   taken from the merge commit tested on the PR. Missing proof or an API
   error triggers a full run. Both Linux jobs still run their long tests.
@@ -59,6 +59,15 @@ validate permissions, device capture and the signed packages.
 `ci.yml`, `release.yml` and `refresh-update.yml` install the pinned toolchain
 with `scripts/install-rust.sh`; every Windows job loads the MSVC environment
 with `scripts/windows-msvc-env.ps1`.
+
+For a full PR, each of `macos` and `windows` runs two jobs in parallel.
+The unit job runs all workspace library tests and the Mac menu paint check
+where applicable. The integration job runs the integration tests, test-enabled
+binaries, doctests and example builds, plus Clippy, shipping checks, licence
+checks and both Windows cleanup suites where applicable. Both jobs use
+`--workspace` so Cargo resolves dependencies across the workspace. Both must
+pass. Pushes and manual runs keep a single job per native platform with
+`cargo test --workspace --no-fail-fast` and the longer test budgets.
 
 On each selected system `cargo test` links `broscribe-app`, because the package has an
 integration test, with the same native libraries as the shipping build but with
