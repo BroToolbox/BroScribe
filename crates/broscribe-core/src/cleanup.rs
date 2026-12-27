@@ -1793,6 +1793,8 @@ mod tests {
                 "fn playback_job_with_publication(",
             ),
             ("broscribe-platform/src/ffmpeg_encoder.rs", "fn encode("),
+            // Only the cancelled start's manifest, rechecked by file version at rename.
+            ("broscribed/src/daemon.rs", "fn mark_failed_start("),
             (
                 "broscribed/src/integrations.rs",
                 "fn write_session_calendar(",
