@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use broscribe_core::config::{AutoEnrich, ProviderConfig};
 use broscribe_core::index::GeneratedKind;
 use broscribe_core::ops;
-use broscribe_core::queue::{Job, JobState};
+use broscribe_core::queue::JobState;
 use broscribe_core::render::template_result_md;
 use broscribe_core::schema::{Meeting, Note, Segment, Source, Speaker, UtterancePerson};
 use broscribe_core::{PersonId, SpeakerId, paths};
@@ -526,6 +526,36 @@ fn one_reservation_per_meeting_and_template() {
         })
         .unwrap_err();
     assert_eq!(err.code(), "invalid_input", "a model needs a provider");
+}
+
+#[test]
+fn a_cancelled_template_cannot_run_or_interrupt_its_replacement() {
+    let fx = Fixture::new();
+    let id = add_meeting(&fx, Vec::new());
+    let input = request_input(
+        &fx.input,
+        &id,
+        "bant",
+        None,
+        None,
+        Some("Risks"),
+        true,
+        None,
+    )
+    .unwrap();
+    let original = reserve_interactive(&fx.lib, &input).unwrap();
+    crate::enrich::tests::check_replacement(&fx, &original, |tx| {
+        enqueue_template_request(
+            tx,
+            &fx.input,
+            &id,
+            "bant",
+            None,
+            None,
+            Some("Decisions"),
+            None,
+        )
+    });
 }
 
 #[test]

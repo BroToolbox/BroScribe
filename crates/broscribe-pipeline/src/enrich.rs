@@ -61,7 +61,7 @@ use broscribe_core::ops::{
     self, attribution_revision, carry_line_labels, effective_attribution, forget_line_people,
 };
 use broscribe_core::publication::TranscriptRevision;
-use broscribe_core::queue::{JobId, JobState, LeaseHandle, Queue};
+use broscribe_core::queue::{Job, JobId, JobState, LeaseHandle, Queue};
 use broscribe_core::render::{format_hms, is_line_label};
 use broscribe_core::schema::{
     self, Action, ActionStatus, Decision, Enrichment, GeneratedContent, Meeting, Source,
@@ -705,7 +705,7 @@ pub fn run_enrich_interactive(
     )?;
     let meeting_id = revision.meeting();
     let what = format!("enrichment of {meeting_id}");
-    let ran = claim_and_run(env, &job, None, ENRICH_KIND, &what, cancelled, |lease| {
+    let ran = run_reserved(env, &job, &what, cancelled, |lease| {
         let config = Config::load(data_dir)?;
         let registry = ProviderRegistry::load_with_config(data_dir, &config)?;
         run_with_providers(
@@ -728,7 +728,7 @@ pub fn run_enrich_interactive(
     })?;
     Ok(match ran {
         Some(out) => InteractiveEnrich::Ran(Box::new(out)),
-        None => InteractiveEnrich::Queued(job),
+        None => InteractiveEnrich::Queued(job.id),
     })
 }
 
@@ -747,7 +747,7 @@ fn reserve_interactive(
     template_confirmation: Option<&str>,
     retention_confirmation: Option<&crate::retention::PublicationConfirmation>,
     check: impl FnOnce() -> Result<()>,
-) -> Result<JobId> {
+) -> Result<Job> {
     let meeting_id = revision.meeting();
     let input = EnrichJobInput {
         meeting_id: meeting_id.clone(),
@@ -797,7 +797,7 @@ fn reserve_interactive(
                 Error::Internal(format!("serialising retention confirmation: {error}"))
             })?;
         }
-        Queue::open(tx.root())?.restart_finished(tx, ENRICH_KIND, meeting_id.as_str(), value)
+        reserve_generation(tx, ENRICH_KIND, meeting_id.as_str(), value)
     })
 }
 
@@ -810,7 +810,7 @@ fn reserve_current(
     instructions: Option<&str>,
     missing_only: bool,
     provider_confirmation: Option<&str>,
-) -> Result<JobId> {
+) -> Result<Job> {
     reserve_interactive(
         env,
         &TranscriptRevision::capture(&env.lib.load_meeting(meeting_id)?)?,
@@ -825,6 +825,33 @@ fn reserve_current(
         None,
         || Ok(()),
     )
+}
+
+/// Capture the run under the same writer lock as the reservation. After
+/// cancellation another request can reuse the ID with different instructions.
+pub(crate) fn reserve_generation(
+    tx: &mut WriteTx<'_>,
+    kind: &str,
+    key: &str,
+    input: Value,
+) -> Result<Job> {
+    let queue = Queue::open(tx.root())?;
+    let id = queue.restart_finished(tx, kind, key, input)?;
+    queue.get(&id)
+}
+
+pub(crate) fn run_reserved<T>(
+    env: &Env<'_>,
+    job: &Job,
+    what: &str,
+    cancelled: &AtomicBool,
+    run: impl FnOnce(&LeaseHandle) -> Result<T>,
+) -> Result<Option<T>> {
+    let token = job
+        .generation_run
+        .as_deref()
+        .ok_or_else(|| Error::Internal("generation reservation has no run token".into()))?;
+    claim_and_run(env, &job.id, Some(token), &job.kind, what, cancelled, run)
 }
 
 /// Claims `job` (of `kind`) and runs it with `run`; `None` when a worker
@@ -2922,7 +2949,8 @@ pub(crate) mod tests {
     use broscribe_models::llm::FakeLlm;
     use broscribe_models::llm::{Completion, ProviderPurpose, Verdict};
     use serde_json::json;
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::testutil::Fixture;
@@ -3911,7 +3939,8 @@ pub(crate) mod tests {
         .unwrap();
         let mut config = Config::default();
         let mut provider = consented_http();
-        provider.base_url = Some(serve_chat(&reply("{{S2}} writes notes", "S2", &[])));
+        let (url, _server) = serve_chat_counted(&reply("{{S2}} writes notes", "S2", &[]));
+        provider.base_url = Some(url);
         config.providers.insert("openai-http".into(), provider);
         config.enrichment.default_template = Some("weekly".into());
         config.save(&fx.input).unwrap();
@@ -4275,16 +4304,34 @@ pub(crate) mod tests {
         assert_eq!(err.code(), "invalid_input", "{err}");
     }
 
-    /// An OpenAI-compatible server on loopback answering every chat request
-    /// with `content` as the assistant's reply; returns its base URL.
-    fn serve_chat(content: &Value) -> String {
-        serve_chat_counted(content).0
+    pub(crate) struct ChatServer {
+        calls: Arc<AtomicUsize>,
+        addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
     }
 
-    /// [`serve_chat`] and how many requests it answered.
-    pub(crate) fn serve_chat_counted(
-        content: &Value,
-    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    impl ChatServer {
+        pub(crate) fn load(&self, order: Ordering) -> usize {
+            self.calls.load(order)
+        }
+    }
+
+    impl Drop for ChatServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // Wake the blocking accept without counting another request.
+            let _ = std::net::TcpStream::connect(self.addr);
+            let result = self.thread.take().unwrap().join();
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+
+    /// An OpenAI-compatible loopback server answering with `content`.
+    /// Keep the returned counter alive for as long as the URL is in use.
+    pub(crate) fn serve_chat_counted(content: &Value) -> (String, ChatServer) {
         serve_chat_with(content, || {})
     }
 
@@ -4292,7 +4339,7 @@ pub(crate) mod tests {
     pub(crate) fn serve_chat_with(
         content: &Value,
         asked: impl Fn() + Send + 'static,
-    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    ) -> (String, ChatServer) {
         let content = content.clone();
         serve_chat_by(move |_| {
             asked();
@@ -4303,15 +4350,23 @@ pub(crate) mod tests {
     /// [`serve_chat_counted`], with an answer to each request's body.
     fn serve_chat_by(
         mut answer: impl FnMut(&str) -> Value + Send + 'static,
-    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    ) -> (String, ChatServer) {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
         let answered = calls.clone();
-        std::thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = std::thread::spawn(move || {
             for stream in listener.incoming() {
+                if stopping.load(Ordering::SeqCst) {
+                    break;
+                }
                 let Ok(mut stream) = stream else { continue };
+                let timeout = Some(Duration::from_secs(5));
+                stream.set_read_timeout(timeout).unwrap();
+                stream.set_write_timeout(timeout).unwrap();
                 answered.fetch_add(1, Ordering::SeqCst);
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut len = 0usize;
@@ -4336,7 +4391,24 @@ pub(crate) mod tests {
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
-        (format!("http://127.0.0.1:{port}/v1"), calls)
+        let server = ChatServer {
+            calls,
+            addr,
+            stop,
+            thread: Some(thread),
+        };
+        (format!("http://{addr}/v1"), server)
+    }
+
+    #[test]
+    fn dropping_the_chat_server_releases_its_handler_without_a_request() {
+        let (sent, received) = std::sync::mpsc::channel();
+        let (_, server) = serve_chat_with(&Value::Null, move || sent.send(()).unwrap());
+        drop(server);
+        assert_eq!(
+            received.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
     }
 
     /// A summary asked for on a draft that still waits could only fail once
@@ -4406,7 +4478,6 @@ pub(crate) mod tests {
         use crate::worker::{WorkerOptions, work_job};
         use broscribe_core::queue::TEMPLATE_KIND;
         use broscribe_models::fakes::FakeModelProvider;
-        use std::sync::Arc;
         for policy in [AutoEnrich::Off, AutoEnrich::New] {
             let fx = Fixture::new();
             let meeting = add_meeting(&fx);
@@ -4422,7 +4493,8 @@ pub(crate) mod tests {
                 .unwrap();
             let mut config = Config::default();
             let mut provider = consented_http();
-            provider.base_url = Some(serve_chat(&reply("{{S2}} writes notes", "S2", &[])));
+            let (url, _server) = serve_chat_counted(&reply("{{S2}} writes notes", "S2", &[]));
+            provider.base_url = Some(url);
             config.providers.insert("openai-http".into(), provider);
             config.auto_enrich = policy;
             config.templates.auto = vec!["bant".into()];
@@ -5139,9 +5211,56 @@ endpoint = "chat/completions"
         assert_eq!(m.title, None);
     }
 
+    /// Cancel between reservation and claim, then reuse the ID for a queued
+    /// request. Even interrupting the original caller must leave it untouched.
+    pub(crate) fn check_replacement(
+        fx: &Fixture,
+        original: &Job,
+        replace: impl FnOnce(&mut WriteTx<'_>) -> Result<JobId>,
+    ) {
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        assert!(original.is_interactive());
+        let token = original.generation_run.as_deref().unwrap();
+        fx.lib
+            .write(|tx| queue.cancel_generation(tx, &original.id, token))
+            .unwrap();
+        let replacement = fx.lib.write(replace).unwrap();
+        assert_eq!(replacement, original.id);
+        let queued = queue.get(&replacement).unwrap();
+        assert_ne!(queued.generation_run, original.generation_run);
+        assert_ne!(queued.input["instructions"], original.input["instructions"]);
+        for interrupted in [false, true] {
+            let attempt: Result<Option<()>> = run_reserved(
+                &fx.env(),
+                original,
+                &original.kind,
+                &AtomicBool::new(interrupted),
+                |_| panic!("the cancelled caller must not reach a provider"),
+            );
+            assert_eq!(attempt.unwrap_err().code(), "generation_changed");
+            assert_eq!(queue.get(&replacement).unwrap(), queued);
+        }
+        let worker = queue
+            .claim(&fx.lib, &replacement, &fx.probe)
+            .unwrap()
+            .unwrap();
+        assert_eq!(worker.claimed_job().input, queued.input);
+        worker.release(&fx.lib).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_summary_cannot_run_or_interrupt_its_replacement() {
+        let fx = Fixture::new();
+        let id = add_meeting(&fx);
+        let original =
+            reserve_current(&fx.env(), &id, None, None, Some("Risks"), false, None).unwrap();
+        check_replacement(&fx, &original, |tx| {
+            enqueue_enrich_request(tx, &id, None, None, Some("Decisions"), None, None, None)
+        });
+    }
+
     #[test]
     fn interactive_runs_share_the_queue_job_and_report_a_worker_win() {
-        use broscribe_platform::fakes::FakeProcessProbe;
         let fx = Fixture::new();
         let id = add_meeting(&fx);
         let queue = Queue::open(fx.lib.root()).unwrap();
@@ -5164,11 +5283,12 @@ endpoint = "chat/completions"
 
         // Runs here and publishes through the lease.
         let job = reserve_current(&fx.env(), &id, Some("fake"), None, None, false, None).unwrap();
-        assert!(queue.get(&job).unwrap().is_interactive());
-        let ran =
-            claim_and_run(&fx.env(), &job, None, ENRICH_KIND, "run", &never, run_fake).unwrap();
+        assert!(job.is_interactive());
+        let ran = run_reserved(&fx.env(), &job, "run", &never, run_fake).unwrap();
         assert!(ran.is_some());
-        assert!(fx.lib.load_meeting(&id).unwrap().enrichment.is_some());
+        let published = fx.lib.load_meeting(&id).unwrap();
+        assert!(published.enrichment.is_some());
+        assert!(job.generation_published(&published));
         assert!(
             queue.list(ENRICH_KIND).unwrap().is_empty(),
             "finished job removed"
@@ -5250,16 +5370,14 @@ endpoint = "chat/completions"
 
         // A worker claims between the enqueue and the claim: reported queued.
         let job = reserve_current(&fx.env(), &id, None, None, None, false, None).unwrap();
-        let worker = queue
-            .claim(&fx.lib, &job, &FakeProcessProbe::new(std::process::id()))
+        let worker = queue.claim(&fx.lib, &job.id, &fx.probe).unwrap().unwrap();
+        let resume = || {
+            run_reserved(&fx.env(), &job, "run", &never, |_| -> Result<()> {
+                panic!("the worker's job never runs here")
+            })
             .unwrap()
-            .unwrap();
-        let out = claim_and_run(&fx.env(), &job, None, ENRICH_KIND, "run", &never, |_| {
-            panic!("the worker's job never runs here")
-        })
-        .unwrap();
-        let out: Option<EnrichOutcome> = out;
-        assert!(out.is_none(), "the worker keeps it");
+        };
+        assert!(resume().is_none(), "the worker keeps it");
         // Meanwhile both kinds of request are busy.
         let busy = reserve_current(&fx.env(), &id, None, None, None, false, None).unwrap_err();
         assert_eq!(busy.code(), "library_busy");
@@ -5268,12 +5386,16 @@ endpoint = "chat/completions"
             .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None, None, None))
             .unwrap_err();
         assert_eq!(busy.code(), "library_busy");
-        worker
-            .commit(&fx.lib, JobState::Done, |_, _| Ok(()))
-            .unwrap();
+        run_fake(&worker).unwrap();
         worker.release(&fx.lib).unwrap();
+        assert!(job.generation_published(&fx.lib.load_meeting(&id).unwrap()));
+        fx.lib
+            .write(|tx| queue.remove_finished(tx, ENRICH_KIND, &fx.probe))
+            .unwrap();
+        assert!(matches!(queue.get(&job.id), Err(Error::NotFound(_))));
+        assert!(resume().is_none(), "the worker already cleaned up");
 
-        // Queued request: restarts the finished job with the new input.
+        // Queued request: reuses the same ID with the new input.
         let queued = fx
             .lib
             .write(|tx| {
@@ -5289,6 +5411,7 @@ endpoint = "chat/completions"
                 )
             })
             .unwrap();
+        assert_eq!(queued, job.id);
         let input = queue.get(&queued).unwrap().input;
         assert_eq!(input["model"], "model-x");
         assert_eq!(input["interactive"], false);
@@ -5308,59 +5431,51 @@ endpoint = "chat/completions"
         let cancelled = AtomicBool::new(false);
         let job = reserve_current(&fx.env(), &id, None, None, None, false, None).unwrap();
         let what = format!("enrichment of {id}");
-        let err = claim_and_run(
-            &fx.env(),
-            &job,
-            None,
-            ENRICH_KIND,
-            &what,
-            &cancelled,
-            |lease| {
-                // Ctrl-C arrives while the provider works.
-                struct Interrupting<'a>(&'a AtomicBool, FakeLlm);
-                impl LlmProvider for Interrupting<'_> {
-                    fn id(&self) -> &str {
-                        self.1.id()
-                    }
-                    fn model(&self) -> Option<&str> {
-                        None
-                    }
-                    fn complete_json(&self, p: &str, s: &Value, t: Duration) -> Result<Completion> {
-                        self.0.store(true, Ordering::SeqCst);
-                        self.1.complete_json(p, s, t)
-                    }
+        let err = run_reserved(&fx.env(), &job, &what, &cancelled, |lease| {
+            // Ctrl-C arrives while the provider works.
+            struct Interrupting<'a>(&'a AtomicBool, FakeLlm);
+            impl LlmProvider for Interrupting<'_> {
+                fn id(&self) -> &str {
+                    self.1.id()
                 }
-                let llm = FakeLlm::new("fake");
-                llm.push_reply(reply("{{S2}} writes notes", "S2", &[]));
-                let provider = Interrupting(&cancelled, llm);
-                enrich_published(
-                    &fx.env(),
-                    &[&provider],
-                    &id,
-                    None,
-                    None,
-                    DEFAULT_TIMEOUT,
-                    Some(lease),
-                    Some(&cancelled),
-                    AutoApproval::Manual,
-                )
-            },
-        )
+                fn model(&self) -> Option<&str> {
+                    None
+                }
+                fn complete_json(&self, p: &str, s: &Value, t: Duration) -> Result<Completion> {
+                    self.0.store(true, Ordering::SeqCst);
+                    self.1.complete_json(p, s, t)
+                }
+            }
+            let llm = FakeLlm::new("fake");
+            llm.push_reply(reply("{{S2}} writes notes", "S2", &[]));
+            let provider = Interrupting(&cancelled, llm);
+            enrich_published(
+                &fx.env(),
+                &[&provider],
+                &id,
+                None,
+                None,
+                DEFAULT_TIMEOUT,
+                Some(lease),
+                Some(&cancelled),
+                AutoApproval::Manual,
+            )
+        })
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");
         assert!(fx.lib.load_meeting(&id).unwrap().enrichment.is_none());
-        let failed = queue.get(&job).unwrap();
+        let failed = queue.get(&job.id).unwrap();
         assert_eq!(failed.state, JobState::Failed);
         assert_eq!(failed.error.as_deref(), Some("interrupted"));
         // No worker takes it again.
         assert!(!crate::worker::runnable(&queue, &failed, &fx.probe));
-        assert!(queue.claim(&fx.lib, &job, &fx.probe).unwrap().is_none());
+        assert!(queue.claim(&fx.lib, &job.id, &fx.probe).unwrap().is_none());
         // Nor does a later automatic enqueue revive it as a retry… only an
         // explicit request does.
         fx.lib
             .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None, None, None))
             .unwrap();
-        assert_eq!(queue.get(&job).unwrap().state, JobState::Queued);
+        assert_eq!(queue.get(&job.id).unwrap().state, JobState::Queued);
     }
 
     #[test]
@@ -5868,7 +5983,7 @@ endpoint = "chat/completions"
                 }
             };
             let mut parts = 0;
-            let (first, _) = serve_chat_by(move |request| {
+            let (first, _first_server) = serve_chat_by(move |request| {
                 parts += 1;
                 if parts <= if retried { 1 } else { 2 } {
                     assert!(request.contains("<vocabulary>\\nZylophor"), "{request}");
@@ -5882,7 +5997,7 @@ endpoint = "chat/completions"
                 json!("nothing useful")
             });
             let (told, sent) = std::sync::mpsc::channel();
-            let (second, _) = serve_chat_by(move |request| {
+            let (second, _second_server) = serve_chat_by(move |request| {
                 told.send(request.to_owned()).unwrap();
                 says("Something was discussed.")
             });
