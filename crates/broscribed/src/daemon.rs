@@ -1419,15 +1419,20 @@ impl Daemon {
                 // tracks at the resampler limit so a high-rate session won't hit
                 // the time-based disk stop while waiting for housekeeping.
                 let info = lock(&s.system_info).clone();
-                if let Some(info) = info {
-                    let free = info
-                        .immediate_free_disk_bytes(&s.cfg.journal_root())
-                        .unwrap_or(0);
-                    let rate = journal_bytes_per_second(&[MAX_RESAMPLE_RATE; 2]);
-                    if DiskGuard::default().check(free, rate).level != broscribe_ipc::DiskLevel::Ok
-                    {
-                        sweep_orphan_temps(s);
-                    }
+                let free = |path: &std::path::Path| {
+                    info.as_ref()
+                        .and_then(|info| info.immediate_free_disk_bytes(path).ok())
+                        .unwrap_or(0)
+                };
+                let rate = journal_bytes_per_second(&[MAX_RESAMPLE_RATE; 2]);
+                let guard = DiskGuard::default();
+                // Recovery and recording stop write final jobs to the library,
+                // which can be on a different volume from the audio journal.
+                if guard.check(free(&s.cfg.journal_root()), rate).level
+                    != broscribe_ipc::DiskLevel::Ok
+                    || free(s.lib.root()) < guard.warn_free_bytes
+                {
+                    sweep_orphan_temps(s);
                 }
                 recover_sessions(s);
                 rebuild_stopped(s);
@@ -7608,6 +7613,9 @@ pub(crate) mod tests {
             Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
             Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16000)),
         );
+        daemon.set_system_info(Arc::new(
+            broscribe_platform::fakes::FakeSystemInfo::default(),
+        ));
         daemon.finish_startup();
         daemon
     }
