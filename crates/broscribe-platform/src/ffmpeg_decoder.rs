@@ -527,6 +527,10 @@ impl MediaDecoder for FfmpegDecoder {
         FfmpegDecoder::is_available(self)
     }
 
+    fn independent_track_reads(&self) -> bool {
+        true
+    }
+
     fn probe(&self, path: &Path) -> Result<MediaInfo> {
         FfmpegDecoder::probe_track(self, path, 0)
     }

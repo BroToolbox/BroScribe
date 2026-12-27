@@ -129,6 +129,10 @@ impl MediaDecoder for WinMediaDecoder {
     fn name(&self) -> &str {
         "media-foundation"
     }
+    fn independent_track_reads(&self) -> bool {
+        true
+    }
+
     fn probe(&self, path: &Path) -> Result<MediaInfo> {
         let _com = crate::Com::new()?;
         let _mf = Foundation::new()?;

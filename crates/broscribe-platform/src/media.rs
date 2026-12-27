@@ -210,6 +210,13 @@ impl DecodeTimeline {
 
 pub trait MediaDecoder: Send + Sync {
     fn name(&self) -> &str;
+    /// Two calls to `decode_track` can make independent progress even when
+    /// either sink blocks waiting for the other track, and can replay an
+    /// unchanged input after a duration retry. A decoder holding a shared
+    /// lock across a sink call must leave this off.
+    fn independent_track_reads(&self) -> bool {
+        false
+    }
     /// Whether this decoder's backing runtime/binaries are available.
     fn is_available(&self) -> bool {
         true
