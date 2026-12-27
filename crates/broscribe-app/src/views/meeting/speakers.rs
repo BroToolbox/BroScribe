@@ -1962,6 +1962,13 @@ mod tests {
         visual.simulate_resize(gpui::size(px(900.), px(950.)));
         for size in [ReadingSize::Standard, ReadingSize::Largest] {
             shell_text_size(&app, &mut visual, size);
+            // Stacking keeps the main pane when focus is outside the rail.
+            handle
+                .update(&mut visual, |view, _, cx| {
+                    view.set_tab(MeetingTab::Speakers, cx);
+                    view.reveal_about(about::Section::Speakers);
+                })
+                .unwrap();
             visual.update(draw_and_read);
             let a = meeting_control_bounds(&mut visual, "speaker-2");
             let b = meeting_control_bounds(&mut visual, "speaker-1");

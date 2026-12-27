@@ -24,12 +24,12 @@ pub fn proptest_cases(default_cases: u32, long_cases: u32) -> u32 {
 pub fn write_legacy_recording(
     lib: &Library,
     meeting: &mut Meeting,
-    write_wav: impl FnOnce(&Path),
+    write_fast_wav: impl FnOnce(&Path),
 ) -> Result<PathBuf> {
     lib.write(|tx| {
         let dir = tx.create_meeting_dir(meeting)?;
         let audio_path = dir.join("audio.wav");
-        write_wav(&audio_path);
+        write_fast_wav(&audio_path);
         let bytes = std::fs::read(&audio_path)?;
         let sha = schema::sha256_hex(&bytes);
         meeting.recording = Some(Recording {
