@@ -12708,10 +12708,10 @@ pub(crate) mod tests {
         use broscribe_readers::{CallState, ReaderStartRefusal};
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
-        let sub = d.subscribe();
+        let mut sub = d.subscribe();
         let calls = Calls::install(&d);
         let session = detected_zoom(&d, &calls).await;
-        let (reader, first) = current_reader(&d);
+        let (reader, first) = initial_reader(&d, &mut sub, &session).await;
         let recording = |d: &Daemon| d.state().recording.unwrap();
         let refuse = |session: &str, app: &str, pid, generation, refusal| {
             Request::new(Call::ReaderRefused {
@@ -12792,20 +12792,11 @@ pub(crate) mod tests {
             assert_eq!(recording(&d).reader, refused);
         }
         // The incarnation is still announced again, once per silent period.
-        while sub.try_next().is_some() {}
+        assert_eq!(announced(&sub), []);
         lock(&d.shared.session).as_mut().unwrap().reader_announced =
             Instant::now().checked_sub(Duration::from_secs(11)).unwrap();
         crate::readers::tick(&d.shared);
-        let mut announced = Vec::new();
-        while let Some(event) = sub.try_next() {
-            if let Event::StartReader {
-                reader_generation, ..
-            } = event
-            {
-                announced.push(reader_generation);
-            }
-        }
-        assert_eq!(announced, [first]);
+        assert_eq!(announced(&sub), [(reader.1, first)]);
 
         // A new incarnation clears it; a late report of the old one is stale.
         let attached = d
@@ -13112,17 +13103,49 @@ pub(crate) mod tests {
         d.finish().await;
     }
 
-    fn announced(sub: &crate::bus::Subscriber) -> Vec<u64> {
-        let mut generations = Vec::new();
+    // The session becomes visible before start_recording publishes StartReader.
+    // Wait for that event before advancing the recovery clock.
+    async fn initial_reader(
+        d: &Daemon,
+        sub: &mut Subscriber,
+        session: &str,
+    ) -> ((String, u32), u64) {
+        let current = current_reader(d);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Event::StartReader {
+                    session_id,
+                    app_id,
+                    pid,
+                    reader_generation,
+                    ..
+                } = sub.next().await.expect("the reader event stream is open")
+                {
+                    assert_eq!(session_id, session);
+                    assert_eq!(((app_id, pid), reader_generation), current);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the initial reader announcement");
+        assert_eq!(announced(sub), [], "no duplicate initial reader");
+        current
+    }
+
+    fn announced(sub: &Subscriber) -> Vec<(u32, u64)> {
+        let mut starts = Vec::new();
         while let Some(event) = sub.try_next() {
             if let Event::StartReader {
-                reader_generation, ..
+                pid,
+                reader_generation,
+                ..
             } = event
             {
-                generations.push(reader_generation);
+                starts.push((pid, reader_generation));
             }
         }
-        generations
+        starts
     }
 
     /// NA33/F3: an incarnation nothing was heard from (its host failed to
@@ -13137,26 +13160,7 @@ pub(crate) mod tests {
         let mut sub = d.subscribe();
         let calls = Calls::install(&d);
         let session = detected_zoom(&d, &calls).await;
-        let (reader, generation) = current_reader(&d);
-        // Recording state becomes visible before start_recording publishes
-        // its reader lifecycle event. Consume that initial event explicitly,
-        // rather than racing its publication with the reannouncement checks.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Event::StartReader {
-                    session_id,
-                    reader_generation,
-                    ..
-                } = sub.next().await.expect("the reader event stream is open")
-                {
-                    assert_eq!(session_id, session);
-                    assert_eq!(reader_generation, generation);
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("the initial reader announcement");
+        let (reader, generation) = initial_reader(&d, &mut sub, &session).await;
         // Every check runs at one instant: when the incarnation was issued
         // (and last announced). However long the test takes to get here,
         // "recently" and "silent for long" are decided against it alone.
@@ -13165,18 +13169,13 @@ pub(crate) mod tests {
             lock(&d.shared.session).as_mut().unwrap().reader_announced =
                 now.checked_sub(Duration::from_secs(11)).unwrap();
         };
-        assert_eq!(
-            announced(&sub),
-            Vec::<u64>::new(),
-            "no duplicate initial reader"
-        );
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), Vec::<u64>::new(), "heard of recently");
+        assert_eq!(announced(&sub), [], "heard of recently");
         silent_for_long(&d);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), [generation]);
+        assert_eq!(announced(&sub), [(reader.1, generation)]);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), Vec::<u64>::new(), "once per silent period");
+        assert_eq!(announced(&sub), [], "once per silent period");
 
         d.handle(reader_batch(
             &calls,
@@ -13191,7 +13190,7 @@ pub(crate) mod tests {
         .unwrap();
         silent_for_long(&d);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), Vec::<u64>::new(), "its reader runs");
+        assert_eq!(announced(&sub), [], "its reader runs");
         d.finish().await;
     }
 
@@ -13210,16 +13209,7 @@ pub(crate) mod tests {
         let mut sub = d.subscribe();
         let calls = Calls::install(&d);
         let session = detected_zoom(&d, &calls).await;
-        let (reader, first) = current_reader(&d);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !matches!(
-                sub.next().await.expect("the reader event stream is open"),
-                Event::StartReader { reader_generation, .. } if reader_generation == first
-            ) {}
-        })
-        .await
-        .expect("the initial reader announcement");
-        assert_eq!(announced(&sub), Vec::<u64>::new());
+        let (reader, first) = initial_reader(&d, &mut sub, &session).await;
         // Every check runs at one instant; batches are stamped on receipt,
         // never before it.
         let now = lock(&d.shared.session).as_ref().unwrap().reader_announced;
@@ -13252,7 +13242,7 @@ pub(crate) mod tests {
                 .unwrap();
             announced_at(&d, long_ago);
             crate::readers::tick_at(&d.shared, now);
-            assert_eq!(announced(&sub), Vec::<u64>::new(), "its reader runs");
+            assert_eq!(announced(&sub), [], "its reader runs");
         }
 
         // The snapshot failed: the host stopped the reader and forgot it.
@@ -13269,14 +13259,14 @@ pub(crate) mod tests {
         crate::readers::tick_at(&d.shared, now);
         assert_eq!(
             announced(&sub),
-            Vec::<u64>::new(),
+            [],
             "at most once per silent period since it was last announced"
         );
         announced_at(&d, long_ago);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), [first]);
+        assert_eq!(announced(&sub), [(reader.1, first)]);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), Vec::<u64>::new(), "once per silent period");
+        assert_eq!(announced(&sub), [], "once per silent period");
         assert_eq!(
             current_reader(&d).1,
             first,
@@ -13310,14 +13300,14 @@ pub(crate) mod tests {
         assert_eq!(restarted["call_state_usable"], true);
         announced_at(&d, long_ago);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), Vec::<u64>::new(), "the new reader runs");
+        assert_eq!(announced(&sub), [], "the new reader runs");
 
         // A host that abandoned it without a word: silent for long.
         lock(&d.shared.session).as_mut().unwrap().reader_seen = Some((long_ago, true));
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), [second]);
+        assert_eq!(announced(&sub), [(reader.1, second)]);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), Vec::<u64>::new(), "once per silent period");
+        assert_eq!(announced(&sub), [], "once per silent period");
         // A host that still ran it ignored the announcement: its next
         // heartbeat is the same incarnation's, still evidence.
         assert_eq!(current_reader(&d).1, second);
@@ -16430,7 +16420,7 @@ policy = "ask"
         )
         .unwrap();
         d.finish_startup();
-        let sub = d.subscribe();
+        let mut sub = d.subscribe();
         let calls = Calls::install(&d);
         d.set_reader_monitor(Arc::new(
             broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
@@ -16442,9 +16432,8 @@ policy = "ask"
             ]),
         ));
         let session_id = detected_zoom(&d, &calls).await;
-        let ((app, pid), gen1) = current_reader(&d);
+        let ((app, pid), gen1) = initial_reader(&d, &mut sub, &session_id).await;
         assert_eq!((app.as_str(), pid), ("zoom", 700));
-        while sub.try_next().is_some() {}
 
         // Mark reader as having reported a failed snapshot (as when the host drops it).
         d.handle(Request::new(Call::ReaderEvents {
@@ -16475,13 +16464,13 @@ policy = "ask"
         // 1. Old PID 700 is still alive -> must NOT swap to 701 even if 701 is on mic.
         let _ = looked_again(&d, &mut now, &[(701, ZOOM)]);
         assert_eq!(current_reader(&d), (("zoom".into(), 700), gen1));
-        while sub.try_next().is_some() {}
+        assert_eq!(announced(&sub), [(700, gen1)]);
 
         // 2. Old PID 700 exits, but two Zoom PIDs hold the mic (ambiguous) -> do NOT swap.
         probe.set_alive(700, false);
         let _ = looked_again(&d, &mut now, &[(701, ZOOM), (702, ZOOM)]);
         assert_eq!(current_reader(&d), (("zoom".into(), 700), gen1));
-        while sub.try_next().is_some() {}
+        assert_eq!(announced(&sub), [(700, gen1)]);
 
         // 3. Single restarted Zoom PID 701 holds the mic -> re-resolve, new incarnation, publish StartReader.
         probe.set_alive(701, true);
@@ -16489,18 +16478,7 @@ policy = "ask"
         let ((new_app, new_pid), gen2) = current_reader(&d);
         assert_eq!((new_app.as_str(), new_pid), ("zoom", 701));
         assert!(gen2 > gen1);
-        let mut starts = Vec::new();
-        while let Some(ev) = sub.try_next() {
-            if let Event::StartReader {
-                pid,
-                reader_generation,
-                ..
-            } = ev
-            {
-                starts.push((pid, reader_generation));
-            }
-        }
-        assert_eq!(starts, vec![(701, gen2)]);
+        assert_eq!(announced(&sub), [(701, gen2)]);
 
         // A batch from the restarted PID at the new generation succeeds.
         d.handle(Request::new(Call::ReaderEvents {
