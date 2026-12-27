@@ -1750,11 +1750,26 @@ pub fn set_meeting_title_checked(
     title: &str,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<TitleOutcome> {
+    set_meeting_title_with_history_checked(lib, journal_root, id, title, check)
+        .map(|(outcome, _)| outcome)
+}
+
+/// Return the exact title fields replaced and saved by this write. A subsequent
+/// reader could already see a different writer's title.
+pub fn set_meeting_title_with_history_checked(
+    lib: &Library,
+    journal_root: &Path,
+    id: &MeetingId,
+    title: &str,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<(TitleOutcome, [MeetingTitle; 2])> {
     let title = ops::validate_title(title)?;
     ops::with_index_checked(lib, check, |tx, index| {
-        if tx.load_meeting(id)?.processing.status != ProcessingStatus::Done {
+        let before = tx.load_meeting(id)?;
+        if before.processing.status != ProcessingStatus::Done {
             require_local_recording(tx.library(), &Owner::Meeting(id.clone()), None, None)?;
         }
+        let before = MeetingTitle::from(&before);
         let meeting = ops::set_title(tx, index, id, &title)?;
         let mut session_id = None;
         if meeting.processing.status != ProcessingStatus::Done
@@ -1776,16 +1791,20 @@ pub fn set_meeting_title_checked(
                 session_id = Some(session.to_owned());
             }
         }
-        Ok(TitleOutcome {
-            meeting_id: meeting.id,
-            title,
-            session_id,
-        })
+        let history = [before, MeetingTitle::from(&meeting)];
+        Ok((
+            TitleOutcome {
+                meeting_id: meeting.id,
+                title,
+                session_id,
+            },
+            history,
+        ))
     })
 }
 
 /// The canonical title fields, before display fallbacks or a new user edit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeetingTitle {
     pub text: Option<String>,
     pub source: Option<schema::TitleSource>,
@@ -2535,7 +2554,7 @@ pub(crate) fn record_meeting_gone(
     if !models.is_empty() {
         learning::request_all(tx, models)?;
     }
-    remove_samples(tx, &samples)?;
+    remove_samples(tx, id, &samples)?;
     index.remove_meeting(tx, id)?;
     index.prune_vectors(tx)?;
     // Its recording is gone with it.
@@ -2929,7 +2948,11 @@ fn describe_audio(
         .map(|p| (p, true))
         .chain(references.map(|p| (p, false)))
     {
-        let absolute = dir.join(path);
+        let absolute = if is_owned {
+            path.clone()
+        } else {
+            dir.join(path)
+        };
         let identity = cleanup::path_identity(&absolute);
         if !seen.insert(identity.clone()) {
             continue;
@@ -3260,6 +3283,11 @@ pub fn delete_meeting_checked(
 
 type LearnedSamples = Vec<(PersonId, BTreeSet<String>)>;
 
+fn learned_from(sample: &schema::Voiceprint, id: &MeetingId) -> bool {
+    sample.source.kind != VoiceprintKind::Enrollment
+        && sample.source.meeting_id.as_ref() == Some(id)
+}
+
 /// Voice samples learned from meeting `id` (enrollments excluded), per
 /// person, and the embedding models they use; a failure names its file.
 fn meeting_samples(
@@ -3277,10 +3305,7 @@ fn meeting_samples(
         let ids: BTreeSet<String> = prints
             .embeddings
             .iter()
-            .filter(|e| {
-                e.source.kind != VoiceprintKind::Enrollment
-                    && e.source.meeting_id.as_ref() == Some(id)
-            })
+            .filter(|e| learned_from(e, id))
             .map(|e| {
                 models.insert(e.model.clone());
                 e.id.clone()
@@ -3294,11 +3319,17 @@ fn meeting_samples(
     Ok((samples, models))
 }
 
-fn remove_samples(tx: &mut WriteTx<'_>, samples: &[(PersonId, BTreeSet<String>)]) -> Result<()> {
+fn remove_samples(
+    tx: &mut WriteTx<'_>,
+    id: &MeetingId,
+    samples: &[(PersonId, BTreeSet<String>)],
+) -> Result<()> {
     for (person, ids) in samples {
         let mut prints = tx.library().load_own_voiceprints(person)?;
         let before = prints.embeddings.len();
-        prints.embeddings.retain(|e| !ids.contains(&e.id));
+        prints
+            .embeddings
+            .retain(|e| !learned_from(e, id) || !ids.contains(&e.id));
         if prints.embeddings.len() != before {
             tx.save_voiceprints(&prints)?;
         }
@@ -4582,12 +4613,12 @@ pub fn diagnose(
     let mut marked = BTreeSet::new();
     let deleting = root.join(DELETING_DIR);
     for name in file_names(&deleting)? {
-        if Path::new(&name).extension().is_none_or(|x| x != "json") {
+        let Some(stem) = name.strip_suffix(".json") else {
             continue;
-        }
-        let marker: DeletionMarker = match fsutil::read_json(&deleting.join(&name)) {
-            Ok(marker) => marker,
-            Err(Error::NotFound(_)) => continue,
+        };
+        let marker = match MeetingId::parse(stem).and_then(|id| read_marker(root, &id)) {
+            Ok(Some(marker)) => marker,
+            Ok(None) => continue,
             Err(_) => {
                 out.unreadable_deletion_markers += 1;
                 continue;

@@ -575,6 +575,26 @@ fn delete_removes_the_meeting_and_its_derived_data_only() {
 }
 
 #[test]
+fn delete_preserves_unrelated_samples_with_the_same_id() {
+    let fx = Fx::new();
+    let (m, person) = populated(&fx, Handling::Copy);
+    let mut prints = fx.lib.load_voiceprints(&person).unwrap();
+    // A restored file can reuse a learned ID for another meeting or an enrollment.
+    prints.embeddings[2].id = prints.embeddings[0].id.clone();
+    prints.embeddings[3].id = prints.embeddings[1].id.clone();
+    prints.embeddings[3].source.meeting_id = Some(m.id.clone());
+    fx.lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+
+    let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    assert_eq!(report.state, DeleteState::Deleted);
+    assert_eq!(report.voice_samples, 2);
+    assert_eq!(
+        fx.lib.load_voiceprints(&person).unwrap().embeddings,
+        prints.embeddings[2..]
+    );
+}
+
+#[test]
 fn pending_meeting_delete_removes_only_the_confirmed_manual_action_revisions() {
     use crate::manual_actions::{self, Create};
 
@@ -757,6 +777,22 @@ fn a_moved_original_is_reported_as_the_only_copy() {
     let plan = delete_plan(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
     assert!(plan.moved_original);
     assert_eq!(plan.owned_audio.len(), 1);
+}
+
+#[test]
+fn relative_library_reports_the_moved_original_once() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = Path::new(tmp.path().file_name().unwrap()).join("library");
+    let fx = Fx {
+        lib: Library::open(root).unwrap(),
+        tmp,
+        probe: Probe::new(),
+    };
+    let (m, _) = populated(&fx, Handling::Move);
+    let plan = delete_plan(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    assert!(plan.moved_original);
+    assert_eq!(plan.owned_audio.len(), 1);
+    assert!(plan.owned_audio[0].ends_with("/audio.m4a"));
 }
 
 #[test]
@@ -2148,6 +2184,10 @@ fn diagnosis_reports_pending_fences_by_identifier_and_changes_nothing() {
     let unreadable = deleting.join("m-000002.json");
     fs::write(&unreadable, b"not a marker").unwrap();
     fs::create_dir_all(root.join(DELETED_DIR).join("m-000003")).unwrap();
+    // A marker filed under the wrong ID cannot account for this staged folder.
+    let mut misplaced = marker.clone();
+    misplaced["meeting_id"] = "m-000003".into();
+    fsutil::write_json_atomic(&deleting.join("m-000005.json"), &misplaced).unwrap();
     write_discard_intent(&fx.journal_root(), SESSION).unwrap();
     let dead = deleting.join(".m-000001.json.tmp-999-0000abcd");
     let mine = deleting.join(".m-000001.json.tmp-4242-0000abcd");
@@ -2176,7 +2216,7 @@ fn diagnosis_reports_pending_fences_by_identifier_and_changes_nothing() {
     assert_eq!(d.pending_deletions.len(), 1, "{d:?}");
     assert_eq!(d.pending_deletions[0].meeting_id, m.id);
     assert_eq!(d.pending_deletions[0].stage, DeletionStage::Staged);
-    assert_eq!(d.unreadable_deletion_markers, 1);
+    assert_eq!(d.unreadable_deletion_markers, 2);
     assert_eq!(d.unaccounted_staged, 1);
     assert_eq!(d.pending_discards, vec![SESSION.to_owned()]);
     assert_eq!(d.unpublished_meetings, vec![mid("m-00abcd")]);

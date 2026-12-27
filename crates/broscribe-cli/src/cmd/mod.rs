@@ -356,7 +356,8 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             meeting,
             title,
             stdin,
-        } => lifecycle::title(ctx, &meeting, title, stdin),
+            history,
+        } => lifecycle::title(ctx, &meeting, title, stdin, history),
         Command::Date { meeting, date } => lifecycle::date(ctx, &meeting, &date),
         Command::Delete {
             meeting,

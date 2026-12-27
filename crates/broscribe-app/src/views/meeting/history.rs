@@ -179,21 +179,50 @@ impl Scope {
 
     pub(super) fn record<T>(
         self,
-        lib: &Library,
+        tx: &mut broscribe_core::WriteTx<'_>,
         id: &MeetingId,
-        work: impl FnOnce() -> Result<T>,
+        work: impl FnOnce(&mut broscribe_core::WriteTx<'_>) -> Result<T>,
     ) -> Result<(T, Option<FieldEdit>)> {
-        let before = self.load(lib, id).ok();
-        let result = work()?;
+        let before = self.load(tx.library(), id).ok();
+        let result = work(tx)?;
         let edit = before.and_then(|restore| {
-            let current = self.load(lib, id).ok()?;
-            (current != restore).then_some(FieldEdit {
-                scope: self,
-                current,
-                restore,
-            })
+            let current = self.load(tx.library(), id).ok()?;
+            self.pair([restore, current])
         });
         Ok((result, edit))
+    }
+
+    fn pair(self, [restore, current]: [Value; 2]) -> Option<FieldEdit> {
+        (current != restore).then_some(FieldEdit {
+            scope: self,
+            current,
+            restore,
+        })
+    }
+
+    /// Only the writer can supply these values. Missing or invalid receipts
+    /// never authorize undo, even when the command itself succeeded.
+    fn cli_edit(self, history: serde_json::Value) -> Option<FieldEdit> {
+        let pair = match self {
+            Self::Title => serde_json::from_value::<[MeetingTitle; 2]>(history)
+                .ok()?
+                .map(Value::Title),
+            Self::Line { .. } => serde_json::from_value::<[Vec<UtterancePerson>; 2]>(history)
+                .ok()?
+                .map(Value::Line),
+            _ => return None,
+        };
+        self.pair(pair)
+    }
+
+    pub(super) fn record_cli<T>(
+        self,
+        reply: std::result::Result<(T, serde_json::Value), CliError>,
+    ) -> (std::result::Result<T, CliError>, Option<FieldEdit>) {
+        match reply {
+            Ok((value, history)) => (Ok(value), self.cli_edit(history)),
+            Err(error) => (Err(error), None),
+        }
     }
 }
 
@@ -702,6 +731,63 @@ mod tests {
             edit.apply(&lib, dir.path(), &meeting.id).unwrap();
         });
         assert_eq!(lib.load_meeting(&meeting.id).unwrap().started_at, theirs);
+    }
+
+    #[test]
+    fn an_intervening_rename_cannot_be_undone_as_our_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let mut meeting = Meeting::new(
+            MeetingId::random(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        meeting.processing.status = ProcessingStatus::Done;
+        meeting.set_user_title(Some("Original".into()));
+        lib.write(|tx| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        let journal = journal_root(dir.path());
+        let (_, pair) = broscribe_core::lifecycle::set_meeting_title_with_history_checked(
+            &lib,
+            &journal,
+            &meeting.id,
+            "Our title",
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(pair[0], MeetingTitle::from(&meeting));
+        set_meeting_title(&lib, &journal, &meeting.id, "External title").unwrap();
+        let edit = Scope::Title.cli_edit(json!(pair)).unwrap();
+        assert_eq!(
+            edit.apply(&lib, dir.path(), &meeting.id)
+                .unwrap_err()
+                .code(),
+            "meeting_edit_changed"
+        );
+        assert_eq!(
+            lib.load_meeting(&meeting.id).unwrap().title.as_deref(),
+            Some("External title")
+        );
+    }
+
+    #[test]
+    fn an_unchanged_or_absent_receipt_cannot_create_an_undo_step() {
+        let meeting = Meeting::new(
+            MeetingId::random(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        let line = Scope::Line {
+            fingerprints: Vec::new(),
+            fence: SpeakerFence::of(&meeting),
+        };
+        assert!(line.cli_edit(json!([[], []])).is_none());
+        let title = MeetingTitle::from(&meeting);
+        assert!(Scope::Title.cli_edit(json!([title, title])).is_none());
+        assert!(Scope::Title.cli_edit(json!(null)).is_none());
     }
 
     #[test]

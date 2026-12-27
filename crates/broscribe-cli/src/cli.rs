@@ -313,6 +313,9 @@ pub(crate) enum Command {
         title: Option<String>,
         #[arg(long)]
         stdin: bool,
+        /// Include the title pair for the meeting editor's undo stack.
+        #[arg(long, hide = true, requires = "stdin")]
+        history: bool,
     },
     /// Correct when an imported meeting started. Summaries and template
     /// results become out of date. The Storage rule counts from the new date;

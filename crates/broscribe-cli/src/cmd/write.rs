@@ -190,6 +190,9 @@ pub(super) fn tag(ctx: &mut Ctx<'_>, meeting: &str, changes: &[String]) -> Resul
 #[serde(deny_unknown_fields)]
 struct FingerprintsStdin {
     fingerprints: Vec<FingerprintIn>,
+    /// The meeting editor requests only this line's undo values.
+    #[serde(default)]
+    history: bool,
     #[serde(default)]
     person: Option<String>,
     #[serde(default)]
@@ -223,7 +226,7 @@ pub(super) fn attribute(
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     let id = meeting_id(meeting)?;
-    let (given, person, fence) = if fingerprints_stdin {
+    let (given, person, fence, history) = if fingerprints_stdin {
         let input: FingerprintsStdin = ctx.input_json("transcript attribute")?;
         let person = match (input.person, clear) {
             (Some(_), true) => {
@@ -248,14 +251,14 @@ pub(super) fn attribute(
                 text_sha256: f.text_sha256,
             })
             .collect();
-        (Some(fingerprints), person, input.fence)
+        (Some(fingerprints), person, input.fence, input.history)
     } else {
-        (None, person.filter(|_| !clear), None)
+        (None, person.filter(|_| !clear), None, false)
     };
     let mut wanted = segments.to_vec();
     wanted.sort_unstable();
     wanted.dedup();
-    let (updated, fingerprints, changed, publication) = ops::with_index_checked(
+    let (updated, fingerprints, changed, publication, history) = ops::with_index_checked(
         &lib,
         || ctx.check_request_cancelled(),
         |tx, index| {
@@ -291,7 +294,17 @@ pub(super) fn attribute(
             )?;
             let changed = updated != before;
             let publication = TranscriptRevision::capture(&updated)?;
-            Ok((updated, fingerprints, changed, publication))
+            let history = history.then(|| {
+                [&before, &updated].map(|meeting| {
+                    meeting
+                        .utterance_people
+                        .iter()
+                        .filter(|line| fingerprints.contains(&ops::SegmentFingerprint::from(*line)))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            });
+            Ok((updated, fingerprints, changed, publication, history))
         },
     )?;
     if changed {
@@ -322,20 +335,21 @@ pub(super) fn attribute(
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    ctx.emit(
-        json!({ "meeting_id": id, "segments": ids, "person_id": person_id }),
-        |out| match (&person_id, &name) {
-            (Some(p), name) => writeln!(
-                out,
-                "{id}: segment(s) {list} now attributed to {}",
-                name.as_deref().unwrap_or(p.as_str())
-            ),
-            (None, _) => writeln!(
-                out,
-                "{id}: segment(s) {list} show their speaker's name again"
-            ),
-        },
-    )
+    let mut reply = json!({ "meeting_id": id, "segments": ids, "person_id": person_id });
+    if let Some(history) = history {
+        reply["history"] = to_value(&history)?;
+    }
+    ctx.emit(reply, |out| match (&person_id, &name) {
+        (Some(p), name) => writeln!(
+            out,
+            "{id}: segment(s) {list} now attributed to {}",
+            name.as_deref().unwrap_or(p.as_str())
+        ),
+        (None, _) => writeln!(
+            out,
+            "{id}: segment(s) {list} show their speaker's name again"
+        ),
+    })
 }
 
 #[derive(serde::Deserialize)]

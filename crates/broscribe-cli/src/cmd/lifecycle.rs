@@ -21,24 +21,15 @@ use crate::{Ctx, to_value};
 /// agent is then asked to re-read that sidecar (`record.title_refresh`, no
 /// second edit), so the recording panel shows the latest title; that is best
 /// effort and reported as `agent_notified`.
-pub(crate) fn set_title(
+fn set_title(
     lib: &Library,
     data_dir: &Path,
     id: &MeetingId,
     title: &str,
-) -> Result<Value> {
-    set_title_checked(lib, data_dir, id, title, || Ok(()))
-}
-
-/// [`set_title`] with request admission checked after the library lock is held.
-pub(crate) fn set_title_checked(
-    lib: &Library,
-    data_dir: &Path,
-    id: &MeetingId,
-    title: &str,
+    history: bool,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<Value> {
-    let outcome = lifecycle::set_meeting_title_checked(
+    let (outcome, titles) = lifecycle::set_meeting_title_with_history_checked(
         lib,
         &lifecycle::journal_root(data_dir),
         id,
@@ -46,6 +37,9 @@ pub(crate) fn set_title_checked(
         check,
     )?;
     let mut value = to_value(&outcome)?;
+    if history {
+        value["history"] = to_value(&titles)?;
+    }
     if let Some(session_id) = &outcome.session_id {
         let notified = super::daemon::optional_call(
             data_dir,
@@ -58,11 +52,24 @@ pub(crate) fn set_title_checked(
     Ok(value)
 }
 
+/// MCP request admission is checked after the lock is held. Only the app
+/// requests an undo receipt.
+pub(crate) fn set_title_checked(
+    lib: &Library,
+    data_dir: &Path,
+    id: &MeetingId,
+    title: &str,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<Value> {
+    set_title(lib, data_dir, id, title, false, check)
+}
+
 pub(super) fn title(
     ctx: &mut Ctx<'_>,
     meeting: &str,
     title: Option<String>,
     stdin: bool,
+    history: bool,
 ) -> Result<()> {
     let id = meeting_id(meeting)?;
     let title = match (title, stdin) {
@@ -76,7 +83,9 @@ pub(super) fn title(
     };
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let value = set_title(&lib, ctx.data_dir(), &id, &title)?;
+    let value = set_title(&lib, ctx.data_dir(), &id, &title, history, || {
+        ctx.check_request_cancelled()
+    })?;
     ctx.emit(value, |out| writeln!(out, "{id}: renamed"))
 }
 
