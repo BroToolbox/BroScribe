@@ -753,6 +753,22 @@ pub fn job_owner(
     )
 }
 
+/// A shortcut for active-job lookups only: the sole meeting ID that can
+/// match this job. Other evidence needs the full [`job_owner`] check.
+pub(crate) fn sole_job_meeting(job: &queue::Job) -> Option<MeetingId> {
+    let named = Named::of(&job.kind, &job.key, &job.input);
+    let id = *named.meetings.first()?;
+    if !named.sessions.is_empty()
+        || !named.hashes.is_empty()
+        || !named.source_ids.is_empty()
+        || named.manifest_key.is_some()
+        || named.meetings.iter().any(|&other| other != id)
+    {
+        return None;
+    }
+    MeetingId::parse(id).ok()
+}
+
 /// What a job's record names as the things it works on ([`job_owner`]).
 #[derive(Default)]
 struct Named<'a> {

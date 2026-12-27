@@ -633,6 +633,30 @@ pub struct InvalidJob {
 #[derive(Clone, Debug, Default)]
 pub struct ActiveJobSnapshot {
     jobs: Vec<Job>,
+    checked: OnceLock<()>,
+    index: OnceLock<ActiveJobIndex>,
+}
+
+/// Positions in the original scheduler order, including every job for a
+/// repeated ID. The ignored kinds can change between checks.
+#[derive(Clone, Debug, Default)]
+struct ActiveJobIndex {
+    by_meeting: HashMap<MeetingId, Vec<usize>>,
+    other: Vec<usize>,
+}
+
+impl ActiveJobIndex {
+    fn new(jobs: &[Job]) -> Self {
+        let mut index = Self::default();
+        for (i, job) in jobs.iter().enumerate() {
+            if let Some(id) = crate::cleanup::sole_job_meeting(job) {
+                index.by_meeting.entry(id).or_default().push(i);
+            } else {
+                index.other.push(i);
+            }
+        }
+        index
+    }
 }
 
 #[cfg(test)]
@@ -643,6 +667,31 @@ thread_local! {
 }
 
 impl ActiveJobSnapshot {
+    fn first_blocker(&self, meeting: &crate::schema::Meeting, ignored: &[&str]) -> Option<&Job> {
+        let blocks =
+            |job: &Job| !ignored.contains(&job.kind.as_str()) && job_refers_to(job, meeting);
+        // Keep one-off edits on the original scan. Only a second check
+        // on this same snapshot pays to build the index.
+        if self.jobs.len() < 2 || self.checked.set(()).is_ok() {
+            return self.jobs.iter().find(|job| blocks(job));
+        }
+        let index = self.index.get_or_init(|| ActiveJobIndex::new(&self.jobs));
+        let blocks_at = |&i: &usize| blocks(&self.jobs[i]);
+        let direct = index
+            .by_meeting
+            .get(&meeting.id)
+            .and_then(|positions| positions.iter().copied().find(blocks_at));
+        // Only a job earlier than the first ID match can take precedence.
+        index
+            .other
+            .iter()
+            .copied()
+            .take_while(|&i| direct.is_none_or(|first| i < first))
+            .find(blocks_at)
+            .or(direct)
+            .map(|i| &self.jobs[i])
+    }
+
     /// Returns `Error::LibraryBusy` when any active job in this snapshot
     /// (excluding `ignored` kinds) refers to `meeting`.
     pub fn check_meeting_idle_except(
@@ -650,11 +699,7 @@ impl ActiveJobSnapshot {
         meeting: &crate::schema::Meeting,
         ignored: &[&str],
     ) -> Result<()> {
-        match self
-            .jobs
-            .iter()
-            .find(|job| !ignored.contains(&job.kind.as_str()) && job_refers_to(job, meeting))
-        {
+        match self.first_blocker(meeting, ignored) {
             Some(job) => Err(Error::LibraryBusy(format!(
                 "{} (a {} job is working on this meeting; try again when it ends, or run \
                  `broscribe queue work` if no agent is running)",
@@ -1470,7 +1515,7 @@ impl Queue {
     pub fn active_jobs_readonly(lib_root: impl AsRef<Path>) -> Result<ActiveJobSnapshot> {
         let root = lib_root.as_ref();
         let Some(_q) = QueueLock::acquire_existing(root, QueueLock::DEFAULT_WAIT)? else {
-            return Ok(ActiveJobSnapshot { jobs: Vec::new() });
+            return Ok(ActiveJobSnapshot::default());
         };
         let queue = Self {
             root: root.to_path_buf(),
@@ -1498,7 +1543,10 @@ impl Queue {
             .collect();
         #[cfg(test)]
         AFTER_ACTIVE_JOBS.with_borrow_mut(|hook| hook.iter_mut().for_each(|hook| hook()));
-        Ok(ActiveJobSnapshot { jobs })
+        Ok(ActiveJobSnapshot {
+            jobs,
+            ..Default::default()
+        })
     }
 
     /// Job `id` when it exists, checked to hold `(kind, key)` and not to keep
@@ -7464,6 +7512,97 @@ mod tests {
         assert_eq!((ids(&r), r.remaining), (vec![a, b], 1));
         let r = lib.write(|tx| q.prune(tx, &me, &two)).unwrap();
         assert_eq!((ids(&r), r.remaining), (vec![c], 0));
+    }
+
+    #[test]
+    fn active_snapshot_keeps_the_first_nonignored_job_in_queue_order() {
+        use serde_json::json;
+
+        let mut imported = sample_meeting();
+        imported.source_id = Some("recording:s-own".into());
+        let id = imported.id.as_str();
+        let hash = &imported.recording.as_ref().unwrap().sha256;
+        let mut recorded = imported.clone();
+        recorded.source = crate::schema::Source::Recording;
+        let mut other = imported.clone();
+        other.id = MeetingId::parse("m-0000aa").unwrap();
+        other.source_id = None;
+        other.recording = None;
+
+        let job = |kind: &str, key: &str, input: serde_json::Value| -> Job {
+            serde_json::from_value(json!({
+                "id": JobId::for_key(kind, key), "kind": kind, "key": key,
+                "input": input, "state": "queued", "created_at": now(), "updated_at": now(),
+            }))
+            .unwrap()
+        };
+        let snapshot = ActiveJobSnapshot {
+            jobs: vec![
+                job(MANIFEST_KIND, hash, json!(null)), // ambiguous, not a positive match
+                job(CONFIRM_KIND, &format!("{id}/S1"), json!({"meeting_id": id})),
+                job(PLAYBACK_KIND, &format!("{}/{hash}", other.id), json!({})),
+                job(ENRICH_KIND, id, json!({"meeting_id": 42})),
+                job(RECORD_PROVISIONAL_KIND, "s-own@mic3", json!(null)),
+                job(
+                    MANIFEST_KIND,
+                    "recording:s-own",
+                    json!({"source_id": "recording:s-own"}),
+                ),
+                job(TEMPLATE_KIND, &format!("{id}/t"), json!(null)),
+                job(REPROCESS_KIND, id, json!({"meeting_id": other.id})),
+                job(
+                    "future-kind",
+                    "opaque",
+                    json!({"meeting_id": "bad", "sha256": hash}),
+                ),
+            ],
+            ..Default::default()
+        };
+        // Peel away each winning kind so the next check has to choose
+        // again between repeated IDs and the other forms of evidence.
+        for meeting in [&imported, &recorded, &other] {
+            let mut ignored = Vec::new();
+            loop {
+                let expected = snapshot.jobs.iter().find(|job| {
+                    !ignored.contains(&job.kind.as_str()) && job_refers_to(job, meeting)
+                });
+                assert_eq!(snapshot.first_blocker(meeting, &ignored), expected);
+                let Some(job) = expected else { break };
+                ignored.push(job.kind.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn active_snapshot_indexes_only_on_reuse_and_never_across_snapshots() {
+        let (_tmp, lib, q) = setup();
+        let meeting = sample_meeting();
+        let add = |key| {
+            lib.write(|tx| q.enqueue(tx, ENRICH_KIND, key, serde_json::Value::Null))
+                .unwrap();
+        };
+        add("m-000001");
+        add("m-000002");
+        let active = Queue::active_jobs_readonly(lib.root()).unwrap();
+        active.check_meeting_idle_except(&meeting, &[]).unwrap();
+        assert!(active.index.get().is_none());
+        active.check_meeting_idle_except(&meeting, &[]).unwrap();
+        assert_eq!(active.index.get().unwrap().by_meeting.len(), 2);
+
+        add(meeting.id.as_str());
+        active.check_meeting_idle_except(&meeting, &[]).unwrap();
+        assert!(matches!(
+            q.check_meeting_idle(&meeting),
+            Err(Error::LibraryBusy(_))
+        ));
+        let fresh = q.active_jobs().unwrap();
+        fresh
+            .check_meeting_idle_except(&meeting, &[ENRICH_KIND])
+            .unwrap();
+        assert!(matches!(
+            fresh.check_meeting_idle_except(&meeting, &[]),
+            Err(Error::LibraryBusy(_))
+        ));
     }
 
     /// The ownership rule of a record that cannot be read: its kind and
