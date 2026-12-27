@@ -250,20 +250,6 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.broscribe-dsp]
 opt-level = 2
-
-# Keep high codegen-unit parallelism for the largest workspace crates even when
-# CI sets CARGO_INCREMENTAL=0 (which otherwise drops dev codegen-units from 256
-# to 16 and leaves broscribe-app's lib-test compile in a long tail).
-[profile.dev.package.broscribe-app]
-codegen-units = 256
-[profile.dev.package.broscribe-pipeline]
-codegen-units = 256
-[profile.dev.package.broscribe-core]
-codegen-units = 256
-[profile.dev.package.broscribe-cli]
-codegen-units = 256
-[profile.dev.package.broscribed]
-codegen-units = 256
 [profile.dev.package.symphonia-core]
 opt-level = 2
 [profile.dev.package.symphonia-codec-pcm]
