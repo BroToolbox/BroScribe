@@ -43,6 +43,8 @@ Read [docs/design.md](docs/design.md) first. It is the source of truth for what 
 ## Workflow
 
 - Conventional commit messages (`feat:`, `fix:`, `docs:`, `chore:`…), small and focused.
+- During iteration, check the changed module first. For example, use `rustfmt --edition 2024 --check crates/broscribe-core/src/intervals.rs` and `cargo test -p broscribe-core --lib intervals::tests` for the interval index. Check that the filter ran the intended tests. For an integration test use `--test <target>` instead of `--lib`.
+- When agents share a worktree, coordinate one final workspace run on the combined changes. Share its output with reviewers. Run the checks sequentially in the same target directory so Cargo can reuse dependencies. Wait for command completion through the runner when available. Rerun after further edits.
 - Before finishing a change, run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. The default tests use fakes and small fixtures; tests that need downloaded models are `#[ignore]`d and run explicitly.
 - Mark anything unverified in the design doc with *verify*, and remove the mark when you have checked it against a primary source or a test.
 - Update `docs/design.md` when a decision changes; don't leave the doc and the code disagreeing.
