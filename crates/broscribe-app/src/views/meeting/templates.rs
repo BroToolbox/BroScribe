@@ -753,6 +753,7 @@ impl TemplatesTab {
                 ),
             },
         };
+        let in_flight = phase.is_some_and(Phase::in_flight);
         let automatic = row.defined && self.auto.contains(&row.id);
         let mut disclosure_name = format!("{name}, {spoken}");
         if automatic {
@@ -865,7 +866,7 @@ impl TemplatesTab {
                 .text_color(theme.muted_foreground),
             );
         }
-        if !open || (row.result.is_none() && (unavailable || phase.is_some_and(Phase::in_flight))) {
+        if !open || (row.result.is_none() && (unavailable || in_flight)) {
             return el;
         }
         let Some(result) = &row.result else {
