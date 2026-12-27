@@ -86,11 +86,12 @@ jobs:
       - name: Check out the exact commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
+        run: &checkout_sha |
           set -euo pipefail
           auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::${auth}"
           git init --quiet .
+          # Shell scripts must keep LF endings for Git Bash.
           git config core.autocrlf false
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           for attempt in 1 2 3; do
@@ -195,25 +196,7 @@ jobs:
       - name: Check out the exact commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach FETCH_HEAD
-          git log -1 --format='checked out %H'
+        run: *checkout_sha
 
       - name: Download this run's screenshots
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -395,25 +378,7 @@ jobs:
       - name: Check out the exact commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach FETCH_HEAD
-          git log -1 --format='checked out %H'
+        run: *checkout_sha
 
       - name: Download this run's screenshots
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

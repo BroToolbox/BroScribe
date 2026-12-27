@@ -63,9 +63,8 @@ jobs:
       branch: ${{ steps.plan.outputs.branch }}
       release_date: ${{ steps.plan.outputs.release_date }}
     steps:
-      - name: Check out main with release tag history
+      - name: Validate stable release inputs
         env:
-          CHECKOUT_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           DISPATCH_CHANNEL: ${{ inputs.channel }}
@@ -84,6 +83,12 @@ jobs:
             echo "overwrite_existing_branch only applies to channel=stable, not stable-preview." >&2
             exit 1
           fi
+
+      - name: Check out main with release tag history
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: &checkout_with_tags |
+          set -euo pipefail
           auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::${auth}"
           git init --quiet .
@@ -141,25 +146,7 @@ jobs:
       - name: Check out main with release tag history
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --tags origin main; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach "${GITHUB_SHA}"
-          git log -1 --format='checked out %H'
+        run: *checkout_with_tags
 
       - name: Update Cargo.toml, Cargo.lock and CHANGELOG.md
         run: |
@@ -364,7 +351,7 @@ jobs:
       - name: Check out the exact release commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
+        run: &checkout_release |
           set -euo pipefail
           auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::${auth}"
@@ -561,29 +548,11 @@ jobs:
       - name: Check out the exact release commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach FETCH_HEAD
-          git log -1 --format='checked out %H'
+        run: *checkout_release
 
       - name: Native Linux prerequisites
         if: runner.os == 'Linux'
-        run: |
+        run: &linux_prerequisites |
           set -euo pipefail
           for attempt in 1 2 3; do
             if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o APT::Update::Error-Mode=any update \
@@ -907,43 +876,11 @@ jobs:
       - name: Check out the exact release commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach FETCH_HEAD
-          git log -1 --format='checked out %H'
+        run: *checkout_release
 
       - name: Native Linux prerequisites
         if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3; do
-            if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o APT::Update::Error-Mode=any update \
-              && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-                libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake ninja-build \
-                libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
-                libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev bzip2 ca-certificates ffmpeg; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sudo rm -rf /var/lib/apt/lists/*
-            sleep $((attempt * 5))
-          done
-          echo 'CMAKE_GENERATOR=Ninja' >> "$GITHUB_ENV"
+        run: *linux_prerequisites
 
       - name: Cleanup matcher (Windows PowerShell 5.1)
         if: runner.os == 'Windows'
@@ -1007,25 +944,7 @@ jobs:
       - name: Check out the exact release commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach FETCH_HEAD
-          git log -1 --format='checked out %H'
+        run: *checkout_release
 
       - name: Build update signer from the reviewed checkout
         run: |
@@ -1423,25 +1342,7 @@ jobs:
       - name: Check out main with release tag history
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --tags origin main; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach "${GITHUB_SHA}"
-          git log -1 --format='checked out %H'
+        run: *checkout_with_tags
 
       - name: Build update signer from the reviewed checkout
         run: |

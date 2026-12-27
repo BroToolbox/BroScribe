@@ -525,6 +525,8 @@ class Workflow(unittest.TestCase):
 
         ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         linux = ci.split("\n  linux:\n", 1)[1].split("\n  windows:\n", 1)[0]
+        registry = ci.split("with: &registry_cache", 1)[1].split("\n\n", 1)[0]
+        linux = linux.replace("with: *registry_cache", "with:" + registry)
         self.assertEqual(cache_steps(linux).replace("${{ matrix.arch }}", "arm64"), cache_steps(self.jobs["capture"]))
         for name in ("CARGO_REGISTRY_DIR: ${{ runner.temp }}/linux-cargo-cache/registry",
                      "TARGET_DIR: ${{ runner.temp }}/linux-cargo-cache/target"):
@@ -602,8 +604,10 @@ class Workflow(unittest.TestCase):
         # The supply-chain job fetches the parent for planning. Compare the
         # single-commit checkout used by the platform jobs.
         ci_checkout = ci.split(marker, 3)[2].split("      - name:", 1)[0]
-        for job in ("capture", "comment", "publish"):
-            self.assertEqual(ci_checkout, self.jobs[job].split(marker, 1)[1].split("      - name:", 1)[0])
+        self.assertEqual(ci_checkout, self.jobs["capture"].split(marker, 1)[1].split("      - name:", 1)[0])
+        checkout_alias = ci_checkout.split("run: &checkout_sha |", 1)[0] + "run: *checkout_sha\n\n"
+        for job in ("comment", "publish"):
+            self.assertEqual(checkout_alias, self.jobs[job].split(marker, 1)[1].split("      - name:", 1)[0])
         for section in (
             self.jobs["comment"].split("      - name: Check PR head and fetch baseline", 1)[1].split(
                 "      - name: Upload changed screenshots to R2", 1
