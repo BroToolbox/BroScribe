@@ -134,12 +134,9 @@ pub(crate) fn reconcile(
         Conflict,
     }
     let mut seg_claims: Vec<SegClaim<'_>> = vec![SegClaim::Empty; meeting.segments.len()];
-    for (idx, r) in records.iter().enumerate() {
-        if !claims(r) {
-            continue;
-        }
+    for (r, hits) in records.iter().zip(&overlapping) {
         let person = r.person_id.as_ref();
-        for &i in &overlapping[idx] {
+        for &i in hits {
             seg_claims[i] = match seg_claims[i] {
                 SegClaim::Empty => SegClaim::Single(person),
                 SegClaim::Single(existing) if existing == person => SegClaim::Single(existing),

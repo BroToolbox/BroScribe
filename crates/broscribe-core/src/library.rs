@@ -621,17 +621,9 @@ impl Library {
         &self,
         pick: impl Fn(Meeting) -> Option<T> + Sync,
     ) -> Result<Vec<Result<T>>> {
-        let (skipped, dirs) = self.home_dirs()?;
-        let picked = read_each(&dirs, |dir| {
-            Self::load_home(dir, |dir| self.load_meeting_without_segments_at(dir))
-                .map(|home| home.and_then(&pick))
-                .transpose()
-        });
-        Ok(skipped
-            .into_iter()
-            .map(Err)
-            .chain(picked.into_iter().flatten())
-            .collect())
+        self.filter_map_meeting_homes(Self::load_meeting_without_segments_at, |_, _, meeting| {
+            Ok(pick(meeting))
+        })
     }
 
     /// What `pick` keeps of each meeting [`Self::meeting_homes`] lists, in the
@@ -771,11 +763,7 @@ impl Library {
         let mut out: Vec<MeetingId> = self
             .list_meeting_dirs()?
             .iter()
-            .filter_map(|dir| {
-                let name = dir.file_name()?.to_str()?;
-                let (_, hex) = name.rsplit_once('-')?;
-                MeetingId::parse(&format!("m-{hex}")).ok()
-            })
+            .filter_map(|dir| crate::lifecycle::meeting_id_of_folder(dir))
             .collect();
         out.sort();
         out.dedup();
@@ -811,11 +799,7 @@ impl Library {
     /// The folder of meeting `id` (matched by the short ID suffix, verified
     /// against `meeting.json`).
     pub fn meeting_dir(&self, id: &MeetingId) -> Result<PathBuf> {
-        self.find_meeting_with(
-            id,
-            |d| self.load_meeting_candidate_without_segments(d),
-            |d, _| d,
-        )
+        Ok(self.find_meeting_without_segments(id)?.0)
     }
 
     pub fn meeting_exists(&self, id: &MeetingId) -> Result<bool> {
@@ -1770,11 +1754,7 @@ impl TolerantMeetingLookup<'_> {
 
     /// [`Library::meeting_exists`], from the single scan that built this lookup.
     pub fn exists(&self, id: &MeetingId) -> Result<bool> {
-        let lib = self.lookup.lib;
-        let found = self
-            .lookup
-            .find_with(id, |dir| lib.load_meeting_without_segments_at(dir));
-        match self.or_skipped(found) {
+        match self.or_skipped(self.lookup.find_without_segments(id)) {
             Ok(_) => Ok(true),
             Err(Error::NotFound(_)) => Ok(false),
             Err(e) => Err(e),
@@ -1836,20 +1816,17 @@ impl TolerantMeetingLookup<'_> {
                 };
                 cache.entries.insert(dir.to_owned(), outcome);
             }
-            match cache.entries.get(dir) {
-                Some(CachedCandidate::Absent | CachedCandidate::NotRegularFile) => {}
-                Some(CachedCandidate::Loaded(meeting)) if meeting.id == *id => {
+            match &cache.entries[dir] {
+                CachedCandidate::Loaded(meeting) if meeting.id == *id => {
                     return Ok((**meeting).clone());
                 }
-                Some(CachedCandidate::Loaded(_)) => {}
-                Some(CachedCandidate::LoadError(error)) => return Err(error.copy_for_lookup()),
-                None => {}
+                CachedCandidate::LoadError(error) => return Err(error.copy_for_lookup()),
+                CachedCandidate::Absent
+                | CachedCandidate::NotRegularFile
+                | CachedCandidate::Loaded(_) => {}
             }
         }
-        match &self.skipped_error {
-            Some(error) => Err(error.copy_for_lookup()),
-            None => Err(Error::NotFound(format!("meeting {id}"))),
-        }
+        self.or_skipped(Err(Error::NotFound(format!("meeting {id}"))))
     }
 
     /// Returns the sorted valid-UTF-8 entry names of `YYYY/MM` from the
@@ -1966,8 +1943,7 @@ impl WriteTx<'_> {
     /// [`Self::load_meeting`] without retaining `segments[*].words`, for
     /// checks that compare transcript text.
     pub fn load_meeting_without_words(&self, id: &MeetingId) -> Result<Meeting> {
-        self.find_meeting_with(id, |d| self.lib.load_meeting_candidate_without_words(d))
-            .map(|(_, meeting)| meeting)
+        Ok(self.find_to_render(id)?.1)
     }
 
     /// [`Self::load_meeting`] without retaining `segments`, for checks that
@@ -2353,8 +2329,7 @@ impl WriteTx<'_> {
     /// Loads the manual run's snapshot after checking its output before any provider call.
     pub fn load_meeting_for_template(&self, id: &MeetingId, template_id: &str) -> Result<Meeting> {
         crate::templates::validate_id(template_id)?;
-        let dir = self.meeting_dir(id)?;
-        let meeting = self.lib.load_meeting_at(&dir)?;
+        let (dir, meeting) = self.find_meeting(id)?;
         let templates = dir.join(paths::MEETING_TEMPLATES_DIR);
         let store = crate::cleanup::StoreRoot::open(self.root())?
             .ok_or_else(|| Error::NotFound(self.root().display().to_string()))?;
@@ -2743,24 +2718,11 @@ impl WriteTx<'_> {
                     Err(Error::NotFound(_)) => {
                         let counts = match hue_counts.as_mut() {
                             Some(counts) => counts,
-                            None => {
-                                let mut c = [0usize; schema::PERSON_HUES as usize];
-                                for existing in self.lib.list_people()? {
-                                    c[usize::from(existing.hue() - 1)] += 1;
-                                }
-                                hue_counts.insert(c)
-                            }
+                            None => hue_counts.insert(schema::hue_counts(&self.lib.list_people()?)),
                         };
                         let h = match copy.hue {
                             Some(hue @ 1..=schema::PERSON_HUES) => hue,
-                            _ => {
-                                let (index, _) = counts
-                                    .iter()
-                                    .enumerate()
-                                    .min_by_key(|(index, count)| (**count, *index))
-                                    .expect("there are hues");
-                                index as u8 + 1
-                            }
+                            _ => schema::least_counted_hue(counts),
                         };
                         counts[usize::from(h - 1)] += 1;
                         h
@@ -3048,7 +3010,7 @@ fn dir_digits(path: &Path, len: usize) -> Option<u32> {
         .flatten()
 }
 
-fn is_digits(path: &Path, len: usize) -> bool {
+pub(crate) fn is_digits(path: &Path, len: usize) -> bool {
     dir_digits(path, len).is_some()
 }
 
@@ -3148,55 +3110,42 @@ pub(crate) fn publish_kept_templates(lib: &Library, kept: &[crate::cleanup::Left
 /// directories (for [`MeetingLookup`]) and all entry names (for batched
 /// session-meeting lookups).
 fn read_month_dir(dir: &Path) -> Result<(Vec<PathBuf>, Vec<OsString>)> {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
-        Err(e) => return Err(Error::io_at(dir, e)),
-    };
-    let mut dirs = Vec::new();
     let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| Error::io_at(dir, e))?;
-        let name = entry.file_name();
-        names.push(name.clone());
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        if entry
-            .file_type()
-            .map_err(|e| Error::io_at(&entry.path(), e))?
-            .is_dir()
-        {
-            dirs.push(entry.path());
-        }
-    }
+    let dirs = scan_subdirs(dir, |name| names.push(name))?;
     names.sort();
     Ok((dirs, names))
 }
 
 /// Child folders of `dir`, skipping hidden ones; empty if `dir` is missing.
 fn subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs = scan_subdirs(dir, drop)?;
+    dirs.sort();
+    Ok(dirs)
+}
+
+/// Visit all names, including hidden entries, while collecting visible directories.
+fn scan_subdirs(dir: &Path, mut visit: impl FnMut(OsString)) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(Error::io_at(dir, e)),
     };
-    let mut out = Vec::new();
+    let mut dirs = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| Error::io_at(dir, e))?;
-        if entry.file_name().to_string_lossy().starts_with('.') {
-            continue;
-        }
-        if entry
-            .file_type()
-            .map_err(|e| Error::io_at(&entry.path(), e))?
-            .is_dir()
+        let name = entry.file_name();
+        let hidden = name.to_string_lossy().starts_with('.');
+        visit(name);
+        if !hidden
+            && entry
+                .file_type()
+                .map_err(|e| Error::io_at(&entry.path(), e))?
+                .is_dir()
         {
-            out.push(entry.path());
+            dirs.push(entry.path());
         }
     }
-    out.sort();
-    Ok(out)
+    Ok(dirs)
 }
 
 #[cfg(test)]
@@ -3291,29 +3240,44 @@ mod tests {
         assert_eq!(fs::read_to_string(rendered).unwrap(), "New personal notes");
     }
 
+    fn template_result(
+        created_at: chrono::DateTime<chrono::FixedOffset>,
+        id: &str,
+        body: &str,
+    ) -> schema::TemplateResult {
+        serde_json::from_value(serde_json::json!({
+            "template_id": id,
+            "template_name": id,
+            "instructions_sha256": "",
+            "provider": "synthetic",
+            "created_at": created_at,
+            "markdown": body,
+        }))
+        .unwrap()
+    }
+
+    fn publish_meeting(lib: &Library, meeting: &Meeting) -> PathBuf {
+        lib.write(|tx| {
+            let dir = tx.create_meeting_dir(meeting)?;
+            tx.save_meeting(meeting)?;
+            Ok(dir)
+        })
+        .unwrap()
+    }
+
     #[test]
     fn r67_migrated_template_proves_v030_speaker_wording_and_keeps_edits() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("library");
         let data = tmp.path().join("data");
         let mut m = sample_meeting();
-        let tpl = |id: &str, body: &str| {
-            serde_json::from_value(serde_json::json!({
-                "template_id": id,
-                "template_name": id,
-                "instructions_sha256": "",
-                "provider": "synthetic",
-                "created_at": m.started_at,
-                "markdown": body,
-            }))
-            .unwrap()
-        };
         m.template_results = vec![
-            tpl(
+            template_result(
+                m.started_at,
                 "notes",
                 "{{S1}} opened the review. {{S2}} agreed to send the plan.",
             ),
-            tpl("edited", "Original"),
+            template_result(m.started_at, "edited", "Original"),
         ];
         m.template_results[0].template_name = "Notes".into();
         let lib = Library::open(&root).unwrap().with_cleanup_profile(&data);
@@ -3484,25 +3448,11 @@ mod tests {
             .unwrap()
             .with_cleanup_profile(&tmp.path().join("data"));
         let mut m = sample_meeting();
-        let tpl = |id: &str, body: &str| {
-            serde_json::from_value(serde_json::json!({
-                "template_id": id,
-                "template_name": id,
-                "instructions_sha256": "",
-                "provider": "synthetic",
-                "created_at": m.started_at,
-                "markdown": body,
-            }))
-            .unwrap()
-        };
-        m.template_results = vec![tpl("alpha", "Alpha body"), tpl("beta", "Beta body")];
-        let dir = lib
-            .write(|tx| {
-                let dir = tx.create_meeting_dir(&m)?;
-                tx.save_meeting(&m)?;
-                Ok(dir)
-            })
-            .unwrap();
+        m.template_results = vec![
+            template_result(m.started_at, "alpha", "Alpha body"),
+            template_result(m.started_at, "beta", "Beta body"),
+        ];
+        let dir = publish_meeting(&lib, &m);
         let alpha = dir.join(paths::MEETING_TEMPLATES_DIR).join("alpha.md");
         let beta = dir.join(paths::MEETING_TEMPLATES_DIR).join("beta.md");
         let store = ledger::Store::library(&root);
@@ -3561,23 +3511,8 @@ mod tests {
         let data = tmp.path().join("data");
         let lib = Library::open(&root).unwrap().with_cleanup_profile(&data);
         let mut m = sample_meeting();
-        let tpl: crate::schema::TemplateResult = serde_json::from_value(serde_json::json!({
-            "template_id": "alpha",
-            "template_name": "alpha",
-            "instructions_sha256": "",
-            "provider": "synthetic",
-            "created_at": m.started_at,
-            "markdown": "Alpha body",
-        }))
-        .unwrap();
-        m.template_results = vec![tpl];
-        let dir = lib
-            .write(|tx| {
-                let dir = tx.create_meeting_dir(&m)?;
-                tx.save_meeting(&m)?;
-                Ok(dir)
-            })
-            .unwrap();
+        m.template_results = vec![template_result(m.started_at, "alpha", "Alpha body")];
+        let dir = publish_meeting(&lib, &m);
         let alpha = dir.join(paths::MEETING_TEMPLATES_DIR).join("alpha.md");
         let store = ledger::Store::library(&root);
         let owner = ledger::Owner::Meeting(m.id.clone());
@@ -3647,23 +3582,8 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         let lib = Library::open(&root).unwrap().with_cleanup_profile(&data);
         let mut m = sample_meeting();
-        let tpl: crate::schema::TemplateResult = serde_json::from_value(serde_json::json!({
-            "template_id": "alpha",
-            "template_name": "alpha",
-            "instructions_sha256": "",
-            "provider": "synthetic",
-            "created_at": m.started_at,
-            "markdown": "Alpha body",
-        }))
-        .unwrap();
-        m.template_results = vec![tpl];
-        let dir = lib
-            .write(|tx| {
-                let dir = tx.create_meeting_dir(&m)?;
-                tx.save_meeting(&m)?;
-                Ok(dir)
-            })
-            .unwrap();
+        m.template_results = vec![template_result(m.started_at, "alpha", "Alpha body")];
+        let dir = publish_meeting(&lib, &m);
         let templates_dir = dir.join(paths::MEETING_TEMPLATES_DIR);
         assert!(templates_dir.join("alpha.md").is_file());
 
@@ -3692,13 +3612,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path().join("library")).unwrap();
         let m = sample_meeting();
-        let dir = lib
-            .write(|tx| {
-                let dir = tx.create_meeting_dir(&m)?;
-                tx.save_meeting(&m)?;
-                Ok(dir)
-            })
-            .unwrap();
+        let dir = publish_meeting(&lib, &m);
         let outside = tmp.path().join("outside");
         fs::create_dir(&outside).unwrap();
         let unrelated = outside.join("research.md");
@@ -4336,13 +4250,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
         let mut m = sample_meeting();
-        let dir = lib
-            .write(|tx| {
-                let dir = tx.create_meeting_dir(&m)?;
-                tx.save_meeting(&m)?;
-                Ok(dir)
-            })
-            .unwrap();
+        let dir = publish_meeting(&lib, &m);
         // Folders named for an ID whose meeting.json holds another meeting:
         // one listed before the real folder of `m`, one for an absent ID.
         let mut other = sample_meeting();
@@ -4377,13 +4285,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
         let m = sample_meeting();
-        let dir = lib
-            .write(|tx| {
-                let dir = tx.create_meeting_dir(&m)?;
-                tx.save_meeting(&m)?;
-                Ok(dir)
-            })
-            .unwrap();
+        let dir = publish_meeting(&lib, &m);
         let dead = dir.join(".meeting.json.tmp-4242-0000000a");
         let own = dir.join(".meeting.md.tmp-77-0000000b");
         let user = dir.join("notes.tmp-4242-0000000a");
@@ -4446,13 +4348,15 @@ mod tests {
                     let tag = tags[tag_idx];
                     if inject_crash {
                         FAIL_AFTER_MEETING_JSON.set(true);
-                        let res = crate::ops::with_index(&lib, |tx, index| {
-                            let mut m = tx.load_meeting(id)?;
-                            m.set_user_title(Some(new_title.clone()));
-                            m.add_tag(tag);
-                            tx.save_meeting(&m)?;
-                            index.upsert_meeting(tx, &m)
-                        });
+                    }
+                    let res = crate::ops::with_index(&lib, |tx, index| {
+                        let mut m = tx.load_meeting(id)?;
+                        m.set_user_title(Some(new_title));
+                        m.add_tag(tag);
+                        tx.save_meeting(&m)?;
+                        index.upsert_meeting(tx, &m)
+                    });
+                    if inject_crash {
                         prop_assert!(res.is_err(), "failpoint must abort after meeting.json");
                         prop_assert!(!FAIL_AFTER_MEETING_JSON.get());
                         let health = crate::index::Index::health_for(&lib).unwrap();
@@ -4461,21 +4365,14 @@ mod tests {
                             "crash after meeting.json must leave meeting pending repair"
                         );
                     } else {
-                        crate::ops::with_index(&lib, |tx, index| {
-                            let mut m = tx.load_meeting(id)?;
-                            m.set_user_title(Some(new_title.clone()));
-                            m.add_tag(tag);
-                            tx.save_meeting(&m)?;
-                            index.upsert_meeting(tx, &m)
-                        })
-                        .unwrap();
+                        res.unwrap();
                     }
                 }
                 lib.write(|tx| crate::index::Index::repair_pending(tx).map(|_| ()))
                     .unwrap();
                 prop_assert!(crate::index::Index::health_for(&lib).unwrap().is_current());
 
-                let repaired = {
+                let snapshot = || {
                     let idx = crate::index::Index::open_readonly(lib.root()).unwrap();
                     (
                         idx.search_meetings(&crate::index::SearchQuery::default())
@@ -4483,17 +4380,11 @@ mod tests {
                         idx.meeting_tags().unwrap(),
                     )
                 };
+                let repaired = snapshot();
                 fs::remove_dir_all(lib.root().join(crate::paths::INDEX_DIR)).unwrap();
                 lib.write(|tx| crate::index::Index::rebuild(tx).map(|_| ()))
                     .unwrap();
-                let rebuilt = {
-                    let idx = crate::index::Index::open_readonly(lib.root()).unwrap();
-                    (
-                        idx.search_meetings(&crate::index::SearchQuery::default())
-                            .unwrap(),
-                        idx.meeting_tags().unwrap(),
-                    )
-                };
+                let rebuilt = snapshot();
                 prop_assert_eq!(repaired, rebuilt);
                 Ok(())
             })
@@ -4532,13 +4423,7 @@ mod tests {
                 let tmp = tempfile::tempdir().unwrap();
                 let lib = Library::open(tmp.path()).unwrap();
                 let mut m = sample_meeting();
-                let dir = lib
-                    .write(|tx| {
-                        let dir = tx.create_meeting_dir(&m)?;
-                        tx.save_meeting(&m)?;
-                        Ok(dir)
-                    })
-                    .unwrap();
+                let dir = publish_meeting(&lib, &m);
                 let outside = dir.join("outside-note.txt");
                 let outside_bytes = b"outside user notes stay intact\n";
                 fs::write(&outside, outside_bytes).unwrap();
@@ -4875,19 +4760,9 @@ mod tests {
         assert!(lib.voiceprint_count(&pid).is_err());
 
         // Non-string vector_b64 must fail without allocating.
-        let bad_vec = serde_json::json!({
-            "schema_version": 1,
-            "person_id": pid.as_str(),
-            "embeddings": [{
-                "id": "vp-1",
-                "model": "test-model",
-                "dim": 4,
-                "vector_b64": 12345,
-                "source": { "kind": "enrollment", "start": 0.0, "end": 1.5 },
-                "strength": "confirmed",
-                "created_at": "2026-01-01T00:00:00+00:00"
-            }]
-        });
+        let mut bad_vec = legacy;
+        bad_vec["schema_version"] = serde_json::json!(1);
+        bad_vec["embeddings"][0]["vector_b64"] = serde_json::json!(12345);
         fs::write(&vp_path, serde_json::to_vec(&bad_vec).unwrap()).unwrap();
         assert!(lib.voiceprint_summary(&pid).is_err());
 

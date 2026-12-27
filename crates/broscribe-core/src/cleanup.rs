@@ -797,13 +797,9 @@ impl<'a> Named<'a> {
                 n.hashes.extend(parts.next());
             }
             queue::MANIFEST_KIND => {
-                // Keyed by the entry's source ID, or by its hash without
-                // one: only the input says which.
-                if field("source_id") == Some(key) {
-                    n.source_ids.push(key);
-                } else if field("sha256") == Some(key) {
-                    n.hashes.push(key);
-                } else if !key.is_empty() && field("source_id").is_none() {
+                // Explicit source IDs and hashes are collected below. Only a
+                // legacy key with no matching field needs both interpretations.
+                if !key.is_empty() && field("source_id").is_none() && field("sha256") != Some(key) {
                     n.manifest_key = Some(key);
                 }
             }
@@ -1805,19 +1801,9 @@ mod tests {
             let lines: Vec<&str> = source.lines().collect();
             let prod = production_lines(source);
             let mut skip = vec![false; lines.len()];
-            for (f, region) in ALLOWED.iter().filter(|(f, _)| *f == file) {
-                let _ = f;
-                if let Some(start) =
-                    (0..lines.len()).position(|n| prod[n] && lines[n].contains(region))
-                {
-                    let indent =
-                        &lines[start][..lines[start].len() - lines[start].trim_start().len()];
-                    let close = format!("{indent}}}");
-                    let stop = lines[start..]
-                        .iter()
-                        .position(|l| *l == close)
-                        .map_or(lines.len(), |n| start + n + 1);
-                    skip[start..stop].fill(true);
+            for (_, name) in ALLOWED.iter().filter(|(f, _)| *f == file) {
+                if let Some(range) = source_checks::region(&lines, &prod, name) {
+                    skip[range].fill(true);
                 }
             }
             let mut bad = Vec::new();

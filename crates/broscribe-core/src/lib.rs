@@ -76,12 +76,11 @@ fn is_opaque_http_etag(value: &str) -> bool {
 /// `etagc` bytes `0x21` / `0x23..=0x7e`, allowing empty `""` / `W/""`),
 /// `<= 512` bytes, never `*`.
 pub fn is_valid_http_etag(etag: &str) -> bool {
-    !etag.is_empty()
-        && etag.len() <= MAX_HTTP_VALIDATOR_BYTES
+    etag.len() <= MAX_HTTP_VALIDATOR_BYTES
         && is_opaque_http_etag(etag.strip_prefix("W/").unwrap_or(etag))
 }
 
 /// Validates a strong RFC 9110 §8.8.3 entity-tag (`"..."`, never weak `W/`).
 pub fn is_strong_http_etag(etag: &str) -> bool {
-    !etag.is_empty() && etag.len() <= MAX_HTTP_VALIDATOR_BYTES && is_opaque_http_etag(etag)
+    etag.len() <= MAX_HTTP_VALIDATOR_BYTES && is_opaque_http_etag(etag)
 }

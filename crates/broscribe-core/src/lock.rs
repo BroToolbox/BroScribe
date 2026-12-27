@@ -157,13 +157,7 @@ impl AppInstanceLock {
     pub fn try_acquire(data_dir: &Path) -> Result<Option<LockGuard>> {
         let dir = data_dir.join(RUN_DIR);
         crate::fsutil::create_private_dirs(&dir).map_err(|e| Error::io_at(&dir, e))?;
-        let path = dir.join(APP_LOCK_FILE);
-        let file = open_lock_file(&path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(LockGuard { file })),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(e)) => Err(Error::io_at(&path, e)),
-        }
+        try_acquire_file(&dir.join(APP_LOCK_FILE))
     }
 }
 
@@ -175,13 +169,7 @@ pub struct DaemonStartupLock;
 
 impl DaemonStartupLock {
     pub fn try_acquire(data_dir: &Path) -> Result<Option<LockGuard>> {
-        let path = data_dir.join("daemon-start.lock");
-        let file = open_lock_file(&path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(LockGuard { file })),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(e)) => Err(Error::io_at(&path, e)),
-        }
+        try_acquire_file(&data_dir.join("daemon-start.lock"))
     }
 }
 
@@ -215,6 +203,15 @@ pub(crate) fn open_lock_file(path: &Path) -> Result<File> {
         .truncate(false)
         .open(path)
         .map_err(|e| Error::io_at(path, e))
+}
+
+fn try_acquire_file(path: &Path) -> Result<Option<LockGuard>> {
+    let file = open_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(LockGuard { file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(Error::io_at(path, e)),
+    }
 }
 
 pub(crate) fn acquire_file(path: &Path, busy: &Path, wait: Duration) -> Result<LockGuard> {

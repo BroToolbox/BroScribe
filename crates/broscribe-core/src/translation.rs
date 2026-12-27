@@ -221,17 +221,8 @@ mod tests {
     use crate::schema::{Meeting, Source};
 
     fn segment(id: u32, text: &str) -> Segment {
-        Segment {
-            id,
-            track: "mic".into(),
-            speaker: None,
-            start: f64::from(id),
-            end: f64::from(id) + 1.0,
-            text: text.into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        }
+        let start = f64::from(id);
+        Segment::new(id, "mic", None, start, start + 1.0, text)
     }
 
     fn meeting(segments: Vec<Segment>) -> Meeting {
@@ -319,19 +310,18 @@ mod tests {
         assert_ne!(source_fingerprint(&a), source_fingerprint(&b));
     }
 
-    #[test]
-    fn lookup_reports_only_unchanged_segments() {
-        let m = meeting(vec![segment(1, "hello"), segment(2, "world")]);
-        let translation = TranscriptTranslation {
+    fn spanish_translation(m: &Meeting) -> TranscriptTranslation {
+        TranscriptTranslation {
             target_lang: "es".into(),
             provider: "fake".into(),
             destination: None,
             model: None,
             translated_at: crate::schema::now(),
-            source_fingerprint: source_fingerprint(&m),
+            source_fingerprint: source_fingerprint(m),
             segments: m
                 .segments
                 .iter()
+                .filter(|s| !s.text.trim().is_empty())
                 .map(|s| TranslatedSegment {
                     segment_id: s.id,
                     track: s.track.clone(),
@@ -341,7 +331,13 @@ mod tests {
                     text: format!("es:{}", s.text),
                 })
                 .collect(),
-        };
+        }
+    }
+
+    #[test]
+    fn lookup_reports_only_unchanged_segments() {
+        let m = meeting(vec![segment(1, "hello"), segment(2, "world")]);
+        let translation = spanish_translation(&m);
         let lookup = Lookup::new(&translation);
         assert_eq!(lookup.text(&m.segments[0]), Some("es:hello"));
         let mut edited = m.segments[1].clone();
@@ -360,31 +356,8 @@ mod tests {
             segment(2, "world"),
             segment(3, " "),
         ]);
-        let source = m.clone();
-        m.translations.insert(
-            "es".into(),
-            TranscriptTranslation {
-                target_lang: "es".into(),
-                provider: "fake".into(),
-                destination: None,
-                model: None,
-                translated_at: crate::schema::now(),
-                source_fingerprint: source_fingerprint(&source),
-                segments: source
-                    .segments
-                    .iter()
-                    .filter(|s| !s.text.trim().is_empty())
-                    .map(|s| TranslatedSegment {
-                        segment_id: s.id,
-                        track: s.track.clone(),
-                        start: s.start,
-                        end: s.end,
-                        source_text_sha256: sha256_hex(s.text.as_bytes()),
-                        text: format!("es:{}", s.text),
-                    })
-                    .collect(),
-            },
-        );
+        let translation = spanish_translation(&m);
+        m.translations.insert("es".into(), translation);
         m.segments[1].text = "planet".into();
         assert_eq!(View::new(&m, "pt").unwrap_err().code(), "not_found");
         assert_eq!(View::new(&m, "-x").unwrap_err().code(), "invalid_input");

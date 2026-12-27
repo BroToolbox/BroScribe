@@ -387,11 +387,13 @@ impl LearningReport {
     }
 
     fn recount(&mut self) {
-        self.newly_named = self.meetings.iter().map(|m| m.newly_named).sum();
-        self.replaced = self.meetings.iter().map(|m| m.replaced).sum();
-        self.demoted = self.meetings.iter().map(|m| m.demoted).sum();
-        self.suggested = self.meetings.iter().map(|m| m.suggested).sum();
-        self.cleared = self.meetings.iter().map(|m| m.cleared).sum();
+        [
+            self.newly_named,
+            self.replaced,
+            self.demoted,
+            self.suggested,
+            self.cleared,
+        ] = change_counts(&self.meetings);
         // Source meetings first, then by ID.
         self.meetings.sort_by(|a, b| {
             b.source
@@ -628,37 +630,26 @@ fn evidence_fingerprint_inner(lib: &Library, strict: bool) -> Result<Option<Stri
     for id in ids {
         let person = dir.join(&id);
         all.update(id.as_bytes());
-        match hash_file(&person.join(paths::PERSON_MD)) {
-            Ok(Some(digest)) => {
-                all.update(b"p");
-                all.update(digest);
+        for (file, tag, description) in [
+            (paths::PERSON_MD, b"p", "person metadata"),
+            (paths::VOICEPRINTS_JSON, b"f", "voiceprints file"),
+        ] {
+            match hash_file(&person.join(file)) {
+                Ok(Some(digest)) => {
+                    all.update(tag);
+                    all.update(digest);
+                }
+                Ok(None) => all.update(b"-"),
+                Err(error) if !strict => {
+                    tracing::warn!(
+                        person = %id,
+                        code = error.code(),
+                        "skipping unreadable {description} while fingerprinting evidence"
+                    );
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
             }
-            Ok(None) => all.update(b"-"),
-            Err(error) if !strict => {
-                tracing::warn!(
-                    person = %id,
-                    code = error.code(),
-                    "skipping unreadable person metadata while fingerprinting evidence"
-                );
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        }
-        match hash_file(&person.join(paths::VOICEPRINTS_JSON)) {
-            Ok(Some(digest)) => {
-                all.update(b"f");
-                all.update(digest);
-            }
-            Ok(None) => all.update(b"-"),
-            Err(error) if !strict => {
-                tracing::warn!(
-                    person = %id,
-                    code = error.code(),
-                    "skipping unreadable voiceprints file while fingerprinting evidence"
-                );
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
         }
         all.update([0]);
     }

@@ -247,7 +247,7 @@ pub fn production_lines(source: &str) -> Vec<bool> {
 
 /// The production lines of the item whose first line holds `name`, up to the
 /// closing brace at that line's indentation.
-fn region(lines: &[&str], production: &[bool], name: &str) -> Option<Range<usize>> {
+pub(super) fn region(lines: &[&str], production: &[bool], name: &str) -> Option<Range<usize>> {
     let start = (0..lines.len()).position(|n| production[n] && lines[n].contains(name))?;
     let indent = &lines[start][..lines[start].len() - lines[start].trim_start().len()];
     let close = format!("{indent}}}");

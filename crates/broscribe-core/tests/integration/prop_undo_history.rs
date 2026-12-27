@@ -312,19 +312,16 @@ fn review_action_strategy() -> impl Strategy<Value = ReviewAction> {
     ]
 }
 
-fn run_review_history_sequence(actions: &[ReviewAction]) -> std::result::Result<(), TestCaseError> {
-    let tmp = tempfile::tempdir().unwrap();
-    let lib = Library::open(tmp.path()).unwrap();
-    let mut people = Vec::new();
-    let meeting_id = ops::with_index(&lib, |tx, index| {
+fn seed_review_history(lib: &Library, email_prefix: &str) -> (Vec<PersonId>, MeetingId) {
+    ops::with_index(lib, |tx, index| {
+        let mut people = Vec::new();
         for (i, name) in NAMES[..3].iter().enumerate() {
             let p = ops::add_person(
                 tx,
                 index,
                 &NewPersonSpec {
                     name: (*name).to_owned(),
-                    emails: vec![format!("user{i}@example.invalid")],
-                    notes: String::new(),
+                    emails: vec![format!("{email_prefix}{i}@example.invalid")],
                     ..NewPersonSpec::default()
                 },
             )?;
@@ -335,9 +332,15 @@ fn run_review_history_sequence(actions: &[ReviewAction]) -> std::result::Result<
         tx.create_meeting_dir(&meeting)?;
         tx.save_meeting(&meeting)?;
         index.upsert_meeting(tx, &meeting)?;
-        Ok(id)
+        Ok((people, id))
     })
-    .unwrap();
+    .unwrap()
+}
+
+fn run_review_history_sequence(actions: &[ReviewAction]) -> std::result::Result<(), TestCaseError> {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let (people, meeting_id) = seed_review_history(&lib, "user");
 
     struct HistoryEntry {
         edit: ReviewEdit,
@@ -729,29 +732,7 @@ fn prop_review_edit_preserves_independent_edits_and_refuses_conflicts() {
         for conflict_person in 0..3 {
             let tmp = tempfile::tempdir().unwrap();
             let lib = Library::open(tmp.path()).unwrap();
-            let mut people = Vec::new();
-            let meeting_id = ops::with_index(&lib, |tx, index| {
-                for (i, name) in NAMES[..3].iter().enumerate() {
-                    let p = ops::add_person(
-                        tx,
-                        index,
-                        &NewPersonSpec {
-                            name: (*name).to_owned(),
-                            emails: vec![format!("ind{i}@example.invalid")],
-                            notes: String::new(),
-                            ..NewPersonSpec::default()
-                        },
-                    )?;
-                    people.push(p.id);
-                }
-                let id = lib.new_meeting_id()?;
-                let meeting = seed_meeting(id.clone(), &people, 12.0);
-                tx.create_meeting_dir(&meeting)?;
-                tx.save_meeting(&meeting)?;
-                index.upsert_meeting(tx, &meeting)?;
-                Ok(id)
-            })
-            .unwrap();
+            let (people, meeting_id) = seed_review_history(&lib, "ind");
 
             let s1 = SpeakerId::new(1).unwrap();
             let before_s1 = lib

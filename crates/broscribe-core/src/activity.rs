@@ -486,15 +486,7 @@ pub fn model_missing_id(stored: &str) -> Option<&str> {
         .split(|c: char| c.is_whitespace() || c == ':')
         .next()
         .unwrap_or("");
-    if token.is_empty()
-        || token == "."
-        || token == ".."
-        || !token.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-        })
-    {
-        return None;
-    }
+    crate::config::validate_model_id(token).ok()?;
     Some(token)
 }
 
@@ -549,6 +541,11 @@ pub fn failed_job_cause(kind: &str, error: Option<&str>) -> Option<&'static str>
         RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND | REPROCESS_KIND
     );
     let speech = transcription || is_import_kind(kind) || kind == MANIFEST_KIND;
+    let missing_file = if transcription {
+        "Part of the recording is missing."
+    } else {
+        "A required file or item is missing."
+    };
     let speaker = matches!(kind, REIDENTIFY_KIND | CONFIRM_KIND);
     let search = kind == VECTORS_KIND;
     let prefix = error
@@ -584,21 +581,13 @@ pub fn failed_job_cause(kind: &str, error: Option<&str>) -> Option<&'static str>
         "not configured" => Some("It isn't set up yet."),
         "unsupported" => Some("This isn't supported here."),
         "invalid manifest" => Some("The import manifest couldn't be read."),
-        "not found" | "not_found" => Some(if transcription {
-            "Part of the recording is missing."
-        } else {
-            "A required file or item is missing."
-        }),
+        "not found" | "not_found" => Some(missing_file),
         "io" => Some("BroScribe couldn't read or write a file."),
         _ => {
             let (_, number) = error.trim_end_matches(')').rsplit_once("(os error ")?;
             let number: i32 = number.trim().parse().ok()?;
             match std::io::Error::from_raw_os_error(number).kind() {
-                std::io::ErrorKind::NotFound => Some(if transcription {
-                    "Part of the recording is missing."
-                } else {
-                    "A required file or item is missing."
-                }),
+                std::io::ErrorKind::NotFound => Some(missing_file),
                 std::io::ErrorKind::PermissionDenied => {
                     Some("BroScribe isn't allowed to open a required file.")
                 }
@@ -923,15 +912,11 @@ impl CleanupReceipt {
         profile_activity_path(lib, self.name().0).unwrap_or_else(|| self.legacy_path(lib))
     }
 
-    fn lock(path: &std::path::Path) -> Result<std::fs::File> {
-        lock_activity_dir(path)
-    }
-
     fn write(self, lib: &Library, value: &impl Serialize) -> Result<()> {
         let path = self.path(lib);
         let _lock = lib
             .cleanup_data_dir()
-            .map(|_| Self::lock(&path))
+            .map(|_| lock_activity_dir(&path))
             .transpose()?;
         Self::write_path(&path, value)
     }
@@ -948,7 +933,7 @@ impl CleanupReceipt {
         if path == old || !crate::cleanup::regular_file(&old)? {
             return Ok(());
         }
-        let _lock = Self::lock(path)?;
+        let _lock = lock_activity_dir(path)?;
         let Some(root) = crate::cleanup::StoreRoot::open(lib.root())? else {
             return Ok(());
         };
@@ -978,7 +963,7 @@ impl CleanupReceipt {
         let receipt = Self::ScheduledStorage;
         let path = receipt.path(lib);
         receipt.migrate(lib, &path)?;
-        let _lock = Self::lock(&path)?;
+        let _lock = lock_activity_dir(&path)?;
         let Some((record, stopped)) = receipt.read_path(&path) else {
             return Ok(());
         };
@@ -1056,7 +1041,7 @@ impl CleanupReceipt {
         let receipt = Self::ScheduledStorage;
         let path = receipt.path(lib);
         receipt.migrate(lib, &path)?;
-        let _lock = Self::lock(&path)?;
+        let _lock = lock_activity_dir(&path)?;
         if !interrupted
             && details.is_empty()
             && receipt
@@ -2257,35 +2242,31 @@ fn unnamed_recording(started: Option<chrono::NaiveDateTime>) -> String {
 }
 
 #[cfg(test)]
+struct Probe(bool);
+
+#[cfg(test)]
+impl ProcessProbe for Probe {
+    fn is_alive(&self, pid: u32) -> bool {
+        self.0 && pid == self.current_pid()
+    }
+
+    fn current_pid(&self) -> u32 {
+        92
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use crate::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
     use crate::queue::{IMPORT_KIND, IMPORT_OTHER_AUDIO_KIND};
     use serde_json::json;
 
     use super::*;
     use crate::schema::{Source, now};
 
-    struct Probe(bool);
-
-    impl ProcessProbe for Probe {
-        fn is_alive(&self, pid: u32) -> bool {
-            self.0 && pid == self.current_pid()
-        }
-
-        fn current_pid(&self) -> u32 {
-            92
-        }
-    }
-
-    #[test]
-    fn r31_foreign_discard_names_and_interruption_are_visible() {
-        use crate::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
-
-        let dir = tempfile::tempdir().unwrap();
-        let lib = Library::open(dir.path()).unwrap();
-        let origin = lib.clone().with_cleanup_profile(&dir.path().join("other"));
-        let session = "s-20260101-100500-abcd";
-        let mut entry = PendingEntry {
-            target: Target::Session(session.into()),
+    fn pending_entry(lib: &Library, target: Target) -> PendingEntry {
+        PendingEntry {
+            target,
             title: None,
             items: vec![PendingItem {
                 path: lib.root().join("synthetic"),
@@ -2301,7 +2282,16 @@ mod tests {
             delete_now: false,
             untouched: false,
             preview_only: false,
-        };
+        }
+    }
+
+    #[test]
+    fn r31_foreign_discard_names_and_interruption_are_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path()).unwrap();
+        let origin = lib.clone().with_cleanup_profile(&dir.path().join("other"));
+        let session = "s-20260101-100500-abcd";
+        let mut entry = pending_entry(&lib, Target::Session(session.into()));
         for (untouched, title) in [(true, Some("Synthetic recording")), (false, None)] {
             entry.untouched = untouched;
             entry.title = title.map(str::to_owned);
@@ -2333,7 +2323,6 @@ mod tests {
 
     #[test]
     fn r43_retained_capture_explains_how_to_save_it() {
-        use crate::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("profile");
         let lib = Library::open(dir.path())
@@ -2342,24 +2331,11 @@ mod tests {
         let session = "s-20260101-100500-abcd";
         crate::lifecycle::write_discard_intent(&crate::lifecycle::journal_root(&profile), session)
             .unwrap();
-        let entry = PendingEntry {
-            target: Target::Session(session.into()),
-            title: Some("Synthetic recording".into()),
-            items: vec![PendingItem {
-                path: lib.root().join("synthetic"),
-                reason: Doubt::RetainedCapture,
-            }],
-            advice: "Restore the original capture records and choose Try again, or choose Keep recording to allow it to be saved.".into(),
-            at: now(),
-            profile: None,
-            origin_profile: None,
-            dismissed_at: None,
-            identity: Default::default(),
-            capture_files: None,
-            delete_now: false,
-            untouched: true,
-            preview_only: false,
-        };
+        let mut entry = pending_entry(&lib, Target::Session(session.into()));
+        entry.title = Some("Synthetic recording".into());
+        entry.items[0].reason = Doubt::RetainedCapture;
+        entry.advice = "Restore the original capture records and choose Try again, or choose Keep recording to allow it to be saved.".into();
+        entry.untouched = true;
         lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
         let snap = snapshot(&lib, &Probe(false), now()).unwrap();
         let row = &snap.items[0];
@@ -2372,31 +2348,17 @@ mod tests {
 
     #[test]
     fn r43_unreadable_cleanup_list_leads_with_the_unavailable_operation() {
-        use crate::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path()).unwrap();
         let queue = Queue::open(lib.root()).unwrap();
         let job = lib
             .write(|tx| queue.enqueue(tx, IMPORT_KIND, "synthetic", json!({})))
             .unwrap();
-        let entry = PendingEntry {
-            target: Target::Person(crate::PersonId::parse("p-000001").unwrap()),
-            title: Some("Ana Lindqvist".into()),
-            items: vec![PendingItem {
-                path: lib.root().join("synthetic"),
-                reason: Doubt::Unreadable,
-            }],
-            advice: cleanup::ADVICE.into(),
-            at: now(),
-            profile: None,
-            origin_profile: None,
-            dismissed_at: None,
-            identity: Default::default(),
-            capture_files: None,
-            delete_now: false,
-            untouched: false,
-            preview_only: false,
-        };
+        let mut entry = pending_entry(
+            &lib,
+            Target::Person(crate::PersonId::parse("p-000001").unwrap()),
+        );
+        entry.title = Some("Ana Lindqvist".into());
         lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
         let read = || snapshot(&lib, &Probe(false), now()).unwrap();
         let path = lib.root().join(cleanup::PENDING_FILE);
@@ -2707,7 +2669,6 @@ mod tests {
             resurfaced.items[0].progress.words,
             "Its saved data couldn't be read."
         );
-        assert!(!resurfaced.items[0].progress.words.contains("private"));
         let details = &resurfaced.job_details[job.as_str()];
         assert!(!details.text.contains("/synthetic/private"));
         assert!(
@@ -3495,20 +3456,10 @@ fn r93_restored_interrupted_recording_removal_uses_interrupted_heading() {
         .write(|tx| cleanup::put_pending(tx, &entry))
         .unwrap();
 
-    struct Probe;
-    impl ProcessProbe for Probe {
-        fn is_alive(&self, _pid: u32) -> bool {
-            false
-        }
-        fn current_pid(&self) -> u32 {
-            92
-        }
-    }
-
     let local_lib = Library::open(&lib_root)
         .unwrap()
         .with_cleanup_profile(&local_profile);
-    let snap = snapshot(&local_lib, &Probe, crate::schema::now()).unwrap();
+    let snap = snapshot(&local_lib, &Probe(false), crate::schema::now()).unwrap();
     let row = snap
         .items
         .iter()
@@ -3545,7 +3496,7 @@ fn r93_restored_interrupted_recording_removal_uses_interrupted_heading() {
     );
 
     // Same-profile interrupted entry also uses the interrupted heading and no "waiting".
-    let own_snap = snapshot(&other_lib, &Probe, crate::schema::now()).unwrap();
+    let own_snap = snapshot(&other_lib, &Probe(false), crate::schema::now()).unwrap();
     let own_row = own_snap
         .items
         .iter()
@@ -3585,16 +3536,6 @@ fn r93_restored_interrupted_recording_removal_uses_interrupted_heading() {
 fn cleanup_rows_emit_structured_confirmations_only_when_owned() {
     use crate::cleanup;
     use crate::cleanup::{Doubt, PendingEntry, PendingItem, Target};
-
-    struct Probe;
-    impl ProcessProbe for Probe {
-        fn is_alive(&self, _pid: u32) -> bool {
-            false
-        }
-        fn current_pid(&self) -> u32 {
-            92
-        }
-    }
 
     let temp = tempfile::tempdir().unwrap();
     let lib_root = temp.path().join("library");
@@ -3667,7 +3608,7 @@ fn cleanup_rows_emit_structured_confirmations_only_when_owned() {
         })
         .unwrap();
 
-    let own = snapshot(&owner_lib, &Probe, crate::schema::now()).unwrap();
+    let own = snapshot(&owner_lib, &Probe(false), crate::schema::now()).unwrap();
     let owned_rec = own
         .items
         .iter()
@@ -3701,7 +3642,7 @@ fn cleanup_rows_emit_structured_confirmations_only_when_owned() {
     assert_eq!(owned_discard.state, ActivityState::Queued);
 
     // Another profile cannot confirm a preview-only deletion: `confirmation` is None and state is Failed.
-    let foreign = snapshot(&foreign_lib, &Probe, crate::schema::now()).unwrap();
+    let foreign = snapshot(&foreign_lib, &Probe(false), crate::schema::now()).unwrap();
     let foreign_rec = foreign
         .items
         .iter()
@@ -3761,6 +3702,7 @@ fn p3a_model_missing_id_covers_all_seven_raise_sites_and_rejects_paths() {
     );
     assert_eq!(model_missing_id("model missing: ."), None);
     assert_eq!(model_missing_id("model missing: .."), None);
+    assert_eq!(model_missing_id("model missing: off"), None);
     assert_eq!(model_missing_id("model missing: UpperCase"), None);
     assert_eq!(model_missing_id("inference error: parakeet-tdt"), None);
 }
@@ -3785,13 +3727,10 @@ fn p3a_done_today_expiry_is_calendar_day_anchored_and_dst_safe() {
     use chrono::FixedOffset as Tz;
 
     let tz = Tz::east_opt(0).unwrap();
-    // Yesterday 14:00 -> expires at today 00:00 (gone at today 09:00).
+    // Yesterday 14:00 -> expires at today 00:00.
     let yesterday_14 = DateTime::parse_from_rfc3339("2026-11-10T14:00:00+00:00").unwrap();
     let today_00 = DateTime::parse_from_rfc3339("2026-11-11T00:00:00+00:00").unwrap();
-    let today_09 = DateTime::parse_from_rfc3339("2026-11-11T09:00:00+00:00").unwrap();
-    let exp_y = done_today_expiry_in(yesterday_14, &tz);
-    assert_eq!(exp_y, today_00);
-    assert!(exp_y <= today_09);
+    assert_eq!(done_today_expiry_in(yesterday_14, &tz), today_00);
 
     // 23:55 -> max(23:55 + RECENT_FOR, 00:00 next day) = 00:05 next day.
     let late = DateTime::parse_from_rfc3339("2026-11-10T23:55:00+00:00").unwrap();

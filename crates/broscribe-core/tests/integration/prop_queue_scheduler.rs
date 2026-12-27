@@ -150,7 +150,6 @@ fn assert_queue_invariants(
     lib_b: &Library,
     owners: &BTreeMap<JobId, ProfileSlot>,
     commit_epochs: &BTreeMap<(JobId, u32), usize>,
-    _probe: &dyn ProcessProbe,
 ) -> std::result::Result<(), TestCaseError> {
     let snap = queue.snapshot().unwrap();
     prop_assert!(snap.invalid.is_empty(), "queue must have no invalid jobs");
@@ -384,22 +383,11 @@ fn run_queue_sequence(actions: &[QueueAction]) -> std::result::Result<(), TestCa
                 let idx = *lease_idx % leases.len();
                 let lease = leases.remove(idx);
                 let lib = pick_lib(lease.profile, &lib_a, &lib_b);
+                // A simulated crash alone leaves the token valid until takeover or exhaustion.
+                let before = queue.get(&lease.job_id).unwrap();
+                let held = before.lease.is_some_and(|l| l.token == lease.token);
                 let res = lease.handle.commit(lib, JobState::Done, |_tx, _dir| Ok(()));
-                if lease.crashed {
-                    // If another holder took over or it was exhausted, commit MUST fail with lease_lost;
-                    // if nobody took over yet and the lease was still ours on disk, commit can succeed once.
-                    match res {
-                        Ok(()) => {
-                            let epoch = job_epoch[&lease.job_id];
-                            *commit_counts
-                                .entry((lease.job_id.clone(), epoch))
-                                .or_default() += 1;
-                        }
-                        Err(e) => {
-                            prop_assert_eq!(e.code(), "lease_lost");
-                        }
-                    }
-                } else {
+                if held {
                     res.unwrap();
                     let epoch = job_epoch[&lease.job_id];
                     *commit_counts
@@ -407,6 +395,14 @@ fn run_queue_sequence(actions: &[QueueAction]) -> std::result::Result<(), TestCa
                         .or_default() += 1;
                     let job = queue.get(&lease.job_id).unwrap();
                     prop_assert_eq!(job.state, JobState::Done);
+                } else {
+                    prop_assert!(lease.crashed, "live holder lost job {}", lease.job_id);
+                    prop_assert_eq!(
+                        res.err().map(|e| e.code()),
+                        Some("lease_lost"),
+                        "stale holder of job {} must be fenced",
+                        lease.job_id
+                    );
                 }
                 let _ = lease.handle.release(lib);
             }
@@ -546,8 +542,7 @@ fn run_queue_sequence(actions: &[QueueAction]) -> std::result::Result<(), TestCa
             }
         }
 
-        let probe = FakeProbe::new(999_997, Arc::clone(&alive));
-        assert_queue_invariants(&queue, &lib_a, &lib_b, &owners, &commit_counts, &probe)?;
+        assert_queue_invariants(&queue, &lib_a, &lib_b, &owners, &commit_counts)?;
     }
 
     // Release any remaining leases so heartbeat threads shut down cleanly.

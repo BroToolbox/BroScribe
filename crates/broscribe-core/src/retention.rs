@@ -732,11 +732,7 @@ mod tests {
             Verdict::Delete(DeleteReason::Immediately)
         );
         // Grouped under an unflagged kept speaker, S2 is not dismissed.
-        m.speaker_groups = vec![crate::schema::SpeakerGroup::new(
-            s1,
-            [s2],
-            crate::schema::GroupOrigin::User,
-        )];
+        grouped(&mut m);
         m.speaker_mut(s1).unwrap().assignment = Assignment::Suggested;
         assert_eq!(
             eligible(&m, &wait, now, false),

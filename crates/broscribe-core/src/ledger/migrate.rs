@@ -212,17 +212,6 @@ pub fn migrate_library(tx: &WriteTx<'_>) -> Result<()> {
 
 /// Resolves moved paths in a current ledger or completes a legacy ledger in memory.
 pub fn migrated_ledger(lib: &Library, dir: &Path, meeting: &Meeting) -> Result<Option<Ledger>> {
-    let mut survey = None;
-    migrated_ledger_with_survey(lib, dir, meeting, &mut survey)
-}
-
-/// Same as [`migrated_ledger`], reusing one [`Survey`] across a batch review.
-fn migrated_ledger_with_survey(
-    lib: &Library,
-    dir: &Path,
-    meeting: &Meeting,
-    cached_survey: &mut Option<Survey>,
-) -> Result<Option<Ledger>> {
     let store = Store::library(lib.root());
     let owner = Owner::Meeting(meeting.id.clone());
     let file = store.file(&owner);
@@ -233,10 +222,7 @@ fn migrated_ledger_with_survey(
         Ok(Some(mut ledger)) if !ledger.only_jobs() => {
             let mut changed = store.rebase_meeting(&mut ledger, dir)?;
             if has_path_only_template(&store, dir, &ledger) {
-                let people = match cached_survey.as_ref() {
-                    Some(survey) => survey.people.clone(),
-                    None => lib.people_lookup().unwrap_or_default(),
-                };
+                let people = lib.people_lookup().unwrap_or_default();
                 changed |= upgrade_template_marks(&store, dir, meeting, &mut ledger, &people);
             }
             return Ok(changed.then_some(ledger));
@@ -252,13 +238,10 @@ fn migrated_ledger_with_survey(
     {
         return Ok(None);
     }
-    let survey = match cached_survey {
-        Some(survey) => survey,
-        None => cached_survey.insert(Survey::read(lib)?),
-    };
+    let survey = Survey::read(lib)?;
     let queue = Queue::open_existing(lib.root())?;
     Ok(Some(
-        build(lib, queue.as_ref(), survey, dir, meeting, existing).0,
+        build(lib, queue.as_ref(), &survey, dir, meeting, existing).0,
     ))
 }
 

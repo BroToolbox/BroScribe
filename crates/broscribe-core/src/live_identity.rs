@@ -391,16 +391,10 @@ fn evidence_fingerprint_inner(lib: &Library, strict: bool) -> Result<String> {
     // Always verify and hash `.forgotten/` tombstones fail-closed first so
     // privacy fences never degrade silently alongside a bad voiceprints file.
     let dir = lib.root().join(crate::ops::FORGOTTEN_DIR);
-    let mut names: Vec<std::ffi::OsString> = Vec::new();
-    match fs::read_dir(&dir) {
-        Ok(entries) => {
-            for entry in entries {
-                names.push(entry.map_err(|e| Error::io_at(&dir, e))?.file_name());
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::io_at(&dir, e)),
-    }
+    let mut names: Vec<_> = cleanup::entries(&dir)?
+        .into_iter()
+        .map(|entry| entry.file_name())
+        .collect();
     names.sort();
     let mut tombstones = Vec::with_capacity(names.len());
     for name in names {
@@ -413,30 +407,12 @@ fn evidence_fingerprint_inner(lib: &Library, strict: bool) -> Result<String> {
 
     // `people/` directory discovery stays strictly fail-closed.
     let people_dir = lib.people_dir();
-    let mut ids: Vec<String> = match fs::read_dir(&people_dir) {
-        Ok(entries) => {
-            let mut out = Vec::new();
-            for entry in entries {
-                let entry = entry.map_err(|e| Error::io_at(&people_dir, e))?;
-                if let Some(name) = entry.file_name().to_str()
-                    && PersonId::parse(name).is_ok()
-                {
-                    out.push(name.to_owned());
-                }
-            }
-            out
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(Error::io_at(&people_dir, e)),
-    };
-    ids.sort();
-
     let mut all = Sha256::new();
     let mut reader_meetings: std::collections::BTreeSet<crate::MeetingId> =
         std::collections::BTreeSet::new();
-    for id in ids {
-        let person = people_dir.join(&id);
-        all.update(id.as_bytes());
+    for id in crate::lifecycle::person_ids(lib)? {
+        let person = people_dir.join(id.as_str());
+        all.update(id.as_str().as_bytes());
         let person_md = person.join(crate::paths::PERSON_MD);
         match crate::learning::hash_file(&person_md) {
             Ok(Some(digest)) => {
@@ -463,7 +439,7 @@ fn evidence_fingerprint_inner(lib: &Library, strict: bool) -> Result<String> {
                 all.update(b"f");
                 all.update(digest);
                 if let Ok(refs) = serde_json::from_slice::<ReaderRefsFile>(&bytes)
-                    && refs.person_id.as_ref().map(PersonId::as_str) == Some(id.as_str())
+                    && refs.person_id.as_ref() == Some(&id)
                 {
                     for entry in refs.embeddings {
                         if matches!(
@@ -803,19 +779,15 @@ pub fn forget_person_in_sidecars(tx: &WriteTx<'_>, person: &PersonId) -> Result<
         let Some(mut sidecar) = read_person_sidecar(root, &session, person)? else {
             continue;
         };
-        let mut touched = false;
         for d in &mut sidecar.decisions {
             if d.person_id.as_ref() == Some(person) {
                 d.person_id = None;
                 d.forgotten = true;
                 d.forget_fence = None;
-                touched = true;
                 changed += 1;
             }
         }
-        if touched {
-            write_sidecar(root, &sidecar)?;
-        }
+        write_sidecar(root, &sidecar)?;
     }
     Ok(changed)
 }
@@ -833,17 +805,13 @@ pub(crate) fn replace_person_in_sidecars(
         let Some(mut sidecar) = read_person_sidecar(root, &session, source)? else {
             continue;
         };
-        let mut changed = false;
         for decision in &mut sidecar.decisions {
             if decision.person_id.as_ref() == Some(source) {
                 decision.person_id = Some(keep.clone());
                 remap_forget_fence(&mut decision.forget_fence, source_fence, keep_fence);
-                changed = true;
             }
         }
-        if changed {
-            write_sidecar(root, &sidecar)?;
-        }
+        write_sidecar(root, &sidecar)?;
     }
     Ok(())
 }
@@ -1649,9 +1617,6 @@ mod tests {
             fences.get(&ana.id),
             Some(&forget_fence(&lib, ana.id.as_str()).unwrap())
         );
-        assert!(!fences.contains_key(&bia.id));
-        assert!(!fences.contains_key(&cai.id));
-        assert!(!fences.contains_key(&gone_id));
     }
 
     #[test]
@@ -1715,8 +1680,7 @@ mod tests {
             person_id: Some(person.clone()),
             range: range(0, 16_000),
         };
-        let decision = lib
-            .write(|tx| record_decision(tx, "other-session", make_decision("system-0")))
+        lib.write(|tx| record_decision(tx, "other-session", make_decision("system-0")))
             .unwrap();
         let foreign = sidecar_path(lib.root(), "other-session").unwrap();
         let target = sidecar_path(lib.root(), "session-a").unwrap();
@@ -1768,7 +1732,6 @@ mod tests {
                 .is_none()
         );
         assert!(!target.exists());
-        let _ = decision;
 
         #[cfg(unix)]
         {

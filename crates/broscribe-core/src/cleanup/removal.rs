@@ -2074,9 +2074,7 @@ impl Removal {
                 return;
             }
         };
-        let how = if found.is_dir() && want == Some(How::EmptyFolder) {
-            How::EmptyFolder
-        } else if found.is_dir() {
+        let how = if found.is_dir() {
             How::Folder
         } else if found.is_file() || found.is_symlink() {
             How::File
@@ -2288,8 +2286,7 @@ impl Removal {
                 Err(e) => self.failed(&e, &dir),
             }
         }
-        self.items.sort_by_key(|item| order(&item.path));
-        self.record_after = Some(self.items.partition_point(|item| order(&item.path) == 0));
+        self.order_by(order);
     }
 
     /// The entry a commit of this plan records: `None` when it is proven.
@@ -3213,6 +3210,12 @@ impl StoreRoot {
     /// store and returns its live `(`[`FileIdentity`]`, byte_len)` (`Ok(None)`
     /// when absent).
     pub(crate) fn regular_file_info(&self, path: &Path) -> Result<Option<(FileIdentity, u64)>> {
+        Ok(self
+            .regular_file_entry(path)?
+            .map(|(_, _, version)| (version.identity(), version.len())))
+    }
+
+    fn regular_file_entry(&self, path: &Path) -> Result<Option<(Dir, std::ffi::OsString, Stamp)>> {
         let checked = match self.recheck(path, fs::Metadata::is_file) {
             Ok(Some(path)) => path,
             Ok(None) => return Ok(None),
@@ -3232,7 +3235,7 @@ impl StoreRoot {
         if links > 1 {
             return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
         }
-        Ok(Some((version.identity(), version.len())))
+        Ok(Some((parent, name.to_os_string(), version)))
     }
 
     /// Reads a regular, non-symlink, single-link file inside this store without
@@ -3298,25 +3301,9 @@ impl StoreRoot {
         expected: Option<FileIdentity>,
         require_empty: bool,
     ) -> Result<Option<PinnedRemoval>> {
-        let checked = match self.recheck(path, fs::Metadata::is_file) {
-            Ok(Some(path)) => path,
-            Ok(None) => return Ok(None),
-            Err((path, why)) => return Err(super::unproven(&path, why.words())),
+        let Some((parent, name, version)) = self.regular_file_entry(path)? else {
+            return Ok(None);
         };
-        let parent = Dir::open(checked.parent().expect("contained parent"))
-            .map_err(|e| Error::io_at(path, e))?;
-        let name = checked.file_name().expect("contained leaf").to_os_string();
-        let (version, links) = match parent.entry_with_links(&name) {
-            Ok(info) => info,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(Error::io_at(path, error)),
-        };
-        if version.kind != Kind::File {
-            return Err(super::unproven(path, Doubt::NotRegular.words()));
-        }
-        if links > 1 {
-            return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
-        }
         if require_empty && version.len() != 0 {
             return Err(super::unproven(path, "rollback journal is not empty"));
         }
@@ -4015,15 +4002,13 @@ pub fn put_pending_batch(tx: &WriteTx<'_>, entries: &[PendingEntry]) -> Result<V
                 continue;
             }
             list[idx] = entry.clone();
-            dirty = true;
-            results.push(entry);
         } else {
             let idx = list.len();
             active_idx.insert(entry.target.clone(), idx);
             list.push(entry.clone());
-            dirty = true;
-            results.push(entry);
         }
+        dirty = true;
+        results.push(entry);
     }
     if dirty {
         write_pending(tx.root(), list)?;

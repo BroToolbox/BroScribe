@@ -550,17 +550,11 @@ pub(crate) fn emptied_edit_attachments(
                 }
                 pos += 1;
             }
-            let gap_end = pos;
-            if emptied_ids.is_empty() {
-                continue;
-            }
             let left = (0..gap_start)
                 .rev()
                 .map(|k| run[k])
                 .find(|&idx| !meeting.segments[idx].text.trim().is_empty());
-            let right = (gap_end..run.len())
-                .map(|k| run[k])
-                .find(|&idx| !meeting.segments[idx].text.trim().is_empty());
+            let right = run.get(pos).copied();
             let mut targets = Vec::new();
             match (left, right) {
                 (Some(l), Some(r))
@@ -723,72 +717,18 @@ mod tests {
             .push(SpeakerGroup::new(s1, [s3], GroupOrigin::User));
         let corrected_overlap_text = "Corrected overlap";
         meeting.segments = vec![
+            Segment::new(3, "t0", Some(s2), 10.0, 15.0, "Second voice"),
+            Segment::new(1, "t0", Some(s1), 0.0, 5.0, "First voice"),
             Segment {
-                id: 3,
-                track: "t0".into(),
-                start: 10.0,
-                end: 15.0,
-                speaker: Some(s2),
-                text: "Second voice".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
-            Segment {
-                id: 1,
-                track: "t0".into(),
-                start: 0.0,
-                end: 5.0,
-                speaker: Some(s1),
-                text: "First voice".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
-            Segment {
-                id: 2,
-                track: "t0".into(),
-                start: 5.0,
-                end: 10.0,
-                speaker: Some(s2),
-                text: "Overlapping talk".into(),
-                original_text: None,
-                words: Vec::new(),
                 speech_overlap: vec![[5.0, 10.0]],
+                ..Segment::new(2, "t0", Some(s2), 5.0, 10.0, "Overlapping talk")
             },
+            Segment::new(5, "t0", Some(s3), 15.0, 20.0, "Grouped member line"),
             Segment {
-                id: 5,
-                track: "t0".into(),
-                start: 15.0,
-                end: 20.0,
-                speaker: Some(s3),
-                text: "Grouped member line".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
-            Segment {
-                id: 6,
-                track: "t0".into(),
-                start: 20.0,
-                end: 22.0,
-                speaker: Some(s2),
-                text: corrected_overlap_text.into(),
-                original_text: None,
-                words: Vec::new(),
                 speech_overlap: vec![[20.0, 22.0]],
+                ..Segment::new(6, "t0", Some(s2), 20.0, 22.0, corrected_overlap_text)
             },
-            Segment {
-                id: 4,
-                track: "t0".into(),
-                start: 22.0,
-                end: 25.0,
-                speaker: Some(s1),
-                text: "Closing remark".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
+            Segment::new(4, "t0", Some(s1), 22.0, 25.0, "Closing remark"),
         ];
         meeting.utterance_people.push(UtterancePerson {
             track: "t0".into(),

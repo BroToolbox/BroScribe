@@ -89,7 +89,6 @@ fn top_cosines<'a>(
     samples: impl IntoIterator<Item = (&'a [f32], f64)>,
     k: usize,
 ) -> ([f32; TOP_K], usize) {
-    let k = k.min(TOP_K);
     let mut best = [f32::NEG_INFINITY; TOP_K];
     let mut n = 0;
     if k == 0 {

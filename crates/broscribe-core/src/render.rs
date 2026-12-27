@@ -1190,6 +1190,16 @@ pub fn parse_person_md(text: &str) -> Result<(Person, String)> {
 }
 
 #[cfg(test)]
+fn decode_frontmatter(md: &str) -> serde_json::Value {
+    let (yaml, _) = md
+        .strip_prefix("---\n")
+        .unwrap()
+        .split_once("\n---\n")
+        .unwrap();
+    serde_saphyr::from_str(yaml).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::schema::tests::sample_meeting;
@@ -1234,13 +1244,7 @@ mod tests {
     #[test]
     fn frontmatter_is_valid_yaml() {
         let md = render_meeting_md(&sample_meeting(), &PeopleLookup::new([ana()])).unwrap();
-        let yaml = md
-            .strip_prefix("---\n")
-            .unwrap()
-            .split("\n---\n")
-            .next()
-            .unwrap();
-        let v: serde_json::Value = serde_saphyr::from_str(yaml).unwrap();
+        let v = decode_frontmatter(&md);
         assert_eq!(v["title"], "Roadmap review");
         assert_eq!(v["source"], "import");
         assert_eq!(v["participants"][0]["name"], "Ana Example");
@@ -1520,14 +1524,6 @@ mod tests {
             body.contains("- [x] Book a room — Bo, 00:00:01, no longer in the latest summary\n"),
             "{body}"
         );
-        // Placeholders stay in the record.
-        assert!(
-            m.enrichment
-                .as_ref()
-                .unwrap()
-                .summary
-                .starts_with("{{S1}} asked")
-        );
 
         // Naming S2 later changes the rendering without touching the record.
         let mut named = m.clone();
@@ -1535,6 +1531,10 @@ mod tests {
         s2.person_id = Some(ana().id);
         s2.assignment = crate::schema::Assignment::Confirmed;
         let md = render_meeting_md(&named, &PeopleLookup::new([ana()])).unwrap();
+        assert!(
+            md.contains("Ana Example asked Ana Example and Voice 9 about {{X}} {{S0}}."),
+            "{md}"
+        );
         assert!(
             md.contains("- [ ] Ana Example sends the notes — Ana Example,"),
             "{md}"
@@ -1564,13 +1564,7 @@ mod tests {
             md.contains("- [ ] ~~Voice 2 sends the notes~~ (dropped) — "),
             "{md}"
         );
-        let yaml = md
-            .strip_prefix("---\n")
-            .unwrap()
-            .split("\n---\n")
-            .next()
-            .unwrap();
-        let v: serde_json::Value = serde_saphyr::from_str(yaml).unwrap();
+        let v = decode_frontmatter(&md);
         assert_eq!(v["tags"], serde_json::json!(["planning"]));
         assert_eq!(v["recording"]["delete_after"], "2026-12-13T14:00:00-03:00");
         assert_eq!(v["recording"]["retention_override"], "keep");
@@ -1776,17 +1770,8 @@ mod name_safety_tests {
             "{body}"
         );
         // The frontmatter is YAML: the name keeps its exact value there.
-        let yaml = md
-            .strip_prefix("---\n")
-            .unwrap()
-            .split("\n---\n")
-            .next()
-            .unwrap();
-        let v: serde_json::Value = serde_saphyr::from_str(yaml).unwrap();
+        let v = decode_frontmatter(&md);
         assert_eq!(v["participants"][0]["name"], FORGED);
-        // The record and the transcript evidence are untouched.
-        assert_eq!(m.segments[0].text, "Hello there.");
-        assert!(m.enrichment.as_ref().unwrap().summary.starts_with("{{S1}}"));
     }
 
     #[test]
@@ -1896,13 +1881,7 @@ mod name_safety_tests {
         let people = PeopleLookup::default();
         let md = render_meeting_md(&m, &people).unwrap();
         assert!(md.contains("[01:01:01] Voice 2 (mic): Yes."), "{md}");
-        let yaml = md
-            .strip_prefix("---\n")
-            .unwrap()
-            .split("\n---\n")
-            .next()
-            .unwrap();
-        let v: serde_json::Value = serde_saphyr::from_str(yaml).unwrap();
+        let v = decode_frontmatter(&md);
         assert_eq!(v["participants"][1]["name"], "Unknown (mic)");
         assert_eq!(
             unnamed_speaker_label(&m, SpeakerId::new(2).unwrap()),

@@ -168,32 +168,25 @@ fn cues_of(label: &str, words: Vec<Token>) -> Vec<Cue> {
         format!("{prefix}:")
     };
     let mut span: Option<(f64, f64)> = None;
-    let mut has_word = false;
-    let mut flush = |lines: &mut Vec<String>,
-                     line: &mut String,
-                     span: &mut Option<(f64, f64)>,
-                     has_word: &mut bool| {
-        if !line.is_empty() {
-            lines.push(std::mem::take(line));
-        }
-        if *has_word && let Some((start, end)) = span.take() {
+    let mut flush = |lines: &mut Vec<String>, line: &mut String, span: &mut Option<(f64, f64)>| {
+        if let Some((start, end)) = span.take() {
+            if !line.is_empty() {
+                lines.push(std::mem::take(line));
+            }
             cues.push(Cue {
                 start,
                 end,
                 lines: std::mem::take(lines),
             });
-        } else {
-            lines.clear();
-            *span = None;
         }
-        *has_word = false;
     };
     for token in words {
-        let too_long = has_word && span.is_some_and(|(start, _)| token.end - start > MAX_CUE_S);
         let joined = line.chars().count() + 1 + token.text.chars().count();
         let wraps = !line.is_empty() && joined > MAX_LINE_CHARS;
-        if has_word && (too_long || (wraps && lines.len() + 1 >= MAX_LINES)) {
-            flush(&mut lines, &mut line, &mut span, &mut has_word);
+        if let Some((start, _)) = span
+            && (token.end - start > MAX_CUE_S || (wraps && lines.len() + 1 >= MAX_LINES))
+        {
+            flush(&mut lines, &mut line, &mut span);
         } else if wraps {
             lines.push(std::mem::take(&mut line));
         }
@@ -201,13 +194,12 @@ fn cues_of(label: &str, words: Vec<Token>) -> Vec<Cue> {
             line.push(' ');
         }
         line.push_str(&token.text);
-        has_word = true;
         span = Some(match span {
             Some((start, end)) => (start, end.max(token.end)),
             None => (token.start, token.end),
         });
     }
-    flush(&mut lines, &mut line, &mut span, &mut has_word);
+    flush(&mut lines, &mut line, &mut span);
     cues
 }
 
@@ -240,9 +232,6 @@ pub(super) fn render(
             segment.end,
         );
         let words = tokens(segment);
-        if words.is_empty() {
-            continue;
-        }
         let label = if meeting.import_kind.is_meeting() {
             turn.display_name(NameStyle::Plain)
         } else {

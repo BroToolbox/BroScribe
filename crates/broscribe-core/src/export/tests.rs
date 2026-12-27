@@ -740,53 +740,34 @@ fn srt_never_emits_orphan_label_cue_for_slow_first_word_or_long_speaker_name() {
 
 #[test]
 fn srt_subdivides_oversized_ascii_and_unspaced_cjk_tokens() {
-    // 100-char unbroken ASCII token over 20s must split across <=7s cues and <=42-char lines.
-    let mut m = meeting();
     let ascii = "x".repeat(100);
-    m.segments = vec![segment(0, 1, 0.0, 20.0, &ascii, vec![])];
-    let found = cues(&srt(&m));
-    assert!(found.len() >= 2, "{found:?}");
-    assert!(found[0].2.join(" ").contains(&ascii[..20]), "{found:?}");
-    for (start, end, lines) in &found {
-        assert!(*end - *start <= 7_000, "{start}..{end} {lines:?}");
-        assert!(lines.len() <= 2);
-        assert!(lines.iter().all(|l| l.chars().count() <= 42), "{lines:?}");
-    }
-    let joined_ascii: String = found
-        .iter()
-        .flat_map(|c| c.2.iter())
-        .map(|l| {
-            l.strip_prefix("Ana Example:")
-                .map(str::trim_start)
-                .unwrap_or(l)
-        })
-        .collect::<Vec<_>>()
-        .concat();
-    assert_eq!(joined_ascii, ascii);
-
-    // 90-char unspaced CJK sentence over 12s stays Unicode-safe and within limits.
     let cjk = "今日議論された計画来週月曜日までに各担当者が確認して共有する予定です".repeat(3);
     assert!(cjk.chars().count() > 90);
-    let mut m2 = meeting();
-    m2.segments = vec![segment(0, 1, 0.0, 12.0, &cjk, vec![])];
-    let found_cjk = cues(&srt(&m2));
-    assert!(found_cjk.len() >= 2, "{found_cjk:?}");
-    for (start, end, lines) in &found_cjk {
-        assert!(*end - *start <= 7_000, "{start}..{end} {lines:?}");
-        assert!(lines.len() <= 2);
-        assert!(lines.iter().all(|l| l.chars().count() <= 42), "{lines:?}");
+    for (text, duration) in [(ascii, 20.0), (cjk, 12.0)] {
+        let mut m = meeting();
+        m.segments = vec![segment(0, 1, 0.0, duration, &text, vec![])];
+        let found = cues(&srt(&m));
+        assert!(found.len() >= 2, "{found:?}");
+        if text.is_ascii() {
+            assert!(found[0].2.join(" ").contains(&text[..20]), "{found:?}");
+        }
+        for (start, end, lines) in &found {
+            assert!(*end - *start <= 7_000, "{start}..{end} {lines:?}");
+            assert!(lines.len() <= 2);
+            assert!(lines.iter().all(|l| l.chars().count() <= 42), "{lines:?}");
+        }
+        let joined: String = found
+            .iter()
+            .flat_map(|c| c.2.iter())
+            .map(|l| {
+                l.strip_prefix("Ana Example:")
+                    .map(str::trim_start)
+                    .unwrap_or(l)
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        assert_eq!(joined, text);
     }
-    let joined_cjk: String = found_cjk
-        .iter()
-        .flat_map(|c| c.2.iter())
-        .map(|l| {
-            l.strip_prefix("Ana Example:")
-                .map(str::trim_start)
-                .unwrap_or(l)
-        })
-        .collect::<Vec<_>>()
-        .concat();
-    assert_eq!(joined_cjk, cjk);
 }
 
 #[test]
@@ -1068,27 +1049,11 @@ fn f27_checked_export_dir_guards_roots_noclobber_mode_and_toctou_swap() {
         "sub/file.md",
         "file.md/",
         "bad\0name.md",
+        #[cfg(windows)]
+        "bad:name.md",
+        #[cfg(windows)]
+        r"bad\name.md",
     ] {
-        assert_eq!(
-            checked
-                .write_new_private_file(OsStr::new(bad_name), b"x")
-                .unwrap_err()
-                .code(),
-            "invalid_input",
-            "{bad_name}"
-        );
-        assert_eq!(
-            checked
-                .entry_exists(OsStr::new(bad_name))
-                .unwrap_err()
-                .code(),
-            "invalid_input",
-            "{bad_name}"
-        );
-    }
-
-    #[cfg(windows)]
-    for bad_name in ["bad:name.md", r"bad\name.md"] {
         assert_eq!(
             checked
                 .write_new_private_file(OsStr::new(bad_name), b"x")

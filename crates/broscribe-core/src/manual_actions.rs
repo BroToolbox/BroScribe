@@ -479,21 +479,25 @@ mod tests {
     use super::*;
     use crate::index::{ActionQuery, IndexDatabase};
 
-    #[test]
-    fn standalone_actions_survive_index_loss_and_reject_unreadable_or_future_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = Library::open(tmp.path()).unwrap();
-        let item = ops::with_index(&lib, |tx, index| {
+    fn standalone_action(lib: &Library, text: &str) -> ManualAction {
+        ops::with_index(lib, |tx, index| {
             create(
                 tx,
                 index,
                 Create {
-                    text: "Confirm the route".into(),
+                    text: text.into(),
                     ..Default::default()
                 },
             )
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn standalone_actions_survive_index_loss_and_reject_unreadable_or_future_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let item = standalone_action(&lib, "Confirm the route");
         let path = tmp.path().join(paths::ACTIONS_JSON);
         #[cfg(unix)]
         {
@@ -568,17 +572,7 @@ mod tests {
     fn upgrade_from_14_and_repair_of_interrupted_write_are_targeted_and_fenced() {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
-        let mut item = ops::with_index(&lib, |tx, index| {
-            create(
-                tx,
-                index,
-                Create {
-                    text: "Review quote".into(),
-                    ..Default::default()
-                },
-            )
-        })
-        .unwrap();
+        let mut item = standalone_action(&lib, "Review quote");
         rusqlite::Connection::open(Index::path(lib.root()))
             .unwrap()
             .execute_batch(
@@ -638,18 +632,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
         for text in ["Voice 123", "Voice 1234", "Voice 123"] {
-            ops::with_index(&lib, |tx, index| {
-                let text = text.into();
-                create(
-                    tx,
-                    index,
-                    Create {
-                        text,
-                        ..Default::default()
-                    },
-                )
-            })
-            .unwrap();
+            standalone_action(&lib, text);
         }
         let ro = Index::open_for_actions(&lib).unwrap();
         let read = |prefix, request: &crate::index::CursorRequest| {
@@ -673,28 +656,8 @@ mod tests {
     fn a_change_writes_its_own_row_and_words_and_repairs_a_stale_row() {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
-        let a1 = ops::with_index(&lib, |tx, index| {
-            create(
-                tx,
-                index,
-                Create {
-                    text: "Prepare quarterly budget".into(),
-                    ..Default::default()
-                },
-            )
-        })
-        .unwrap();
-        let a2 = ops::with_index(&lib, |tx, index| {
-            create(
-                tx,
-                index,
-                Create {
-                    text: "Send security notes".into(),
-                    ..Default::default()
-                },
-            )
-        })
-        .unwrap();
+        let a1 = standalone_action(&lib, "Prepare quarterly budget");
+        let a2 = standalone_action(&lib, "Send security notes");
 
         // A status change keeps the words searchable.
         let done = ops::with_index(&lib, |tx, index| {
@@ -770,28 +733,8 @@ mod tests {
     fn restored_actions_backup_with_same_count_repairs_drifted_sibling_row_and_fts() {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
-        let a1 = ops::with_index(&lib, |tx, index| {
-            create(
-                tx,
-                index,
-                Create {
-                    text: "Audit storage budget".into(),
-                    ..Default::default()
-                },
-            )
-        })
-        .unwrap();
-        let a2 = ops::with_index(&lib, |tx, index| {
-            create(
-                tx,
-                index,
-                Create {
-                    text: "Original zebra reminder".into(),
-                    ..Default::default()
-                },
-            )
-        })
-        .unwrap();
+        let a1 = standalone_action(&lib, "Audit storage budget");
+        let a2 = standalone_action(&lib, "Original zebra reminder");
         // Save a backup of actions.json with both actions (count = 2).
         let actions_path = tmp.path().join(paths::ACTIONS_JSON);
         let backup = std::fs::read(&actions_path).unwrap();

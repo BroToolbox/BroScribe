@@ -136,7 +136,6 @@ fn agreement_of<S: AsRef<[f32]>, B: AsRef<[f32]>>(samples: &[S], between: &[B]) 
     let cutoff = med - MAD_K * (MAD_SCALE * mad).max(MAD_FLOOR);
     let mut kept_d = Vec::with_capacity(d.len());
     out.kept = vec![medoid];
-    out.dropped.clear();
     for (&i, &di) in others.iter().zip(&d) {
         if di < cutoff {
             out.dropped.push(i);

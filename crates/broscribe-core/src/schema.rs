@@ -27,11 +27,6 @@ pub(crate) fn v1() -> u32 {
     1
 }
 
-/// `schema` error when a `meeting.json` was written by a newer BroScribe.
-fn check_schema_version(version: u32) -> Result<()> {
-    check_version(version, SCHEMA_VERSION)
-}
-
 /// `schema` error when a `voiceprints.json` was written by a newer BroScribe.
 pub fn check_voiceprints_schema_version(version: u32) -> Result<()> {
     check_version(version, VOICEPRINTS_SCHEMA_VERSION)
@@ -50,7 +45,7 @@ fn check_version(version: u32, supported: u32) -> Result<()> {
 /// `schema` error if a newer BroScribe wrote it. v1 → v2 only adds fields
 /// with defaults, so the record is kept and its version raised.
 pub fn migrate_meeting(mut meeting: Meeting) -> Result<Meeting> {
-    check_schema_version(meeting.schema_version)?;
+    check_version(meeting.schema_version, SCHEMA_VERSION)?;
     meeting.schema_version = SCHEMA_VERSION;
     Ok(meeting)
 }
@@ -441,22 +436,11 @@ impl Meeting {
     /// counts as the fallback `speakers_mic`). Its speakers are never
     /// re-resolved from track-wide centroids nor grouped.
     pub fn paired_mic_track(&self) -> Option<&str> {
-        let mut mic = None;
-        let (mut mics, mut systems) = (0, 0);
-        for t in &self.tracks {
-            match t.role {
-                TrackRole::Mic => {
-                    mics += 1;
-                    mic = Some(t.id.as_str());
-                }
-                TrackRole::System => systems += 1,
-                TrackRole::Mixed | TrackRole::Participant => {}
-            }
+        if matches!(self.setup.as_deref(), Some("hybrid_room" | "in_person")) {
+            return None;
         }
-        let room = matches!(self.setup.as_deref(), Some("hybrid_room" | "in_person"));
-        (mics == 1 && systems == 1 && !room)
-            .then_some(mic)
-            .flatten()
+        let (mic, _) = mic_system_pair(self.tracks.iter().map(|track| track.role))?;
+        Some(self.tracks[mic].id.as_str())
     }
 
     /// Roster size used as the grouping floor: distinct participants (by
@@ -507,37 +491,13 @@ impl Meeting {
     /// Adds a user tag and clears an earlier removal of it. `false` when
     /// nothing changed (blank, or already a user tag and not removed).
     pub fn add_tag(&mut self, tag: &str) -> bool {
-        let t = tag.trim();
-        let f = fold_tag(t);
-        if f.is_empty() {
-            return false;
-        }
-        let before = self.tags_removed.len();
-        self.tags_removed.retain(|r| fold_tag(r) != f);
-        let mut changed = self.tags_removed.len() != before;
-        if !self.tags.iter().any(|x| fold_tag(x) == f) {
-            self.tags.push(t.to_owned());
-            changed = true;
-        }
-        changed
+        transfer_tag(tag, &mut self.tags, &mut self.tags_removed)
     }
 
     /// Removes a tag: drops it from the user tags and records the removal so
     /// enrichment cannot bring it back. `false` when nothing changed.
     pub fn remove_tag(&mut self, tag: &str) -> bool {
-        let t = tag.trim();
-        let f = fold_tag(t);
-        if f.is_empty() {
-            return false;
-        }
-        let before = self.tags.len();
-        self.tags.retain(|x| fold_tag(x) != f);
-        let mut changed = self.tags.len() != before;
-        if !self.tags_removed.iter().any(|r| fold_tag(r) == f) {
-            self.tags_removed.push(t.to_owned());
-            changed = true;
-        }
-        changed
+        transfer_tag(tag, &mut self.tags_removed, &mut self.tags)
     }
 
     /// Replaces the review notes `source` raised with `texts`; other
@@ -669,6 +629,21 @@ pub struct ReviewNote {
 /// Case folding for tag comparisons.
 pub fn fold_tag(s: &str) -> String {
     s.trim().to_lowercase()
+}
+
+fn transfer_tag(tag: &str, destination: &mut Vec<String>, excluded: &mut Vec<String>) -> bool {
+    let tag = tag.trim();
+    let folded = fold_tag(tag);
+    if folded.is_empty() {
+        return false;
+    }
+    let before = excluded.len();
+    excluded.retain(|t| fold_tag(t) != folded);
+    if destination.iter().any(|t| fold_tag(t) == folded) {
+        return excluded.len() != before;
+    }
+    destination.push(tag.to_owned());
+    true
 }
 
 /// Identifies one transcript segment independently of its ID.
@@ -1258,18 +1233,16 @@ pub enum TrackRole {
 /// one of each: only then are they analyzed as a pair (echo cancellation,
 /// segment-level Me verification). Any other mix is analyzed per track.
 pub fn mic_system_pair(roles: impl IntoIterator<Item = TrackRole>) -> Option<(usize, usize)> {
-    let (mut mic, mut system) = (Vec::new(), Vec::new());
+    let (mut mic, mut system) = (None, None);
     for (i, role) in roles.into_iter().enumerate() {
         match role {
-            TrackRole::Mic => mic.push(i),
-            TrackRole::System => system.push(i),
-            _ => {}
+            TrackRole::Mic if mic.is_none() => mic = Some(i),
+            TrackRole::System if system.is_none() => system = Some(i),
+            TrackRole::Mic | TrackRole::System => return None,
+            TrackRole::Mixed | TrackRole::Participant => {}
         }
     }
-    match (mic.as_slice(), system.as_slice()) {
-        (&[mic], &[system]) => Some((mic, system)),
-        _ => None,
-    }
+    mic.zip(system)
 }
 
 /// A device outage on the Mic (Me) or System (Others) track. During a live
@@ -1802,10 +1775,20 @@ pub fn derived_hue(id: &PersonId) -> u8 {
 /// The hue for a new person: the least used among `people` (by their
 /// effective hue), the lowest on a tie.
 pub fn least_used_hue<'a>(people: impl IntoIterator<Item = &'a Person>) -> u8 {
+    least_counted_hue(&hue_counts(people))
+}
+
+pub(crate) fn hue_counts<'a>(
+    people: impl IntoIterator<Item = &'a Person>,
+) -> [usize; PERSON_HUES as usize] {
     let mut counts = [0usize; PERSON_HUES as usize];
     for person in people {
         counts[usize::from(person.hue() - 1)] += 1;
     }
+    counts
+}
+
+pub(crate) fn least_counted_hue(counts: &[usize; PERSON_HUES as usize]) -> u8 {
     let (index, _) = counts
         .iter()
         .enumerate()
@@ -2782,6 +2765,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mic_system_pair_keeps_track_indices_and_rejects_duplicate_roles() {
+        use TrackRole::{Mic, Mixed, Participant, System};
+
+        assert_eq!(
+            mic_system_pair([Mixed, System, Participant, Mic]),
+            Some((3, 1))
+        );
+        assert_eq!(mic_system_pair([Mic, System, Mic]), None);
+        assert_eq!(mic_system_pair([System, Mic, System]), None);
+    }
+
+    #[test]
     fn meeting_json_round_trip() {
         let m = sample_meeting();
         let json = serde_json::to_string_pretty(&m).unwrap();
@@ -3155,16 +3150,9 @@ pub(crate) mod tests {
             VoiceprintOrigin::Meeting { id: &mid }
         );
         let src = VoiceprintSource {
-            kind: VoiceprintKind::Hint,
             meeting_id: Some(mid.clone()),
             sha256: Some("abc".into()),
-            start: 1.0,
-            end: 2.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Hint, 1.0, 2.0)
         };
         assert_eq!(VoiceprintOrigin::of_source(&src), Some(rec));
     }
@@ -3177,18 +3165,7 @@ pub(crate) mod tests {
             model: model.into(),
             dim: 1,
             vector_b64: encode_vector(&[1.0]),
-            source: VoiceprintSource {
-                kind: VoiceprintKind::Hint,
-                meeting_id: None,
-                sha256: None,
-                start: 0.0,
-                end: 1.0,
-                ranges: Vec::new(),
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
-            },
+            source: VoiceprintSource::new(VoiceprintKind::Hint, 0.0, 1.0),
             device: None,
             strength: Strength::Confirmed,
             created_at: ts("2026-11-13T14:00:00Z"),

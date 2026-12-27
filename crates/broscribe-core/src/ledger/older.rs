@@ -506,8 +506,7 @@ mod tests {
         (id, audio)
     }
 
-    #[test]
-    fn r62_notice_shown_once_when_rule_set_and_dismissed_forever() {
+    fn notice_library(retention: Retention) -> (tempfile::TempDir, PathBuf, Library, Config) {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         let lib = Library::open(tmp.path().join("library"))
@@ -515,8 +514,14 @@ mod tests {
             .with_cleanup_profile(&data);
         let mut config = Config::default();
         config.library = Some(lib.root().to_path_buf());
-        config.retention = Retention::KeepForever;
+        config.retention = retention;
         config.save(&data).unwrap();
+        (tmp, data, lib, config)
+    }
+
+    #[test]
+    fn r62_notice_shown_once_when_rule_set_and_dismissed_forever() {
+        let (_tmp, data, lib, mut config) = notice_library(Retention::KeepForever);
 
         for index in 0..10 {
             make_meeting(&lib, &format!("Current meeting {index}"), false);
@@ -617,17 +622,9 @@ mod tests {
 
     #[test]
     fn r62_notice_never_shown_without_older_recordings_and_omits_uncertain_count() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("data");
-        let lib = Library::open(tmp.path().join("library"))
-            .unwrap()
-            .with_cleanup_profile(&data);
-        let mut config = Config::default();
-        config.library = Some(lib.root().to_path_buf());
-        config.retention = Retention::DeleteImmediately {
+        let (_tmp, _, lib, _) = notice_library(Retention::DeleteImmediately {
             wait_until_named: false,
-        };
-        config.save(&data).unwrap();
+        });
 
         let (current, _) = make_meeting(&lib, "Current meeting", false);
         cleanup::reset_hash_reads();
@@ -680,15 +677,7 @@ mod tests {
 
     #[test]
     fn r65_restored_pre_upgrade_meeting_without_ledger_gets_notice() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("data");
-        let lib = Library::open(tmp.path().join("library"))
-            .unwrap()
-            .with_cleanup_profile(&data);
-        let mut config = Config::default();
-        config.library = Some(lib.root().to_path_buf());
-        config.retention = Retention::DeleteAfterDays { days: 30 };
-        config.save(&data).unwrap();
+        let (tmp, _, lib, _) = notice_library(Retention::DeleteAfterDays { days: 30 });
 
         let (_current, _) = make_meeting(&lib, "Current meeting", false);
         assert!(Store::library(lib.root()).dir.join(".migrated").is_file());
@@ -764,17 +753,9 @@ mod tests {
 
     #[test]
     fn r66_restored_audio_in_ledgered_folder_invalidates_empty_notice() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("data");
-        let lib = Library::open(tmp.path().join("library"))
-            .unwrap()
-            .with_cleanup_profile(&data);
-        let mut config = Config::default();
-        config.library = Some(lib.root().into());
-        config.retention = Retention::DeleteImmediately {
+        let (tmp, _, lib, config) = notice_library(Retention::DeleteImmediately {
             wait_until_named: false,
-        };
-        config.save(&data).unwrap();
+        });
         let (_, audio) = make_meeting(&lib, "Restored audio", true);
         let backup = tmp.path().join("backup.m4a");
         fs::rename(&audio, &backup).unwrap();
@@ -791,17 +772,9 @@ mod tests {
 
     #[test]
     fn r65_clean_library_caches_zero_result_until_library_changes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("data");
-        let lib = Library::open(tmp.path().join("library"))
-            .unwrap()
-            .with_cleanup_profile(&data);
-        let mut config = Config::default();
-        config.library = Some(lib.root().to_path_buf());
-        config.retention = Retention::DeleteImmediately {
+        let (_tmp, _, lib, _) = notice_library(Retention::DeleteImmediately {
             wait_until_named: false,
-        };
-        config.save(&data).unwrap();
+        });
 
         for i in 0..10 {
             make_meeting(&lib, &format!("Current {i}"), false);
@@ -836,17 +809,9 @@ mod tests {
     fn r88_unreadable_dismissed_notice_receipt_is_not_replaced() {
         use std::os::unix::fs::PermissionsExt;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("data");
-        let lib = Library::open(tmp.path().join("library"))
-            .unwrap()
-            .with_cleanup_profile(&data);
-        let mut config = Config::default();
-        config.library = Some(lib.root().to_path_buf());
-        config.retention = Retention::DeleteImmediately {
+        let (_tmp, _, lib, config) = notice_library(Retention::DeleteImmediately {
             wait_until_named: false,
-        };
-        config.save(&data).unwrap();
+        });
         let (_older, _) = make_meeting(&lib, "Legacy meeting", true);
 
         use crate::queue::{IMPORT_KIND, Queue};

@@ -63,16 +63,9 @@ fn add_enrollment_sample(
     let mut vec = vec![0.0_f32; 8];
     vec[axis % 8] = 1.0;
     let source = VoiceprintSource {
-        kind: VoiceprintKind::Enrollment,
-        meeting_id: None,
         sha256: Some(digest.clone()),
-        start: 0.0,
-        end: 10.0,
         ranges: vec![[0.0, 10.0]],
-        speaker_id: None,
-        speaker_track: None,
-        speaker_namespace: String::new(),
-        line: None,
+        ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 10.0)
     };
     let origin = VoiceprintOrigin::of_source(&source).unwrap();
     let vp = Voiceprint {
@@ -269,36 +262,22 @@ proptest! {
             m.title = Some("People Merge Fixture".into());
             m.processing.status = ProcessingStatus::Done;
             for (idx, pid) in live_people.iter().take(2).enumerate() {
-                let sid = SpeakerId::new((idx + 1) as u32).unwrap();
+                let line = (idx + 1) as u32;
+                let sid = SpeakerId::new(line).unwrap();
                 m.speakers.push(Speaker {
-                    id: sid,
-                    track: "system".into(),
                     talk_s: 10.0,
-                    clean_speech: Vec::new(),
-                    centroid: None,
                     person_id: Some(pid.clone()),
                     assignment: Assignment::Confirmed,
-                    auto_source: None,
-                    score: None,
-                    suggestion: None,
-                    live_suggestion_lines: None,
-                    live_promotion: None,
-                    live_speaker_override: false,
-                    identity_conflict: None,
-                    rejected_person_ids: Vec::new(),
-                    review_dismissed_at: None,
+                    ..Speaker::new(sid, "system")
                 });
-                m.segments.push(Segment {
-                    original_text: None,
-                    id: (idx + 1) as u32,
-                    track: "system".into(),
-                    speaker: Some(sid),
-                    start: (idx * 10) as f64,
-                    end: ((idx + 1) * 10) as f64,
-                    text: format!("Synthetic speech by speaker {}.", idx + 1),
-                    words: Vec::new(),
-                    speech_overlap: Vec::new(),
-                });
+                m.segments.push(Segment::new(
+                    line,
+                    "system",
+                    Some(sid),
+                    (idx * 10) as f64,
+                    ((idx + 1) * 10) as f64,
+                    format!("Synthetic speech by speaker {line}."),
+                ));
             }
             tx.create_meeting_dir(&m)?;
             tx.save_meeting(&m)?;
@@ -345,9 +324,6 @@ proptest! {
                     redo_stack.clear();
                 }
                 PeopleAction::AddSample { slot } => {
-                    if expected_samples.len() >= 12 {
-                        continue;
-                    }
                     let pid = live_people[*slot % live_people.len()].clone();
                     sample_seq += 1;
                     let (sha, bytes) =
@@ -477,8 +453,6 @@ proptest! {
                 index,
                 &NewPersonSpec {
                     name: "Keep Example".into(),
-                    emails: Vec::new(),
-                    notes: String::new(),
                     ..NewPersonSpec::default()
                 },
             )?;
@@ -487,8 +461,6 @@ proptest! {
                 index,
                 &NewPersonSpec {
                     name: "Source Example".into(),
-                    emails: Vec::new(),
-                    notes: String::new(),
                     ..NewPersonSpec::default()
                 },
             )?;

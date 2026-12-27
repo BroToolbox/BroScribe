@@ -188,14 +188,7 @@ pub(crate) fn write_atomic_tracked_with_mode(
     mode: Option<u32>,
     published: &mut bool,
 ) -> Result<()> {
-    let mut published_id = None;
-    let res = replace(path, bytes, mode, true, Some(&mut published_id), || {
-        Ok(true)
-    });
-    if published_id.is_some() {
-        *published = true;
-    }
-    res
+    replace_tracked(path, bytes, mode, published, || Ok(true))
 }
 
 /// Checks the destination at publication time. A missing destination is
@@ -217,18 +210,26 @@ pub(crate) fn write_atomic_checked_tracked(
     published: &mut bool,
     replace_existing: impl FnMut() -> Result<bool>,
 ) -> Result<()> {
+    replace_tracked(path, bytes, None, published, replace_existing)
+}
+
+fn replace_tracked(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    published: &mut bool,
+    replace_existing: impl FnMut() -> Result<bool>,
+) -> Result<()> {
     let mut published_id = None;
     let res = replace(
         path,
         bytes,
-        None,
+        mode,
         true,
         Some(&mut published_id),
         replace_existing,
     );
-    if published_id.is_some() {
-        *published = true;
-    }
+    *published |= published_id.is_some();
     res
 }
 
