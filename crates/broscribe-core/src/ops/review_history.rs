@@ -647,15 +647,27 @@ impl MeetingChange {
 
     fn previous_spelling(
         &self,
+        redo: bool,
         line: &UtterancePerson,
         before: &[UtterancePerson],
     ) -> Option<SegmentFingerprint> {
         if self.segments.is_empty() {
             return None;
         }
-        line.matching_attribution(before)
-            .filter(|old| old.text_sha256 != line.text_sha256)
-            .map(SegmentFingerprint::from)
+        // Two lines at one span can share the same naming decision. Follow
+        // the segment ID even if another segment used to have this text.
+        let current = SegmentFingerprint::from(line);
+        self.segments.values().find_map(|delta| {
+            let (from, to) = delta.sides(redo);
+            let (from, to) = (from.as_ref()?, to.as_ref()?);
+            if delta.moves_speech() || from.text == to.text || !current.matches_segment(to) {
+                return None;
+            }
+            let old = segment_fingerprint(from);
+            let mut previous = line.clone();
+            previous.text_sha256.clone_from(&old.text_sha256);
+            before.contains(&previous).then_some(old)
+        })
     }
 
     // Capacity preflight runs before any profile writes. Check the same
@@ -674,7 +686,7 @@ impl MeetingChange {
         after.iter().any(|line| {
             &line.person_id == person
                 && line.live_decision.is_none()
-                && self.previous_spelling(line, before) == print.source.line
+                && self.previous_spelling(redo, line, before) == print.source.line
                 && super::attribution::line_sample_supported_at(
                     meeting,
                     print,
@@ -3272,15 +3284,14 @@ impl ReviewEdit {
                 };
                 let mut rekeyed = Vec::new();
                 let mut lines_to_confirm = Vec::new();
-                for line in meeting
-                    .utterance_people
-                    .iter()
-                    .filter(|line| !before.contains(line))
-                {
+                let already_applied = before == &meeting.utterance_people;
+                for line in &meeting.utterance_people {
                     let person = &line.person_id;
                     // Pending confirmations already follow the same attribution.
                     // Move any completed evidence in place without learning again.
-                    if let Some(previous) = change.previous_spelling(line, before) {
+                    if !already_applied
+                        && let Some(previous) = change.previous_spelling(redo, line, before)
+                    {
                         if line.live_decision.is_none() {
                             rekeyed.push((
                                 person.clone(),
@@ -3288,6 +3299,9 @@ impl ReviewEdit {
                                 SegmentFingerprint::from(line),
                             ));
                         }
+                        continue;
+                    }
+                    if already_applied || before.contains(line) {
                         continue;
                     }
                     let fence = live_identity::forget_fence(&lib, person.as_str())?;

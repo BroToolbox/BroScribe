@@ -671,6 +671,83 @@ fn edits_at_one_span_rekey_the_original_name_once_and_reject_collisions() {
 }
 
 #[test]
+fn history_moves_each_kept_sample_with_its_segment_at_a_shared_span() {
+    let person = pid(BIA);
+    let mut m = meeting(MA, 1, vec![spk(1, None)]);
+    m.speakers[0].clean_speech = vec![[0.0, 2.0]];
+    m.segments = vec![
+        at(1, "t0", Some(1), 0.0, "Alpha"),
+        at(2, "t0", Some(1), 0.0, "Bravo"),
+    ];
+    let (_tmp, lib) = setup(
+        vec![(Person::new(person.clone(), BIA_NAME), vec![])],
+        vec![m],
+    );
+    let m = attribute(&lib, &[1, 2], Some(BIA)).unwrap();
+    assert_eq!(m.utterance_people[0].at, m.utterance_people[1].at);
+    let samples = |meeting: &Meeting| {
+        let mut prints = Vec::new();
+        let mut kept = identity_checks::Kept::new();
+        for (i, segment) in meeting.segments.iter().enumerate() {
+            let mut print = new_voiceprint(
+                &person,
+                MODEL,
+                meeting,
+                &basis(i),
+                0.0,
+                2.0,
+                VoiceprintKind::Confirmation,
+                Strength::Confirmed,
+            );
+            print.source.line = Some(segment_fingerprint(segment));
+            print.id = print.source.id_for(
+                &person,
+                MODEL,
+                schema::VoiceprintOrigin::of_meeting(meeting),
+            );
+            kept.extend([identity_checks::saved_voice_entry(&print, &i.to_string())]);
+            prints.push(print);
+        }
+        (prints, kept)
+    };
+    let (prints, kept) = samples(&m);
+    lib.write(|tx| {
+        tx.upsert_voiceprints(&person, prints)?;
+        identity_checks::write_kept(tx, &person, &kept)
+    })
+    .unwrap();
+    let edits = ["Bravo", "Charlie"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| SegmentTextEdit {
+            fingerprint: segment_fingerprint(&m.segments[i]),
+            text: text.into(),
+        })
+        .collect::<Vec<_>>();
+    let (_, edit) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            edit_transcript_text(tx, index, &m.id, &edits, None, None)
+        })
+    })
+    .unwrap();
+    let mut edit = edit.unwrap();
+    for redo in [false, true] {
+        edit.replay(&lib, redo).unwrap();
+        let saved = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(saved.segments[0].text, if redo { "Bravo" } else { "Alpha" });
+        let (expected, kept) = samples(&saved);
+        let actual = lib.load_voiceprints(&person).unwrap().embeddings;
+        assert_eq!(actual.len(), 2);
+        for print in expected {
+            let found = actual.iter().find(|p| p.id == print.id).unwrap();
+            assert_eq!(found.vector_b64, print.vector_b64);
+            assert_eq!(found.source.line, print.source.line);
+        }
+        assert_eq!(identity_checks::read_kept(&lib, &person).unwrap(), kept);
+    }
+}
+
+#[test]
 fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
     use crate::SpeakerId;
     use crate::ops::{
