@@ -2687,6 +2687,11 @@ fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
     let at = Index::path(lib.root());
     let index = Index::open_unmigrated(lib.root()).unwrap();
     let expected = index.count_meetings_without_summary().unwrap();
+    let q = text("começa");
+    let best = index
+        .search_best_meeting_hits(&q, &std::collections::HashSet::new(), 1)
+        .unwrap();
+    assert_eq!(best[0].1, index.search(&q).unwrap()[0]);
     drop(index);
     Connection::open(&at)
         .unwrap()
