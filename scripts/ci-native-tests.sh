@@ -18,6 +18,8 @@ case "$suite" in
     # targets that Cargo would run in a plain workspace test.
     python=python3
     if [[ "$target" == x86_64-pc-windows-msvc ]]; then python=python; fi
+    # Normalize Windows line endings before splitting selectors. A trailing
+    # carriage return becomes part of the target name passed to Cargo.
     selectors="$(cargo metadata --locked --no-deps --format-version 1 | "$python" -c '
 import json, sys
 seen = set()
@@ -28,10 +30,10 @@ for package in json.load(sys.stdin)["packages"]:
         if target["test"] and kind in ("test", "bin", "example", "bench") and key not in seen:
             print(f"--{kind}", target["name"])
             seen.add(key)
-')"
+' | tr -d '\r')"
     args=()
     while read -r flag name; do
-      if [[ -n "$flag" ]]; then args+=("$flag" "${name%$'\r'}"); fi
+      if [[ -n "$flag" ]]; then args+=("$flag" "$name"); fi
     done <<< "$selectors"
     [[ ${#args[@]} -gt 0 ]] || { echo "No integration targets found" >&2; exit 1; }
     result=0
