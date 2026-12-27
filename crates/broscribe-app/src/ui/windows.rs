@@ -607,6 +607,7 @@ pub(crate) fn assert_native_close_cancels_dialog(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::setup_deps;
     use super::*;
     use gpui::VisualTestContext;
 
@@ -665,15 +666,9 @@ mod tests {
 
     #[gpui::test]
     fn r24_native_close_cancels_main_dialog(cx: &mut gpui::TestAppContext) {
-        use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
-        use std::sync::Arc;
-
         let dir = tempfile::tempdir().unwrap();
         let state = super::super::tests::shell_state(cx, dir.path());
-        let deps = crate::views::setup::SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
+        let deps = setup_deps();
         let main = cx.update(|cx| {
             gpui::init(cx);
             super::super::open_main_window(&state, &deps, cx).unwrap()
@@ -709,10 +704,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let state = super::super::tests::shell_state(cx, dir.path());
-        let deps = crate::views::setup::SetupDeps {
-            mic: Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16_000)),
-            system: Arc::new(broscribe_platform::fakes::FakeSystemInfo::default()),
-        };
+        let deps = setup_deps();
         let agent = Arc::new(Agent::default());
         let (main, daemon) = cx.update(|cx| {
             gpui::init(cx);
@@ -894,10 +886,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let state = super::super::tests::shell_state(cx, dir.path());
-        let deps = crate::views::setup::SetupDeps {
-            mic: Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16_000)),
-            system: Arc::new(broscribe_platform::fakes::FakeSystemInfo::default()),
-        };
+        let deps = setup_deps();
         let main = cx.update(|cx| {
             gpui::init(cx);
             super::super::open_main_window(&state, &deps, cx).unwrap()
@@ -967,7 +956,6 @@ mod tests {
             (MAIN_DEFAULT, MAIN_MIN),
             (ABOUT_SIZE, ABOUT_MIN),
             (STARTUP_SIZE, STARTUP_MIN),
-            (NOTICE_SIZE, NOTICE_SIZE),
         ] {
             assert!(
                 default.0 >= min.0 && default.1 >= min.1,

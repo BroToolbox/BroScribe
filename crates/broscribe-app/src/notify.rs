@@ -98,11 +98,9 @@ pub struct FallbackState {
     opened_prompt: Option<String>,
 }
 impl FallbackState {
-    /// The daemon keeps only actionable notifications (asks, meeting opens,
-    /// integration re-auth) in `DaemonState.pending_notifications`. Action-less
-    /// notices with no meeting ("Recording stopped", errors) are never in a
-    /// snapshot, so they behave like the app's own notices: only the user or
-    /// an explicit `NotificationDismissed` removes them.
+    /// The daemon tracks notices with actions or a meeting ID, plus terminal
+    /// recording failures (`failed-`). Other notices survive snapshots until
+    /// the user or an explicit `NotificationDismissed` removes them.
     pub fn daemon_tracked(request: &NotificationRequest) -> bool {
         !request.actions.is_empty()
             || request.meeting_id.is_some()
@@ -1641,6 +1639,23 @@ mod tests {
         assert_eq!(ids.len(), notices.len());
     }
 
+    fn synthetic_notice(id: &str, actions: &[&str]) -> NotificationRequest {
+        NotificationRequest {
+            notice: None,
+            id: id.into(),
+            title: "Synthetic notice".into(),
+            body: "Synthetic body".into(),
+            meeting_id: None,
+            actions: actions
+                .iter()
+                .map(|id| broscribe_ipc::NotificationButton {
+                    id: (*id).into(),
+                    label: (*id).into(),
+                })
+                .collect(),
+        }
+    }
+
     #[gpui::test]
     fn only_ask_fallbacks_present_controls_and_terminal_notices_keep_their_destination(
         cx: &mut gpui::TestAppContext,
@@ -1675,27 +1690,13 @@ mod tests {
                 routes.borrow_mut().push(event.clone())
             })
         });
-        let notice = |id: &str, actions: &[&str]| NotificationRequest {
-            notice: None,
-            id: id.into(),
-            title: "Synthetic notice".into(),
-            body: "Synthetic body".into(),
-            meeting_id: None,
-            actions: actions
-                .iter()
-                .map(|id| broscribe_ipc::NotificationButton {
-                    id: (*id).into(),
-                    label: (*id).into(),
-                })
-                .collect(),
-        };
         for (id, actions) in [
             ("failed-synthetic", &[][..]),
             ("info-synthetic", &["open"][..]),
             ("reminder-synthetic", &["snooze"][..]),
         ] {
             daemon.update(cx, |daemon, cx| {
-                daemon.received(Event::Notification(notice(id, actions)), cx)
+                daemon.received(Event::Notification(synthetic_notice(id, actions)), cx)
             });
             cx.run_until_parked();
             assert!(!host.read_with(cx, |host, _| host.has_fallback_ask()));
@@ -1721,7 +1722,7 @@ mod tests {
         );
         daemon.update(cx, |daemon, cx| {
             daemon.received(
-                Event::Notification(notice("ask-synthetic", &["record", "ignore"])),
+                Event::Notification(synthetic_notice("ask-synthetic", &["record", "ignore"])),
                 cx,
             )
         });
@@ -1753,23 +1754,9 @@ mod tests {
             );
             (host, daemon)
         });
-        let request = |id: &str, actions: &[&str]| NotificationRequest {
-            notice: None,
-            id: id.into(),
-            title: "Synthetic notice".into(),
-            body: "Synthetic body".into(),
-            meeting_id: None,
-            actions: actions
-                .iter()
-                .map(|id| broscribe_ipc::NotificationButton {
-                    id: (*id).into(),
-                    label: (*id).into(),
-                })
-                .collect(),
-        };
         for notice in [
-            request("ask-synthetic", &["record", "ignore"]),
-            request("calendar-reminder-synthetic", &["record", "dismiss"]),
+            synthetic_notice("ask-synthetic", &["record", "ignore"]),
+            synthetic_notice("calendar-reminder-synthetic", &["record", "dismiss"]),
         ] {
             daemon.update(cx, |daemon, cx| {
                 daemon.received(Event::Notification(notice), cx)

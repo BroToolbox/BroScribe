@@ -507,19 +507,15 @@ fn popup<'a>(
     cx: &'a mut TestAppContext,
 ) -> (Entity<DictationPopup>, &'a mut VisualTestContext) {
     let controller = fakes.controller.clone();
-    let slot = Rc::new(std::cell::RefCell::new(None));
-    let (_, vcx) = cx.add_window_view({
-        let slot = slot.clone();
-        move |window, cx| {
-            let view = cx.new(|cx| DictationPopup::new(controller, notch, window, cx));
-            *slot.borrow_mut() = Some(view.clone());
-            Root::new(view, window, cx)
-        }
+    let mut popup = None;
+    let (_, vcx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| DictationPopup::new(controller, notch, window, cx));
+        popup = Some(view.clone());
+        Root::new(view, window, cx)
     });
     vcx.simulate_resize(size(px(400.), px(400.)));
     vcx.run_until_parked();
-    let view = slot.borrow_mut().take().unwrap();
-    (view, vcx)
+    (popup.unwrap(), vcx)
 }
 
 #[gpui::test]

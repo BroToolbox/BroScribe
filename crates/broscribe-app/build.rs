@@ -36,9 +36,6 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=locales");
-    for (tag, _) in LOCALES {
-        println!("cargo:rerun-if-changed=locales/{tag}.json");
-    }
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let locales_dir = manifest_dir.join("locales");
@@ -169,8 +166,7 @@ fn validate_key_format(key: &str) -> String {
     let mut variant = String::new();
     for dot_part in key.split('.') {
         assert!(
-            !dot_part.is_empty()
-                && dot_part.starts_with(|c: char| c.is_ascii_lowercase())
+            dot_part.starts_with(|c: char| c.is_ascii_lowercase())
                 && dot_part
                     .chars()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
@@ -494,37 +490,22 @@ fn generate_rust(catalogs: &[(&str, &str, BTreeMap<String, CatalogValue>)]) -> S
                 rust_str(key),
                 validate_key_format(key)
             );
+            let mut emit = |variant: &str, text: &str| {
+                let _ = writeln!(
+                    code,
+                    "    CatalogEntry {{ locale: {locale_expr}, key: {k}, variant: \"{variant}\", text: {} }},",
+                    rust_str(text)
+                );
+            };
             match value {
-                CatalogValue::Plain(text) => {
-                    let _ = writeln!(
-                        code,
-                        "    CatalogEntry {{ locale: {locale_expr}, key: {k}, variant: \"plain\", text: {} }},",
-                        rust_str(text)
-                    );
-                }
+                CatalogValue::Plain(text) => emit("plain", text),
                 CatalogValue::Plural { one, other } => {
-                    let _ = writeln!(
-                        code,
-                        "    CatalogEntry {{ locale: {locale_expr}, key: {k}, variant: \"one\", text: {} }},",
-                        rust_str(one)
-                    );
-                    let _ = writeln!(
-                        code,
-                        "    CatalogEntry {{ locale: {locale_expr}, key: {k}, variant: \"other\", text: {} }},",
-                        rust_str(other)
-                    );
+                    emit("one", one);
+                    emit("other", other);
                 }
                 CatalogValue::HostCased { mac, other } => {
-                    let _ = writeln!(
-                        code,
-                        "    CatalogEntry {{ locale: {locale_expr}, key: {k}, variant: \"mac\", text: {} }},",
-                        rust_str(mac)
-                    );
-                    let _ = writeln!(
-                        code,
-                        "    CatalogEntry {{ locale: {locale_expr}, key: {k}, variant: \"other\", text: {} }},",
-                        rust_str(other)
-                    );
+                    emit("mac", mac);
+                    emit("other", other);
                 }
             }
         }

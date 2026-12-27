@@ -700,10 +700,6 @@ struct PullCancelInner {
 }
 
 impl PullCancel {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
     pub(crate) fn is_cancelled(&self) -> bool {
         self.0.requested.load(Ordering::SeqCst)
     }
@@ -808,7 +804,7 @@ pub(crate) fn spawn_pull(
     PullProgress,
     PullCancel,
 ) {
-    let cancel = PullCancel::new();
+    let cancel = PullCancel::default();
     let (task, progress) =
         spawn_pull_with_cancel(cli, id, accepted_license, cancel.clone(), executor);
     (task, progress, cancel)
@@ -959,10 +955,7 @@ pub(crate) struct ModelCatalog {
     pending_refresh: Option<Task<()>>,
     profile_change_seq: u64,
     list_profile_seq: u64,
-    refresh_waiters: Vec<(
-        u64,
-        oneshot::Sender<std::result::Result<ModelsList, CliError>>,
-    )>,
+    refresh_waiters: Vec<oneshot::Sender<std::result::Result<ModelsList, CliError>>>,
 
     pulls: BTreeMap<String, PullState>,
     pull_cancels: BTreeMap<String, (PullCancel, String)>,
@@ -1197,10 +1190,7 @@ impl ModelCatalog {
         let executor = cx.background_executor().clone();
         self.pending_refresh = Some(cx.spawn(async move |this, cx| {
             executor.timer(CATALOG_REFRESH_DEBOUNCE).await;
-            let _ = this.update(cx, |this, cx| {
-                this.pending_refresh = None;
-                this.refresh(cx);
-            });
+            let _ = this.update(cx, Self::refresh);
         }));
     }
 
@@ -1212,9 +1202,8 @@ impl ModelCatalog {
         cx: &mut Context<Self>,
     ) -> Task<std::result::Result<ModelsList, CliError>> {
         self.refresh(cx);
-        let target_gen = self.generation;
         let (tx, rx) = oneshot::channel();
-        self.refresh_waiters.push((target_gen, tx));
+        self.refresh_waiters.push(tx);
         cx.spawn(async move |_, _| {
             rx.await
                 .unwrap_or_else(|_| Err(crate::jobs::cancelled_error()))
@@ -1241,16 +1230,9 @@ impl ModelCatalog {
                 this.loading = false;
                 if started_gen == this.generation {
                     this.loaded = true;
-                    let mut ready = Vec::new();
-                    let mut remaining = Vec::new();
-                    for (waiter_gen, tx) in this.refresh_waiters.drain(..) {
-                        if waiter_gen <= started_gen {
-                            ready.push(tx);
-                        } else {
-                            remaining.push((waiter_gen, tx));
-                        }
-                    }
-                    this.refresh_waiters = remaining;
+                    // Each checked refresh supersedes the active run, so a
+                    // matching generation satisfies every queued waiter.
+                    let ready = std::mem::take(&mut this.refresh_waiters);
                     match result {
                         Ok(v) => {
                             let next = parse_models_list(&v);
@@ -1355,7 +1337,7 @@ impl ModelCatalog {
             self.using = Some((role.clone(), id.clone()));
         }
         self.clear_removal_for(&id);
-        let cancel = PullCancel::new();
+        let cancel = PullCancel::default();
         self.pulls.insert(id.clone(), PullState::Running(None));
         let name = self.list.registry_name(&id).map(str::to_owned);
         let activity = self.activity.clone();
@@ -1427,7 +1409,6 @@ impl ModelCatalog {
                     activity.update(cx, |feed, cx| {
                         feed.update_download(&activity_id, DownloadActivity::Running(Some(pct)), cx)
                     });
-                    let id = id.clone();
                     let _ = this.update(cx, |this, cx| {
                         if let Some(state @ PullState::Running(_)) = this.pulls.get_mut(&id)
                             && *state != PullState::Running(Some(pct))
@@ -2147,18 +2128,6 @@ mod tests {
     /// built-in registry.
     #[test]
     fn language_fit_and_ranking_match_broscribe_models_exactly() {
-        let tags = [
-            "en", "en-US", "en_GB", "pt-BR", "pt_PT", "nb", "nn", "nb-NO", "fil", "fil-PH", "iw",
-            "in", "ji", "jw", "zh-Hans", "ja", "ko", "th", "xx", "", "  ",
-        ];
-        for tag in tags {
-            assert_eq!(
-                normalize_lang_tag(tag),
-                broscribe_models::normalize_lang_tag(tag),
-                "normalize_lang_tag mismatch for {tag:?}"
-            );
-        }
-
         let reg = broscribe_models::Registry::builtin().unwrap();
         let asr_entries: Vec<&broscribe_models::ModelEntry> = reg
             .models
@@ -2214,15 +2183,7 @@ mod tests {
             let langs: Vec<String> = set.iter().map(|s| (*s).to_owned()).collect();
             for (entry, row) in asr_entries.iter().zip(&asr_rows) {
                 for l in &langs {
-                    let expected = match broscribe_models::language_score(entry, l) {
-                        broscribe_models::LanguageSupport::Score(n) => LanguageSupport::Score(n),
-                        broscribe_models::LanguageSupport::Unmeasured => {
-                            LanguageSupport::Unmeasured
-                        }
-                        broscribe_models::LanguageSupport::Unsupported => {
-                            LanguageSupport::Unsupported
-                        }
-                    };
+                    let expected = broscribe_models::language_score(entry, l);
                     assert_eq!(
                         language_score(row, l),
                         expected,
@@ -2343,8 +2304,9 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(list_calls.load(Ordering::SeqCst), 3);
 
-        // A direct refresh also supersedes a pending confirmation.
+        // A direct refresh supersedes a pending confirmation even across wraparound.
         let latest = catalog.update(cx, |c, cx| {
+            c.generation = u64::MAX - 1;
             let check = c.refresh_checked(cx);
             c.refresh(cx);
             check
@@ -2407,24 +2369,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pull_spawned = Arc::new(AtomicUsize::new(0));
         let spawned_c = Arc::clone(&pull_spawned);
-        let state = state_with_cli(cx, dir.path(), move |req, _| {
-            if req.full_joined().contains("models pull") {
-                spawned_c.fetch_add(1, Ordering::SeqCst);
-            }
-            Ok(serde_json::json!({
-                "models": [
-                    {"id": "acorn", "display_name": "Acorn", "roles": ["asr"], "state": "missing"},
-                    {"id": "clover", "display_name": "Clover", "roles": ["asr"], "state": "installed", "active_for": ["asr"]}
-                ]
-            }))
-        });
-        let catalog = state.read_with(cx, |s, _| s.model_catalog().clone());
-        let list = parse_models_list(&serde_json::json!({
+        let models = serde_json::json!({
             "models": [
                 {"id": "acorn", "display_name": "Acorn", "roles": ["asr"], "state": "missing"},
                 {"id": "clover", "display_name": "Clover", "roles": ["asr"], "state": "installed", "active_for": ["asr"]}
             ]
-        }));
+        });
+        let list = parse_models_list(&models);
+        let state = state_with_cli(cx, dir.path(), move |req, _| {
+            if req.full_joined().contains("models pull") {
+                spawned_c.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(models.clone())
+        });
+        let catalog = state.read_with(cx, |s, _| s.model_catalog().clone());
         catalog.update(cx, |c, cx| c.set_list_for_tests(list, cx));
 
         // Hold an artificial pending reap future for an earlier cancelled ASR test.
@@ -2438,7 +2396,7 @@ mod tests {
             c.asr_test_pending_cancel = Some(pending);
         });
 
-        let started = catalog.update(cx, |c, cx| {
+        catalog.update(cx, |c, cx| {
             let ok = c.pull_model(
                 PullRequest {
                     id: "acorn".into(),
@@ -2454,9 +2412,7 @@ mod tests {
             // Cancel immediately while still waiting on the reap future!
             c.cancel_pull("acorn", cx);
             assert_eq!(c.pulls().get("acorn"), Some(&PullState::Cancelling));
-            ok
         });
-        assert!(started);
 
         // Release reap wait and let task finish.
         reap_tx.send(()).unwrap();

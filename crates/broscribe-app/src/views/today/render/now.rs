@@ -158,7 +158,7 @@ impl TodayView {
                 )
                 .children(self.capture_feedback(&live.id, cx));
         } else {
-            section = section.child(self.idle_visor(empty, cx));
+            section = section.child(self.today_visor(self.idle_status(empty, cx)));
         }
 
         let activity = self.state.read(cx).activity().read(cx).items();
@@ -275,10 +275,6 @@ impl TodayView {
                 .children(self.capture_feedback(&id, cx));
         }
         section
-    }
-
-    fn idle_visor(&self, empty: bool, cx: &Context<Self>) -> Div {
-        self.today_visor(self.idle_status(empty, cx))
     }
 
     fn today_visor(&self, visor: Div) -> Div {

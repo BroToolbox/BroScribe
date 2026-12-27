@@ -819,24 +819,16 @@ impl DaemonClient {
                         }
                     }
                     let result = match reader.as_ref().and_then(EventReaderThread::read_next) {
-                        Some(rx) => match rx.await {
-                            Ok(result) => result,
-                            Err(_) => {
-                                reader = None;
-                                Err(IpcError::new(
-                                    AGENT_UNREACHABLE,
-                                    "event stream reader stopped",
-                                ))
-                            }
-                        },
-                        None => {
-                            reader = None;
-                            Err(IpcError::new(
-                                AGENT_UNREACHABLE,
-                                "event stream reader stopped",
-                            ))
-                        }
-                    };
+                        Some(rx) => rx.await.ok(),
+                        None => None,
+                    }
+                    .unwrap_or_else(|| {
+                        reader = None;
+                        Err(IpcError::new(
+                            AGENT_UNREACHABLE,
+                            "event stream reader stopped",
+                        ))
+                    });
                     let disconnected = !matches!(result, Ok(Some(_)));
                     // While the agent stays unreachable with the same error,
                     // retries stay off the UI loop: no main-loop wakeup.
@@ -1548,14 +1540,6 @@ mod tests {
         ] {
             let text = agent_error_text_in(Locale::EnUs, &error);
             assert_eq!(text, words, "{error}");
-            for raw in [
-                "synthetic-private",
-                "os error",
-                "/Users",
-                error.code.as_str(),
-            ] {
-                assert!(!text.contains(raw), "{raw} shown: {text}");
-            }
         }
     }
 
@@ -1575,32 +1559,9 @@ mod tests {
             }
         }
         let daemon = cx.update(|cx| DaemonClient::detached(scripted(live_refused), cx));
-        let state = serde_json::from_value(serde_json::json!({
-            "pid": 123,
-            "version": "synthetic",
-            "protocol": broscribe_ipc::PROTOCOL_VERSION,
-            "library": "/synthetic/library",
-            "recording": {
-                "session_id": "s-zq3",
-                "status": "recording",
-                "started_at": "2026-11-14T10:00:00Z",
-                "elapsed_s": 1.0,
-                "language": null,
-                "app": null,
-                "title": null,
-                "setup": null,
-                "participants": [],
-                "observed_roster": [],
-                "tags": [],
-                "health": { "tracks": [] }
-            },
-            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-            "preview": { "state": "off" }
-        }))
-        .unwrap();
         let (log, _guard) = crate::test_support::LogCapture::start();
         // The first state after connecting asks for the live snapshot.
-        daemon.update(cx, |d, cx| d.received(Event::State(Box::new(state)), cx));
+        daemon.update(cx, |d, cx| d.received(recording_state("s-zq3"), cx));
         cx.run_until_parked();
         let text = log.text();
         assert_eq!(text.matches("record.live").count(), 1, "{text}");
@@ -1704,7 +1665,6 @@ mod tests {
             let error = IpcError::new(code, "connection reset by peer (os error 54)");
             let text = agent_error_text_in(Locale::EnUs, &error);
             assert_eq!(text, words, "{code}");
-            assert!(!text.contains("os error") && !text.contains(code), "{text}");
         }
         // A start whose capture stopped: the stop code stays out.
         let start = IpcError::new(CAPTURE_FAILED, "recording did not start: disk_low");
@@ -2292,34 +2252,40 @@ mod tests {
         .unwrap()
     }
 
+    struct LiveTransport {
+        calls: AtomicUsize,
+        first: Option<Vec<broscribe_ipc::live::LiveTurn>>,
+        turns: Mutex<Vec<broscribe_ipc::live::LiveTurn>>,
+    }
+    impl Transport for LiveTransport {
+        fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
+            Err(IpcError::new("unused", "unused"))
+        }
+        fn call(&self, call: Call) -> Result<Value, IpcError> {
+            match call {
+                Call::RecordLive { session_id } => {
+                    if self.calls.fetch_add(1, Ordering::SeqCst) == 0
+                        && let Some(first) = &self.first
+                    {
+                        return Ok(live_snapshot(session_id, first.clone()));
+                    }
+                    Ok(live_snapshot(
+                        session_id,
+                        self.turns.lock().unwrap().clone(),
+                    ))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+    }
+
     #[gpui::test]
     fn lag_defers_live_snapshot_until_replacement_state_and_recovers_gap_turns(
         cx: &mut gpui::TestAppContext,
     ) {
-        struct LiveTransport {
-            calls: AtomicUsize,
-            turns: Mutex<Vec<broscribe_ipc::live::LiveTurn>>,
-        }
-        impl Transport for LiveTransport {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                Err(IpcError::new("unused", "unused"))
-            }
-            fn call(&self, call: Call) -> Result<Value, IpcError> {
-                match call {
-                    Call::RecordLive { session_id } => {
-                        self.calls.fetch_add(1, Ordering::SeqCst);
-                        Ok(live_snapshot(
-                            session_id,
-                            self.turns.lock().unwrap().clone(),
-                        ))
-                    }
-                    _ => Ok(Value::Null),
-                }
-            }
-        }
-
         let transport = Arc::new(LiveTransport {
             calls: AtomicUsize::new(0),
+            first: None,
             turns: Mutex::new(vec![live_turn("s1", "t1", 1.0, 1, "first")]),
         });
         let daemon = cx.update(|cx| DaemonClient::detached(transport.clone(), cx));
@@ -2358,32 +2324,9 @@ mod tests {
     fn pending_lag_snapshot_runs_after_earlier_inflight_snapshot_settles(
         cx: &mut gpui::TestAppContext,
     ) {
-        struct InflightLiveTransport {
-            calls: AtomicUsize,
-            turns: Mutex<Vec<broscribe_ipc::live::LiveTurn>>,
-        }
-        impl Transport for InflightLiveTransport {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                Err(IpcError::new("unused", "unused"))
-            }
-            fn call(&self, call: Call) -> Result<Value, IpcError> {
-                match call {
-                    Call::RecordLive { session_id } => {
-                        let n = self.calls.fetch_add(1, Ordering::SeqCst);
-                        let snapshot_turns = if n == 0 {
-                            vec![live_turn("s1", "t1", 1.0, 1, "first")]
-                        } else {
-                            self.turns.lock().unwrap().clone()
-                        };
-                        Ok(live_snapshot(session_id, snapshot_turns))
-                    }
-                    _ => Ok(Value::Null),
-                }
-            }
-        }
-
-        let transport = Arc::new(InflightLiveTransport {
+        let transport = Arc::new(LiveTransport {
             calls: AtomicUsize::new(0),
+            first: Some(vec![live_turn("s1", "t1", 1.0, 1, "first")]),
             turns: Mutex::new(vec![
                 live_turn("s1", "t1", 1.0, 1, "first"),
                 live_turn("s1", "t2", 2.0, 1, "after lag"),

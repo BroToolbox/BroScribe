@@ -155,7 +155,6 @@ impl Capture {
         agent: &AgentStartStatus,
         authorized: bool,
         pending_recordings: Option<&[crate::views::activity::PendingRecordingRow]>,
-        local_worker_job_running: bool,
         locale: Locale,
     ) -> Self {
         use SavingPhase as Phase;
@@ -193,7 +192,7 @@ impl Capture {
                 .iter()
                 .map(|issue| (issue.session_id.as_str(), issue))
                 .collect();
-            let job_running = model.job_running || (authorized && local_worker_job_running);
+            let job_running = model.job_running;
             let capture_active = model.recording.is_some();
             let mut covered_sessions: HashSet<&str> = HashSet::new();
             let mut rows: Vec<_> = model
@@ -417,7 +416,6 @@ pub(crate) struct TodayView {
     updates: Entity<UpdateNotices>,
     capture: Capture,
     today_activity: crate::views::activity::TodayActivitySnapshot,
-    local_worker_job_running: bool,
     update: UpdateMenu,
     review_count: Option<usize>,
     review_error: Option<crate::state::ReviewFailure>,
@@ -465,7 +463,6 @@ impl TodayView {
         let notifications = state.read(cx).notifications();
         let updates = UpdateNotices::global(cx);
         let today_activity = crate::views::activity::today_activity_snapshot(state.read(cx), cx);
-        let local_worker_job_running = Self::local_worker_running(state.read(cx));
         let mut subscriptions = vec![
             // Recompute the localized cached saving rows from the same
             // snapshots. A language change never polls or writes the agenda.
@@ -477,7 +474,6 @@ impl TodayView {
                 view.sync_activity(cx);
             }),
             cx.observe(&state, |view: &mut Self, _, cx| {
-                view.sync_local_worker(cx);
                 view.sync_activity(cx);
                 view.sync_library(false, cx);
             }),
@@ -525,7 +521,6 @@ impl TodayView {
             updates,
             capture: Capture::default(),
             today_activity,
-            local_worker_job_running,
             update: UpdateMenu::default(),
             review_count: None,
             review_error: None,
@@ -588,10 +583,8 @@ impl TodayView {
             self.calendar_read = None;
             return;
         }
-        self.sync_local_worker(cx);
         self.sync_activity(cx);
         self.sync_library(true, cx);
-        self.sync_capture(cx);
         self.sync_grace(cx);
         self.refresh_calendar(cx);
         self.calendar_tick = Some(cx.spawn(async move |view, cx| {
@@ -645,22 +638,6 @@ impl TodayView {
         ))
     }
 
-    fn local_worker_running(state: &AppState) -> bool {
-        state
-            .jobs()
-            .active
-            .iter()
-            .any(|job| job.source == crate::jobs::JobSource::LocalWorker)
-    }
-
-    fn sync_local_worker(&mut self, cx: &mut Context<Self>) {
-        let running = Self::local_worker_running(self.state.read(cx));
-        if self.local_worker_job_running != running {
-            self.local_worker_job_running = running;
-            self.sync_capture(cx);
-        }
-    }
-
     fn sync_activity(&mut self, cx: &mut Context<Self>) {
         if !self.active {
             return;
@@ -694,14 +671,7 @@ impl TodayView {
             .daemon
             .as_ref()
             .map_or_else(Capture::default, |daemon| {
-                Capture::read(
-                    daemon.read(cx),
-                    agent,
-                    authorized,
-                    pending,
-                    self.local_worker_job_running,
-                    locale,
-                )
+                Capture::read(daemon.read(cx), agent, authorized, pending, locale)
             });
         let reconnected = capture.connected && !self.capture.connected;
         if !capture.connected && self.capture.connected {
@@ -1121,7 +1091,6 @@ impl TodayView {
                     &AgentStartStatus::Idle,
                     authorized,
                     pending,
-                    self.local_worker_job_running,
                     i18n::locale(cx),
                 );
                 if !capture.saved_session_actions
@@ -1178,7 +1147,6 @@ impl TodayView {
             &AgentStartStatus::Idle,
             authorized,
             None,
-            self.local_worker_job_running,
             i18n::locale(cx),
         );
         if capture.saved_session_actions

@@ -864,17 +864,13 @@ impl DictationController {
     }
 
     fn open_link(&mut self, serial: u64, mut params: DictationStart, cx: &mut Context<Self>) {
-        let Some(session) = self.session.as_mut().filter(|s| s.serial == serial) else {
+        let Some(session) = self
+            .session
+            .as_mut()
+            .filter(|s| s.serial == serial && s.is_active())
+        else {
             return;
         };
-        if !session.is_active() {
-            return;
-        }
-        if session.finish_requested {
-            // Let go before the microphone opened: nothing to write.
-            self.end(cx);
-            return;
-        }
         params.translate_to.clone_from(&session.translate);
         if !session.translate_clear_on_start {
             session.translate_agreed.clone_from(&session.translate);
@@ -1144,21 +1140,18 @@ impl DictationController {
     /// settles exactly once.
     fn complete(&mut self, serial: u64, entry: DictationEntry, cx: &mut Context<Self>) {
         let config = self.config(cx).clone();
-        if !self
+        let Some(session) = self
             .session
-            .as_ref()
-            .is_some_and(|s| s.serial == serial && s.is_active())
-        {
+            .as_mut()
+            .filter(|s| s.serial == serial && s.is_active())
+        else {
             return;
-        }
+        };
         self.fresh = Some(entry.id.clone());
         if self.shortcut_interrupted {
             self.interrupted(serial, entry.id, true, cx);
             return;
         }
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
         session.delivering = true;
         session.phase = Phase::Writing;
         session.languages_open = false;

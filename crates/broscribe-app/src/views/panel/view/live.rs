@@ -955,12 +955,11 @@ impl RecordingPanel {
     }
 
     /// The rail's bookmarks, in recording order.
-    fn live_bookmarks(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn live_bookmarks(&self, session: &str, cx: &Context<Self>) -> impl IntoElement {
         use broscribe_ipc::protocol::RecordingMarkKind;
         let locale = i18n::locale(cx);
         let muted = cx.theme().muted_foreground;
         let model = self.model(cx);
-        let session = model.active_session().unwrap_or_default();
         let kept_from = model.kept_from_s();
         let mut marks = model
             .recording
@@ -1272,7 +1271,7 @@ impl RecordingPanel {
                         .children(people.map(|people| {
                             kit::focus_target(div().id("live-rail-people").child(people))
                         }))
-                        .child(div().px(SPACE_2).child(self.live_bookmarks(cx)))
+                        .child(div().px(SPACE_2).child(self.live_bookmarks(&session, cx)))
                 });
                 div()
                     .id("live-body")

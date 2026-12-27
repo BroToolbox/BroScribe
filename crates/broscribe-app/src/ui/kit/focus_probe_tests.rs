@@ -14,6 +14,7 @@ use gpui::{
     Pixels, Render, TestAppContext, VisualTestContext, Window, div, px, rems,
 };
 
+use super::focus_harness::press;
 use super::*;
 
 type Build = Box<dyn Fn(&mut Probe, &mut Window, &mut Context<Probe>) -> AnyElement>;
@@ -64,18 +65,6 @@ fn bounds_of(visual: &mut VisualTestContext, label: &str) -> Bounds<Pixels> {
             .unwrap_or_else(|| panic!("no control named {label:?}"))
             .bounds()
     })
-}
-
-/// A key pressed and released, as buttons activate on release.
-fn press(visual: &mut VisualTestContext, key: &'static str) {
-    let keystroke = gpui::Keystroke::parse(key).unwrap();
-    visual.simulate_event(gpui::KeyDownEvent {
-        keystroke: keystroke.clone(),
-        is_held: false,
-        prefer_character_input: false,
-    });
-    visual.simulate_event(gpui::KeyUpEvent { keystroke });
-    visual.run_until_parked();
 }
 
 fn draw(visual: &mut VisualTestContext) {
@@ -525,16 +514,7 @@ fn focused_label(visual: &mut VisualTestContext) -> String {
         window.refresh();
     });
     draw(visual);
-    visual.update(|window, _| {
-        let tree: serde_json::Value =
-            serde_json::from_str(&window.debug_a11y_tree_json().unwrap_or_default())
-                .unwrap_or_default();
-        tree["gpui_focus"]
-            .as_str()
-            .and_then(|node| tree["nodes"][node]["aria"]["label"].as_str())
-            .unwrap_or_default()
-            .to_owned()
-    })
+    visual.update(|window, _| focused_node(window).1)
 }
 
 /// Press `key` and say where focus went.
@@ -1115,15 +1095,7 @@ fn selection_rows(cx: &mut TestAppContext) -> (Entity<SelectionRows>, &mut Visua
     (view, visual)
 }
 
-/// Probe 14: at Largest in a small window, the wheel moves the selected row
-/// (which hosts an open popover) out of view, below and then above. Tab
-/// from before the list enters the row and then its popover, and Shift+Tab
-/// from after the list enters the popover and then the row: the list is
-/// never passed by, whichever side the row went.
-#[gpui::test]
-fn probe_tab_enters_a_scrolled_away_selection_and_its_popover(cx: &mut TestAppContext) {
-    let (view, visual) = selection_rows(cx);
-    // The person opens the selected row's popover, then Tabs on.
+fn open_selection_popover(view: &Entity<SelectionRows>, visual: &mut VisualTestContext) {
     view.update_in(visual, |view, window, cx| {
         view.hosted = true;
         view.list.scroll_to(gpui::ListOffset {
@@ -1136,6 +1108,18 @@ fn probe_tab_enters_a_scrolled_away_selection_and_its_popover(cx: &mut TestAppCo
     draw(visual);
     view.update_in(visual, |view, window, cx| view.popover.toggle(window, cx));
     draw(visual);
+}
+
+/// Probe 14: at Largest in a small window, the wheel moves the selected row
+/// (which hosts an open popover) out of view, below and then above. Tab
+/// from before the list enters the row and then its popover, and Shift+Tab
+/// from after the list enters the popover and then the row: the list is
+/// never passed by, whichever side the row went.
+#[gpui::test]
+fn probe_tab_enters_a_scrolled_away_selection_and_its_popover(cx: &mut TestAppContext) {
+    let (view, visual) = selection_rows(cx);
+    // The person opens the selected row's popover, then Tabs on.
+    open_selection_popover(&view, visual);
     assert!(tab_to(visual, "Before"));
     let list = view.read_with(visual, |view, _| view.list.clone());
     for toward_end in [false, true] {
@@ -1292,17 +1276,16 @@ fn probe_tab_inside_a_list_never_stops_on_its_gates(cx: &mut TestAppContext) {
         cx.notify();
     });
     draw(visual);
-    // The person clicks row 30's button.
-    let click = |visual: &mut VisualTestContext| {
+    let focus_extra = |visual: &mut VisualTestContext| {
         view.update_in(visual, |view, window, cx| {
             view.extra_focus.focus(window, cx)
         });
         draw(visual);
         assert_eq!(focused_label(visual), "Pick 30");
     };
-    click(visual);
+    focus_extra(visual);
     assert_eq!(press_to(visual, "tab"), "After");
-    click(visual);
+    focus_extra(visual);
     assert_eq!(press_to(visual, "shift-tab"), "Pick 0");
     assert_eq!(press_to(visual, "shift-tab"), "Before");
 }
@@ -1343,18 +1326,7 @@ fn probe_the_wheel_moving_the_focused_row_away_keeps_the_keyboard(cx: &mut TestA
 #[gpui::test]
 fn probe_focus_in_a_popover_survives_the_wheel_moving_its_row_away(cx: &mut TestAppContext) {
     let (view, visual) = selection_rows(cx);
-    view.update_in(visual, |view, window, cx| {
-        view.hosted = true;
-        view.list.scroll_to(gpui::ListOffset {
-            item_ix: 19,
-            offset_in_item: px(0.),
-        });
-        cx.notify();
-        window.refresh();
-    });
-    draw(visual);
-    view.update_in(visual, |view, window, cx| view.popover.toggle(window, cx));
-    draw(visual);
+    open_selection_popover(&view, visual);
     assert!(tab_to(visual, "Inside"));
     let list = view.read_with(visual, |view, _| view.list.clone());
     wheel_to_edge(visual, &list, true);

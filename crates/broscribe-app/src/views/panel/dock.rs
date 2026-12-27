@@ -313,8 +313,7 @@ fn merge(people: &mut Vec<DockPerson>, known: &KnownPeople, c: Candidate) {
                 .person_id
                 .clone()
                 .or_else(|| c.email.as_deref().map(str::to_lowercase))
-                .or_else(|| Some(folded_name(&c.name)).filter(|k| !k.is_empty()))
-                .unwrap_or_default();
+                .unwrap_or_else(|| folded_name(&c.name));
             if key.is_empty() {
                 return;
             }
@@ -762,17 +761,18 @@ pub fn tap(person: &DockPerson, turn: &LiveTurn) -> Option<(LiveAction, String)>
 }
 
 #[cfg(test)]
+pub(super) fn member(name: &str, email: Option<&str>) -> RosterMember {
+    RosterMember {
+        name: name.into(),
+        email: email.map(Into::into),
+        is_self: false,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use broscribe_ipc::live::LiveSuggestion;
-
-    fn member(name: &str, email: Option<&str>) -> RosterMember {
-        RosterMember {
-            name: name.into(),
-            email: email.map(Into::into),
-            is_self: false,
-        }
-    }
 
     fn known(id: &str, name: &str, email: &str, voice: bool) -> KnownPerson {
         KnownPerson {
@@ -974,19 +974,23 @@ mod tests {
         assert_eq!(people[0].person_id.as_deref(), Some("p-new"));
     }
 
-    #[test]
-    fn order_is_first_seen_for_the_whole_recording() {
-        let p = |name: &str| DockPerson {
+    fn dock_person(name: &str, id: Option<&str>, email: Option<&str>) -> DockPerson {
+        DockPerson {
             key: folded_name(name),
             name: name.into(),
-            person_id: None,
-            email: None,
+            person_id: id.map(Into::into),
+            email: email.map(Into::into),
             sources: BTreeSet::new(),
             has_voice: false,
             hue: None,
             ambiguous: false,
             slot: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn order_is_first_seen_for_the_whole_recording() {
+        let p = |name: &str| dock_person(name, None, None);
         let mut order = Vec::new();
         let first = stable_order(&mut order, vec![p("Iris"), p("Noor")]);
         assert_eq!(names(&first), ["Iris", "Noor"]);
@@ -999,10 +1003,7 @@ mod tests {
         let fourth = stable_order(&mut order, vec![p("Ben"), p("Noor"), p("Iris")]);
         assert_eq!(names(&fourth), ["Iris", "Noor", "Ben"]);
         // Noor becomes a registered person: same slot, same key.
-        let noor = DockPerson {
-            person_id: Some("p-noor".into()),
-            ..p("Noor")
-        };
+        let noor = dock_person("Noor", Some("p-noor"), None);
         let fifth = stable_order(&mut order, vec![p("Ben"), noor, p("Iris")]);
         let slots: Vec<_> = fifth.iter().map(|p| (p.name.as_str(), p.slot)).collect();
         assert_eq!(slots, [("Iris", 0), ("Noor", 1), ("Ben", 2)]);
@@ -1319,17 +1320,7 @@ mod tests {
 
     #[test]
     fn an_exact_id_keeps_its_slot_before_a_name_takes_it() {
-        let p = |id: Option<&str>, email: Option<&str>| DockPerson {
-            key: "sam lee".into(),
-            name: "Sam Lee".into(),
-            person_id: id.map(Into::into),
-            email: email.map(Into::into),
-            sources: BTreeSet::new(),
-            has_voice: false,
-            hue: None,
-            ambiguous: false,
-            slot: 0,
-        };
+        let p = |id, email| dock_person("Sam Lee", id, email);
         let mut order = Vec::new();
         stable_order(
             &mut order,
@@ -1456,17 +1447,7 @@ mod tests {
 
     #[test]
     fn tap_names_confirms_or_does_nothing() {
-        let person = |id: Option<&str>, name: &str| DockPerson {
-            key: folded_name(name),
-            name: name.into(),
-            person_id: id.map(Into::into),
-            email: None,
-            sources: BTreeSet::new(),
-            has_voice: false,
-            hue: None,
-            ambiguous: false,
-            slot: 0,
-        };
+        let person = |id, name| dock_person(name, id, None);
         let tomas = person(Some("p-tomas"), "Tomás Reyes");
         let noor = person(None, "Noor Haddad");
         let sugg = suggested(

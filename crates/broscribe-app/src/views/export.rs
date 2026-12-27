@@ -952,7 +952,7 @@ mod tests {
 
     #[test]
     fn save_location_prefers_the_last_directory_and_refuses_library_aliases() {
-        use broscribe_platform::fakes::{FakeFileActions, FakePaths};
+        use broscribe_platform::fakes::FakePaths;
         let root = tempfile::tempdir().unwrap();
         let library = root.path().join("Library");
         let inside = library.join("exports");
@@ -972,20 +972,6 @@ mod tests {
             Some(previous.canonicalize().unwrap())
         );
         assert!(outside_library_parent(&library, &alias.join("Synthetic.md")).is_none());
-        let dest = previous.join("Synthetic.md");
-        let fake = FakeFileActions {
-            selected: Some(dest.clone()),
-            ..Default::default()
-        };
-        let dir = save_dir(&library, Some(&alias), &paths).unwrap();
-        let picked = fake.choose_save_path(&(), &dir, "Synthetic.md");
-        assert_eq!(
-            *fake.prompts.borrow(),
-            [(documents.canonicalize().unwrap(), "Synthetic.md".to_owned())]
-        );
-        drop(picked);
-        fake.reveal(&(), &dest);
-        assert_eq!(*fake.revealed.borrow(), [dest]);
     }
 
     #[test]
@@ -1168,21 +1154,8 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn a_saved_translation_is_offered_for_markdown_and_subtitles_until_lines_change(
-        cx: &mut TestAppContext,
-    ) {
+    fn add_translation(meeting: &mut Meeting) {
         use broscribe_core::schema::{TranscriptTranslation, TranslatedSegment, now, sha256_hex};
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("export.log");
-        let (app, lib, fixture) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
-            crate::test_support::append_log_line(&log, &req.full_joined());
-            if req.full_joined().contains(" --format md ") {
-                return Err(CliError::answered("invalid_input", "1 line changed"));
-            }
-            Ok(json!({"path": "x", "sections": ["transcript"], "omitted": []}))
-        });
-        let mut meeting = generated_meeting(&lib, &fixture.meeting);
         let segments = meeting.segments.iter().map(|s| TranslatedSegment {
             segment_id: s.id,
             track: s.track.clone(),
@@ -1197,10 +1170,27 @@ mod tests {
             destination: None,
             model: None,
             translated_at: now(),
-            source_fingerprint: broscribe_core::translation::source_fingerprint(&meeting),
+            source_fingerprint: broscribe_core::translation::source_fingerprint(meeting),
             segments: segments.collect(),
         };
         meeting.translations.insert("pt-BR".into(), translation);
+    }
+
+    #[gpui::test]
+    fn a_saved_translation_is_offered_for_markdown_and_subtitles_until_lines_change(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("export.log");
+        let (app, lib, fixture) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
+            crate::test_support::append_log_line(&log, &req.full_joined());
+            if req.full_joined().contains(" --format md ") {
+                return Err(CliError::answered("invalid_input", "1 line changed"));
+            }
+            Ok(json!({"path": "x", "sections": ["transcript"], "omitted": []}))
+        });
+        let mut meeting = generated_meeting(&lib, &fixture.meeting);
+        add_translation(&mut meeting);
         let mut edited = meeting.clone();
         edited.segments[0].text = "An edited synthetic line".into();
 
@@ -1346,6 +1336,16 @@ mod tests {
 
     #[gpui::test]
     fn saved_notes_are_separated_unchecked_and_isolated_in_export_specs(cx: &mut TestAppContext) {
+        fn note_choices(choices: &[SectionChoice]) -> (&SectionChoice, &SectionChoice) {
+            let find = |name: &str| {
+                choices
+                    .iter()
+                    .find(|c| c.label_in(Locale::EnUs) == name)
+                    .unwrap()
+            };
+            (find("Bookmarks and notes"), find("Saved notes"))
+        }
+
         // 1. Meeting with only Saved Notes: "Bookmarks and notes" is unavailable/unchecked,
         //    and "Saved notes" is shown as an available unchecked opt-in.
         let mut only_saved = Meeting::new(
@@ -1355,14 +1355,7 @@ mod tests {
         );
         only_saved.notes_body = Some("Private saved note".into());
         let choices = section_choices(&only_saved);
-        let timed = choices
-            .iter()
-            .find(|c| c.label_in(Locale::EnUs) == "Bookmarks and notes")
-            .unwrap();
-        let saved = choices
-            .iter()
-            .find(|c| c.label_in(Locale::EnUs) == "Saved notes")
-            .unwrap();
+        let (timed, saved) = note_choices(&choices);
         assert!(!timed.available && !timed.checked && !timed.saved_notes_only);
         assert!(saved.available && !saved.checked && saved.saved_notes_only);
         assert_eq!(saved.section, ExportSection::Notes);
@@ -1375,14 +1368,7 @@ mod tests {
             text: "Timed note".into(),
         });
         let choices = section_choices(&both);
-        let timed = choices
-            .iter()
-            .find(|c| c.label_in(Locale::EnUs) == "Bookmarks and notes")
-            .unwrap();
-        let saved = choices
-            .iter()
-            .find(|c| c.label_in(Locale::EnUs) == "Saved notes")
-            .unwrap();
+        let (timed, saved) = note_choices(&choices);
         assert!(timed.available && timed.checked);
         assert!(saved.available && !saved.checked);
 
@@ -1542,10 +1528,24 @@ mod tests {
         );
     }
 
+    fn count_notes_changes(
+        cx: &mut TestAppContext,
+        form: &gpui::Entity<ExportForm>,
+    ) -> (std::rc::Rc<std::cell::Cell<usize>>, gpui::Subscription) {
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = count.clone();
+        let subscription = cx.update(|cx| {
+            cx.subscribe(form, move |_, ev: &ExportEvent, _| {
+                if matches!(ev, ExportEvent::NotesChanged) {
+                    counter.set(counter.get() + 1);
+                }
+            })
+        });
+        (count, subscription)
+    }
+
     #[gpui::test]
     fn stale_translation_cannot_authorize_changed_saved_notes(cx: &mut TestAppContext) {
-        use broscribe_core::schema::{TranscriptTranslation, TranslatedSegment, now, sha256_hex};
-
         let dir = tempfile::tempdir().unwrap();
         let specs: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
         let specs_log = specs.clone();
@@ -1568,37 +1568,10 @@ mod tests {
         let mut meeting = generated_meeting(&lib, &s.meeting);
         meeting.notes_body = Some("Original saved notes".into());
         let opening_rev = ops::notes_body_revision(&meeting);
-        let segments = meeting.segments.iter().map(|seg| TranslatedSegment {
-            segment_id: seg.id,
-            track: seg.track.clone(),
-            start: seg.start,
-            end: seg.end,
-            source_text_sha256: sha256_hex(seg.text.as_bytes()),
-            text: "Linha sintética".into(),
-        });
-        meeting.translations.insert(
-            "pt-BR".into(),
-            TranscriptTranslation {
-                target_lang: "pt-BR".into(),
-                provider: "synthetic".into(),
-                destination: None,
-                model: None,
-                translated_at: now(),
-                source_fingerprint: broscribe_core::translation::source_fingerprint(&meeting),
-                segments: segments.collect(),
-            },
-        );
+        add_translation(&mut meeting);
 
         let form = cx.new(|_| ExportForm::new(app.clone(), meeting.clone()));
-        let notes_changed_events = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let event_counter = notes_changed_events.clone();
-        let _sub = cx.update(|cx| {
-            cx.subscribe(&form, move |_, ev: &ExportEvent, _| {
-                if matches!(ev, ExportEvent::NotesChanged) {
-                    event_counter.set(event_counter.get() + 1);
-                }
-            })
-        });
+        let (notes_changed_events, _sub) = count_notes_changes(cx, &form);
 
         // External edits change both a translated transcript line and Saved Notes.
         let mut edited = meeting.clone();
@@ -1650,15 +1623,7 @@ mod tests {
         // Even when Saved Notes was unchecked on the stale-translation attempt,
         // refreshing the meeting with changed Saved Notes still withholds the opt-in.
         let form2 = cx.new(|_| ExportForm::new(app, meeting));
-        let events2 = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let counter2 = events2.clone();
-        let _sub2 = cx.update(|cx| {
-            cx.subscribe(&form2, move |_, ev: &ExportEvent, _| {
-                if matches!(ev, ExportEvent::NotesChanged) {
-                    counter2.set(counter2.get() + 1);
-                }
-            })
-        });
+        let (events2, _sub2) = count_notes_changes(cx, &form2);
         form2.update(cx, |f, cx| {
             f.set_translation("pt-BR", cx);
             f.export(cx);

@@ -314,9 +314,6 @@ impl AppState {
         let task = cx.spawn(async move |this, cx| {
             while woken.next().await.is_some() {
                 let changes = take(&pending);
-                if changes.is_empty() {
-                    continue;
-                }
                 if this
                     .update(cx, |state, cx| state.library_changed(&changes, cx))
                     .is_err()

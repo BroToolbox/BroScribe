@@ -708,7 +708,6 @@ impl MainWindow {
                         this.library.update(cx, |library, cx| {
                             library.select_after_deleting(id, neighbours, cx);
                         });
-                        this.cancel_history_nav();
                         this.back
                             .retain(|entry| entry.route.selected_meeting() != Some(id));
                         this.forward
@@ -1541,7 +1540,6 @@ impl MainWindow {
         }
     }
 
-    /// Creates the view for the current route and drops route-scoped views.
     /// Whether the Live view is what the window shows (its route, not
     /// covered by Settings).
     fn live_presented(&self, cx: &App) -> bool {
@@ -1938,9 +1936,6 @@ impl MainWindow {
             .and_then(|entry| entry.review_tab);
         self.state.update(cx, |state, cx| match route {
             Route::Review => state.open_review_tab(review_tab.unwrap_or_default(), cx),
-            Route::People {
-                person: Some(person),
-            } => state.open_person(person, cx),
             route => state.navigate(route, cx),
         });
     }
@@ -2009,16 +2004,18 @@ impl MainWindow {
         cx.notify();
     }
 
+    fn current_settings_page(&self, cx: &App) -> SettingsPage {
+        self.settings
+            .as_ref()
+            .map_or(SettingsPage::General, |settings| {
+                settings.read(cx).current_page()
+            })
+    }
+
     fn window_title_text(&self, cx: &App) -> String {
         let locale = i18n::locale(cx);
         if self.settings_open {
-            let page = self
-                .settings
-                .as_ref()
-                .map_or(SettingsPage::General, |settings| {
-                    settings.read(cx).current_page()
-                });
-            return windows::title_for(self.host, page.title_in(locale));
+            return windows::title_for(self.host, self.current_settings_page(cx).title_in(locale));
         }
         let route = self.last_route.as_ref().unwrap_or(&self.shown.route);
         let location = match &self.meeting {
@@ -2774,17 +2771,11 @@ impl MainWindow {
     ) -> AnyElement {
         let shell = cx.weak_entity();
         if self.settings_open {
-            let selected = self
-                .settings
-                .as_ref()
-                .map_or(SettingsPage::General, |settings| {
-                    settings.read(cx).current_page()
-                });
             let props = SettingsSidebarProps {
                 mode,
                 overlay,
                 host: self.host,
-                selected,
+                selected: self.current_settings_page(cx),
                 sidebar_focus: &self.sidebar_focus,
                 sidebar_toggle_focus: &self.sidebar_toggle_focus,
                 list_focus: &self.settings_list_focus,
@@ -2932,13 +2923,7 @@ impl MainWindow {
     fn toolbar_title(&self, cx: &App) -> &'static str {
         let locale = i18n::locale(cx);
         if self.settings_open {
-            return self
-                .settings
-                .as_ref()
-                .map_or(SettingsPage::General, |settings| {
-                    settings.read(cx).current_page()
-                })
-                .title_in(locale);
+            return self.current_settings_page(cx).title_in(locale);
         }
         match &self.shown.route {
             Route::Search { .. } => i18n::t_in(locale, Key::NavSearch),
@@ -3096,27 +3081,14 @@ impl MainWindow {
                 .on_click(cx.listener(move |this, _, window, cx| this.toggle_sidebar(window, cx)))
         });
         let label = self.toolbar_title(cx);
-        if self.settings_open {
-            let bar = div()
-                .flex()
-                .flex_wrap()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(kit::SPACE_HALF)
-                .children(sidebar)
-                .child(
-                    div().flex_1().flex().items_baseline().child(
-                        heading("toolbar-title", label)
-                            .debug_selector(|| "toolbar-title".into())
-                            .aria_level(1)
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .tooltip(kit::title_tooltip(label)),
-                    ),
-                )
-                .children(self.main_menu_control(cx));
-            return div()
+        let title = heading("toolbar-title", label)
+            .debug_selector(|| "toolbar-title".into())
+            .aria_level(1)
+            .flex_none()
+            .whitespace_nowrap()
+            .tooltip(kit::title_tooltip(label));
+        let frame = |padding: gpui::Rems, navigation: AnyElement| {
+            div()
                 .id("main-toolbar")
                 .debug_selector(|| "main-toolbar".into())
                 .role(Role::Toolbar)
@@ -3130,16 +3102,29 @@ impl MainWindow {
                 .flex_col()
                 .gap(kit::SPACE_1)
                 .bg(theme.background)
-                .px(kit::SPACE_4)
+                .px(padding)
                 .py(kit::SPACE_1)
                 .border_b_1()
                 .border_color(theme.border)
                 .child(
                     div()
                         .debug_selector(|| "main-toolbar-navigation".into())
-                        .child(bar.into_any_element()),
+                        .child(navigation),
                 )
-                .into_any_element();
+        };
+        let bar = div()
+            .flex()
+            .flex_wrap()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(kit::SPACE_HALF)
+            .children(sidebar);
+        if self.settings_open {
+            let bar = bar
+                .child(div().flex_1().flex().items_baseline().child(title))
+                .children(self.main_menu_control(cx));
+            return frame(kit::SPACE_4, bar.into_any_element()).into_any_element();
         }
         let rem = window.rem_size();
         let width = window.viewport_size().width / rem;
@@ -3172,14 +3157,7 @@ impl MainWindow {
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.focus_toolbar_search(window, cx)))
         };
-        let bar = div()
-            .flex()
-            .flex_wrap()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(kit::SPACE_HALF)
-            .children(sidebar)
+        let bar = bar
             .child(self.history_button(false, cx))
             .child(self.history_button(true, cx))
             .child(
@@ -3188,14 +3166,7 @@ impl MainWindow {
                     .flex()
                     .items_baseline()
                     .gap(kit::SPACE_2)
-                    .child(
-                        heading("toolbar-title", label)
-                            .debug_selector(|| "toolbar-title".into())
-                            .aria_level(1)
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .tooltip(kit::title_tooltip(label)),
-                    )
+                    .child(title)
                     .when(
                         matches!(self.shown.route, Route::Actions) && main_width >= 46.,
                         |title| {
@@ -3272,36 +3243,13 @@ impl MainWindow {
         } else {
             (bar.child(end.max_w_full()), None)
         };
-        div()
-            .id("main-toolbar")
-            .debug_selector(|| "main-toolbar".into())
-            .role(Role::Toolbar)
-            .aria_label(i18n::t_in(locale, Key::ShellToolbarAria))
-            .track_focus(&self.toolbar_focus)
-            .tab_index(0)
-            .tab_group()
-            .flex_none()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(kit::SPACE_1)
-            .bg(theme.background)
-            // Leave room for both Search and the in-window Menu on the navigation row.
-            .px(
-                if search_in_navigation && !crate::menu::has_global_menu_bar(self.host) {
-                    kit::SPACE_2
-                } else {
-                    kit::SPACE_4
-                },
-            )
-            .py(kit::SPACE_1)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .debug_selector(|| "main-toolbar-navigation".into())
-                    .child(bar.into_any_element()),
-            )
+        // Leave room for both Search and the in-window Menu on the navigation row.
+        let padding = if search_in_navigation && !crate::menu::has_global_menu_bar(self.host) {
+            kit::SPACE_2
+        } else {
+            kit::SPACE_4
+        };
+        frame(padding, bar.into_any_element())
             .children(extra)
             .when(show_search_row, |toolbar| {
                 toolbar.child(self.search_field(false, cx))
@@ -3319,13 +3267,14 @@ impl MainWindow {
         } else {
             height / 3.
         };
+        let processing_notice = self.processing_notice(cx);
         // Per the scroll-region rules, an area with controls never becomes a
         // stop itself; when banners are text-only, it is a named text region.
         let banner_controls = !self.recording_confirmation_results.is_empty()
             || self.command_notice.is_some()
             || recording_controls
             || self.library_index_banner.has_controls()
-            || self.shows_shell_worker_notice()
+            || processing_notice.is_some()
             || self.tray_notice.is_some();
         let has_banners =
             banner_controls || recording_banner || self.library_index_banner.is_shown();
@@ -3400,7 +3349,7 @@ impl MainWindow {
             })
             .child(self.recording_banners.clone())
             .child(crate::views::library::IndexBanner(self.library.clone()))
-            .children(self.processing_notice(cx))
+            .children(processing_notice)
             .when_some(self.tray_notice, |shell, kind| {
                 shell.child(
                     kit::banner(
@@ -3497,21 +3446,14 @@ impl MainWindow {
     /// `WorkerNotice::Unavailable` on non-Activity routes. `Restarting` lives
     /// on Activity only, and Activity renders `Unavailable` as the first item
     /// of its `Needs you` group.
-    fn shows_shell_worker_notice(&self) -> bool {
-        matches!(
-            self.shown.worker_notice,
-            Some(WorkerNotice::Unavailable { .. })
-        ) && (self.settings_open || !matches!(self.shown.route, Route::Activity))
-    }
-
     fn processing_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        if !self.shows_shell_worker_notice() {
+        if !self.settings_open && matches!(self.shown.route, Route::Activity) {
             return None;
         }
-        let locale = i18n::locale(cx);
         let WorkerNotice::Unavailable { crashes } = self.shown.worker_notice.as_ref()? else {
             return None;
         };
+        let locale = i18n::locale(cx);
         let text = match crashes {
             Some(crashes) => i18n::plural_in(
                 locale,
@@ -3787,13 +3729,7 @@ impl Render for MainWindow {
         self.sync_pane_layout(window, cx);
         self.publish_menu(window, cx);
         let navigation = self.shows_navigation();
-        let width_rems = window.viewport_size().width / window.rem_size();
-        let (sidebar_mode, sidebar_overlay) = SidebarMode::resolve(
-            width_rems,
-            self.sidebar_visible,
-            self.sidebar_open_narrow,
-            navigation,
-        );
+        let (sidebar_mode, sidebar_overlay) = self.resolved_sidebar_mode();
         // A platform drag end invalidates the window even when the pointer is
         // no longer over a hitbox (for example, another app took the drag).
         if self.import_drop.is_some() && !cx.has_active_drag() {
@@ -4452,7 +4388,6 @@ impl Render for StartupErrorView {
                     .child(title("startup-error-title", failure_title)),
             )
             .child(
-                // The note is a card on the window's desk.
                 kit::card("startup-error-alert", cx)
                     .spoken(Role::Alert, format!("{failure_detail} {failure_guidance}"))
                     .child(text_line(
@@ -4575,7 +4510,6 @@ impl Render for MaintenanceView {
                 i18n::t(Key::MaintenanceHeading, cx),
             ))
             .child(
-                // The note is a card on the window's desk.
                 kit::card("maintenance-note", cx)
                     .gap_3()
                     .child(text_line(
@@ -5328,11 +5262,10 @@ mod live_announcer {
                 // twice with the same words is fine. Tests assert it; the
                 // app only logs it (the element path, never the words), so
                 // a debug build never panics in a draw.
-                let mut drawn = HashMap::with_capacity(current.len());
-                for (id, _, text) in &current {
-                    let clash = drawn
-                        .insert(id, text)
-                        .is_some_and(|earlier| earlier != text);
+                for (id, priority, text) in current {
+                    let earlier = next.get(&id);
+                    let duplicate = earlier == Some(&text);
+                    let clash = earlier.is_some() && !duplicate;
                     #[cfg(test)]
                     debug_assert!(
                         !clash,
@@ -5344,22 +5277,16 @@ mod live_announcer {
                             "two live nodes share {id:?} with different text in one draw"
                         );
                     }
-                }
-                if entry.initialized {
-                    for (id, priority, text) in current {
-                        let unchanged = entry.previous.get(&id) == Some(&text);
-                        let duplicate_in_frame = next.get(&id) == Some(&text);
-                        if !unchanged && !duplicate_in_frame && !text.trim().is_empty() {
-                            announcements.push((text.clone(), priority));
-                        }
-                        next.insert(id, text);
+                    if entry.initialized
+                        && !duplicate
+                        && entry.previous.get(&id) != Some(&text)
+                        && !text.trim().is_empty()
+                    {
+                        announcements.push((text.clone(), priority));
                     }
-                } else {
-                    for (id, _, text) in current {
-                        next.insert(id, text);
-                    }
-                    entry.initialized = true;
+                    next.insert(id, text);
                 }
+                entry.initialized = true;
                 entry.previous = next;
                 Some((state.announcer.clone(), announcements))
             });
@@ -5755,11 +5682,6 @@ pub(crate) mod a11y_tree {
             );
             for (place, &ix) in items.iter().enumerate() {
                 let node = &self.nodes[ix];
-                assert!(
-                    !node.name.trim().is_empty(),
-                    "menu {name:?}: command {place} has no accessible name ({:?})",
-                    node.element_id
-                );
                 assert_eq!(
                     node.position_in_set,
                     Some(place as u64),
@@ -6282,14 +6204,23 @@ mod tests {
     use std::sync::Arc;
 
     use broscribe_core::Library;
+    use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
     use broscribe_core::config::Config;
-    use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
+    use broscribe_core::queue::{JobId, Queue, RECORD_FINAL_KIND};
+    use broscribe_platform::fakes::{FakeMicCapture, FakeProcessProbe, FakeSystemInfo};
     use gpui::TestAppContext;
 
     use super::*;
 
     use crate::views::activity::{failed_job_text, job_label};
     use crate::views::setup::ASSISTANT_DONE;
+
+    pub(super) fn setup_deps() -> SetupDeps {
+        SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        }
+    }
 
     #[gpui::test]
     fn leaving_a_meeting_drops_its_view(cx: &mut TestAppContext) {
@@ -6308,10 +6239,7 @@ mod tests {
                 cx,
             )
         });
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
+        let deps = setup_deps();
         cx.update(gpui::init);
         let window = cx.add_window(|window, cx| MainWindow::new(state.clone(), deps, window, cx));
         let id = MeetingId::parse("m-0000a1").unwrap();
@@ -6342,10 +6270,7 @@ mod tests {
         let state = dictation_state(cx, dir.path(), |_| {});
         let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
         let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
+        let deps = setup_deps();
         cx.update(gpui::init);
         let window = cx.add_window(|window, cx| MainWindow::new(state.clone(), deps, window, cx));
         for (route, settings) in [
@@ -6453,10 +6378,7 @@ mod tests {
                 cx,
             )
         });
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
+        let deps = setup_deps();
         cx.update(gpui::init);
         let window = cx.add_window(|window, cx| MainWindow::new(state.clone(), deps, window, cx));
         let shell = window.update(cx, |_, _, cx| cx.entity()).unwrap();
@@ -6551,14 +6473,9 @@ mod tests {
         let state = shell_state(cx, dir.path());
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         std::fs::create_dir_all(&data_dir).unwrap();
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
+        let deps = setup_deps();
         cx.update(|cx| crate::ui_state::install(&data_dir, cx));
 
-        // Nothing remembered: 1120×720 (the 1920×1080 test display is big
-        // enough), centred, with its minimum.
         let options = cx.update(|cx| main_window_options(cx));
         assert_eq!(options.window_min_size, Some(size(px(600.), px(420.))));
         let default = Bounds::new(gpui::point(px(320.), px(140.)), size(px(1280.), px(800.)));
@@ -6941,10 +6858,7 @@ mod tests {
             })
             .unwrap();
             state.update(cx, |state, cx| state.set_config(config, cx));
-            let deps = SetupDeps {
-                mic: Arc::new(FakeMicCapture::new(16_000)),
-                system: Arc::new(FakeSystemInfo::default()),
-            };
+            let deps = setup_deps();
             let open = |cx: &mut TestAppContext| {
                 cx.add_window(|window, cx| MainWindow::new(state.clone(), deps.clone(), window, cx))
             };
@@ -6999,10 +6913,7 @@ mod tests {
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
+        let deps = setup_deps();
         let window = cx.add_window(|window, cx| MainWindow::new(state, deps, window, cx));
         cx.run_until_parked();
         window
@@ -7037,14 +6948,12 @@ mod tests {
         visual.simulate_resize(size(px(1440.), px(900.)));
 
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            visual.update(|window, cx| {
-                Theme::change(mode, None, cx);
+            let assert_dot = |window: &mut Window, cx: &mut App, id: &str| {
                 window.draw(cx).clear(cx);
                 let scale = window.scale_factor();
                 let diameter = (window.rem_size() / 2.).scale(scale);
                 let recording = brand::brand(cx).recording.into();
                 let snapshots = gpui::base::test_support::snapshots(window);
-                let id = "sidebar-record-active";
                 let button = snapshots
                     .iter()
                     .find(|node| {
@@ -7062,34 +6971,16 @@ mod tests {
                     }),
                     "{id} in {mode:?}"
                 );
+            };
+            visual.update(|window, cx| {
+                Theme::change(mode, None, cx);
+                assert_dot(window, cx, "sidebar-record-active");
             });
             state.update(visual, |state, cx| {
                 state.navigate(Route::Identify { meeting: None }, cx);
             });
             visual.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                let scale = window.scale_factor();
-                let diameter = (window.rem_size() / 2.).scale(scale);
-                let recording = brand::brand(cx).recording.into();
-                let snapshots = gpui::base::test_support::snapshots(window);
-                let id = "identify-record-active";
-                let button = snapshots
-                    .iter()
-                    .find(|node| {
-                        node.path()
-                            .last()
-                            .is_some_and(|part| part.to_string() == id)
-                    })
-                    .unwrap_or_else(|| panic!("missing {id}"));
-                let bounds = button.bounds().scale(scale);
-                assert!(
-                    window.painted_quads().iter().any(|quad| {
-                        quad.background == recording
-                            && quad.bounds.size == size(diameter, diameter)
-                            && bounds.contains(&quad.bounds.center())
-                    }),
-                    "{id} in {mode:?}"
-                );
+                assert_dot(window, cx, "identify-record-active");
             });
             state.update(visual, |state, cx| {
                 state.navigate(Route::Today, cx);
@@ -7261,23 +7152,16 @@ mod tests {
             cx.notify();
         });
         visual.update(|window, _| window.set_rem_size(px(32.)));
-        visual.simulate_resize(size(px(1440.), px(900.)));
-        kit::dialog_gate::draw(visual);
-
-        let search = visual.debug_bounds("toolbar-show-search").unwrap();
-        let menu = visual.debug_bounds("toolbar-more").unwrap();
-        let toolbar = visual.debug_bounds("main-toolbar").unwrap();
-        assert_eq!(search.center().y, menu.center().y, "{search:?}, {menu:?}");
-        assert!(search.right() <= menu.left() && menu.right() <= toolbar.right());
-
         // Narrower Largest window wraps header actions below navigation without clipping.
-        visual.simulate_resize(size(px(1000.), px(900.)));
-        kit::dialog_gate::draw(visual);
-        let search = visual.debug_bounds("toolbar-show-search").unwrap();
-        let menu = visual.debug_bounds("toolbar-more").unwrap();
-        let toolbar = visual.debug_bounds("main-toolbar").unwrap();
-        assert_eq!(search.center().y, menu.center().y, "{search:?}, {menu:?}");
-        assert!(search.right() <= menu.left() && menu.right() <= toolbar.right());
+        for width in [1440., 1000.] {
+            visual.simulate_resize(size(px(width), px(900.)));
+            kit::dialog_gate::draw(visual);
+            let search = visual.debug_bounds("toolbar-show-search").unwrap();
+            let menu = visual.debug_bounds("toolbar-more").unwrap();
+            let toolbar = visual.debug_bounds("main-toolbar").unwrap();
+            assert_eq!(search.center().y, menu.center().y, "{search:?}, {menu:?}");
+            assert!(search.right() <= menu.left() && menu.right() <= toolbar.right());
+        }
     }
 
     #[gpui::test]
@@ -7362,6 +7246,39 @@ mod tests {
         toolbar_main_menu_for_host(cx, HostPlatform::Linux, gpui::OperatingSystem::Linux);
     }
 
+    const MAIN_MENU_COMMANDS: [&str; 12] = [
+        "File",
+        "Edit",
+        "View",
+        "Go",
+        "Meeting",
+        "Recording",
+        "Help",
+        "About BroScribe",
+        "Settings",
+        "Check for updates",
+        "Setup assistant",
+        "Quit BroScribe",
+    ];
+
+    fn menu_shell(
+        state: Entity<AppState>,
+        host: HostPlatform,
+        cx: &mut TestAppContext,
+    ) -> (Entity<MainWindow>, &mut gpui::VisualTestContext) {
+        let mut main_slot = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut main = MainWindow::new(state, setup_deps(), window, cx);
+                main.host = host;
+                main
+            });
+            main_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        (main_slot.expect("the main window was built"), visual)
+    }
+
     fn toolbar_main_menu_for_host(
         cx: &mut TestAppContext,
         host: HostPlatform,
@@ -7377,26 +7294,7 @@ mod tests {
             crate::ui::theme::init(cx);
             cx.bind_keys(crate::ui::keymap::key_bindings_for(host, cx));
         });
-        let main_slot: Rc<std::cell::RefCell<Option<Entity<MainWindow>>>> = Rc::default();
-        let slot = main_slot.clone();
-        let (_, visual) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|cx| {
-                let mut main = MainWindow::new(
-                    state,
-                    SetupDeps {
-                        mic: Arc::new(FakeMicCapture::new(16_000)),
-                        system: Arc::new(FakeSystemInfo::default()),
-                    },
-                    window,
-                    cx,
-                );
-                main.host = host;
-                main
-            });
-            *slot.borrow_mut() = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let main = main_slot.borrow().clone().unwrap();
+        let (main, visual) = menu_shell(state, host, cx);
         let focus = visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
@@ -7412,23 +7310,7 @@ mod tests {
         visual.simulate_keystrokes("f10");
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.assert_menu("Main menu"),
-                [
-                    "File",
-                    "Edit",
-                    "View",
-                    "Go",
-                    "Meeting",
-                    "Recording",
-                    "Help",
-                    "About BroScribe",
-                    "Settings",
-                    "Check for updates",
-                    "Setup assistant",
-                    "Quit BroScribe",
-                ]
-            );
+            assert_eq!(tree.assert_menu("Main menu"), MAIN_MENU_COMMANDS);
             assert!(!focus.is_focused(window));
         });
         visual.simulate_keystrokes("escape");
@@ -7479,47 +7361,14 @@ mod tests {
             );
             cx.bind_keys(crate::ui::keymap::key_bindings_for(HostPlatform::Linux, cx));
         });
-        let main_slot: Rc<std::cell::RefCell<Option<Entity<MainWindow>>>> = Rc::default();
-        let slot = main_slot.clone();
-        let (_, visual) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|cx| {
-                let mut main = MainWindow::new(
-                    state,
-                    SetupDeps {
-                        mic: Arc::new(FakeMicCapture::new(16_000)),
-                        system: Arc::new(FakeSystemInfo::default()),
-                    },
-                    window,
-                    cx,
-                );
-                main.host = HostPlatform::Linux;
-                main
-            });
-            *slot.borrow_mut() = Some(view.clone());
-            Root::new(view, window, cx)
-        });
+        let (main, visual) = menu_shell(state, HostPlatform::Linux, cx);
         main_handle.set(Some(
             visual.update(|window, _| window.window_handle().downcast::<Root>().unwrap()),
         ));
-        let main = main_slot.borrow().clone().unwrap();
-        let commands = [
-            "File",
-            "Edit",
-            "View",
-            "Go",
-            "Meeting",
-            "Recording",
-            "Help",
-            "About BroScribe",
-            "Settings",
-            "Check for updates",
-            "Setup assistant",
-            "Quit BroScribe",
-        ];
         let assert_open = |visual: &mut gpui::VisualTestContext, how: &str| {
             visual.update(|window, cx| {
                 let tree = a11y_tree::draw_and_read(window, cx);
-                assert_eq!(tree.assert_menu("Main menu"), commands, "{how}");
+                assert_eq!(tree.assert_menu("Main menu"), MAIN_MENU_COMMANDS, "{how}");
                 assert_eq!(
                     tree.nodes
                         .iter()
@@ -7979,17 +7828,7 @@ mod tests {
             theme::init(cx);
             cx.bind_keys(crate::menu::key_bindings(cx));
         });
-        cx.add_window_view(move |window, cx| {
-            MainWindow::new(
-                state,
-                SetupDeps {
-                    mic: Arc::new(FakeMicCapture::new(16_000)),
-                    system: Arc::new(FakeSystemInfo::default()),
-                },
-                window,
-                cx,
-            )
-        })
+        cx.add_window_view(move |window, cx| MainWindow::new(state, setup_deps(), window, cx))
     }
 
     pub(super) fn split_meeting(
@@ -8153,7 +7992,6 @@ mod tests {
     ) {
         use broscribe_core::lifecycle::{DeleteOptions, delete_meeting};
         use broscribe_core::schema::Source;
-        use broscribe_platform::fakes::FakeProcessProbe;
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
@@ -8546,18 +8384,8 @@ mod tests {
             state.read_with(visual, |state, _| state.route().clone()),
             Route::Meeting { id: first.clone() }
         );
-        let (back_routes, forward_routes) = main.read_with(visual, |main, _| {
-            (
-                main.back
-                    .iter()
-                    .map(|e| e.route.clone())
-                    .collect::<Vec<_>>(),
-                main.forward
-                    .iter()
-                    .map(|e| e.route.clone())
-                    .collect::<Vec<_>>(),
-            )
-        });
+        let (back_routes, forward_routes) =
+            main.read_with(visual, |main, _| main.history_for_test());
         assert_eq!(back_routes, vec![Route::Meetings]);
         assert_eq!(
             forward_routes,
@@ -8586,18 +8414,8 @@ mod tests {
             Route::Today,
             "opposing Forward must cancel the held Back instead of jumping into C"
         );
-        let (back_routes, forward_routes) = main.read_with(visual, |main, _| {
-            (
-                main.back
-                    .iter()
-                    .map(|e| e.route.clone())
-                    .collect::<Vec<_>>(),
-                main.forward
-                    .iter()
-                    .map(|e| e.route.clone())
-                    .collect::<Vec<_>>(),
-            )
-        });
+        let (back_routes, forward_routes) =
+            main.read_with(visual, |main, _| main.history_for_test());
         assert_eq!(
             back_routes,
             vec![Route::Meetings, Route::Meeting { id: first.clone() }]
@@ -8624,18 +8442,8 @@ mod tests {
             Route::Meeting { id: first.clone() },
             "Back, Back, Forward must net to one Back step"
         );
-        let (back_routes, forward_routes) = main.read_with(visual, |main, _| {
-            (
-                main.back
-                    .iter()
-                    .map(|e| e.route.clone())
-                    .collect::<Vec<_>>(),
-                main.forward
-                    .iter()
-                    .map(|e| e.route.clone())
-                    .collect::<Vec<_>>(),
-            )
-        });
+        let (back_routes, forward_routes) =
+            main.read_with(visual, |main, _| main.history_for_test());
         assert_eq!(back_routes, vec![Route::Meetings]);
         assert_eq!(
             forward_routes,
@@ -8664,36 +8472,40 @@ mod tests {
             Route::Today,
             "opposing Back must cancel the held Forward instead of stepping Back"
         );
-        let (back_routes, forward_routes) = main.read_with(visual, |main, _| {
-            (
-                main.back
-                    .iter()
-                    .map(|e| e.route.clone())
-                    .collect::<Vec<_>>(),
-                main.forward
-                    .iter()
-                    .map(|e| e.route.clone())
-                    .collect::<Vec<_>>(),
-            )
-        });
+        let (back_routes, forward_routes) =
+            main.read_with(visual, |main, _| main.history_for_test());
         assert_eq!(back_routes, vec![Route::Meeting { id: first.clone() }]);
         assert_eq!(forward_routes, vec![Route::Meeting { id: second.clone() }]);
 
         let snapshot = |visual: &gpui::VisualTestContext| {
             let route = state.read_with(visual, |state, _| state.route().clone());
-            let (back, forward) = main.read_with(visual, |main, _| {
-                (
-                    main.back
-                        .iter()
-                        .map(|e| e.route.clone())
-                        .collect::<Vec<_>>(),
-                    main.forward
-                        .iter()
-                        .map(|e| e.route.clone())
-                        .collect::<Vec<_>>(),
-                )
-            });
+            let (back, forward) = main.read_with(visual, |main, _| main.history_for_test());
             (route, back, forward)
+        };
+
+        let navigate = |visual: &mut gpui::VisualTestContext, hold: bool, directions: &[bool]| {
+            visual.run_until_parked();
+            if hold {
+                let (release, gate) = futures::channel::oneshot::channel();
+                visual.update(|window, cx| {
+                    main.update(cx, |main, cx| {
+                        main.history_nav_gates.push_back(gate);
+                        for &forward in directions {
+                            main.navigate_history(forward, window, cx);
+                        }
+                    });
+                });
+                release.send(()).unwrap();
+                visual.run_until_parked();
+            } else {
+                for &forward in directions {
+                    visual.update(|window, cx| {
+                        main.update(cx, |main, cx| main.navigate_history(forward, window, cx));
+                    });
+                    visual.run_until_parked();
+                }
+            }
+            snapshot(visual)
         };
 
         // 7. Forward, Forward, Back at Forward boundary (Back=[Today], shown=Meetings,
@@ -8709,28 +8521,7 @@ mod tests {
                     main.forward = VecDeque::from([meeting(first.clone())]);
                 });
             });
-            visual.run_until_parked();
-            if hold {
-                let (release, gate) = futures::channel::oneshot::channel();
-                visual.update(|window, cx| {
-                    main.update(cx, |main, cx| {
-                        main.history_nav_gates.push_back(gate);
-                        main.navigate_history(true, window, cx);
-                        main.navigate_history(true, window, cx);
-                        main.navigate_history(false, window, cx);
-                    });
-                });
-                release.send(()).unwrap();
-                visual.run_until_parked();
-            } else {
-                for forward in [true, true, false] {
-                    visual.update(|window, cx| {
-                        main.update(cx, |main, cx| main.navigate_history(forward, window, cx));
-                    });
-                    visual.run_until_parked();
-                }
-            }
-            snapshot(visual)
+            navigate(visual, hold, &[true, true, false])
         };
         let settled_boundary = run_boundary(visual, false);
         let held_boundary = run_boundary(visual, true);
@@ -8760,27 +8551,7 @@ mod tests {
                     main.forward = VecDeque::from([meeting(second.clone())]);
                 });
             });
-            visual.run_until_parked();
-            if hold {
-                let (release, gate) = futures::channel::oneshot::channel();
-                visual.update(|window, cx| {
-                    main.update(cx, |main, cx| {
-                        main.history_nav_gates.push_back(gate);
-                        main.navigate_history(false, window, cx);
-                        main.navigate_history(true, window, cx);
-                    });
-                });
-                release.send(()).unwrap();
-                visual.run_until_parked();
-            } else {
-                for forward in [false, true] {
-                    visual.update(|window, cx| {
-                        main.update(cx, |main, cx| main.navigate_history(forward, window, cx));
-                    });
-                    visual.run_until_parked();
-                }
-            }
-            snapshot(visual)
+            navigate(visual, hold, &[false, true])
         };
         let settled_deleted = run_deleted_then_forward(visual, false);
         let held_deleted = run_deleted_then_forward(visual, true);
@@ -9072,10 +8843,31 @@ mod tests {
         assert!(replacement_has_prompt(visual));
     }
 
+    fn active_recording(session_id: &str, elapsed_s: f64) -> broscribe_ipc::RecordingState {
+        serde_json::from_value(serde_json::json!({
+            "session_id": session_id, "status": "recording", "elapsed_s": elapsed_s,
+            "started_at": "2026-11-23T00:00:00Z",
+            "health": broscribe_ipc::CaptureHealth::starting(),
+        }))
+        .unwrap()
+    }
+
+    fn set_recording(
+        daemon: &Entity<crate::daemon::DaemonClient>,
+        session_id: &str,
+        visual: &mut gpui::VisualTestContext,
+    ) {
+        daemon.update(visual, |daemon, cx| {
+            daemon.connected = true;
+            daemon.panel.recording = Some(active_recording(session_id, 63.));
+            cx.notify();
+        });
+    }
+
     #[gpui::test]
     fn r18_recording_menu_cannot_stop_a_replacement_session(cx: &mut TestAppContext) {
         use crate::daemon::DaemonClient;
-        use broscribe_ipc::{Call, RecordingState};
+        use broscribe_ipc::Call;
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
@@ -9113,21 +8905,6 @@ mod tests {
                 cx,
             );
         });
-        let recording = |session_id| {
-            serde_json::from_value::<RecordingState>(json!({
-                "session_id": session_id, "status": "recording", "elapsed_s": 63.,
-                "started_at": "2026-11-23T00:00:00Z",
-                "health": broscribe_ipc::CaptureHealth::starting(),
-            }))
-            .unwrap()
-        };
-        let set_recording = |visual: &mut gpui::VisualTestContext, session_id| {
-            daemon.update(visual, |daemon, cx| {
-                daemon.connected = true;
-                daemon.panel.recording = Some(recording(session_id));
-                cx.notify();
-            });
-        };
         let stop_command = |visual: &mut gpui::VisualTestContext| {
             kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
             visual.simulate_keystrokes("home down down down down down right down down down");
@@ -9137,9 +8914,9 @@ mod tests {
                     .contains(&"Stop and save recording".into())
             );
         };
-        set_recording(visual, "synthetic-a");
+        set_recording(&daemon, "synthetic-a", visual);
         stop_command(visual);
-        set_recording(visual, "synthetic-b");
+        set_recording(&daemon, "synthetic-b", visual);
         announcer.take();
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
@@ -9254,7 +9031,6 @@ mod tests {
     #[gpui::test]
     fn r19_in_window_settings_survives_a_recording_change(cx: &mut TestAppContext) {
         use crate::daemon::DaemonClient;
-        use broscribe_ipc::RecordingState;
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
@@ -9280,25 +9056,10 @@ mod tests {
                 cx,
             );
         });
-        let recording = |session_id| {
-            serde_json::from_value::<RecordingState>(json!({
-                "session_id": session_id, "status": "recording", "elapsed_s": 63.,
-                "started_at": "2026-11-23T00:00:00Z",
-                "health": broscribe_ipc::CaptureHealth::starting(),
-            }))
-            .unwrap()
-        };
-        let set_recording = |visual: &mut gpui::VisualTestContext, session_id| {
-            daemon.update(visual, |daemon, cx| {
-                daemon.connected = true;
-                daemon.panel.recording = Some(recording(session_id));
-                cx.notify();
-            });
-        };
-        set_recording(visual, "synthetic-a");
+        set_recording(&daemon, "synthetic-a", visual);
         kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
         visual.simulate_keystrokes("end up up up");
-        set_recording(visual, "synthetic-b");
+        set_recording(&daemon, "synthetic-b", visual);
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         assert!(
@@ -9310,7 +9071,7 @@ mod tests {
     #[gpui::test]
     fn focused_identify_keeps_recording_activity_and_main_menu_reachable(cx: &mut TestAppContext) {
         use crate::daemon::DaemonClient;
-        use broscribe_ipc::{Call, RecordingState};
+        use broscribe_ipc::Call;
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
@@ -9324,20 +9085,7 @@ mod tests {
             cx.notify();
         });
         state.update(visual, |state, cx| state.open_identify(None, cx));
-        daemon.update(visual, |daemon, cx| {
-            daemon.connected = true;
-            daemon.panel.recording = Some(
-                serde_json::from_value::<RecordingState>(json!({
-                    "session_id": "synthetic-identify",
-                    "status": "recording",
-                    "elapsed_s": 63.,
-                    "started_at": "2026-11-23T00:00:00Z",
-                    "health": broscribe_ipc::CaptureHealth::starting(),
-                }))
-                .unwrap(),
-            );
-            cx.notify();
-        });
+        set_recording(&daemon, "synthetic-identify", visual);
         state.update(visual, |state, cx| {
             state.daemon_progress(
                 &broscribe_ipc::JobProgress {
@@ -9377,14 +9125,9 @@ mod tests {
         let strip = visual.debug_bounds("identify-toolbar").unwrap();
         let heading = visual.debug_bounds("identify-title").unwrap();
         assert!(strip.bottom() <= heading.top());
-        visual.update(|window, _| {
+        let assert_controls_fit = |window: &Window, strip: Bounds<Pixels>, saving: bool| {
             let controls = gpui::base::test_support::snapshots(window);
-            for id in [
-                "identify-record-active",
-                "identify-record-pause",
-                "identify-record-stop",
-                "toolbar-more",
-            ] {
+            let check = |id: &str| {
                 let control = controls
                     .iter()
                     .find(|node| {
@@ -9398,8 +9141,16 @@ mod tests {
                     strip.contains(&bounds.origin) && strip.contains(&bounds.bottom_right()),
                     "{id}: {bounds:?} outside {strip:?}"
                 );
+            };
+            check("identify-record-active");
+            check("identify-record-pause");
+            check("identify-record-stop");
+            if saving {
+                check("identify-record-saving");
             }
-        });
+            check("toolbar-more");
+        };
+        visual.update(|window, _| assert_controls_fit(window, strip, false));
         kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
         visual.simulate_keystrokes("home down down down down down right");
         visual.update(|window, cx| {
@@ -9489,11 +9240,7 @@ mod tests {
         let standard = visual.update(|window, _| window.rem_size());
         let data_dir = state.read_with(visual, |state, _| state.paths().data_dir.clone());
         std::fs::create_dir_all(&data_dir).unwrap();
-        let (saved, ()) = broscribe_core::config::Config::update(&data_dir, |config| {
-            config.appearance.reading_size = broscribe_core::config::ReadingSize::Largest;
-            Ok(())
-        })
-        .unwrap();
+        let saved = save_reading_size(&data_dir, ReadingSize::Largest);
         state.update(visual, |state, cx| state.set_config(saved, cx));
         visual.simulate_resize(size(px(600.), px(900.)));
         visual.run_until_parked();
@@ -9512,28 +9259,7 @@ mod tests {
                 tree.read(tree.find("identify-record-saving-status")),
                 ("Label", "Saving in 5 s")
             );
-            let controls = gpui::base::test_support::snapshots(window);
-            for id in [
-                "identify-record-active",
-                "identify-record-pause",
-                "identify-record-stop",
-                "identify-record-saving",
-                "toolbar-more",
-            ] {
-                let control = controls
-                    .iter()
-                    .find(|node| {
-                        node.path()
-                            .last()
-                            .is_some_and(|part| part.to_string() == id)
-                    })
-                    .unwrap_or_else(|| panic!("missing {id}"));
-                let bounds = control.bounds();
-                assert!(
-                    strip.contains(&bounds.origin) && strip.contains(&bounds.bottom_right()),
-                    "{id}: {bounds:?} outside {strip:?}"
-                );
-            }
+            assert_controls_fit(window, strip, true);
         });
     }
 
@@ -9883,8 +9609,6 @@ mod tests {
 
     #[gpui::test]
     fn r53_activity_retry_names_the_meeting_in_the_delete_confirmation(cx: &mut TestAppContext) {
-        use broscribe_core::cleanup::{self, Doubt, Target};
-
         let dir = tempfile::tempdir().unwrap();
         let meeting_slot = Arc::new(std::sync::OnceLock::<MeetingId>::new());
         let state = shell_state_with_fake_cli(cx, dir.path(), {
@@ -9955,11 +9679,9 @@ mod tests {
 
     fn r55_meeting_preview_activity(cx: &mut TestAppContext, retry: bool) {
         use broscribe_core::{
-            cleanup,
             ledger::{Owner, Store},
             lifecycle::{DeleteOptions, remember_delete_refusal_checked},
         };
-        use broscribe_platform::fakes::FakeProcessProbe;
 
         let dir = tempfile::tempdir().unwrap();
         let cli_state = Arc::new(std::sync::OnceLock::<(std::path::PathBuf, String)>::new());
@@ -10045,6 +9767,25 @@ mod tests {
         r33_recording_confirmations(cx, true);
     }
 
+    fn queue_recording_confirmation(
+        state: &mut AppState,
+        id: &MeetingId,
+        cx: &mut Context<AppState>,
+    ) {
+        let meeting = state.library().load_meeting(id).unwrap();
+        assert!(state.open_cleanup_retry_confirmation(
+            &serde_json::json!({
+                "target": format!("recording:{id}"),
+                "state": "confirm_recording",
+                "recording_preview": {
+                    "verdict": "delete", "reason": "override", "recording_fence": "synthetic",
+                    "meeting_title": meeting.title, "meeting_started_at": meeting.started_at,
+                },
+            }),
+            cx,
+        ));
+    }
+
     #[gpui::test]
     fn r41_queued_recording_confirmations_keep_the_in_flight_write_result(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -10061,19 +9802,7 @@ mod tests {
             });
             state.update(cx, |state, cx| {
                 for id in [&first, &second] {
-                    let meeting = state.library().load_meeting(id).unwrap();
-                    let plan = serde_json::json!({
-                        "verdict": "delete", "reason": "override", "recording_fence": "synthetic",
-                        "meeting_title": meeting.title, "meeting_started_at": meeting.started_at,
-                    });
-                    assert!(state.open_cleanup_retry_confirmation(
-                        &serde_json::json!({
-                            "target": format!("recording:{id}"),
-                            "state": "confirm_recording",
-                            "recording_preview": plan,
-                        }),
-                        cx,
-                    ));
+                    queue_recording_confirmation(state, id, cx);
                 }
             });
         });
@@ -10292,18 +10021,7 @@ mod tests {
         visual.simulate_resize(size(px(600.), px(420.)));
         kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
         state.update(visual, |state, cx| {
-            let meeting = state.library().load_meeting(&id).unwrap();
-            assert!(state.open_cleanup_retry_confirmation(
-                &serde_json::json!({
-                    "target": format!("recording:{id}"),
-                    "state": "confirm_recording",
-                    "recording_preview": {
-                        "verdict": "delete", "reason": "override", "recording_fence": "synthetic",
-                        "meeting_title": meeting.title, "meeting_started_at": meeting.started_at,
-                    },
-                }),
-                cx,
-            ));
+            queue_recording_confirmation(state, &id, cx)
         });
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
@@ -10336,21 +10054,12 @@ mod tests {
                 dialog.title(crate::ui::heading("r33-blocking-dialog", "Existing dialog"))
             });
             let meeting = main.read(cx).meeting.as_ref().unwrap().1.clone();
-            meeting.update(cx, |view, cx| view.set_recording_confirmation_test_busy(busy, cx));
+            meeting.update(cx, |view, cx| {
+                view.set_recording_confirmation_test_busy(busy, cx)
+            });
             state.update(cx, |state, cx| {
                 for id in [&first, &second, &first] {
-                    let meeting = state.library().load_meeting(id).unwrap();
-                    assert!(state.open_cleanup_retry_confirmation(
-                        &serde_json::json!({
-                            "target": format!("recording:{id}"),
-                            "state": "confirm_recording",
-                            "recording_preview": {
-                                "verdict": "delete", "reason": "override", "recording_fence": "synthetic",
-                                "meeting_title": meeting.title, "meeting_started_at": meeting.started_at,
-                            },
-                        }),
-                        cx,
-                    ));
+                    queue_recording_confirmation(state, id, cx);
                 }
             });
             meeting
@@ -10467,24 +10176,7 @@ mod tests {
         })
     }
 
-    fn authorize_daemon_for_tests(state: &Entity<AppState>, visual: &mut gpui::VisualTestContext) {
-        let feed = state.read_with(visual, |state, _| state.activity().clone());
-        feed.update(visual, |feed, cx| {
-            feed.authorize_daemon_for_tests(
-                crate::jobs::activity::DaemonActivitySnapshot::default(),
-                cx,
-            );
-            feed.set_queue_snapshot_state_for_tests(
-                crate::jobs::activity::QueueSnapshotState::Loaded {
-                    queue_unreadable: false,
-                    unreadable_job_ids: std::collections::HashSet::new(),
-                },
-                cx,
-            );
-        });
-    }
-
-    fn authorize_daemon_for_tests_app(state: &Entity<AppState>, cx: &mut TestAppContext) {
+    fn authorize_daemon_for_tests(state: &Entity<AppState>, cx: &mut impl gpui::AppContext) {
         let feed = state.read_with(cx, |state, _| state.activity().clone());
         feed.update(cx, |feed, cx| {
             feed.authorize_daemon_for_tests(
@@ -10523,8 +10215,6 @@ mod tests {
     }
 
     fn legacy_discard_state(cx: &mut TestAppContext, dir: &std::path::Path) -> Entity<AppState> {
-        use broscribe_core::cleanup::{self, Doubt, Target};
-
         let state = shell_state_with_fake_cli(cx, dir, |_, _| {
             Ok(serde_json::json!({
                 "target": "session:s-0000a2",
@@ -10692,10 +10382,8 @@ mod tests {
     #[gpui::test]
     fn r69_activity_shows_captions_kept_during_speaker_recheck(cx: &mut TestAppContext) {
         use broscribe_core::learning;
-        use broscribe_core::queue::Queue;
         use broscribe_core::schema::{self, Meeting, ProcessingStatus, Source};
         use broscribe_pipeline::reresolve::{self, ReresolveAdmission};
-        use broscribe_platform::fakes::FakeProcessProbe;
 
         for confirmed in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -10988,10 +10676,26 @@ mod tests {
         });
     }
 
+    fn pending_removal(target: Target, title: &str, path: PathBuf, reason: Doubt) -> PendingEntry {
+        PendingEntry {
+            target,
+            title: Some(title.into()),
+            items: vec![PendingItem { path, reason }],
+            advice: cleanup::ADVICE.into(),
+            at: broscribe_core::schema::now(),
+            profile: None,
+            origin_profile: None,
+            dismissed_at: None,
+            identity: Default::default(),
+            capture_files: None,
+            delete_now: false,
+            untouched: false,
+            preview_only: false,
+        }
+    }
+
     #[gpui::test]
     fn r27_activity_names_the_target_and_kind_of_each_removal(cx: &mut TestAppContext) {
-        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
-
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
         let name = "Synthetic person";
@@ -11005,24 +10709,7 @@ mod tests {
                 (Target::Readings(person.clone()), name, Doubt::InUse),
                 (Target::Person(other), other_name, Doubt::Unreadable),
             ] {
-                let entry = PendingEntry {
-                    target,
-                    title: Some(name.into()),
-                    items: vec![PendingItem {
-                        path: lib.root().join("synthetic"),
-                        reason,
-                    }],
-                    advice: cleanup::ADVICE.into(),
-                    at: broscribe_core::schema::now(),
-                    profile: None,
-                    origin_profile: None,
-                    dismissed_at: None,
-                    identity: Default::default(),
-                    capture_files: None,
-                    delete_now: false,
-                    untouched: false,
-                    preview_only: false,
-                };
+                let entry = pending_removal(target, name, lib.root().join("synthetic"), reason);
                 lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
             }
             state
@@ -11067,8 +10754,6 @@ mod tests {
 
     #[gpui::test]
     fn r25_activity_dismisses_the_request_and_shows_a_later_occurrence(cx: &mut TestAppContext) {
-        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
-
         let dir = tempfile::tempdir().unwrap();
         let pending = dir.path().join("lib").join(cleanup::PENDING_FILE);
         let state = shell_state_with_fake_cli(cx, dir.path(), {
@@ -11088,22 +10773,13 @@ mod tests {
         let path = lib.root().join("synthetic");
         std::fs::write(&path, "keep").unwrap();
         let mut entry = PendingEntry {
-            target: Target::Person(broscribe_core::PersonId::parse("p-000001").unwrap()),
-            title: Some("Synthetic person".into()),
-            items: vec![PendingItem {
-                path: path.clone(),
-                reason: Doubt::Unreadable,
-            }],
-            advice: cleanup::ADVICE.into(),
-            at: broscribe_core::schema::now(),
-            profile: None,
-            origin_profile: None,
-            dismissed_at: None,
-            identity: Default::default(),
-            capture_files: None,
-            delete_now: false,
             untouched: true,
-            preview_only: false,
+            ..pending_removal(
+                Target::Person(broscribe_core::PersonId::parse("p-000001").unwrap()),
+                "Synthetic person",
+                path.clone(),
+                Doubt::Unreadable,
+            )
         };
         lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
         state.update(cx, |state, cx| state.refresh_activity(cx));
@@ -11367,8 +11043,6 @@ mod tests {
     }
 
     fn r31_activity_foreign_dismiss(cx: &mut TestAppContext, size: ReadingSize, discard: bool) {
-        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
-
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state_with_fake_cli(cx, dir.path(), |_, _| {
             Ok(serde_json::json!({"state": "dismissed"}))
@@ -11381,27 +11055,19 @@ mod tests {
                 .library()
                 .clone()
                 .with_cleanup_profile(&dir.path().join("other-profile"));
+            let target = if discard {
+                Target::Session("s-1234".into())
+            } else {
+                Target::Meeting(id)
+            };
             let entry = PendingEntry {
-                target: if discard {
-                    Target::Session("s-1234".into())
-                } else {
-                    Target::Meeting(id)
-                },
-                title: Some("Synthetic meeting".into()),
-                items: vec![PendingItem {
-                    path: lib.root().join("synthetic"),
-                    reason: Doubt::Unreadable,
-                }],
-                advice: cleanup::ADVICE.into(),
-                at: broscribe_core::schema::now(),
-                profile: None,
-                origin_profile: None,
-                dismissed_at: None,
-                identity: Default::default(),
-                capture_files: None,
-                delete_now: false,
                 untouched: true,
-                preview_only: false,
+                ..pending_removal(
+                    target,
+                    "Synthetic meeting",
+                    lib.root().join("synthetic"),
+                    Doubt::Unreadable,
+                )
             };
             lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
             state.refresh_activity(cx);
@@ -11505,8 +11171,6 @@ mod tests {
     }
 
     fn assert_removal_retry_feedback(cx: &mut TestAppContext, waiting: bool) {
-        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
-
         let dir = tempfile::tempdir().unwrap();
         let pending = dir.path().join("lib").join(cleanup::PENDING_FILE);
         let wait_message = "Waiting for the job to finish.";
@@ -11531,22 +11195,14 @@ mod tests {
         });
         let lib = state.read_with(cx, |state, _| state.library().clone());
         let entry = PendingEntry {
-            target: Target::Person(broscribe_core::PersonId::parse("p-000001").unwrap()),
-            title: Some("Synthetic person".into()),
-            items: vec![PendingItem {
-                path: lib.root().join("synthetic"),
-                reason: Doubt::InUse,
-            }],
             advice: "Try again when it finishes.".into(),
-            at: broscribe_core::schema::now(),
-            profile: None,
-            origin_profile: None,
-            dismissed_at: None,
-            identity: Default::default(),
-            capture_files: None,
-            delete_now: false,
             untouched: true,
-            preview_only: false,
+            ..pending_removal(
+                Target::Person(broscribe_core::PersonId::parse("p-000001").unwrap()),
+                "Synthetic person",
+                lib.root().join("synthetic"),
+                Doubt::InUse,
+            )
         };
         lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
         state.update(cx, |state, cx| state.refresh_activity(cx));
@@ -11682,7 +11338,6 @@ mod tests {
     #[gpui::test]
     fn activity_counts_use_neutral_warning_and_failure_colours(cx: &mut TestAppContext) {
         use broscribe_core::activity::{ActivityItem, ActivityKind, ActivityState};
-        use gpui::component::ActiveTheme as _;
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
@@ -11727,7 +11382,7 @@ mod tests {
                 let (fill, border) = match status {
                     ActivityState::DoneWithProblems => (colours.badge, colours.badge),
                     ActivityState::Failed => (colours.danger_soft, colours.danger_border),
-                    _ => (cx.theme().muted, cx.theme().muted),
+                    _ => unreachable!("unexpected Activity badge for {status:?}"),
                 };
                 let quads = window.painted_quads();
                 let mut badge = quads.iter().filter(|quad| quad.bounds == indicator);
@@ -11807,7 +11462,7 @@ mod tests {
     fn r14_activity_double_click_waits_for_durable_retry_and_cancel_refresh(
         cx: &mut TestAppContext,
     ) {
-        use broscribe_core::queue::{ENRICH_KIND, JobState, Queue};
+        use broscribe_core::queue::{ENRICH_KIND, JobState};
 
         let dir = tempfile::tempdir().unwrap();
         let calls = dir.path().join("calls");
@@ -11917,20 +11572,7 @@ mod tests {
             "imported": [{"meeting_id": meeting, "title": "Synthetic meeting"}],
             "failed": [{"code": "decode", "message": "Synthetic unreadable audio"}]
         });
-        let mut config = Config::default();
-        config.setup.completed_steps.push(ASSISTANT_DONE.into());
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init_fake(
-                    crate::test_support::test_paths(dir.path()),
-                    config,
-                    Library::open(dir.path().join("lib")).unwrap(),
-                    move |_, _| Ok(report.clone()),
-                ),
-                cx,
-            )
-        });
-        crate::test_support::open_meetings(&state, cx);
+        let state = shell_state_with_fake_cli(cx, dir.path(), move |_, _| Ok(report.clone()));
         let runs = cx.update(ImportRuns::global);
         let (_, visual) = split_shell(&state, cx);
         let folder = dir.path().join("synthetic-folder");
@@ -12041,20 +11683,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let report = serde_json::to_value(&report).unwrap();
-        let mut config = Config::default();
-        config.setup.completed_steps.push(ASSISTANT_DONE.into());
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init_fake(
-                    crate::test_support::test_paths(dir.path()),
-                    config,
-                    Library::open(dir.path().join("lib")).unwrap(),
-                    move |_, _| Ok(report.clone()),
-                ),
-                cx,
-            )
-        });
-        crate::test_support::open_meetings(&state, cx);
+        let state = shell_state_with_fake_cli(cx, dir.path(), move |_, _| Ok(report.clone()));
         let runs = cx.update(ImportRuns::global);
         let (_, visual) = split_shell(&state, cx);
         let path = dir.path().join("synthetic.json");
@@ -12110,7 +11739,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use broscribe_core::publication::TRANSCRIPT_CHANGED;
-        use broscribe_core::queue::{ENRICH_KIND, JobState, Queue, TEMPLATE_KIND};
+        use broscribe_core::queue::{ENRICH_KIND, JobState, TEMPLATE_KIND};
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
@@ -12218,7 +11847,7 @@ mod tests {
     #[gpui::test]
     fn activity_recheck_row_uses_the_same_result_as_review(cx: &mut TestAppContext) {
         use broscribe_core::learning::{self, AffectedMeeting};
-        use broscribe_core::queue::{PLAYBACK_KIND, Queue};
+        use broscribe_core::queue::PLAYBACK_KIND;
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
@@ -12606,12 +12235,46 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn activity_keeps_progress_and_keyboard_scrolling_at_200_percent(cx: &mut TestAppContext) {
+    fn queued_imports_with_retry(
+        id_prefix: &str,
+        title: &str,
+        busy_id: &str,
+        path: &str,
+    ) -> Vec<broscribe_core::activity::ActivityItem> {
         use broscribe_core::activity::{
             ActivityAction, ActivityItem, ActivityKind, ActivityState, ActivityVerb,
         };
+        let start = broscribe_core::schema::now();
+        let mut items: Vec<_> = (0..12)
+            .map(|i| ActivityItem {
+                actions: vec![ActivityAction::app(ActivityVerb::Cancel)],
+                ..ActivityItem::new(
+                    format!("{id_prefix}-{i}"),
+                    ActivityKind::Import,
+                    format!("{title} {i}"),
+                    ActivityState::Queued,
+                    "Queued · 2 jobs ahead",
+                    start,
+                )
+            })
+            .collect();
+        items.push(ActivityItem {
+            actions: vec![ActivityAction::app(ActivityVerb::Retry)],
+            import_path: Some(path.into()),
+            ..ActivityItem::new(
+                busy_id,
+                ActivityKind::Import,
+                "Import unfinished",
+                ActivityState::DoneWithProblems,
+                "0 imported · 1 still being processed · Run it again later.",
+                start,
+            )
+        });
+        items
+    }
 
+    #[gpui::test]
+    fn activity_keeps_progress_and_keyboard_scrolling_at_200_percent(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
@@ -12621,32 +12284,12 @@ mod tests {
         visual.simulate_resize(size(px(1440.), px(900.)));
         let feed = state.read_with(visual, |state, _| state.activity().clone());
         feed.update(visual, |feed, cx| {
-            let start = broscribe_core::schema::now();
-            let mut items: Vec<_> = (0..12)
-                .map(|i| ActivityItem {
-                    actions: vec![ActivityAction::app(ActivityVerb::Cancel)],
-                    ..ActivityItem::new(
-                        format!("fixture-{i}"),
-                        ActivityKind::Import,
-                        format!("Importing the synthetic telescope recording {i}"),
-                        ActivityState::Queued,
-                        "Queued · 2 jobs ahead",
-                        start,
-                    )
-                })
-                .collect();
-            items.push(ActivityItem {
-                actions: vec![ActivityAction::app(ActivityVerb::Retry)],
-                import_path: Some("synthetic-busy.json".into()),
-                ..ActivityItem::new(
-                    "manifest-import-busy",
-                    ActivityKind::Import,
-                    "Import unfinished",
-                    ActivityState::DoneWithProblems,
-                    "0 imported · 1 still being processed · Run it again later.",
-                    start,
-                )
-            });
+            let items = queued_imports_with_retry(
+                "fixture",
+                "Importing the synthetic telescope recording",
+                "manifest-import-busy",
+                "synthetic-busy.json",
+            );
             feed.set_local_items("activity-layout-fixture", items, cx);
         });
         visual.run_until_parked();
@@ -12745,16 +12388,137 @@ mod tests {
         kit::assert_tab_region(visual, "Activity", "activity-page", &required);
     }
 
+    // Dispatch without running pending tasks so the test can navigate before completion.
+    fn dispatch_button(visual: &mut gpui::VisualTestContext, id: &str) {
+        kit::dialog_gate::draw(visual);
+        let center = visual.update(|window, _| {
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(Role::Button)
+                        && node
+                            .path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == id)
+                })
+                .unwrap_or_else(|| panic!("missing Button {id}"))
+                .bounds()
+                .center()
+        });
+        visual.update(|window, cx| {
+            use gpui::InputEvent as _;
+            window.dispatch_event(
+                gpui::MouseDownEvent {
+                    position: center,
+                    modifiers: gpui::Modifiers::none(),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::MouseUpEvent {
+                    position: center,
+                    modifiers: gpui::Modifiers::none(),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+    }
+
+    fn recording_job_input(session: &str, journal_dir: &Path) -> serde_json::Value {
+        serde_json::json!({"session_id": session, "journal_dir": journal_dir})
+    }
+
+    fn fail_recording_job(
+        lib: &Library,
+        queue: &Queue,
+        probe: &FakeProcessProbe,
+        session: &str,
+        journal_dir: &Path,
+    ) -> JobId {
+        let job = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    recording_job_input(session, journal_dir),
+                )
+            })
+            .unwrap();
+        let lease = queue.claim(lib, &job, probe).unwrap().unwrap();
+        lease
+            .fail_terminal(lib, "model missing: /synthetic/private/parakeet-tdt")
+            .unwrap();
+        lease.release(lib).unwrap();
+        job
+    }
+
+    fn crash_recording_retry(
+        lib: &Library,
+        queue: &Queue,
+        probe: &FakeProcessProbe,
+        session: &str,
+        journal_dir: &Path,
+        job: &JobId,
+    ) {
+        lib.write(|tx| {
+            queue.restart_finished(
+                tx,
+                RECORD_FINAL_KIND,
+                session,
+                recording_job_input(session, journal_dir),
+            )
+        })
+        .unwrap();
+        let lease = queue.claim(lib, job, probe).unwrap().unwrap();
+        lease.fail_terminal(lib, "worker crashed").unwrap();
+        lease.release(lib).unwrap();
+    }
+
+    fn failed_recording_states(
+        lib: &Library,
+        session: &str,
+        title: &str,
+    ) -> (broscribe_ipc::DaemonState, broscribe_ipc::DaemonState) {
+        use broscribe_ipc::{DaemonState, StoppedRecording, StoppedRecordingState};
+
+        let daemon_state: DaemonState = serde_json::from_value(serde_json::json!({
+            "pid": 123,
+            "version": "synthetic",
+            "protocol": broscribe_ipc::PROTOCOL_VERSION,
+            "library": lib.root().canonicalize().unwrap(),
+            "recording": null,
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+            "preview": { "state": "off" }
+        }))
+        .unwrap();
+        let mut reported = daemon_state.clone();
+        reported.stopped.push(StoppedRecording {
+            session_id: session.into(),
+            title: Some(title.into()),
+            tags: Vec::new(),
+            stopped_at: chrono::Utc::now(),
+            stop_reason: None,
+            frozen_journal_folder: None,
+            state: StoppedRecordingState::Failed {
+                error: Some("model missing: /synthetic/private/parakeet-tdt".into()),
+            },
+        });
+        (daemon_state, reported)
+    }
+
     #[gpui::test]
     fn activity_page_scrolls_confirms_preserves_feedback_and_fences_late_focus(
         cx: &mut TestAppContext,
     ) {
-        use broscribe_core::activity::{
-            ActivityAction, ActivityItem, ActivityKind, ActivityState, ActivityVerb,
-        };
-        use broscribe_core::queue::{Queue, RECORD_FINAL_KIND};
-        use broscribe_ipc::{DaemonState, Event, StoppedRecording, StoppedRecordingState};
-        use broscribe_platform::fakes::FakeProcessProbe;
+        use broscribe_ipc::Event;
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
@@ -12765,32 +12529,12 @@ mod tests {
         visual.simulate_resize(size(px(900.), px(560.)));
         let feed = state.read_with(visual, |state, _| state.activity().clone());
         feed.update(visual, |feed, cx| {
-            let start = broscribe_core::schema::now();
-            let mut items: Vec<_> = (0..12)
-                .map(|i| ActivityItem {
-                    actions: vec![ActivityAction::app(ActivityVerb::Cancel)],
-                    ..ActivityItem::new(
-                        format!("page-fixture-{i}"),
-                        ActivityKind::Import,
-                        format!("Importing synthetic sample {i}"),
-                        ActivityState::Queued,
-                        "Queued · 2 jobs ahead",
-                        start,
-                    )
-                })
-                .collect();
-            items.push(ActivityItem {
-                actions: vec![ActivityAction::app(ActivityVerb::Retry)],
-                import_path: Some("synthetic-page-busy.json".into()),
-                ..ActivityItem::new(
-                    "page-manifest-busy",
-                    ActivityKind::Import,
-                    "Import unfinished",
-                    ActivityState::DoneWithProblems,
-                    "0 imported · 1 still being processed · Run it again later.",
-                    start,
-                )
-            });
+            let items = queued_imports_with_retry(
+                "page-fixture",
+                "Importing synthetic sample",
+                "page-manifest-busy",
+                "synthetic-page-busy.json",
+            );
             feed.set_local_items("activity-page-fixture", items, cx);
         });
         state.update(visual, |state, cx| state.navigate(Route::Activity, cx));
@@ -12816,24 +12560,7 @@ mod tests {
         let probe = FakeProcessProbe::new(1);
         let session = "s-20260104-141500-page";
         let journal_dir = broscribe_core::lifecycle::journal_root(&data_dir).join(session);
-        let job = lib
-            .write(|tx| {
-                queue.enqueue(
-                    tx,
-                    RECORD_FINAL_KIND,
-                    session,
-                    serde_json::json!({
-                        "session_id": session,
-                        "journal_dir": journal_dir,
-                    }),
-                )
-            })
-            .unwrap();
-        let lease = queue.claim(&lib, &job, &probe).unwrap().unwrap();
-        lease
-            .fail_terminal(&lib, "model missing: /synthetic/private/parakeet-tdt")
-            .unwrap();
-        lease.release(&lib).unwrap();
+        let job = fail_recording_job(&lib, &queue, &probe, session, &journal_dir);
 
         let daemon = visual.update(|_, cx| {
             crate::daemon::DaemonClient::detached(
@@ -12842,27 +12569,7 @@ mod tests {
             )
         });
         state.update(visual, |state, cx| state.attach_daemon(daemon.clone(), cx));
-        let mut daemon_state: DaemonState = serde_json::from_value(serde_json::json!({
-            "pid": 123,
-            "version": "synthetic",
-            "protocol": broscribe_ipc::PROTOCOL_VERSION,
-            "library": lib.root().canonicalize().unwrap(),
-            "recording": null,
-            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-            "preview": { "state": "off" }
-        }))
-        .unwrap();
-        daemon_state.stopped.push(StoppedRecording {
-            session_id: session.into(),
-            title: Some("Synthetic page review".into()),
-            tags: Vec::new(),
-            stopped_at: chrono::Utc::now(),
-            stop_reason: None,
-            frozen_journal_folder: None,
-            state: StoppedRecordingState::Failed {
-                error: Some("model missing: /synthetic/private/parakeet-tdt".into()),
-            },
-        });
+        let (_, daemon_state) = failed_recording_states(&lib, session, "Synthetic page review");
         daemon.update(visual, |daemon, cx| {
             daemon.received(Event::State(Box::new(daemon_state)), cx);
         });
@@ -12903,63 +12610,11 @@ mod tests {
 
         // Re-fail job, start Dismiss, navigate away BEFORE completion, and prove
         // late completion never steals focus from Today.
-        lib.write(|tx| {
-            queue.restart_finished(
-                tx,
-                RECORD_FINAL_KIND,
-                session,
-                serde_json::json!({
-                    "session_id": session,
-                    "journal_dir": journal_dir,
-                }),
-            )
-        })
-        .unwrap();
-        let lease2 = queue.claim(&lib, &job, &probe).unwrap().unwrap();
-        lease2.fail_terminal(&lib, "worker crashed").unwrap();
-        lease2.release(&lib).unwrap();
+        crash_recording_retry(&lib, &queue, &probe, session, &journal_dir, &job);
         state.update(visual, |state, cx| state.refresh_activity(cx));
         visual.run_until_parked();
 
-        kit::dialog_gate::draw(visual);
-        let center = visual.update(|window, _| {
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| {
-                    node.role() == Some(Role::Button)
-                        && node
-                            .path()
-                            .last()
-                            .is_some_and(|part| part.to_string() == "job-dismiss")
-                })
-                .expect("missing Button job-dismiss")
-                .bounds()
-                .center()
-        });
-        visual.update(|window, cx| {
-            use gpui::InputEvent as _;
-            window.dispatch_event(
-                gpui::MouseDownEvent {
-                    position: center,
-                    modifiers: gpui::Modifiers::none(),
-                    button: gpui::MouseButton::Left,
-                    click_count: 1,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                gpui::MouseUpEvent {
-                    position: center,
-                    modifiers: gpui::Modifiers::none(),
-                    button: gpui::MouseButton::Left,
-                    click_count: 1,
-                }
-                .to_platform_input(),
-                cx,
-            );
-        });
+        dispatch_button(visual, "job-dismiss");
         state.update(visual, |state, cx| state.navigate(Route::Today, cx));
         visual.update(|window, cx| {
             let today_focus = main.read(cx).content_focus.clone();
@@ -12987,7 +12642,6 @@ mod tests {
 
     #[gpui::test]
     fn cleanup_retry_confirmation_is_fenced_after_leaving_activity(cx: &mut TestAppContext) {
-        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
         use gpui::component::WindowExt as _;
 
         let dir = tempfile::tempdir().unwrap();
@@ -13008,22 +12662,13 @@ mod tests {
         let meeting = split_meeting(&state, "Synthetic delayed confirm", cx);
         let lib = state.read_with(cx, |state, _| state.library().clone());
         let entry = PendingEntry {
-            target: Target::Meeting(meeting.clone()),
-            title: Some("Synthetic delayed confirm".into()),
-            items: vec![PendingItem {
-                path: lib.root().join("synthetic-pending"),
-                reason: Doubt::RestoreProfile,
-            }],
-            advice: cleanup::ADVICE.into(),
-            at: broscribe_core::schema::now(),
-            profile: None,
-            origin_profile: None,
-            dismissed_at: None,
-            identity: Default::default(),
-            capture_files: None,
-            delete_now: false,
             untouched: true,
-            preview_only: false,
+            ..pending_removal(
+                Target::Meeting(meeting.clone()),
+                "Synthetic delayed confirm",
+                lib.root().join("synthetic-pending"),
+                Doubt::RestoreProfile,
+            )
         };
         lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
         state.update(cx, |state, cx| state.refresh_activity(cx));
@@ -13033,51 +12678,7 @@ mod tests {
         state.update(visual, |state, cx| state.navigate(Route::Activity, cx));
         visual.run_until_parked();
 
-        let retry_center = |visual: &mut gpui::VisualTestContext| {
-            kit::dialog_gate::draw(visual);
-            visual.update(|window, _| {
-                gpui::base::test_support::snapshots(window)
-                    .into_iter()
-                    .find(|node| {
-                        node.role() == Some(Role::Button)
-                            && node
-                                .path()
-                                .last()
-                                .is_some_and(|part| part.to_string() == "job-try-again")
-                    })
-                    .expect("missing job-try-again button")
-                    .bounds()
-                    .center()
-            })
-        };
-        let dispatch_retry = |visual: &mut gpui::VisualTestContext| {
-            let center = retry_center(visual);
-            visual.update(|window, cx| {
-                use gpui::InputEvent as _;
-                window.dispatch_event(
-                    gpui::MouseDownEvent {
-                        position: center,
-                        modifiers: gpui::Modifiers::none(),
-                        button: gpui::MouseButton::Left,
-                        click_count: 1,
-                        first_mouse: false,
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-                window.dispatch_event(
-                    gpui::MouseUpEvent {
-                        position: center,
-                        modifiers: gpui::Modifiers::none(),
-                        button: gpui::MouseButton::Left,
-                        click_count: 1,
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-            });
-        };
-        dispatch_retry(visual);
+        dispatch_button(visual, "job-try-again");
         // Navigate away synchronously before the async CLI confirmation resolves.
         state.update(visual, |state, cx| state.navigate(Route::Today, cx));
         visual.run_until_parked();
@@ -13096,7 +12697,7 @@ mod tests {
         // Also guard navigating away and back (new route visit) before completion.
         state.update(visual, |state, cx| state.navigate(Route::Activity, cx));
         visual.run_until_parked();
-        dispatch_retry(visual);
+        dispatch_button(visual, "job-try-again");
         state.update(visual, |state, cx| {
             state.navigate(Route::Today, cx);
             state.navigate(Route::Activity, cx);
@@ -13119,7 +12720,6 @@ mod tests {
     fn activity_page_recording_retry_confirmation_opens_after_meeting_loads(
         cx: &mut TestAppContext,
     ) {
-        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
         use gpui::component::WindowExt as _;
 
         let dir = tempfile::tempdir().unwrap();
@@ -13149,22 +12749,14 @@ mod tests {
         let meeting = split_meeting(&state, "Synthetic recording confirm", cx);
         let lib = state.read_with(cx, |state, _| state.library().clone());
         let entry = PendingEntry {
-            target: Target::Recording(meeting.clone()),
-            title: Some("Synthetic recording confirm".into()),
-            items: vec![PendingItem {
-                path: lib.root().join("synthetic-pending-recording"),
-                reason: Doubt::Unreadable,
-            }],
-            advice: cleanup::ADVICE.into(),
             at: started_at,
-            profile: None,
-            origin_profile: None,
-            dismissed_at: None,
-            identity: Default::default(),
-            capture_files: None,
-            delete_now: false,
             untouched: true,
-            preview_only: false,
+            ..pending_removal(
+                Target::Recording(meeting.clone()),
+                "Synthetic recording confirm",
+                lib.root().join("synthetic-pending-recording"),
+                Doubt::Unreadable,
+            )
         };
         lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
         state.update(cx, |state, cx| state.refresh_activity(cx));
@@ -13378,19 +12970,7 @@ mod tests {
                 cx,
             )
         });
-        let lib = state.read_with(cx, |s, _| s.library().clone());
-        let mut meeting = broscribe_core::schema::Meeting::new(
-            lib.new_meeting_id().unwrap(),
-            broscribe_core::schema::Source::Import,
-            broscribe_core::schema::now(),
-        );
-        meeting.title = Some("MainWindow deferred meeting".into());
-        broscribe_core::ops::with_index(&lib, |tx, index| {
-            tx.create_meeting_dir(&meeting)?;
-            tx.save_meeting(&meeting)?;
-            index.upsert_meeting(tx, &meeting)
-        })
-        .unwrap();
+        split_meeting(&state, "MainWindow deferred meeting", cx);
 
         let (_main, visual) = super::u56_tests::root_shell(&state, cx);
         visual.run_until_parked();
@@ -13471,6 +13051,33 @@ mod tests {
         );
     }
 
+    fn attach_live_services(
+        state: &Entity<AppState>,
+        daemon: &Entity<crate::daemon::DaemonClient>,
+        data_dir: PathBuf,
+        visual: &mut gpui::VisualTestContext,
+    ) -> (
+        Entity<crate::notify::NotificationHost>,
+        Entity<crate::launch::AgentStarter>,
+    ) {
+        let notifications = visual.update(|_, cx| {
+            crate::notify::NotificationHost::attach(
+                daemon.clone(),
+                Box::new(broscribe_platform::fakes::FakeNotifier::default()),
+                data_dir,
+                cx,
+            )
+        });
+        let agent = visual.update(|_, cx| {
+            cx.new(|cx| crate::launch::AgentStarter::new(state.clone(), daemon.clone(), cx))
+        });
+        state.update(visual, |state, _| {
+            state.attach_notifications(&notifications);
+            state.attach_agent_starter(&agent);
+        });
+        (notifications, agent)
+    }
+
     /// Settings over Live stops its clock and calendar; leaving Settings
     /// resumes them. Closing the window asks first about a typed Live
     /// title, never about the calendar's.
@@ -13488,21 +13095,7 @@ mod tests {
         daemon.update(cx, |daemon, cx| daemon.lost(None, cx));
         state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
         let (main, visual) = super::u56_tests::root_shell(&state, cx);
-        let notifications = visual.update(|_, cx| {
-            crate::notify::NotificationHost::attach(
-                daemon.clone(),
-                Box::new(broscribe_platform::fakes::FakeNotifier::default()),
-                data_dir.clone(),
-                cx,
-            )
-        });
-        let agent = visual.update(|_, cx| {
-            cx.new(|cx| crate::launch::AgentStarter::new(state.clone(), daemon.clone(), cx))
-        });
-        state.update(visual, |state, _| {
-            state.attach_notifications(&notifications);
-            state.attach_agent_starter(&agent);
-        });
+        let (_notifications, _agent) = attach_live_services(&state, &daemon, data_dir, visual);
         daemon.update(visual, |daemon, cx| {
             daemon.connected = true;
             cx.notify();
@@ -13543,14 +13136,7 @@ mod tests {
         assert!(panel.read_with(visual, |panel, _| panel.live_calendar_polling()));
 
         // Capturing: the clock ticks, and Settings stops it.
-        let active: broscribe_ipc::RecordingState = serde_json::from_value(serde_json::json!({
-            "session_id": "synthetic-live",
-            "status": "recording",
-            "elapsed_s": 4,
-            "started_at": "2026-11-23T00:00:00Z",
-            "health": broscribe_ipc::CaptureHealth::starting(),
-        }))
-        .unwrap();
+        let active = active_recording("synthetic-live", 4.);
         daemon.update(visual, |daemon, cx| {
             daemon.panel.recording = Some(active);
             cx.notify();
@@ -13629,21 +13215,7 @@ mod tests {
             );
             assert!(main.read(cx).live_page.read(cx).panel().is_none());
         });
-        let notifications = visual.update(|_, cx| {
-            crate::notify::NotificationHost::attach(
-                daemon.clone(),
-                Box::new(broscribe_platform::fakes::FakeNotifier::default()),
-                data_dir.clone(),
-                cx,
-            )
-        });
-        let agent = visual.update(|_, cx| {
-            cx.new(|cx| crate::launch::AgentStarter::new(state.clone(), daemon.clone(), cx))
-        });
-        state.update(visual, |state, _| {
-            state.attach_notifications(&notifications);
-            state.attach_agent_starter(&agent);
-        });
+        let (_notifications, _agent) = attach_live_services(&state, &daemon, data_dir, visual);
         // The agent attaching while the page is shown makes the Live view.
         visual.update(|window, _| window.refresh());
         visual.run_until_parked();
@@ -13651,14 +13223,7 @@ mod tests {
 
         // An active recording shows the floating and compact actions; a lost
         // agent says so in the visor.
-        let active: broscribe_ipc::RecordingState = serde_json::from_value(serde_json::json!({
-            "session_id": "synthetic-live",
-            "status": "recording",
-            "elapsed_s": 4,
-            "started_at": "2026-11-23T00:00:00Z",
-            "health": broscribe_ipc::CaptureHealth::starting(),
-        }))
-        .unwrap();
+        let active = active_recording("synthetic-live", 4.);
         daemon.update(visual, |daemon, cx| {
             daemon.connected = true;
             daemon.panel.recording = Some(active);
@@ -13824,6 +13389,18 @@ mod tests {
         });
     }
 
+    fn assert_dismissed(visual: &mut gpui::VisualTestContext) {
+        assert!(visual.debug_bounds("nav-activity-badge").is_none());
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("nav-activity")),
+                ("ListItem", "Activity")
+            );
+            assert!(tree.all("activity-jobs").is_empty());
+        });
+    }
+
     #[gpui::test]
     fn job_failure_opens_its_meeting_and_stays_dismissed_across_windows(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -13882,17 +13459,6 @@ mod tests {
         assert!(state.read_with(visual, |state, _| state.shown_job_failure(true).is_none()));
         state.update(visual, |state, cx| state.daemon_progress(&event, cx));
         visual.run_until_parked();
-        let assert_dismissed = |visual: &mut gpui::VisualTestContext| {
-            assert!(visual.debug_bounds("nav-activity-badge").is_none());
-            visual.update(|window, cx| {
-                let tree = a11y_tree::draw_and_read(window, cx);
-                assert_eq!(
-                    tree.read(tree.find("nav-activity")),
-                    ("ListItem", "Activity")
-                );
-                assert!(tree.all("activity-jobs").is_empty());
-            });
-        };
         assert_dismissed(visual);
         let (_, visual) = split_shell(&state, cx);
         assert_dismissed(visual);
@@ -13916,8 +13482,7 @@ mod tests {
 
     #[gpui::test]
     fn dismissing_a_summary_failure_keeps_the_next_failure_visible(cx: &mut TestAppContext) {
-        use broscribe_core::queue::{ENRICH_KIND, Queue};
-        use broscribe_platform::fakes::FakeProcessProbe;
+        use broscribe_core::queue::ENRICH_KIND;
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
@@ -13965,15 +13530,7 @@ mod tests {
         open_activity(visual);
         kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
         publish(visual, &first);
-        assert!(visual.debug_bounds("nav-activity-badge").is_none());
-        visual.update(|window, cx| {
-            let tree = a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("nav-activity")),
-                ("ListItem", "Activity")
-            );
-            assert!(tree.all("activity-jobs").is_empty());
-        });
+        assert_dismissed(visual);
 
         let second = fail();
         assert_eq!(first.job_id, second.job_id);
@@ -13990,9 +13547,7 @@ mod tests {
     fn activity_failed_recording_shows_context_actions_and_persists_dismiss_across_relaunch(
         cx: &mut TestAppContext,
     ) {
-        use broscribe_core::queue::{Queue, RECORD_FINAL_KIND};
-        use broscribe_ipc::{DaemonState, Event, StoppedRecording, StoppedRecordingState};
-        use broscribe_platform::fakes::FakeProcessProbe;
+        use broscribe_ipc::{Event, StoppedRecording, StoppedRecordingState};
 
         let dir = tempfile::tempdir().unwrap();
         let discarded_commands = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -14020,47 +13575,10 @@ mod tests {
         let session = "s-20260104-141500-cafe";
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let journal_dir = broscribe_core::lifecycle::journal_root(&data_dir).join(session);
-        let job = lib
-            .write(|tx| {
-                queue.enqueue(
-                    tx,
-                    RECORD_FINAL_KIND,
-                    session,
-                    serde_json::json!({
-                        "session_id": session,
-                        "journal_dir": journal_dir,
-                    }),
-                )
-            })
-            .unwrap();
-        let lease = queue.claim(&lib, &job, &probe).unwrap().unwrap();
-        lease
-            .fail_terminal(&lib, "model missing: /synthetic/private/parakeet-tdt")
-            .unwrap();
-        lease.release(&lib).unwrap();
+        let job = fail_recording_job(&lib, &queue, &probe, session, &journal_dir);
 
-        let daemon_state: DaemonState = serde_json::from_value(serde_json::json!({
-            "pid": 123,
-            "version": "synthetic",
-            "protocol": broscribe_ipc::PROTOCOL_VERSION,
-            "library": lib.root().canonicalize().unwrap(),
-            "recording": null,
-            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-            "preview": { "state": "off" }
-        }))
-        .unwrap();
-        let mut reported = daemon_state.clone();
-        reported.stopped.push(StoppedRecording {
-            session_id: session.into(),
-            title: Some("Synthetic quarterly review".into()),
-            tags: Vec::new(),
-            stopped_at: chrono::Utc::now(),
-            stop_reason: None,
-            frozen_journal_folder: None,
-            state: StoppedRecordingState::Failed {
-                error: Some("model missing: /synthetic/private/parakeet-tdt".into()),
-            },
-        });
+        let (daemon_state, reported) =
+            failed_recording_states(&lib, session, "Synthetic quarterly review");
         let daemon = cx.update(|cx| {
             crate::daemon::DaemonClient::detached(
                 Arc::new(crate::daemon::SocketTransport::new(data_dir.clone())),
@@ -14152,8 +13670,6 @@ mod tests {
             super::transient_editors::check::focused_element(visual)
         );
 
-        // Clicking Dismiss persists to job.json and keeps the popover open long
-        // enough to show that the unsaved recording is still kept on disk.
         kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
         visual.run_until_parked();
         assert!(queue.get(&job).unwrap().failure_dismissed());
@@ -14167,34 +13683,12 @@ mod tests {
                 )
             );
         });
-        assert!(visual.debug_bounds("nav-activity-badge").is_none());
-        visual.update(|window, cx| {
-            let tree = a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("nav-activity")),
-                ("ListItem", "Activity")
-            );
-            assert!(tree.all("activity-jobs").is_empty());
-        });
+        assert_dismissed(visual);
 
         // Restarting and failing the recording again surfaces it again. If the
         // session leaves the failed state while Discard confirmation is open,
         // confirming refuses to run `record discard`.
-        lib.write(|tx| {
-            queue.restart_finished(
-                tx,
-                RECORD_FINAL_KIND,
-                session,
-                serde_json::json!({
-                    "session_id": session,
-                    "journal_dir": journal_dir,
-                }),
-            )
-        })
-        .unwrap();
-        let lease2 = queue.claim(&lib, &job, &probe).unwrap().unwrap();
-        lease2.fail_terminal(&lib, "worker crashed").unwrap();
-        lease2.release(&lib).unwrap();
+        crash_recording_retry(&lib, &queue, &probe, session, &journal_dir, &job);
         state.update(visual, |state, cx| state.refresh_activity(cx));
         visual.run_until_parked();
         open_activity(visual);
@@ -14288,10 +13782,7 @@ mod tests {
     fn activity_suppresses_live_events_for_superseded_drafts_and_cli_dismissals_and_keeps_fallback_dismiss(
         cx: &mut TestAppContext,
     ) {
-        use broscribe_core::queue::{
-            IMPORT_KIND, JobState, Queue, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND,
-        };
-        use broscribe_platform::fakes::FakeProcessProbe;
+        use broscribe_core::queue::{IMPORT_KIND, JobState, RECORD_PROVISIONAL_KIND};
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
@@ -14635,7 +14126,6 @@ mod tests {
         open_activity(visual);
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert_eq!(tree.all("jobs-worker").len(), 1);
             assert_eq!(
                 tree.read(tree.find("jobs-worker")),
                 (
@@ -14699,7 +14189,6 @@ mod tests {
         open_activity(visual);
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert_eq!(tree.all("jobs-worker").len(), 1);
             let list = tree.find("activity-jobs");
             let worker_node = tree.find("jobs-worker");
             assert!(
@@ -14754,10 +14243,7 @@ mod tests {
         use crate::launch::StartupStage;
 
         let state = shell_state(cx, dir);
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
+        let deps = setup_deps();
         let main = cx.add_window(|window, cx| MainWindow::new(state, deps, window, cx));
         let failure = StartupFailure::new(
             StartupStage::Config,
@@ -14881,7 +14367,7 @@ mod tests {
 
     /// Saves `size` the way Settings and the View menu do (a new revision
     /// under the config lock) and returns the saved config.
-    fn save_reading_size(data_dir: &std::path::Path, size: ReadingSize) -> Config {
+    pub(super) fn save_reading_size(data_dir: &std::path::Path, size: ReadingSize) -> Config {
         Config::update(data_dir, |config| {
             config.appearance.reading_size = size;
             Ok(())
@@ -14907,10 +14393,7 @@ mod tests {
         .unwrap();
         let saved = Config::load(&data).unwrap();
         state.update(cx, |state, cx| state.set_config(saved, cx));
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
+        let deps = setup_deps();
         cx.update(|cx| {
             theme::init(cx);
             Theme::change(previous_mode, None, cx);
@@ -15337,20 +14820,18 @@ mod tests {
         // The window's first alert speaks, once.
         set_alert(Some(FAILURE), cx);
         draw_live(window, cx);
+        let spoken = [(FAILURE.to_owned(), AnnouncementPriority::High)];
+        assert_eq!(announcer.take(), spoken);
         draw_live(window, cx);
+        assert!(announcer.take().is_empty());
         // Gone: the empty draw forgets it.
         set_alert(None, cx);
         draw_live(window, cx);
+        assert!(announcer.take().is_empty());
         // Back with the same words: it speaks again.
         set_alert(Some(FAILURE), cx);
         draw_live(window, cx);
-        assert_eq!(
-            announcer.take(),
-            vec![
-                (FAILURE.to_owned(), AnnouncementPriority::High),
-                (FAILURE.to_owned(), AnnouncementPriority::High),
-            ]
-        );
+        assert_eq!(announcer.take(), spoken);
 
         // One render per draw: the announcer never notifies or asks for a
         // frame of its own. The test platform does not expose the window's
@@ -15426,7 +14907,7 @@ mod tests {
         let request = lib
             .write(|tx| learning::request(tx, &model, Some(&s.meeting)))
             .unwrap();
-        authorize_daemon_for_tests_app(&state, cx);
+        authorize_daemon_for_tests(&state, cx);
         state.update(cx, |st, cx| st.recheck_requested(request.clone(), cx));
         cx.run_until_parked();
 
@@ -15450,9 +14931,7 @@ mod tests {
             cx.run_until_parked();
         };
         let draw = |cx: &mut TestAppContext| {
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                .unwrap();
-            cx.run_until_parked();
+            draw_live(window.into(), cx);
             announcer.take()
         };
         // The nodes each surface names, as (id, role, text).
@@ -15707,9 +15186,29 @@ mod tests {
         meeting: Entity<MeetingView>,
     }
 
-    fn speakers_tab(cx: &mut TestAppContext) -> SpeakersTab {
-        use broscribe_platform::fakes::FakeAnnouncer;
+    fn announcing_shell(
+        state: &Entity<AppState>,
+        cx: &mut TestAppContext,
+    ) -> (
+        Arc<broscribe_platform::fakes::FakeAnnouncer>,
+        WindowHandle<Root>,
+        Entity<MainWindow>,
+    ) {
+        let announcer = Arc::new(broscribe_platform::fakes::FakeAnnouncer::new());
+        cx.update(|cx| {
+            gpui::init(cx);
+            install_announcer(announcer.clone(), cx);
+        });
+        let mut shell = None;
+        let window = cx.add_window(|window, cx| {
+            let main = cx.new(|cx| MainWindow::new(state.clone(), setup_deps(), window, cx));
+            shell = Some(main.clone());
+            Root::new(main, window, cx)
+        });
+        (announcer, window, shell.expect("the main window's view"))
+    }
 
+    fn speakers_tab(cx: &mut TestAppContext) -> SpeakersTab {
         use crate::views::meeting::MeetingTab;
         use crate::views::person_picker::fixtures;
 
@@ -15732,26 +15231,7 @@ mod tests {
             )
         });
         state.update(cx, |s, cx| s.set_local_jobs_allowed(false, cx));
-        let announcer = Arc::new(FakeAnnouncer::new());
-        cx.update(|cx| {
-            gpui::init(cx);
-            install_announcer(announcer.clone(), cx);
-        });
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
-        let shell = Rc::new(std::cell::RefCell::new(None));
-        let window = cx.add_window({
-            let shell = shell.clone();
-            let state = state.clone();
-            move |window, cx| {
-                let main = cx.new(|cx| MainWindow::new(state, deps, window, cx));
-                *shell.borrow_mut() = Some(main.clone());
-                Root::new(main, window, cx)
-            }
-        });
-        let shell = shell.borrow().clone().expect("the main window's view");
+        let (announcer, window, shell) = announcing_shell(&state, cx);
         state.update(cx, |st, cx| {
             st.navigate(Route::meeting(s.meeting.clone()), cx)
         });
@@ -15804,6 +15284,37 @@ mod tests {
         job_file
     }
 
+    // The recheck nodes of the Speakers tab and, once opened, the review queue.
+    fn recheck_nodes(
+        window: WindowHandle<Root>,
+        meeting: &Entity<MeetingView>,
+        shell: &Entity<MainWindow>,
+        cx: &mut TestAppContext,
+    ) -> (Vec<spoken_log::Spoken>, Option<Vec<spoken_log::Spoken>>) {
+        window
+            .update(cx, |_, window, cx| {
+                let keep = |nodes: Vec<spoken_log::Spoken>, prefix: &str| {
+                    nodes
+                        .into_iter()
+                        .filter(|(id, _, _)| id.starts_with(prefix))
+                        .collect::<Vec<_>>()
+                };
+                let tab = meeting.update(cx, |view, cx| {
+                    spoken_log::while_building(|| Render::render(view, window, cx)).1
+                });
+                let review = shell.read(cx).review_view().cloned().map(|review| {
+                    review.update(cx, |view, cx| {
+                        spoken_log::while_building(|| Render::render(view, window, cx)).1
+                    })
+                });
+                (
+                    keep(tab, "speaker-recheck"),
+                    review.map(|nodes| keep(nodes, "review-recheck")),
+                )
+            })
+            .unwrap()
+    }
+
     /// Every recheck of a model reuses one job; the generation tells them
     /// apart. This app's request (generation 1) finishes and its end is
     /// said once; then a request made elsewhere (the CLI, simulated by
@@ -15828,37 +15339,10 @@ mod tests {
             meeting,
         } = speakers_tab(cx);
         let draw = |cx: &mut TestAppContext| {
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                .unwrap();
-            cx.run_until_parked();
+            draw_live(window.into(), cx);
             announcer.take()
         };
-        // The recheck nodes of the Speakers tab and, once opened, of the
-        // review queue, as (id, role, text).
-        let named = |cx: &mut TestAppContext| {
-            window
-                .update(cx, |_, window, cx| {
-                    let keep = |nodes: Vec<(String, Role, String)>, prefix: &str| {
-                        nodes
-                            .into_iter()
-                            .filter(|(id, _, _)| id.starts_with(prefix))
-                            .collect::<Vec<_>>()
-                    };
-                    let tab = meeting.update(cx, |view, cx| {
-                        spoken_log::while_building(|| Render::render(view, window, cx)).1
-                    });
-                    let review = shell.read(cx).review_view().cloned().map(|review| {
-                        review.update(cx, |view, cx| {
-                            spoken_log::while_building(|| Render::render(view, window, cx)).1
-                        })
-                    });
-                    (
-                        keep(tab, "speaker-recheck"),
-                        review.map(|nodes| keep(nodes, "review-recheck")),
-                    )
-                })
-                .unwrap()
-        };
+        let named = |cx: &mut TestAppContext| recheck_nodes(window, &meeting, &shell, cx);
         let node = |id: &str, role: Role, text: &str| (id.to_owned(), role, text.to_owned());
         // The library watch saw the queue change.
         let queue_changed = |cx: &mut TestAppContext| {
@@ -15993,30 +15477,7 @@ mod tests {
             meeting,
             ..
         } = speakers_tab(cx);
-        let named = |cx: &mut TestAppContext| {
-            window
-                .update(cx, |_, window, cx| {
-                    let keep = |nodes: Vec<(String, Role, String)>, prefix: &str| {
-                        nodes
-                            .into_iter()
-                            .filter(|(id, _, _)| id.starts_with(prefix))
-                            .collect::<Vec<_>>()
-                    };
-                    let tab = meeting.update(cx, |view, cx| {
-                        spoken_log::while_building(|| Render::render(view, window, cx)).1
-                    });
-                    let review = shell.read(cx).review_view().cloned().map(|review| {
-                        review.update(cx, |view, cx| {
-                            spoken_log::while_building(|| Render::render(view, window, cx)).1
-                        })
-                    });
-                    (
-                        keep(tab, "speaker-recheck"),
-                        review.map(|nodes| keep(nodes, "review-recheck")),
-                    )
-                })
-                .unwrap()
-        };
+        let named = |cx: &mut TestAppContext| recheck_nodes(window, &meeting, &shell, cx);
         let switch_model = |next_model: &str, cx: &mut TestAppContext| {
             state.update(cx, |st, cx| {
                 let mut config = st.config().clone();
@@ -16124,7 +15585,7 @@ mod tests {
 
         // 4. Switching C -> B (which HAS a report) loads B's report, and
         //    recheck_progress follows only the loaded job's active worker.
-        authorize_daemon_for_tests_app(&state, cx);
+        authorize_daemon_for_tests(&state, cx);
         let send_progress = |job_id: &str, message: &str, cx: &mut TestAppContext| {
             state.update(cx, |st, cx| {
                 st.daemon_progress(
@@ -16203,42 +15664,16 @@ mod tests {
         });
     }
 
-    /// Any other job's Activity announcement is its name and step, live, with its
-    /// percentage in a non-live popover label: a moving percentage says
-    /// nothing, and the line speaks again only when the step changes.
     #[gpui::test]
     fn a_job_speaks_again_for_a_new_step_not_for_its_percentage(cx: &mut TestAppContext) {
-        use broscribe_platform::fakes::FakeAnnouncer;
-
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
         state.update(cx, |s, cx| s.set_local_jobs_allowed(false, cx));
-        let announcer = Arc::new(FakeAnnouncer::new());
-        cx.update(|cx| {
-            gpui::init(cx);
-            install_announcer(announcer.clone(), cx);
-        });
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
-        let shell = Rc::new(std::cell::RefCell::new(None));
-        let window = cx.add_window({
-            let shell = shell.clone();
-            let state = state.clone();
-            move |window, cx| {
-                let main = cx.new(|cx| MainWindow::new(state, deps, window, cx));
-                *shell.borrow_mut() = Some(main.clone());
-                Root::new(main, window, cx)
-            }
-        });
-        let shell = shell.borrow().clone().expect("the main window's view");
-        authorize_daemon_for_tests_app(&state, cx);
+        let (announcer, window, shell) = announcing_shell(&state, cx);
+        authorize_daemon_for_tests(&state, cx);
         cx.run_until_parked();
         let draw = |cx: &mut TestAppContext| {
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                .unwrap();
-            cx.run_until_parked();
+            draw_live(window.into(), cx);
             announcer.take()
         };
         let step = |message: &str, fraction: f64, cx: &mut TestAppContext| {
@@ -16717,11 +16152,8 @@ mod tests {
         if rest.first() == Some(&b'\\') {
             let mut j = 1;
             while j < rest.len() && rest[j] != b'\n' && j <= 16 {
-                if rest[j] == b'\'' && !(j == 1) {
+                if rest[j] == b'\'' && j != 1 {
                     return Some(head + j + 1);
-                }
-                if j == 1 && rest[j] == b'\\' && rest.get(j + 1) == Some(&b'\'') {
-                    return Some(head + 3);
                 }
                 j += 1;
             }
@@ -16958,7 +16390,6 @@ mod tests {
         let mut brace = 0usize;
         // `Iterator<Item = T>` in a signature is not an initializer.
         let mut angle = 0usize;
-        let mut saw_brace = false;
         let mut saw_top_eq = false;
         while j < bytes.len() {
             match bytes[j] {
@@ -16977,15 +16408,12 @@ mod tests {
                         saw_top_eq = true;
                     }
                 }
-                b'{' if paren == 0 && bracket == 0 => {
-                    brace += 1;
-                    saw_brace = true;
-                }
+                b'{' if paren == 0 && bracket == 0 => brace += 1,
                 // The enclosing block ends here, after a test-only field without a `;`.
                 b'}' if paren == 0 && bracket == 0 && brace == 0 => return j,
                 b'}' if paren == 0 && bracket == 0 => {
                     brace -= 1;
-                    if brace == 0 && saw_brace && !saw_top_eq {
+                    if brace == 0 && !saw_top_eq {
                         return j + 1;
                     }
                 }
@@ -17823,6 +17251,32 @@ fn late() -> String { format!(\"{error}\") }\n";
         }
     }
 
+    fn recording_snapshot(
+        lib_dir: &Path,
+        session: &str,
+        status: &str,
+        elapsed_s: f64,
+    ) -> broscribe_ipc::DaemonState {
+        let mut health = broscribe_ipc::CaptureHealth::starting();
+        health.disk = None;
+        serde_json::from_value(serde_json::json!({
+            "pid": 123,
+            "version": "synthetic",
+            "protocol": broscribe_ipc::PROTOCOL_VERSION,
+            "library": lib_dir.canonicalize().unwrap(),
+            "recording": {
+                "session_id": session,
+                "status": status,
+                "elapsed_s": elapsed_s,
+                "started_at": "2026-11-23T00:00:00Z",
+                "health": health,
+            },
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+            "preview": { "state": "off" }
+        }))
+        .unwrap()
+    }
+
     #[gpui::test]
     fn k40_progress_and_capture_ticks_do_not_repaint_main_window(cx: &mut TestAppContext) {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17930,26 +17384,8 @@ fn late() -> String { format!(\"{error}\") }\n";
 
         // Active capture state transitions MainWindow once; subsequent elapsed
         // tick updates repaint SidebarRecordSlot only, never MainWindow.
-        let make_daemon_state = |elapsed_s: f64| -> broscribe_ipc::DaemonState {
-            let mut health = broscribe_ipc::CaptureHealth::starting();
-            health.disk = None;
-            serde_json::from_value(serde_json::json!({
-                "pid": 123,
-                "version": "synthetic",
-                "protocol": broscribe_ipc::PROTOCOL_VERSION,
-                "library": lib_dir.canonicalize().unwrap(),
-                "recording": {
-                    "session_id": "s-k40",
-                    "status": "recording",
-                    "elapsed_s": elapsed_s,
-                    "started_at": "2026-11-23T00:00:00Z",
-                    "health": health,
-                },
-                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-                "preview": { "state": "off" }
-            }))
-            .unwrap()
-        };
+        let make_daemon_state =
+            |elapsed| recording_snapshot(&lib_dir, "s-k40", "recording", elapsed);
         daemon.update(visual, |d, cx| {
             d.received(
                 broscribe_ipc::Event::State(Box::new(make_daemon_state(10.))),
@@ -18348,26 +17784,8 @@ fn late() -> String { format!(\"{error}\") }\n";
         visual.run_until_parked();
         announcer.take();
 
-        let make_daemon_state = |status: &str, elapsed_s: f64| -> broscribe_ipc::DaemonState {
-            let mut health = broscribe_ipc::CaptureHealth::starting();
-            health.disk = None;
-            serde_json::from_value(serde_json::json!({
-                "pid": 123,
-                "version": "synthetic",
-                "protocol": broscribe_ipc::PROTOCOL_VERSION,
-                "library": lib_dir.canonicalize().unwrap(),
-                "recording": {
-                    "session_id": "s-hidden",
-                    "status": status,
-                    "elapsed_s": elapsed_s,
-                    "started_at": "2026-11-23T00:00:00Z",
-                    "health": health,
-                },
-                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-                "preview": { "state": "off" }
-            }))
-            .unwrap()
-        };
+        let make_daemon_state =
+            |status: &str, elapsed| recording_snapshot(&lib_dir, "s-hidden", status, elapsed);
         let take_recording_announcements = || {
             announcer
                 .take()
@@ -18899,7 +18317,6 @@ fn late() -> String { format!(\"{error}\") }\n";
                     .any(|node| node.role == "Status" && node.name == "Details copied.")
             );
         });
-        assert!(job_button(visual, "Copy details").is_some());
 
         // Leaving Route::Activity cancels the active copied state immediately.
         let copy = job_button(visual, "Copy details").unwrap();

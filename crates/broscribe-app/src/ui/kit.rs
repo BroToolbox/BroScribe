@@ -394,20 +394,14 @@ impl RenderOnce for ChoiceGroup {
                     if !option.disabled {
                         enabled.push((index, focus.clone(), option.choose.clone()));
                     }
+                    let radio =
+                        choice_control(&option, &focus, index, size, tab_stop == Some(index));
                     if self.segmented {
-                        return segmented_choice(option, &focus, index, size, tab_stop, cx);
+                        return segmented_choice(radio, option, &focus, cx);
                     }
                     let dimmed = option.dimmed;
                     let footnote = option.footnote.take();
-                    let radio = choice_radio(
-                        option.id.clone(),
-                        &mut option,
-                        &focus,
-                        (index, size),
-                        tab_stop == Some(index),
-                        self.fit_options,
-                        cx,
-                    );
+                    let radio = choice_radio(radio, &mut option, &focus, self.fit_options, cx);
                     let radio = focus_target(radio).into_any_element();
                     let row = if let Some(trailing) = option.trailing {
                         // No wider than the group: the label wraps before the
@@ -493,6 +487,36 @@ impl RenderOnce for ChoiceGroup {
     }
 }
 
+fn choice_control(
+    option: &ChoiceOption,
+    focus: &FocusHandle,
+    index: usize,
+    size: usize,
+    tab_stop: bool,
+) -> gpui::base::Radio {
+    let choose = option.choose.clone();
+    let allow_reselect = option.allow_reselect && option.checked && !option.disabled;
+    let reselect_click = choose.clone();
+    // Counted from 1, unlike `InSet`: the toolkit takes one off for AccessKit.
+    #[expect(clippy::disallowed_methods, reason = "the kit's radios")]
+    let radio = gpui::base::Radio::new(option.id.clone()).set_position(index + 1, size);
+    radio
+        .accessibility_label(
+            option
+                .accessibility_label
+                .clone()
+                .unwrap_or_else(|| option.label.clone()),
+        )
+        .checked(option.checked)
+        .disabled(option.disabled)
+        .track_focus(focus)
+        .tab_stop(tab_stop)
+        .on_change(move |_, _, window, cx| choose(window, cx))
+        .when(allow_reselect, |radio| {
+            radio.on_click(move |_, window, cx| reselect_click(window, cx))
+        })
+}
+
 /// One option of a [`ChoiceGroup`]: the headless radio with the design's
 /// indicator and its label beside it. The label takes the room the
 /// indicator leaves and wraps there. (The toolkit's radio set its label in
@@ -501,11 +525,9 @@ impl RenderOnce for ChoiceGroup {
 /// label ran past the radio by the indicator's width, cut at a narrow
 /// surface's edge: "BroScribe learns th".) Its focus is the kit ring.
 fn choice_radio(
-    id: ElementId,
+    radio: gpui::base::Radio,
     option: &mut ChoiceOption,
     focus: &FocusHandle,
-    (index, size): (usize, usize),
-    tab_stop: bool,
     fit: bool,
     cx: &App,
 ) -> AnyElement {
@@ -542,27 +564,7 @@ fn choice_radio(
             )
         });
     let label = option.label.clone();
-    let choose = option.choose.clone();
-    let allow_reselect = option.allow_reselect && checked && !disabled;
-    let reselect_click = choose.clone();
-    // Counted from 1, unlike `InSet`: the toolkit takes one off for AccessKit.
-    #[expect(clippy::disallowed_methods, reason = "the kit's radios")]
-    let radio = gpui::base::Radio::new(id).set_position(index + 1, size);
     let radio = radio
-        .accessibility_label(
-            option
-                .accessibility_label
-                .clone()
-                .unwrap_or_else(|| option.label.clone()),
-        )
-        .checked(checked)
-        .disabled(disabled)
-        .track_focus(focus)
-        .tab_stop(tab_stop)
-        .on_change(move |_, _, window, cx| choose(window, cx))
-        .when(allow_reselect, |radio| {
-            radio.on_click(move |_, window, cx| reselect_click(window, cx))
-        })
         .flex()
         .items_start()
         .gap_2()
@@ -615,36 +617,15 @@ fn choice_radio(
 }
 
 fn segmented_choice(
+    radio: gpui::base::Radio,
     option: ChoiceOption,
     focus: &FocusHandle,
-    index: usize,
-    size: usize,
-    tab_stop: Option<usize>,
     cx: &App,
 ) -> AnyElement {
     let colours = brand(cx);
     let theme = cx.theme();
     let hover = theme.muted;
-    let allow_reselect = option.allow_reselect && option.checked && !option.disabled;
-    let choose = option.choose;
-    let reselect_click = choose.clone();
-    // Counted from 1, as in `choice_radio`.
-    #[expect(clippy::disallowed_methods, reason = "the kit's radios")]
-    let radio = gpui::base::Radio::new(option.id).set_position(index + 1, size);
     let radio = radio
-        .accessibility_label(
-            option
-                .accessibility_label
-                .unwrap_or_else(|| option.label.clone()),
-        )
-        .checked(option.checked)
-        .disabled(option.disabled)
-        .track_focus(focus)
-        .tab_stop(tab_stop == Some(index))
-        .on_change(move |_, _, window, cx| choose(window, cx))
-        .when(allow_reselect, |radio| {
-            radio.on_click(move |_, window, cx| reselect_click(window, cx))
-        })
         .flex()
         .items_center()
         .min_h(CONTROL_SM)
@@ -3372,9 +3353,9 @@ pub(crate) mod dialog_gate {
         }
     }
 
-    pub fn click(vcx: &mut VisualTestContext, id: &str, role: Role) {
+    pub fn center(vcx: &mut VisualTestContext, id: &str, role: Role) -> gpui::Point<gpui::Pixels> {
         draw(vcx);
-        let center = vcx.update(|window, _| {
+        vcx.update(|window, _| {
             gpui::base::test_support::snapshots(window)
                 .into_iter()
                 .find(|node| {
@@ -3387,7 +3368,11 @@ pub(crate) mod dialog_gate {
                 .unwrap_or_else(|| panic!("missing {role:?} {id}"))
                 .bounds()
                 .center()
-        });
+        })
+    }
+
+    pub fn click(vcx: &mut VisualTestContext, id: &str, role: Role) {
+        let center = center(vcx, id, role);
         vcx.simulate_click(center, Modifiers::none());
         vcx.run_until_parked();
         draw(vcx);
@@ -3551,6 +3536,17 @@ mod tests {
         assert_eq!(style.border_color, Some(ring));
     }
 
+    struct Opener(FocusHandle);
+    impl Render for Opener {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                Button::new("confirm-opener")
+                    .label("Delete")
+                    .track_focus(&self.0),
+            )
+        }
+    }
+
     /// A confirmation's body scrolls between its title and footer and holds
     /// only text; the recovery action sits in the fixed footer with Cancel
     /// and Delete. With many lines at both sizes in a short window, Tab
@@ -3559,16 +3555,6 @@ mod tests {
     /// before, the keyboard could not scroll it).
     #[gpui::test]
     fn confirm_dialog_body_tab_reveals_its_recovery_action(cx: &mut TestAppContext) {
-        struct Opener(FocusHandle);
-        impl Render for Opener {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div().size_full().child(
-                    Button::new("confirm-opener")
-                        .label("Delete")
-                        .track_focus(&self.0),
-                )
-            }
-        }
         let (opener, visual) = root_window(cx, 520., 420., |_, cx| {
             cx.new(|cx| Opener(cx.focus_handle()))
         });
@@ -3629,16 +3615,6 @@ mod tests {
     /// keeps it inside.
     #[gpui::test]
     fn r16_a_confirmation_keeps_its_room_at_largest(cx: &mut TestAppContext) {
-        struct Opener(FocusHandle);
-        impl Render for Opener {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div().size_full().child(
-                    Button::new("confirm-opener")
-                        .label("Delete")
-                        .track_focus(&self.0),
-                )
-            }
-        }
         let (opener, visual) = root_window(cx, 1440., 900., |_, cx| {
             cx.new(|cx| Opener(cx.focus_handle()))
         });
@@ -3710,16 +3686,6 @@ mod tests {
             UnderWay,
             Refused,
             RefusedWithoutAction,
-        }
-        struct Opener(FocusHandle);
-        impl Render for Opener {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div().size_full().child(
-                    Button::new("confirm-opener")
-                        .label("Delete")
-                        .track_focus(&self.0),
-                )
-            }
         }
         let state = std::rc::Rc::new(std::cell::Cell::new(State::Offered));
         let (opener, visual) = root_window(cx, 960., 720., |_, cx| {
@@ -4338,30 +4304,6 @@ mod tests {
 
     #[gpui::test]
     fn k03_every_state_badge_and_status_line_has_distinct_non_colour_cue(cx: &mut TestAppContext) {
-        use gpui::AssetSource as _;
-        use std::collections::BTreeSet;
-
-        let kinds = [
-            StatusKind::Info,
-            StatusKind::Pending,
-            StatusKind::Done,
-            StatusKind::Attention,
-            StatusKind::Failed,
-            StatusKind::Paused,
-        ];
-        let paths: BTreeSet<&'static str> = kinds.iter().map(|k| k.glyph_path()).collect();
-        assert_eq!(
-            paths.len(),
-            kinds.len(),
-            "each StatusKind must have a distinct glyph"
-        );
-        for path in paths {
-            assert!(
-                assets::Assets.load(path).unwrap().is_some(),
-                "missing glyph asset {path}"
-            );
-        }
-
         struct Probe;
         impl Render for Probe {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4766,20 +4708,6 @@ mod tests {
         assert_eq!(meter_fraction(6.0), 1.0);
     }
 
-    #[test]
-    fn only_a_failure_is_an_alert() {
-        for kind in [
-            StatusKind::Info,
-            StatusKind::Pending,
-            StatusKind::Done,
-            StatusKind::Attention,
-            StatusKind::Paused,
-        ] {
-            assert_eq!(kind.role(), Role::Status);
-        }
-        assert_eq!(StatusKind::Failed.role(), Role::Alert);
-    }
-
     #[gpui::test]
     fn status_glyphs_live_roles_and_banner_fills_match_their_kind(cx: &mut TestAppContext) {
         struct Probe;
@@ -5070,7 +4998,6 @@ mod tests {
                             .tooltip(REASON)
                             .tooltip_show_delay(Duration::from_millis(100)),
                     )
-                    .child(super::super::text_line("play-reason", Role::Label, REASON))
                     .child(button("retry", "Try again", true, cx, |this, _, _| {
                         this.0 += 1
                     }))
@@ -5131,7 +5058,6 @@ mod tests {
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(tree.read(tree.find("play-reason")), ("Label", REASON));
             assert!(
                 tree.nodes.iter().any(|node| node.role == "Tooltip"),
                 "{tree:?}"

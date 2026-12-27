@@ -405,7 +405,6 @@ fn sidebar_row_frame(
         .role(Role::ListItem)
         .aria_label(spoken)
         .in_set(index, SidebarPlace::ALL.len())
-        .aria_selected(selected)
         .track_focus(
             &focus
                 .clone()
@@ -415,7 +414,6 @@ fn sidebar_row_frame(
         .min_h(kit::CONTROL_MD)
         .flex_none()
         .py(kit::SPACE_1)
-        .flex()
         .items_center();
     if rail {
         styled.relative().px(kit::SPACE_1).justify_center()
@@ -534,11 +532,9 @@ fn nav_row(index: usize, props: &SidebarProps<'_>, rail: bool, cx: &App) -> AnyE
     );
 
     let row = if rail {
-        let dot = if place == SidebarPlace::Review && review_badge.is_some() {
+        let dot = if review_badge.is_some() {
             Some(brand::brand(cx).badge)
-        } else if (place == SidebarPlace::Review && review_error.is_some())
-            || (place == SidebarPlace::Live && props.in_capture)
-        {
+        } else if review_error.is_some() || (place == SidebarPlace::Live && props.in_capture) {
             Some(theme.danger)
         } else {
             None
@@ -673,6 +669,20 @@ fn sidebar_brand_header(
             .child(toggle_button)
             .into_any_element()
     }
+}
+
+fn sidebar_frame(overlay: bool, drag_strip: Option<AnyElement>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .h_full()
+        .bg(theme.sidebar)
+        .when(overlay, |el| {
+            el.border_r_1().border_color(theme.sidebar_border)
+        })
+        .when_some(drag_strip, |el, strip| el.child(strip))
 }
 
 pub(super) fn render_sidebar(
@@ -863,17 +873,7 @@ pub(super) fn render_sidebar(
         .child(settings_button)
         .child(div().flex_none().h(kit::SPACE_1));
 
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .h_full()
-        .bg(theme.sidebar)
-        .when(props.overlay, |el| {
-            el.border_r_1().border_color(theme.sidebar_border)
-        })
-        .when_some(drag_strip, |el, strip| el.child(strip))
-        .child(scroll)
+    sidebar_frame(props.overlay, drag_strip, cx).child(scroll)
 }
 
 pub(super) fn settings_sidebar_child_index(page: SettingsPage) -> usize {
@@ -1114,17 +1114,7 @@ pub(super) fn render_settings_sidebar(
         .child(back_button)
         .child(div().flex_none().h(kit::SPACE_1));
 
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .h_full()
-        .bg(theme.sidebar)
-        .when(props.overlay, |el| {
-            el.border_r_1().border_color(theme.sidebar_border)
-        })
-        .when_some(drag_strip, |el, strip| el.child(strip))
-        .child(inner)
+    sidebar_frame(props.overlay, drag_strip, cx).child(inner)
 }
 
 #[cfg(test)]

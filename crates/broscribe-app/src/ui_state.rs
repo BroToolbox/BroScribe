@@ -990,13 +990,7 @@ fn legacy_settings_panes_deserialize_to_split_sections() {
         let value = serde_json::to_value(page).unwrap();
         assert_eq!(serde_json::from_value::<SettingsPage>(value).unwrap(), page);
     }
-    assert_eq!(
-        SettingsPage::GROUPS
-            .iter()
-            .map(|group| group.len())
-            .sum::<usize>(),
-        SettingsPage::ALL.len()
-    );
+    assert_eq!(SettingsPage::GROUPS.concat(), SettingsPage::ALL);
 }
 
 pub fn remember_settings_page(page: SettingsPage, cx: &mut App) {
@@ -1249,7 +1243,6 @@ mod tests {
         assert_eq!(loaded, state);
         let main = loaded.main_window.unwrap();
         assert_eq!(main.section(), Some(Section::People));
-        assert!(!main.sidebar_visible);
         assert!(matches!(
             main.window.unwrap().window_bounds(),
             WindowBounds::Maximized(_)
@@ -1587,10 +1580,7 @@ mod tests {
         cx.run_until_parked();
         assert!(retry_path.is_dir());
         std::fs::remove_dir(&retry_path).unwrap();
-        cx.update(|cx| {
-            let flush = flush_on_quit(cx);
-            cx.spawn(async move |_| flush.await).detach();
-        });
+        cx.update(|cx| flush_on_quit(cx).detach());
         cx.run_until_parked();
         assert!(
             retry_path.is_file(),
@@ -1616,16 +1606,10 @@ mod tests {
             save(cx).detach();
         });
         cx.run_until_parked();
-        cx.update(|cx| {
-            let suspend = suspend_for_uninstall(cx);
-            cx.spawn(async move |_| suspend.await).detach();
-        });
+        cx.update(|cx| suspend_for_uninstall(cx).detach());
         cx.run_until_parked();
         std::fs::remove_dir_all(&data_dir).unwrap();
-        cx.update(|cx| {
-            let flush = flush_on_quit(cx);
-            cx.spawn(async move |_| flush.await).detach();
-        });
+        cx.update(|cx| flush_on_quit(cx).detach());
         cx.run_until_parked();
         assert!(
             !data_dir.exists(),

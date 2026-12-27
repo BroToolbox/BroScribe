@@ -119,7 +119,7 @@ impl Shell {
             }
             AppCommand::Record(action) => self.recording_command(action, cx),
             AppCommand::MenuRefused(reason) => self.menu_refused(reason, cx),
-            AppCommand::StartAgent => self.start_agent(cx),
+            AppCommand::StartAgent => self.agent.update(cx, |agent, cx| agent.recover(cx)),
             AppCommand::CopyAgentRecovery => self
                 .agent
                 .update(cx, |agent, cx| agent.copy_recovery_details(cx)),
@@ -290,9 +290,7 @@ impl Shell {
     }
 
     fn show_settings(&mut self, page: Option<crate::state::SettingsPage>, cx: &mut App) {
-        ui::show_main_window(&mut self.window, &self.state, &self.deps, cx);
-        ui::theme::wake_display_accessibility(cx);
-        self.sync_taskbar(cx);
+        self.show(None, cx);
         if let Err(error) = ui::settings_window::show(&self.state, &self.deps, page, cx) {
             tracing::error!(%error, "cannot open Settings");
         }
@@ -336,10 +334,6 @@ impl Shell {
                 self.show_panel(PanelReason::Automatic, cx);
             }
         }
-    }
-
-    fn start_agent(&mut self, cx: &mut App) {
-        self.agent.update(cx, |agent, cx| agent.recover(cx));
     }
 
     fn show_panel(&mut self, reason: PanelReason, cx: &mut App) {
@@ -1620,6 +1614,78 @@ mod tests {
         })
     }
 
+    fn recording_state(session_id: &str) -> broscribe_ipc::RecordingState {
+        serde_json::from_value(json!({
+            "session_id": session_id, "status": "recording",
+            "started_at": "2026-11-23T09:00:00Z", "elapsed_s": 4.,
+            "health": { "tracks": [] }
+        }))
+        .unwrap()
+    }
+
+    fn install_test_menu(
+        state: &Entity<AppState>,
+        commands: Rc<RefCell<Option<Shell>>>,
+        cx: &mut App,
+    ) {
+        menu::install_app_menu(
+            Some(state),
+            move |command, cx| {
+                commands
+                    .borrow_mut()
+                    .as_mut()
+                    .unwrap()
+                    .app_command(command, cx);
+            },
+            cx,
+        );
+    }
+
+    #[derive(Default)]
+    struct QuitRequests(usize);
+    impl gpui::Global for QuitRequests {}
+
+    fn install_quit_menu(
+        state: &Entity<AppState>,
+        commands: Rc<RefCell<Option<Shell>>>,
+        cx: &mut App,
+    ) {
+        menu::install_app_menu(
+            Some(state),
+            move |command, cx| {
+                assert_eq!(command, AppCommand::Quit);
+                commands.borrow_mut().as_mut().unwrap().request_quit(
+                    |cx| {
+                        cx.global_mut::<QuitRequests>().0 += 1;
+                        Shell::try_finish_quit(cx)
+                    },
+                    cx,
+                );
+            },
+            cx,
+        );
+    }
+
+    fn a11y_tree(window: &mut gpui::Window, cx: &mut App) -> String {
+        window.activate_a11y_for_tests();
+        window.draw(cx).clear(cx);
+        window.debug_a11y_tree_json().unwrap()
+    }
+
+    fn click_label(visual: &mut gpui::VisualTestContext, label: &str) {
+        let point = visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing button {label}"))
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(point, Default::default());
+        visual.run_until_parked();
+    }
+
     #[gpui::test]
     fn r75_people_draft_blocks_quit(cx: &mut TestAppContext) {
         use broscribe_core::{PersonId, schema::Person};
@@ -1693,14 +1759,7 @@ mod tests {
                 cx
             ));
             shell.daemon.update(cx, |daemon, _| {
-                daemon.panel.recording = Some(
-                    serde_json::from_value(json!({
-                        "session_id": "s-synthetic", "status": "recording",
-                        "started_at": "2026-11-23T09:00:00Z", "elapsed_s": 4.,
-                        "health": { "tracks": [] }
-                    }))
-                    .unwrap(),
-                );
+                daemon.panel.recording = Some(recording_state("s-synthetic"));
             });
             shell.request_quit(finish, cx);
             assert!(!shell.quit_prompt.get());
@@ -1715,27 +1774,14 @@ mod tests {
         cx.update(|cx| {
             let mut slot = shell.borrow_mut();
             let current = slot.as_mut().unwrap();
-            let commands = shell.clone();
-            menu::install_app_menu(
-                Some(&current.state),
-                move |command, cx| {
-                    commands
-                        .borrow_mut()
-                        .as_mut()
-                        .unwrap()
-                        .app_command(command, cx);
-                },
-                cx,
-            );
+            install_test_menu(&current.state, shell.clone(), cx);
             current.show_settings(Some(crate::state::SettingsPage::SummariesAndAi), cx);
         });
         let settings = cx.windows()[0];
         let mut visual = gpui::VisualTestContext::from_window(settings, cx);
         visual.simulate_resize(gpui::size(gpui::px(900.), gpui::px(1200.)));
         let tree = |window: &mut gpui::Window, cx: &mut App| {
-            window.activate_a11y_for_tests();
-            window.draw(cx).clear(cx);
-            serde_json::from_str::<Value>(&window.debug_a11y_tree_json().unwrap()).unwrap()
+            serde_json::from_str::<Value>(&a11y_tree(window, cx)).unwrap()
         };
         assert!(
             (0..32).any(|_| {
@@ -1781,27 +1827,9 @@ mod tests {
             let mut slot = shell.borrow_mut();
             let current = slot.as_mut().unwrap();
             current.daemon.update(cx, |daemon, _| {
-                daemon.panel.recording = Some(
-                    serde_json::from_value(json!({
-                        "session_id": "s-synthetic", "status": "recording",
-                        "started_at": "2026-11-23T09:00:00Z", "elapsed_s": 4.,
-                        "health": { "tracks": [] }
-                    }))
-                    .unwrap(),
-                );
+                daemon.panel.recording = Some(recording_state("s-synthetic"));
             });
-            let commands = shell.clone();
-            menu::install_app_menu(
-                Some(&current.state),
-                move |command, cx| {
-                    commands
-                        .borrow_mut()
-                        .as_mut()
-                        .unwrap()
-                        .app_command(command, cx);
-                },
-                cx,
-            );
+            install_test_menu(&current.state, shell.clone(), cx);
             current.show_panel(PanelReason::Command, cx);
             let panel = current.panel.as_ref().unwrap();
             panel.focus_note("s-synthetic", cx);
@@ -1810,20 +1838,15 @@ mod tests {
         cx.run_until_parked();
         let mut visual = gpui::VisualTestContext::from_window(panel.into(), cx);
         visual.simulate_resize(windows::px_size((420., 900.)));
-        let tree = |window: &mut gpui::Window, cx: &mut App| {
-            window.activate_a11y_for_tests();
-            window.draw(cx).clear(cx);
-            window.debug_a11y_tree_json().unwrap()
-        };
-        visual.update(tree);
+        visual.update(a11y_tree);
         visual.update(|window, cx| window.simulate_next_frame(cx));
-        visual.update(tree);
+        visual.update(a11y_tree);
         visual.simulate_input("Synthetic recording note");
         cx.update(|cx| cx.dispatch_action(&menu::QuitApp));
         visual.run_until_parked();
         assert!(
             visual
-                .update(tree)
+                .update(a11y_tree)
                 .contains("Discard unsaved recording edits?")
         );
         assert!(shell.borrow().as_ref().unwrap().window.is_none());
@@ -1831,7 +1854,7 @@ mod tests {
         assert!(!cx.update(Shell::try_finish_quit));
         assert!(
             visual
-                .update(tree)
+                .update(a11y_tree)
                 .contains("Discard unsaved recording edits?")
         );
         assert!(agent.calls().is_empty());
@@ -1851,10 +1874,6 @@ mod tests {
     }
 
     fn pending_library_switch_quit(cx: &mut TestAppContext, choice: &str, recording: bool) {
-        #[derive(Default)]
-        struct QuitRequests(usize);
-        impl gpui::Global for QuitRequests {}
-
         let dir = tempfile::tempdir().unwrap();
         let agent = shell_agent();
         let shell = shell_fixture(cx, dir.path(), agent.clone(), FakeNotifier::default());
@@ -1876,14 +1895,7 @@ mod tests {
             .unwrap();
             if recording {
                 current.daemon.update(cx, |daemon, _| {
-                    daemon.panel.recording = Some(
-                        serde_json::from_value(json!({
-                            "session_id": "s-synthetic", "status": "recording",
-                            "started_at": "2026-11-23T09:00:00Z", "elapsed_s": 4.,
-                            "health": { "tracks": [] }
-                        }))
-                        .unwrap(),
-                    );
+                    daemon.panel.recording = Some(recording_state("s-synthetic"));
                 });
             }
             current.state.update(cx, |state, cx| {
@@ -1898,21 +1910,7 @@ mod tests {
                     );
                 }
             });
-            let commands = shell.clone();
-            menu::install_app_menu(
-                Some(&current.state),
-                move |command, cx| {
-                    assert_eq!(command, AppCommand::Quit);
-                    commands.borrow_mut().as_mut().unwrap().request_quit(
-                        |cx| {
-                            cx.global_mut::<QuitRequests>().0 += 1;
-                            Shell::try_finish_quit(cx)
-                        },
-                        cx,
-                    );
-                },
-                cx,
-            );
+            install_quit_menu(&current.state, shell.clone(), cx);
             current.show_settings(Some(crate::state::SettingsPage::Storage), cx);
             let settings = cx.windows()[0];
             if recording {
@@ -1927,44 +1925,30 @@ mod tests {
         });
         let mut visual = gpui::VisualTestContext::from_window(settings, cx);
         visual.simulate_resize(windows::px_size((1000., 1050.)));
-        let click = |visual: &mut gpui::VisualTestContext, label| {
-            let point = visual.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                gpui::base::test_support::snapshots(window)
-                    .into_iter()
-                    .find(|node| node.label() == Some(label))
-                    .unwrap_or_else(|| panic!("missing button {label}"))
-                    .bounds()
-                    .center()
-            });
-            visual.simulate_click(point, Default::default());
-            visual.run_until_parked();
-        };
-        click(&mut visual, "Change…");
+        click_label(&mut visual, "Change…");
         visual.simulate_path_prompt_response(|_| Some(vec![target.clone()]));
         visual.run_until_parked();
-        click(&mut visual, "Switch and restart");
+        click_label(&mut visual, "Switch and restart");
         assert_eq!(Config::load(&data).unwrap().library, Some(prior.clone()));
         cx.update(|cx| cx.dispatch_action(&menu::QuitApp));
         cx.run_until_parked();
         let main = shell.borrow().as_ref().unwrap().window.unwrap();
         let mut visual = gpui::VisualTestContext::from_window(main.into(), cx);
-        let tree = |window: &mut gpui::Window, cx: &mut App| {
-            window.activate_a11y_for_tests();
-            window.draw(cx).clear(cx);
-            window.debug_a11y_tree_json().unwrap()
-        };
-        assert!(visual.update(tree).contains("A library switch is pending"));
+        assert!(
+            visual
+                .update(a11y_tree)
+                .contains("A library switch is pending")
+        );
         if let Some(panel) = panel {
             assert!(
                 !cx.windows().contains(&panel),
                 "Recording controls cover the prompt"
             );
-            assert!(visual.update(tree).contains("recording continues"));
+            assert!(visual.update(a11y_tree).contains("recording continues"));
         }
         assert!(
             visual
-                .update(tree)
+                .update(a11y_tree)
                 .contains("the library switch won't happen")
         );
         let cancel = choice == "Cancel switch and keep working";
@@ -1992,7 +1976,11 @@ mod tests {
                 cx.windows().contains(&restored.into()),
                 "Recording controls should return"
             );
-            assert!(!visual.update(tree).contains("A library switch is pending"));
+            assert!(
+                !visual
+                    .update(a11y_tree)
+                    .contains("A library switch is pending")
+            );
             assert_eq!(Config::load(&data).unwrap().library, Some(prior.clone()));
             visual.update(|window, cx| window.dispatch_action(Box::new(menu::QuitApp), cx));
             visual.run_until_parked();
@@ -2039,24 +2027,21 @@ mod tests {
             cx.update(|cx| {
                 let slot = shell.borrow();
                 slot.as_ref().unwrap().daemon.update(cx, |daemon, cx| {
-                    daemon.panel.recording = Some(
-                        serde_json::from_value(json!({
-                            "session_id": "s-late", "status": "recording",
-                            "started_at": "2026-11-23T09:00:00Z", "elapsed_s": 4.,
-                            "health": { "tracks": [] }
-                        }))
-                        .unwrap(),
-                    );
+                    daemon.panel.recording = Some(recording_state("s-late"));
                     cx.notify();
                 });
             });
-            click(&mut visual, "Quit now");
+            click_label(&mut visual, "Quit now");
             assert_eq!(cx.update(|cx| cx.global::<QuitRequests>().0), 0);
-            click(&mut visual, "Quit and keep recording");
+            click_label(&mut visual, "Quit and keep recording");
         } else {
-            click(&mut visual, choice);
+            click_label(&mut visual, choice);
         }
-        assert!(!visual.update(tree).contains("A library switch is pending"));
+        assert!(
+            !visual
+                .update(a11y_tree)
+                .contains("A library switch is pending")
+        );
         assert_eq!(
             cx.update(|cx| cx.global::<QuitRequests>().0),
             usize::from(!cancel)
@@ -2116,10 +2101,6 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
-        #[derive(Default)]
-        struct QuitRequests(usize);
-        impl gpui::Global for QuitRequests {}
-
         struct RunningAutostart;
         impl Autostart for RunningAutostart {
             fn is_enabled(&self) -> broscribe_core::Result<bool> {
@@ -2168,21 +2149,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let commands = shell.clone();
-            menu::install_app_menu(
-                Some(&current.state),
-                move |command, cx| {
-                    assert_eq!(command, AppCommand::Quit);
-                    commands.borrow_mut().as_mut().unwrap().request_quit(
-                        |cx| {
-                            cx.global_mut::<QuitRequests>().0 += 1;
-                            Shell::try_finish_quit(cx)
-                        },
-                        cx,
-                    );
-                },
-                cx,
-            );
+            install_quit_menu(&current.state, shell.clone(), cx);
             current.show_settings(Some(crate::state::SettingsPage::Storage), cx);
             let main = current.window.unwrap();
             let settings = main
@@ -2245,9 +2212,7 @@ mod tests {
 
         // Before commit, status copy does not misleadingly claim Quit is blocked.
         visual.update(|window, cx| {
-            window.activate_a11y_for_tests();
-            window.draw(cx).clear(cx);
-            let a11y = window.debug_a11y_tree_json().unwrap();
+            let a11y = a11y_tree(window, cx);
             assert!(
                 a11y.contains("Preparing to switch to"),
                 "expected pre-commit preparing copy, got: {a11y}"
@@ -2262,21 +2227,8 @@ mod tests {
         // and choosing "Cancel switch and keep working" cancels cleanly without committing.
         visual.update(|window, cx| window.dispatch_action(Box::new(menu::QuitApp), cx));
         visual.run_until_parked();
-        let click = |visual: &mut gpui::VisualTestContext, label: &str| {
-            let center = visual.update(|window, cx| {
-                window.activate_a11y_for_tests();
-                window.draw(cx).clear(cx);
-                gpui::base::test_support::snapshots(window)
-                    .into_iter()
-                    .find(|node| node.label() == Some(label))
-                    .expect(label)
-                    .bounds()
-                    .center()
-            });
-            visual.simulate_click(center, gpui::Modifiers::none());
-            visual.run_until_parked();
-        };
-        click(&mut visual, "Cancel switch and keep working");
+        visual.update(|window, _| window.activate_a11y_for_tests());
+        click_label(&mut visual, "Cancel switch and keep working");
         release.store(true, Ordering::Release);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -2671,9 +2623,9 @@ mod tests {
                     observe_shell_window_close(&shell, host, cx);
                     let mut slot = shell.borrow_mut();
                     let shell = slot.as_mut().unwrap();
-                    shell.daemon.update(cx, |daemon, _| daemon.panel.recording = Some(serde_json::from_value(json!({
-                        "session_id": "synthetic", "status": "recording", "started_at": "2026-11-23T09:00:00Z", "elapsed_s": 4., "health": { "tracks": [] }
-                    })).unwrap()));
+                    shell.daemon.update(cx, |daemon, _| {
+                        daemon.panel.recording = Some(recording_state("synthetic"))
+                    });
                     shell.show_panel(PanelReason::Automatic, cx);
                 });
                 let panel = shell
@@ -2862,18 +2814,7 @@ mod tests {
                 (current.state.clone(), current.daemon.clone())
             };
             state.update(cx, |state, cx| state.attach_daemon(daemon, cx));
-            let commands = shell.clone();
-            menu::install_app_menu(
-                Some(&state),
-                move |command, cx| {
-                    commands
-                        .borrow_mut()
-                        .as_mut()
-                        .unwrap()
-                        .app_command(command, cx)
-                },
-                cx,
-            );
+            install_test_menu(&state, shell.clone(), cx);
             state.update(cx, |state, cx| state.navigate(Route::people(), cx));
             cx.dispatch_action(&menu::OpenBroScribe);
             shell
@@ -2988,78 +2929,43 @@ mod tests {
             crate::views::person_picker::fixtures::seed(shell.state.read(cx).library())
         });
 
-        let main = cx.update(|cx| {
-            let mut slot = shell.borrow_mut();
-            let shell = slot.as_mut().unwrap();
-            shell.show(Some(Route::Meetings), cx);
-            shell.window.unwrap()
-        });
-        let visual = gpui::VisualTestContext::from_window(main.into(), cx);
-        visual.run_until_parked();
-        cx.update(|cx| {
-            let mut slot = shell.borrow_mut();
-            let shell = slot.as_mut().unwrap();
-            ui::settings_window::show(
-                &shell.state,
-                &shell.deps,
-                Some(crate::state::SettingsPage::General),
-                cx,
-            )
-            .unwrap();
-        });
-        visual.run_until_parked();
+        for route in [Route::Meetings, Route::meeting(seed.meeting.clone())] {
+            let main = cx.update(|cx| {
+                let mut slot = shell.borrow_mut();
+                let shell = slot.as_mut().unwrap();
+                shell.show(Some(route.clone()), cx);
+                shell.window.unwrap()
+            });
+            let visual = gpui::VisualTestContext::from_window(main.into(), cx);
+            visual.run_until_parked();
+            cx.update(|cx| {
+                let mut slot = shell.borrow_mut();
+                let shell = slot.as_mut().unwrap();
+                ui::settings_window::show(
+                    &shell.state,
+                    &shell.deps,
+                    Some(crate::state::SettingsPage::General),
+                    cx,
+                )
+                .unwrap();
+            });
+            visual.run_until_parked();
 
-        // Notification opening Meetings while already on Meetings behind Settings must leave Settings.
-        cx.update(|cx| {
-            assert!(ui::settings_window::host_settings_open_for_test(cx));
-            let mut slot = shell.borrow_mut();
-            let shell = slot.as_mut().unwrap();
-            shell.show(Some(Route::Meetings), cx);
-        });
-        visual.run_until_parked();
-        cx.update(|cx| {
-            assert!(!ui::settings_window::host_settings_open_for_test(cx));
-            assert_eq!(
-                shell.borrow().as_ref().unwrap().state.read(cx).route(),
-                &Route::Meetings
-            );
-        });
-
-        // Same when opening a seeded meeting while Settings sits over that same meeting route.
-        cx.update(|cx| {
-            let mut slot = shell.borrow_mut();
-            let shell = slot.as_mut().unwrap();
-            shell.show(Some(Route::meeting(seed.meeting.clone())), cx);
-        });
-        visual.run_until_parked();
-        cx.update(|cx| {
-            let mut slot = shell.borrow_mut();
-            let shell = slot.as_mut().unwrap();
-            ui::settings_window::show(
-                &shell.state,
-                &shell.deps,
-                Some(crate::state::SettingsPage::General),
-                cx,
-            )
-            .unwrap();
-        });
-        visual.run_until_parked();
-        cx.update(|cx| {
-            assert!(ui::settings_window::host_settings_open_for_test(cx));
-            shell
-                .borrow_mut()
-                .as_mut()
-                .unwrap()
-                .show(Some(Route::meeting(seed.meeting.clone())), cx);
-        });
-        visual.run_until_parked();
-        cx.update(|cx| {
-            assert!(!ui::settings_window::host_settings_open_for_test(cx));
-            assert_eq!(
-                shell.borrow().as_ref().unwrap().state.read(cx).route(),
-                &Route::meeting(seed.meeting.clone())
-            );
-        });
+            cx.update(|cx| {
+                assert!(ui::settings_window::host_settings_open_for_test(cx));
+                let mut slot = shell.borrow_mut();
+                let shell = slot.as_mut().unwrap();
+                shell.show(Some(route.clone()), cx);
+            });
+            visual.run_until_parked();
+            cx.update(|cx| {
+                assert!(!ui::settings_window::host_settings_open_for_test(cx));
+                assert_eq!(
+                    shell.borrow().as_ref().unwrap().state.read(cx).route(),
+                    &route
+                );
+            });
+        }
     }
 
     #[test]
@@ -3082,12 +2988,10 @@ mod tests {
             library_reload_same(&data, &default_lib, &gone_lib),
             Some(false)
         );
-        // Same library returns Some(true).
         assert_eq!(
             library_reload_same(&data, &default_lib, &new_lib),
             Some(true)
         );
-        // Existing different library returns Some(false).
         assert_eq!(
             library_reload_same(&data, &default_lib, &default_lib),
             Some(false)
@@ -3098,66 +3002,73 @@ mod tests {
         assert_eq!(library_reload_same(&data, &default_lib, &new_lib), None);
     }
 
+    struct ReloadTest {
+        state: Entity<AppState>,
+        imports: Entity<crate::views::import_sheet::ImportRuns>,
+        pending: Rc<std::cell::Cell<bool>>,
+        restarted: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl ReloadTest {
+        fn new(shell: &RefCell<Option<Shell>>, cx: &mut TestAppContext) -> Self {
+            cx.update(|cx| Self {
+                state: shell.borrow().as_ref().unwrap().state.clone(),
+                imports: crate::views::import_sheet::ImportRuns::global(cx),
+                pending: Rc::default(),
+                restarted: Rc::default(),
+            })
+        }
+
+        fn submit(
+            &self,
+            handoff: broscribe_platform::Handoff,
+            same: bool,
+            cx: &mut TestAppContext,
+        ) {
+            let restarted = self.restarted.clone();
+            cx.update(|cx| {
+                finish_reload_handoff(
+                    handoff,
+                    same,
+                    self.state.clone(),
+                    self.imports.clone(),
+                    self.pending.clone(),
+                    move |_| restarted.set(restarted.get() + 1),
+                    cx,
+                );
+            });
+        }
+    }
+
     #[gpui::test]
     fn reload_handoff_waits_for_writer_flush_or_bound_before_restart(cx: &mut TestAppContext) {
-        use std::cell::Cell;
-
         let dir = tempfile::tempdir().unwrap();
         let shell = shell_fixture(cx, dir.path(), shell_agent(), FakeNotifier::default());
-        let (state, imports) = cx.update(|cx| {
-            (
-                shell.borrow().as_ref().unwrap().state.clone(),
-                crate::views::import_sheet::ImportRuns::global(cx),
-            )
-        });
-        let reload_pending = Rc::new(Cell::new(false));
-        let restarted = Rc::new(Cell::new(0usize));
+        let reload = ReloadTest::new(&shell, cx);
 
         // 1. Confirmed flush ack triggers restart once.
         let (handoff, reply, ack) =
             broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
-        cx.update(|cx| {
-            let restarted = restarted.clone();
-            finish_reload_handoff(
-                handoff,
-                false,
-                state.clone(),
-                imports.clone(),
-                reload_pending.clone(),
-                move |_| restarted.set(restarted.get() + 1),
-                cx,
-            );
-        });
+        reload.submit(handoff, false, cx);
         assert_eq!(
             reply.try_recv(),
             Ok(broscribe_platform::shell::HANDOFF_DONE)
         );
         cx.run_until_parked();
         assert_eq!(
-            restarted.get(),
+            reload.restarted.get(),
             0,
             "restart must wait for the listener to flush the reply"
         );
         ack.flushed();
         cx.run_until_parked();
-        assert_eq!(restarted.get(), 1);
-        assert!(!reload_pending.get());
+        assert_eq!(reload.restarted.get(), 1);
+        assert!(!reload.pending.get());
 
         // 2. If the writer stalls without dropping, the bounded wait triggers restart.
         let (handoff, reply, _held_ack) =
             broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
-        cx.update(|cx| {
-            let restarted = restarted.clone();
-            finish_reload_handoff(
-                handoff,
-                false,
-                state.clone(),
-                imports.clone(),
-                reload_pending.clone(),
-                move |_| restarted.set(restarted.get() + 1),
-                cx,
-            );
-        });
+        reload.submit(handoff, false, cx);
         assert_eq!(
             reply.try_recv(),
             Ok(broscribe_platform::shell::HANDOFF_DONE)
@@ -3165,46 +3076,24 @@ mod tests {
         cx.executor()
             .advance_clock(broscribe_platform::shell::HANDOFF_FLUSH_WAIT);
         cx.run_until_parked();
-        assert_eq!(restarted.get(), 2);
+        assert_eq!(reload.restarted.get(), 2);
 
         // 3. Same library replies done without restarting.
         let (handoff, reply, ack) =
             broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
-        cx.update(|cx| {
-            let restarted = restarted.clone();
-            finish_reload_handoff(
-                handoff,
-                true,
-                state.clone(),
-                imports.clone(),
-                reload_pending.clone(),
-                move |_| restarted.set(restarted.get() + 1),
-                cx,
-            );
-        });
+        reload.submit(handoff, true, cx);
         assert_eq!(
             reply.try_recv(),
             Ok(broscribe_platform::shell::HANDOFF_DONE)
         );
         ack.flushed();
         cx.run_until_parked();
-        assert_eq!(restarted.get(), 2);
+        assert_eq!(reload.restarted.get(), 2);
 
         // 4. Dropped ack (failed write) must NOT trigger a restart.
         let (handoff, reply, failed_ack) =
             broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
-        cx.update(|cx| {
-            let restarted = restarted.clone();
-            finish_reload_handoff(
-                handoff,
-                false,
-                state.clone(),
-                imports.clone(),
-                reload_pending.clone(),
-                move |_| restarted.set(restarted.get() + 1),
-                cx,
-            );
-        });
+        reload.submit(handoff, false, cx);
         assert_eq!(
             reply.try_recv(),
             Ok(broscribe_platform::shell::HANDOFF_DONE)
@@ -3212,35 +3101,24 @@ mod tests {
         drop(failed_ack);
         cx.run_until_parked();
         assert_eq!(
-            restarted.get(),
+            reload.restarted.get(),
             2,
             "failed reply write must not restart the app"
         );
-        assert!(!reload_pending.get());
+        assert!(!reload.pending.get());
 
         // 5. Expired handoff (listener already timed out and replied refused) must NOT restart.
         let (handoff, reply, _ack) =
             broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
         drop(reply);
-        cx.update(|cx| {
-            let restarted = restarted.clone();
-            finish_reload_handoff(
-                handoff,
-                false,
-                state.clone(),
-                imports.clone(),
-                reload_pending.clone(),
-                move |_| restarted.set(restarted.get() + 1),
-                cx,
-            );
-        });
+        reload.submit(handoff, false, cx);
         cx.run_until_parked();
         assert_eq!(
-            restarted.get(),
+            reload.restarted.get(),
             2,
             "expired/refused handoff must never restart the app"
         );
-        assert!(!reload_pending.get());
+        assert!(!reload.pending.get());
 
         // 6. Both FakeInstanceChannel::deliver and FakeInstanceChannel::request
         // deliver `done` consistently through `finish_reload_handoff` and trigger restart.
@@ -3254,25 +3132,14 @@ mod tests {
 
         let delivered_reply = channel.deliver(HandoffRequest::ReloadLibrary).unwrap();
         let handoff = next_handoff_blocking(&mut requests).expect("delivered handoff");
-        cx.update(|cx| {
-            let restarted = restarted.clone();
-            finish_reload_handoff(
-                handoff,
-                false,
-                state.clone(),
-                imports.clone(),
-                reload_pending.clone(),
-                move |_| restarted.set(restarted.get() + 1),
-                cx,
-            );
-        });
+        reload.submit(handoff, false, cx);
         assert_eq!(
             delivered_reply.try_recv(),
             Ok(broscribe_platform::shell::HANDOFF_DONE)
         );
         cx.run_until_parked();
         assert_eq!(
-            restarted.get(),
+            reload.restarted.get(),
             3,
             "FakeInstanceChannel::deliver must trigger reload restart"
         );
@@ -3285,25 +3152,14 @@ mod tests {
             )
         });
         let handoff = next_handoff_blocking(&mut requests).expect("requested handoff");
-        cx.update(|cx| {
-            let restarted = restarted.clone();
-            finish_reload_handoff(
-                handoff,
-                false,
-                state.clone(),
-                imports.clone(),
-                reload_pending.clone(),
-                move |_| restarted.set(restarted.get() + 1),
-                cx,
-            );
-        });
+        reload.submit(handoff, false, cx);
         assert_eq!(
             requester.join().unwrap().unwrap(),
             broscribe_platform::shell::HANDOFF_DONE
         );
         cx.run_until_parked();
         assert_eq!(
-            restarted.get(),
+            reload.restarted.get(),
             4,
             "FakeInstanceChannel::request must match deliver and trigger reload restart"
         );
@@ -3313,56 +3169,36 @@ mod tests {
     fn reload_handoff_defers_restart_when_busy_appears_during_flush_or_timeout(
         cx: &mut TestAppContext,
     ) {
-        use std::cell::Cell;
-
         let dir = tempfile::tempdir().unwrap();
         let shell = shell_fixture(cx, dir.path(), shell_agent(), FakeNotifier::default());
-        let (state, imports) = cx.update(|cx| {
-            (
-                shell.borrow().as_ref().unwrap().state.clone(),
-                crate::views::import_sheet::ImportRuns::global(cx),
-            )
-        });
-        let reload_pending = Rc::new(Cell::new(false));
-        let restarted = Rc::new(Cell::new(0usize));
+        let reload = ReloadTest::new(&shell, cx);
 
         // 1. Flush-ack branch: local worker becomes busy during the flush wait.
         let (handoff, _reply, ack) =
             broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
-        cx.update(|cx| {
-            let restarted = restarted.clone();
-            finish_reload_handoff(
-                handoff,
-                false,
-                state.clone(),
-                imports.clone(),
-                reload_pending.clone(),
-                move |_| restarted.set(restarted.get() + 1),
-                cx,
-            );
-        });
-        state.update(cx, |s, cx| {
+        reload.submit(handoff, false, cx);
+        reload.state.update(cx, |s, cx| {
             s.set_worker_state(crate::jobs::WorkerState::Running);
             cx.notify();
         });
         ack.flushed();
         cx.run_until_parked();
         assert_eq!(
-            restarted.get(),
+            reload.restarted.get(),
             0,
             "restart must defer while local worker is busy after flush ack"
         );
-        state.update(cx, |s, cx| {
+        reload.state.update(cx, |s, cx| {
             s.set_worker_state(crate::jobs::WorkerState::Idle);
             cx.notify();
         });
         cx.run_until_parked();
         assert_eq!(
-            restarted.get(),
+            reload.restarted.get(),
             1,
             "resolving the busy worker must fire exactly one restart"
         );
-        assert!(!reload_pending.get());
+        assert!(!reload.pending.get());
 
         // 2. Timeout branch: an unsaved Settings draft appears during the wait.
         let main = cx.update(|cx| {
@@ -3388,18 +3224,7 @@ mod tests {
 
         let (handoff, _reply, _held_ack) =
             broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
-        cx.update(|cx| {
-            let restarted = restarted.clone();
-            finish_reload_handoff(
-                handoff,
-                false,
-                state.clone(),
-                imports.clone(),
-                reload_pending.clone(),
-                move |_| restarted.set(restarted.get() + 1),
-                cx,
-            );
-        });
+        reload.submit(handoff, false, cx);
         main.update(cx, |_, window, cx| {
             settings.update(cx, |s, cx| {
                 s.set_summary_instructions_for_test("Unsaved draft during reload", window, cx);
@@ -3410,7 +3235,7 @@ mod tests {
             .advance_clock(broscribe_platform::shell::HANDOFF_FLUSH_WAIT);
         cx.run_until_parked();
         assert_eq!(
-            restarted.get(),
+            reload.restarted.get(),
             1,
             "timeout branch must not discard an unsaved draft created during wait"
         );
@@ -3425,11 +3250,11 @@ mod tests {
         cx.executor().advance_clock(RELOAD_IDLE_POLL);
         cx.run_until_parked();
         assert_eq!(
-            restarted.get(),
+            reload.restarted.get(),
             2,
             "clearing the draft must fire exactly one deferred restart"
         );
-        assert!(!reload_pending.get());
+        assert!(!reload.pending.get());
     }
 
     #[gpui::test]

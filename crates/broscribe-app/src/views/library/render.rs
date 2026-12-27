@@ -161,8 +161,6 @@ impl LibraryView {
         .item(delete)
     }
 
-    // ---- rendering ----
-
     fn import_split_button(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::i18n::{self, Key, MenuKey};
         let locale = i18n::locale(cx);
@@ -212,20 +210,13 @@ impl LibraryView {
         )
     }
 
-    fn toolbar_controls(
-        &self,
-        show_search: bool,
-        search_disabled: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn toolbar_controls(&self, search_disabled: bool, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .when(show_search, |el| {
-                el.child(self.search_control(search_disabled, cx))
-            })
+            .child(self.search_control(search_disabled, cx))
             .child(self.import_split_button(false, cx))
     }
 
@@ -1306,9 +1297,9 @@ impl LibraryView {
                     })
                     .into_any_element()
             }
-            Some(LibraryRow::Meeting(i)) if *i < hits.len() => self
-                .render_meeting(row, &hits[*i], window, cx)
-                .into_any_element(),
+            Some(LibraryRow::Meeting(i)) if *i < hits.len() => {
+                self.render_meeting(row, &hits[*i], window, cx)
+            }
             Some(LibraryRow::Now) => self.render_now(row, window, cx).into_any_element(),
             _ => div().h(ROW_HEIGHT).into_any_element(),
         }
@@ -2112,7 +2103,7 @@ impl Render for LibraryView {
         let filtering =
             self.state.read(cx).search().query().text.is_some() || self.filters.is_filtering();
         let empty_library = self.empty_library(cx);
-        let toolbar = (!self.embedded).then(|| self.toolbar_controls(true, empty_library, cx));
+        let toolbar = (!self.embedded).then(|| self.toolbar_controls(empty_library, cx));
         let imports = self.import_rows(cx);
         let waiting_section = self.waiting_section(cx);
         let has_waiting = waiting_section.is_some();

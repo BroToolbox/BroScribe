@@ -389,9 +389,6 @@ impl SearchView {
     }
 
     fn focus_row(&mut self, key: ResultKey, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.rows.iter().any(|row| row.key() == Some(&key)) {
-            return;
-        }
         // The kit's list reveals the focused row, measured or not (GPUI's
         // own reveal cannot reach a row it has not measured).
         self.row_focus[&key].focus(window, cx);

@@ -421,6 +421,8 @@ fn deletion_started(report: &Value) -> bool {
 
 fn pending_phase(report: &Value) -> Option<DeletePhase> {
     let started = deletion_started(report);
+    // raw-text-allowed: copied only on explicit request.
+    let details = report["pending_details"].as_str().unwrap_or_default();
     if let Some(args) = report["dismiss_foreign"].as_array() {
         return Some(DeletePhase::DismissForeign {
             legacy: report["dismiss_legacy"] == true,
@@ -428,10 +430,7 @@ fn pending_phase(report: &Value) -> Option<DeletePhase> {
                 .iter()
                 .map(|arg| arg.as_str().map(OsString::from))
                 .collect::<Option<_>>()?,
-            details: report["pending_details"]
-                .as_str()
-                .unwrap_or_default()
-                .into(),
+            details: details.to_owned(),
         });
     }
     let reason = PendingReason::read(report)?;
@@ -439,11 +438,7 @@ fn pending_phase(report: &Value) -> Option<DeletePhase> {
     Some(DeletePhase::Pending {
         reason,
         show_folder: report["show_folder"] == true,
-        // raw-text-allowed: copied only on explicit request.
-        details: report["pending_details"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
+        details: details.to_owned(),
         started,
         waiting,
     })
@@ -669,10 +664,8 @@ impl DeleteMeetingPrompt {
             _ => delete_args(&self.meeting_id, confirmed),
         };
         if let Some(expected) = self.expected_library.as_ref() {
-            let mut flag_args = super::settings::args(["--expect-library"]);
-            if let Some(flag) = flag_args.pop()
-                && !args.iter().any(|arg| arg == &flag)
-            {
+            let flag = OsString::from("--expect-library");
+            if !args.contains(&flag) {
                 args.push(flag);
                 args.push(broscribe_platform::library_fingerprint(expected).into());
             }

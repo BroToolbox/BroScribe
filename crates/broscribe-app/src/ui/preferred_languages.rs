@@ -38,12 +38,9 @@ pub(crate) fn apply_preferred_language_action(
     let mut next = config.effective_preferred_languages();
     match action {
         PreferredLanguageAction::Add(raw) => {
-            let Some(canonical) = broscribe_core::config::validate_preferred_languages([raw])?
-                .into_iter()
-                .next()
-            else {
-                return Ok(false);
-            };
+            let canonical = broscribe_core::config::validate_preferred_languages([raw])?
+                .pop()
+                .expect("a validated preferred-language list is nonempty");
             if next
                 .iter()
                 .any(|existing| existing.eq_ignore_ascii_case(&canonical))
@@ -51,8 +48,6 @@ pub(crate) fn apply_preferred_language_action(
                 return Ok(false);
             }
             next.push(canonical);
-            config.set_preferred_languages(next)?;
-            Ok(true)
         }
         PreferredLanguageAction::MoveEarlier(code) => {
             let Some(idx) = next
@@ -65,8 +60,6 @@ pub(crate) fn apply_preferred_language_action(
                 return Ok(false);
             }
             next.swap(idx - 1, idx);
-            config.set_preferred_languages(next)?;
-            Ok(true)
         }
         PreferredLanguageAction::Remove(code) => {
             if next.len() <= 1 {
@@ -79,10 +72,10 @@ pub(crate) fn apply_preferred_language_action(
                 return Ok(false);
             };
             next.remove(idx);
-            config.set_preferred_languages(next)?;
-            Ok(true)
         }
     }
+    config.set_preferred_languages(next)?;
+    Ok(true)
 }
 
 type ActionCallback = Rc<dyn Fn(PreferredLanguageAction, &mut Window, &mut App)>;
@@ -315,13 +308,8 @@ impl RenderOnce for PreferredLanguagesEditorElement {
                 PendingRemovalFocus::AddPicker
             } else if let Some(next) = self.languages.get(index + 1) {
                 PendingRemovalFocus::RemoveTag(next.clone())
-            } else if let Some(prev) = index
-                .checked_sub(1)
-                .and_then(|prev_index| self.languages.get(prev_index))
-            {
-                PendingRemovalFocus::RemoveTag(prev.clone())
             } else {
-                PendingRemovalFocus::AddPicker
+                PendingRemovalFocus::RemoveTag(self.languages[index - 1].clone())
             };
             let focus_state_for_remove = focus_state.clone();
             let remove_focus_for_click = remove_focus.clone();

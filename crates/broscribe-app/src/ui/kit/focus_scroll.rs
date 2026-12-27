@@ -444,16 +444,7 @@ impl IntoElement for VirtualRows {
 /// own scroll offset unless the view supplies a handle with
 /// [`ScrollArea::track_scroll`] to read or set the offset.
 pub(crate) fn scroll_y(id: impl Into<ElementId>) -> ScrollArea {
-    let id = id.into();
-    ScrollArea {
-        div: Some(div().id(id.clone())),
-        id,
-        handle: None,
-        scrolls: true,
-        focus: None,
-        text: None,
-        region: None,
-    }
+    ScrollArea::from_div(div().id(id))
 }
 
 /// See [`scroll_y`]. Builder methods forward to the scrolling div.
@@ -1007,27 +998,9 @@ fn prepaint_scope(
                     // GPUI draws a focused item that is out of view after
                     // the visible ones, not where it is: unless the item is
                     // known to be in view, move the list to the item itself.
-                    let moved = match &item {
-                        Some((ix, _)) => {
-                            let above = list.item_is_above_viewport(*ix);
-                            let below = list.item_is_below_viewport(*ix);
-                            if above.is_none() || below.is_none() {
-                                // Not measured yet: GPUI's reveal counts
-                                // such rows as empty; put it at the top.
-                                list.scroll_to(gpui::ListOffset {
-                                    item_ix: *ix,
-                                    offset_in_item: Pixels::ZERO,
-                                });
-                                true
-                            } else if above == Some(true) || below == Some(true) {
-                                list.scroll_to_reveal_item(*ix);
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        None => false,
-                    };
+                    let moved = item
+                        .as_ref()
+                        .is_some_and(|(ix, _)| show_list_item(&list, *ix));
                     let moved = moved || {
                         let viewport = list.viewport_bounds();
                         let target = measured.target(control, viewport, native);
@@ -1173,25 +1146,10 @@ pub(crate) mod trace {
 
     impl Trace {
         fn note_prepaint(&mut self, window: gpui::WindowId) {
-            match self.phase {
-                DrawPhase::Idle => {
-                    self.phase = DrawPhase::Prepaint;
-                    self.window = Some(window);
-                    self.frames += 1;
-                }
-                DrawPhase::Prepaint => {
-                    if self.window != Some(window) {
-                        self.window = Some(window);
-                        self.frames += 1;
-                        self.multi_frame = true;
-                    }
-                }
-                DrawPhase::Painted => {
-                    self.phase = DrawPhase::Prepaint;
-                    self.window = Some(window);
-                    self.frames += 1;
-                    self.multi_frame = true;
-                }
+            if self.phase != DrawPhase::Prepaint || self.window != Some(window) {
+                self.phase = DrawPhase::Prepaint;
+                self.window = Some(window);
+                self.frames += 1;
             }
         }
     }

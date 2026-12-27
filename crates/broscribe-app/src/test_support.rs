@@ -12,16 +12,13 @@
 //! | `/bin/sh`                          | PowerShell body                     |
 //! |------------------------------------|-------------------------------------|
 //! | `"$*"`                             | `$all`                              |
-//! | `"$4"`, `"$4 $5"`                  | `(fx_arg 4)`, `(fx_words 4,5)`      |
+//! | `"$4"`                             | `(fx_arg 4)`                        |
 //! | `printf '%s' text` / `echo text`   | `fx_print <s>` / `fx_echo <s>`      |
-//! | `printf '\377\376'`                | `fx_bytes 255,254`                  |
 //! | the same `>&2`                     | `fx_eprint`, `fx_eecho`, `fx_ebytes`|
-//! | `cat file`                         | `fx_cat <path>`                     |
 //! | `cat`                              | `fx_copy_stdin`                     |
-//! | `cat > file` / `cat >> file`       | `fx_save_stdin` / `fx_append_stdin` |
 //! | `cat > /dev/null`                  | `fx_drain_stdin`                    |
 //! | `printf text >> file`              | `fx_append <path> <s>`              |
-//! | `touch file`, `[ -f file ]`        | `fx_touch <path>`, `(fx_exists <p>)`|
+//! | `touch file`                       | `fx_touch <path>`                   |
 //! | `case "$*" in *pat*)`              | `$all -clike '*pat*'`               |
 //!
 //! Every path and every text with a double quote or a non-ASCII character
@@ -124,10 +121,7 @@ pub(crate) fn open_meetings(
 pub(crate) fn runner(cli: PathBuf, library: PathBuf) -> crate::jobs::CliRunner {
     let mut paths = test_paths(&library);
     paths.data_dir_overridden = true;
-    let admission = std::sync::Arc::new(
-        broscribe_core::maintenance::ModeLease::acquire(&paths.data_dir, std::time::Duration::ZERO)
-            .unwrap(),
-    );
+    let admission = admission(&paths.data_dir);
     crate::jobs::CliRunner::new(cli, library, &paths, admission).unwrap()
 }
 
@@ -316,23 +310,16 @@ const PS_PRELUDE: &str = concat!(
     "$fx_out=[Console]::OpenStandardOutput();",
     "$fx_err=[Console]::OpenStandardError();",
     "function fx_arg([int]$k){if($k -ge 1 -and $k -le $argv.Count){$argv[$k-1]}else{''}};",
-    "function fx_words([int[]]$k){@(foreach($j in $k){fx_arg $j}) -join ' '};",
     "function fx_write($s,[byte[]]$b){$s.Write($b,0,$b.Length);$s.Flush()};",
-    "function fx_bytes([byte[]]$b){fx_write $fx_out $b};",
     "function fx_ebytes([byte[]]$b){fx_write $fx_err $b};",
     "function fx_print([string]$t){fx_write $fx_out ($fx_utf8.GetBytes($t))};",
     "function fx_echo([string]$t){fx_print ($t+[char]10)};",
     "function fx_eprint([string]$t){fx_write $fx_err ($fx_utf8.GetBytes($t))};",
     "function fx_eecho([string]$t){fx_eprint ($t+[char]10)};",
-    "function fx_cat([string]$p){fx_write $fx_out ([IO.File]::ReadAllBytes($p))};",
     "function fx_copy_stdin{$fx_in.CopyTo($fx_out);$fx_out.Flush()};",
     "function fx_drain_stdin{$fx_in.CopyTo([IO.Stream]::Null)};",
-    "function fx_to_file([string]$p,$m){$f=New-Object IO.FileStream $p,$m,([IO.FileAccess]::Write);try{$fx_in.CopyTo($f)}finally{$f.Close()}};",
-    "function fx_save_stdin([string]$p){fx_to_file $p ([IO.FileMode]::Create)};",
-    "function fx_append_stdin([string]$p){fx_to_file $p ([IO.FileMode]::Append)};",
     "function fx_append([string]$p,[string]$t){[IO.File]::AppendAllText($p,$t,$fx_utf8)};",
     "function fx_touch([string]$p){fx_append $p ''};",
-    "function fx_exists([string]$p){[IO.File]::Exists($p)};",
 );
 
 /// The `.cmd` file running `body`: its arguments, as `cmd.exe` received
@@ -720,17 +707,13 @@ pub(crate) fn attach_dictation(
     }
 }
 
-/// Saves a synthetic dictation to the profile's Recent, as the agent does.
-pub(crate) fn save_recent(
-    data_dir: &Path,
+pub(crate) fn recent_entry(
     text: &str,
     target_app: Option<&str>,
     original: Option<(&str, &str, &str)>,
 ) -> broscribe_core::dictation::DictationEntry {
-    use broscribe_core::dictation::{
-        DictationDeliveryRecord, DictationEntry, DictationId, DictationStore,
-    };
-    let entry = DictationEntry {
+    use broscribe_core::dictation::{DictationDeliveryRecord, DictationEntry, DictationId};
+    DictationEntry {
         schema_version: DictationEntry::SCHEMA_VERSION,
         id: DictationId::generate(),
         created_at: chrono::Local::now().fixed_offset(),
@@ -743,8 +726,18 @@ pub(crate) fn save_recent(
         audio_file: None,
         audio_expires_at: None,
         outcome: DictationDeliveryRecord::SavedOnly { reason: None },
-    };
-    DictationStore::new(data_dir)
+    }
+}
+
+/// Saves a synthetic dictation to the profile's Recent, as the agent does.
+pub(crate) fn save_recent(
+    data_dir: &Path,
+    text: &str,
+    target_app: Option<&str>,
+    original: Option<(&str, &str, &str)>,
+) -> broscribe_core::dictation::DictationEntry {
+    let entry = recent_entry(text, target_app, original);
+    broscribe_core::dictation::DictationStore::new(data_dir)
         .append(entry, None, chrono::Local::now().fixed_offset())
         .unwrap()
 }

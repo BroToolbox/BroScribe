@@ -454,6 +454,18 @@ fn is_region(name: &str, scope: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('-'))
 }
 
+/// A key pressed and released, as buttons activate on release.
+pub(super) fn press(visual: &mut VisualTestContext, key: &'static str) {
+    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    visual.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.simulate_event(gpui::KeyUpEvent { keystroke });
+    visual.run_until_parked();
+}
+
 /// Press Tab until the control named `label` (prefix) holds focus, as a
 /// person would reach it, and return whether it did.
 pub(crate) fn tab_to(visual: &mut VisualTestContext, label: &str) -> bool {
@@ -467,16 +479,7 @@ pub(crate) fn tab_to(visual: &mut VisualTestContext, label: &str) -> bool {
         trace::clear();
         visual.simulate_keystrokes("tab");
         settle_after_step(visual);
-        let focused = visual.update(|window, _| {
-            let tree: serde_json::Value =
-                serde_json::from_str(&window.debug_a11y_tree_json().unwrap_or_default())
-                    .unwrap_or_default();
-            tree["gpui_focus"]
-                .as_str()
-                .and_then(|node| tree["nodes"][node]["aria"]["label"].as_str())
-                .unwrap_or_default()
-                .to_owned()
-        });
+        let focused = visual.update(|window, _| focused_node(window).1);
         if focused.starts_with(label) {
             return true;
         }
@@ -513,10 +516,10 @@ pub(crate) fn focused_node(window: &mut Window) -> (String, String) {
     let tree: serde_json::Value =
         serde_json::from_str(&window.debug_a11y_tree_json().unwrap_or_default())
             .unwrap_or_default();
-    let node = tree["gpui_focus"]
-        .as_str()
-        .map(|focused| tree["nodes"][focused].clone())
-        .unwrap_or_default();
+    let Some(focused) = tree["gpui_focus"].as_str() else {
+        return Default::default();
+    };
+    let node = &tree["nodes"][focused];
     (
         node["aria"]["role"].as_str().unwrap_or_default().to_owned(),
         node["aria"]["label"]
@@ -1047,6 +1050,13 @@ fn check_stop(
     (label, areas, focused, role)
 }
 
+fn logical_bounds(b: Bounds<gpui::ScaledPixels>, scale: f32) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(b.origin.x.0 / scale), px(b.origin.y.0 / scale)),
+        size(px(b.size.width.0 / scale), px(b.size.height.0 / scale)),
+    )
+}
+
 /// Nothing in the focus colour fills the focused container, region or
 /// heading at `bounds` in the last frame (GPUI paints a box shadow under the
 /// whole element, so a shadow "halo" on an element with no fill of its own
@@ -1063,12 +1073,6 @@ fn assert_ring_not_fill(
 ) {
     let scale = window.scale_factor();
     let quads = window.painted_quads();
-    let unscaled = |b: Bounds<gpui::ScaledPixels>| {
-        Bounds::new(
-            point(px(b.origin.x.0 / scale), px(b.origin.y.0 / scale)),
-            size(px(b.size.width.0 / scale), px(b.size.height.0 / scale)),
-        )
-    };
     let hue = |colour: gpui::Hsla| {
         (colour.h - ring.h).abs() < 1e-3
             && (colour.s - ring.s).abs() < 1e-3
@@ -1079,7 +1083,7 @@ fn assert_ring_not_fill(
     // (An accessibility node's bounds can include the element's margins.)
     let near = |a: Pixels, b: Pixels| (a - b).abs() <= px(1.5);
     let ringed = quads.iter().any(|quad| {
-        let drawn = unscaled(quad.bounds);
+        let drawn = logical_bounds(quad.bounds, scale);
         let fits_side = |drawn: Pixels, node: Pixels| {
             drawn >= node * 0.75 && drawn <= node + RING_OUTSET * 2. + px(1.5)
         };
@@ -1099,7 +1103,7 @@ fn assert_ring_not_fill(
     let filled = quads.iter().find(|quad| {
         // GPUI can paint a square border as solid quads the size of the
         // entire box, each clipped to one thin strip along its edge.
-        let drawn = unscaled(quad.bounds.intersect(&quad.content_mask.bounds));
+        let drawn = logical_bounds(quad.bounds.intersect(&quad.content_mask.bounds), scale);
         quad.background.as_solid().is_some_and(hue)
             && area(&drawn.intersect(&bounds)) >= area(&bounds) / 4.
     });
@@ -1170,15 +1174,6 @@ fn inside(bounds: Bounds<Pixels>, visible: Bounds<Pixels>) -> bool {
 /// when the control paints no box.
 fn clip_of(window: &Window, bounds: Bounds<Pixels>) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
     let scale = window.scale_factor();
-    let logical = |bounds: Bounds<gpui::ScaledPixels>| {
-        Bounds::new(
-            point(px(bounds.origin.x.0 / scale), px(bounds.origin.y.0 / scale)),
-            size(
-                px(bounds.size.width.0 / scale),
-                px(bounds.size.height.0 / scale),
-            ),
-        )
-    };
     let near = |a: Pixels, b: Pixels| (a - b).abs() <= px(0.75);
     let same_box = |quad: Bounds<Pixels>, target: Bounds<Pixels>| {
         near(quad.left(), target.left())
@@ -1188,7 +1183,8 @@ fn clip_of(window: &Window, bounds: Bounds<Pixels>) -> Option<(Bounds<Pixels>, B
     };
     let mut groups: Vec<(Bounds<Pixels>, Bounds<Pixels>)> = Vec::new();
     for quad in window.painted_quads() {
-        let (quad, mask) = (logical(quad.bounds), logical(quad.content_mask.bounds));
+        let mask = logical_bounds(quad.content_mask.bounds, scale);
+        let quad = logical_bounds(quad.bounds, scale);
         if !(0..=5).any(|grow| same_box(quad, bounds.dilate(px(grow as f32)))) {
             continue;
         }

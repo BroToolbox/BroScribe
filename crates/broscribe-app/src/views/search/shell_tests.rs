@@ -1,6 +1,5 @@
 //! Exercise the mounted Search route through the real toolbar and history.
 
-#[cfg(test)]
 mod tests {
     use super::super::*;
     use crate::i18n::{self, Locale, apply_locale};

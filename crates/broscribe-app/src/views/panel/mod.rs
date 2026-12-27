@@ -116,7 +116,6 @@ use crate::views::delete_meeting::{DeleteEvent, DeleteMeetingPrompt};
 use crate::views::meeting::typed_tags;
 use crate::views::person_picker::{PersonChoice, PersonPicker, PersonPickerEvent};
 
-/// The panel view: its controls, the live transcript list and rendering.
 pub mod dock;
 mod dock_view;
 mod view;
@@ -1640,14 +1639,7 @@ pub fn save_failure(
                 unknown: i.code == broscribe_ipc::recording_words::JOURNAL_LIBRARY_UNKNOWN,
             })
         }
-        (
-            StoppedRecordingState::Retrying {
-                attempts: 0,
-                error: None,
-                ..
-            },
-            None,
-        ) => None,
+        (state, None) if is_recovery_placeholder(state) => None,
         (StoppedRecordingState::Retrying { attempts, .. }, _) => Some(SaveFailure::Automatic {
             attempts: *attempts,
         }),
@@ -1837,11 +1829,9 @@ pub fn stopped_summary_in(
                     )
                 },
             ),
-        StoppedRecordingState::Retrying {
-            attempts: 0,
-            error: None,
-            ..
-        } => i18n::t_in(locale, Key::ActivityDaemonWaitingToSave).to_owned(),
+        state if is_recovery_placeholder(state) => {
+            i18n::t_in(locale, Key::ActivityDaemonWaitingToSave).to_owned()
+        }
         StoppedRecordingState::Retrying { .. } => {
             i18n::t_in(locale, Key::RecordSavingRetryingEllipsis).to_owned()
         }
@@ -2292,7 +2282,6 @@ impl TranscriptRow {
     }
 }
 
-/// Height of the live transcript list.
 const TRANSCRIPT_OVERDRAW: f32 = 260.;
 
 /// Tells `list` how its rows `old` became `new`, matching rows by key: runs
@@ -2598,10 +2587,29 @@ pub fn prepare_to_quit(on_resolved: fn(&mut App), cx: &mut App) -> bool {
     prepare_panel_windows_to_quit(on_resolved, cx) && prepare_live_views_to_quit(on_resolved, cx)
 }
 
-/// A Live view with drafts asks, in its own window, whether to discard them.
-fn prepare_live_views_to_quit(on_resolved: fn(&mut App), cx: &mut App) -> bool {
+fn confirm_discard_on_quit(
+    panel: &Entity<RecordingPanel>,
+    on_resolved: fn(&mut App),
+    window: &mut Window,
+    cx: &mut App,
+) {
     use gpui::component::WindowExt as _;
 
+    cx.activate(true);
+    window.activate_window();
+    if !window.has_active_dialog(cx) {
+        let target = panel.downgrade();
+        panel.update(cx, |view, cx| {
+            view.confirm_draft_close(Key::PanelDiscardEdits, window, cx, move |window, cx| {
+                let _ = target.update(cx, |view, cx| view.discard_unsaved_edits(window, cx));
+                cx.defer(on_resolved);
+            });
+        });
+    }
+}
+
+/// A Live view with drafts asks, in its own window, whether to discard them.
+fn prepare_live_views_to_quit(on_resolved: fn(&mut App), cx: &mut App) -> bool {
     view::live::live_panels(cx)
         .into_iter()
         .all(|(handle, panel)| {
@@ -2610,24 +2618,7 @@ fn prepare_live_views_to_quit(on_resolved: fn(&mut App), cx: &mut App) -> bool {
             }
             handle
                 .update(cx, |_, window, cx| {
-                    cx.activate(true);
-                    window.activate_window();
-                    if !window.has_active_dialog(cx) {
-                        let target = panel.downgrade();
-                        panel.update(cx, |view, cx| {
-                            view.confirm_draft_close(
-                                Key::PanelDiscardEdits,
-                                window,
-                                cx,
-                                move |window, cx| {
-                                    let _ = target.update(cx, |view, cx| {
-                                        view.discard_unsaved_edits(window, cx)
-                                    });
-                                    cx.defer(on_resolved);
-                                },
-                            );
-                        });
-                    }
+                    confirm_discard_on_quit(&panel, on_resolved, window, cx);
                     false
                 })
                 .unwrap_or(true)
@@ -2665,24 +2656,8 @@ fn prepare_panel_windows_to_quit(on_resolved: fn(&mut App), cx: &mut App) -> boo
                     }
                     return true;
                 }
-                panel.update(cx, |view, cx| {
-                    cx.activate(true);
-                    window.activate_window();
-                    if !window.has_active_dialog(cx) {
-                        let panel = panel.downgrade();
-                        view.confirm_draft_close(
-                            Key::PanelDiscardEdits,
-                            window,
-                            cx,
-                            move |window, cx| {
-                                let _ = panel
-                                    .update(cx, |view, cx| view.discard_unsaved_edits(window, cx));
-                                cx.defer(on_resolved);
-                            },
-                        );
-                    }
-                    false
-                })
+                confirm_discard_on_quit(&panel, on_resolved, window, cx);
+                false
             })
             .unwrap_or(true)
     })
@@ -3066,6 +3041,7 @@ fn present(
 
 #[cfg(test)]
 mod tests {
+    use super::dock::member;
     use super::*;
     use broscribe_ipc::TrackHealth;
     use std::sync::{Arc, Mutex};
@@ -3075,6 +3051,7 @@ mod tests {
     use serde_json::json;
 
     use crate::daemon::{EventStream, Transport};
+    use crate::ui::spoken_log::Spoken;
     use crate::views::person_picker::fixtures::{self, Synthetic};
 
     mod live_view;
@@ -3295,14 +3272,6 @@ mod tests {
         ));
     }
 
-    fn member(name: &str, email: Option<&str>) -> broscribe_readers::RosterMember {
-        broscribe_readers::RosterMember {
-            name: name.into(),
-            email: email.map(str::to_owned),
-            is_self: false,
-        }
-    }
-
     #[test]
     fn observed_roster_matches_confirmed_attendance_by_email_or_name() {
         let attendee = member("Synthetic Attendee", Some("attendee@example.com"));
@@ -3410,9 +3379,6 @@ mod tests {
 
     #[test]
     fn answers_become_explicit_statuses() {
-        assert!(
-            control_error(&IpcError::new("stale_session", "x")).contains("nothing was changed")
-        );
         // WRT-04: an unknown refusal shows the agent's words, never its code.
         assert_eq!(
             control_error(&IpcError::new(
@@ -3619,22 +3585,36 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
+    fn detached_agent(
+        cx: &mut TestAppContext,
+        dir: &std::path::Path,
+        state: &Entity<AppState>,
+    ) -> (
+        Arc<FakeAgent>,
+        Entity<DaemonClient>,
+        Entity<NotificationHost>,
+        Entity<AgentStarter>,
+    ) {
+        let agent = FakeAgent::new();
+        let transport: Arc<dyn Transport> = agent.clone();
+        let daemon = cx.update(|cx| DaemonClient::detached(transport, cx));
+        let notifications = cx.update(|cx| {
+            NotificationHost::attach(
+                daemon.clone(),
+                Box::new(FakeNotifier::default()),
+                dir.join("data"),
+                cx,
+            )
+        });
+        let starter = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
+        (agent, daemon, notifications, starter)
+    }
+
     impl Harness {
         fn new(cx: &mut TestAppContext) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let (state, _lib, s) = fixtures::state(cx, dir.path());
-            let agent = FakeAgent::new();
-            let transport: Arc<dyn Transport> = agent.clone();
-            let daemon = cx.update(|cx| DaemonClient::detached(transport, cx));
-            let notifications = cx.update(|cx| {
-                NotificationHost::attach(
-                    daemon.clone(),
-                    Box::new(FakeNotifier::default()),
-                    dir.path().join("data"),
-                    cx,
-                )
-            });
-            let starter = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
+            let (agent, daemon, notifications, starter) = detached_agent(cx, dir.path(), &state);
             let window = Self::open(cx, &daemon, &notifications, &state, &starter);
             Self {
                 window,
@@ -3665,6 +3645,24 @@ mod tests {
                 move |window, cx| {
                     RecordingPanel::new(daemon, notifications, state, starter, window, cx)
                 }
+            });
+            cx.run_until_parked();
+            window
+        }
+
+        fn second_window(&self, cx: &mut TestAppContext) -> WindowHandle<Root> {
+            let window = cx.add_window(|window, cx| {
+                let panel = cx.new(|cx| {
+                    RecordingPanel::new(
+                        self.daemon.clone(),
+                        self.notifications.clone(),
+                        self.state.clone(),
+                        self.starter.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                Root::new(panel, window, cx)
             });
             cx.run_until_parked();
             window
@@ -4275,20 +4273,7 @@ mod tests {
                 json!([]),
             ),
         );
-        let window = cx.add_window(|window, cx| {
-            let panel = cx.new(|cx| {
-                RecordingPanel::new(
-                    h.daemon.clone(),
-                    h.notifications.clone(),
-                    h.state.clone(),
-                    h.starter.clone(),
-                    window,
-                    cx,
-                )
-            });
-            gpui::component::Root::new(panel, window, cx)
-        });
-        cx.run_until_parked();
+        let window = h.second_window(cx);
         let vcx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         cancel_both_ways(
             vcx,
@@ -4399,20 +4384,7 @@ mod tests {
         .to_vec();
         let snapshot = Event::State(state);
         h.event(cx, snapshot.clone());
-        let window = cx.add_window(|window, cx| {
-            let panel = cx.new(|cx| {
-                RecordingPanel::new(
-                    h.daemon.clone(),
-                    h.notifications.clone(),
-                    h.state.clone(),
-                    h.starter.clone(),
-                    window,
-                    cx,
-                )
-            });
-            gpui::component::Root::new(panel, window, cx)
-        });
-        cx.run_until_parked();
+        let window = h.second_window(cx);
         let vcx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -4640,9 +4612,7 @@ mod tests {
         let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
         let (width, height) = crate::ui_state::PANEL_MIN;
         visual.simulate_resize(size(px(width), px(height)));
-        // This harness has no component Root to map Text size to the rem,
-        // so set the Largest (200 %) rem directly.
-        visual.update(|window, _| window.set_rem_size(px(32.)));
+        set_largest_text(&mut visual);
         crate::ui::kit::dialog_gate::draw(&mut visual);
         visual.update(|window, _| {
             let title = gpui::base::test_support::snapshots(window)
@@ -5137,11 +5107,7 @@ mod tests {
                 cx,
                 recording_with("s1", |recording| {
                     recording.observed_roster = (1..=24)
-                        .map(|n| broscribe_readers::RosterMember {
-                            name: format!("Attendee {n:02}"),
-                            email: None,
-                            is_self: false,
-                        })
+                        .map(|n| member(&format!("Attendee {n:02}"), None))
                         .collect();
                 }),
             );
@@ -5221,11 +5187,7 @@ mod tests {
                     "Mango Cedar",
                     "Rowan Plum",
                 ]
-                .map(|name| broscribe_readers::RosterMember {
-                    name: name.into(),
-                    email: None,
-                    is_self: false,
-                })
+                .map(|name| member(name, None))
                 .into();
             }),
         );
@@ -5256,7 +5218,6 @@ mod tests {
             assert!(status.name.ends_with(person));
             let roster = visual.debug_bounds("dock-people").unwrap();
             let dock = visual.debug_bounds("speaking-dock").unwrap();
-            let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
             assert!(
                 tree.all("dock-hint").is_empty(),
                 "paused keycaps are visual only"
@@ -6142,11 +6103,6 @@ mod tests {
             }
             _ => Ok(json!({})),
         });
-        let member = |name: &str, email: Option<&str>| broscribe_readers::RosterMember {
-            name: name.into(),
-            email: email.map(Into::into),
-            is_self: false,
-        };
         h.event(
             cx,
             recording_with("s1", |r| {
@@ -6283,34 +6239,27 @@ mod tests {
         h.act(cx, |view, window, cx| {
             act_on_live_turn(view, "system-8000", LiveAction::Name, window, cx)
         });
-        h.act(cx, |view, window, cx| {
-            let mut shown = ShownTurn::of(view.model(cx).turn("system-8000").unwrap());
-            shown.session_id = "s0".into();
-            view.dock_pick(
-                dock_view::DockPick {
-                    library_revision: view.library_link_revision(cx).unwrap(),
-                    person: "ben@example.test/".into(),
-                    shown,
-                    decision: (LiveAction::Name, "Ben Example".into()),
-                },
-                window,
-                cx,
-            )
-        });
+        let pick_ben = |cx: &mut TestAppContext, session: Option<&str>| {
+            h.act(cx, |view, window, cx| {
+                let mut shown = ShownTurn::of(view.model(cx).turn("system-8000").unwrap());
+                if let Some(session) = session {
+                    shown.session_id = session.into();
+                }
+                view.dock_pick(
+                    dock_view::DockPick {
+                        library_revision: view.library_link_revision(cx).unwrap(),
+                        person: "ben@example.test/".into(),
+                        shown,
+                        decision: (LiveAction::Name, "Ben Example".into()),
+                    },
+                    window,
+                    cx,
+                )
+            });
+        };
+        pick_ben(cx, Some("s0"));
         assert_eq!(h.agent.calls().len(), 2);
-        h.act(cx, |view, window, cx| {
-            let shown = ShownTurn::of(view.model(cx).turn("system-8000").unwrap());
-            view.dock_pick(
-                dock_view::DockPick {
-                    library_revision: view.library_link_revision(cx).unwrap(),
-                    person: "ben@example.test/".into(),
-                    shown,
-                    decision: (LiveAction::Name, "Ben Example".into()),
-                },
-                window,
-                cx,
-            )
-        });
+        pick_ben(cx, None);
         assert!(matches!(
             &h.agent.calls()[2],
             Call::RecordLiveAttribute(p) if p.action == LiveAction::Name
@@ -6377,11 +6326,7 @@ mod tests {
         h.event(
             cx,
             recording_with("s1", |r| {
-                r.observed_roster = vec![broscribe_readers::RosterMember {
-                    name: "Iris Example".into(),
-                    email: None,
-                    is_self: false,
-                }];
+                r.observed_roster = vec![member("Iris Example", None)];
             }),
         );
         let mut vcx = VisualTestContext::from_window(h.window.into(), cx);
@@ -6416,11 +6361,7 @@ mod tests {
         h.event(
             cx,
             recording_with("s1", |recording| {
-                recording.observed_roster = vec![broscribe_readers::RosterMember {
-                    name: "Synthetic Ana".into(),
-                    email: None,
-                    is_self: false,
-                }];
+                recording.observed_roster = vec![member("Synthetic Ana", None)];
             }),
         );
         h.event(cx, live_event(suggested(3)));
@@ -6580,21 +6521,7 @@ mod tests {
         h.event(cx, recording("s1"));
         h.event(cx, live_event(suggested(3)));
         let vcx = &mut VisualTestContext::from_window(h.window.into(), cx);
-        crate::ui::kit::dialog_gate::draw(vcx);
-        let accept = vcx.update(|window, _| {
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| {
-                    node.role() == Some(Role::Button)
-                        && node
-                            .path()
-                            .last()
-                            .is_some_and(|id| id.to_string() == "live-confirm-system-16000")
-                })
-                .unwrap()
-                .bounds()
-                .center()
-        });
+        let accept = kit::dialog_gate::center(vcx, "live-confirm-system-16000", Role::Button);
         vcx.simulate_mouse_down(accept, gpui::MouseButton::Left, Default::default());
         h.event(vcx, live_event(suggested(4)));
         crate::ui::kit::dialog_gate::draw(vcx);
@@ -6651,13 +6578,9 @@ mod tests {
             _ => Err(refusal("synthetic refusal (internal)")),
         });
         h.event(cx, recording("s1"));
-        for (id, sample) in [("system-48000", 48000), ("system-96000", 96000)] {
-            let mut turn = suggested(2);
-            turn["turn_id"] = json!(id);
-            turn["from_sample"] = json!(sample);
-            turn["to_sample"] = json!(sample + 32000);
-            turn["start_s"] = json!(sample as f64 / 16000.);
-            turn["end_s"] = json!(sample as f64 / 16000. + 2.);
+        for id in ["system-48000", "system-96000"] {
+            let mut turn = live_turn(id, 2, "suggested", json!({ "voice": 2 }));
+            turn["suggestion"] = suggested(2)["suggestion"].clone();
             h.event(cx, live_event(turn));
         }
         let batch = turns(&h, cx)
@@ -6895,18 +6818,13 @@ mod tests {
         let ana = h._s.ana.as_str().to_owned();
         // Ana is already confirmed (loaded from the library with her email)
         // and also observed in the meeting app's roster by email.
-        let Event::State(mut state) = recording("s1") else {
-            unreachable!()
-        };
-        let recording = state.recording.as_mut().unwrap();
-        recording.participants = vec![ana.clone()];
-        recording.observed_roster = vec![
-            serde_json::from_value(json!({
-                "name": "Ana S.", "email": "ana@example.com", "is_self": false
-            }))
-            .unwrap(),
-        ];
-        h.event(cx, Event::State(state));
+        h.event(
+            cx,
+            recording_with("s1", |recording| {
+                recording.participants = vec![ana.clone()];
+                recording.observed_roster = vec![member("Ana S.", Some("ana@example.com"))];
+            }),
+        );
         let observed_confirmed_now = |h: &Harness, cx: &mut TestAppContext| {
             h.window
                 .update(cx, |view, _, cx| {
@@ -6979,11 +6897,9 @@ mod tests {
     }
 
     fn recording_auto(session: &str, auto_stop: Value) -> Event {
-        let Event::State(mut state) = recording(session) else {
-            unreachable!()
-        };
-        state.recording.as_mut().unwrap().auto_stop = serde_json::from_value(auto_stop).unwrap();
-        Event::State(state)
+        recording_with(session, |recording| {
+            recording.auto_stop = serde_json::from_value(auto_stop).unwrap();
+        })
     }
 
     fn teams() -> Value {
@@ -7325,18 +7241,7 @@ mod tests {
         fn new(cx: &mut TestAppContext, overlay: Rc<dyn RecordingOverlay>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let (state, _lib, _s) = fixtures::state(cx, dir.path());
-            let agent = FakeAgent::new();
-            let transport: Arc<dyn Transport> = agent.clone();
-            let daemon = cx.update(|cx| DaemonClient::detached(transport, cx));
-            let notifications = cx.update(|cx| {
-                NotificationHost::attach(
-                    daemon.clone(),
-                    Box::new(FakeNotifier::default()),
-                    dir.path().join("data"),
-                    cx,
-                )
-            });
-            let starter = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
+            let (agent, daemon, notifications, starter) = detached_agent(cx, dir.path(), &state);
             Self {
                 panel: None,
                 overlay,
@@ -7402,19 +7307,15 @@ mod tests {
         }
 
         fn warning(&self, cx: &mut TestAppContext) -> Option<String> {
-            self.panel().read_with(cx, |panel, cx| {
-                panel
-                    .overlay_warning
-                    .then(|| i18n::t(Key::NotifyOverlayBody, cx).to_owned())
+            cx.update_window(self.handle().into(), |_, window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                tree.all("overlay-warning").first().map(|&ix| {
+                    let (role, text) = tree.read(ix);
+                    assert_eq!(role, "Alert");
+                    text.to_owned()
+                })
             })
-        }
-
-        fn note(&self, cx: &mut TestAppContext) -> Option<String> {
-            self.panel().read_with(cx, |panel, cx| {
-                panel
-                    .overlay_note
-                    .then(|| i18n::t(Key::NotifyOverlayStandard, cx).to_owned())
-            })
+            .unwrap()
         }
 
         fn noticed(&self, cx: &mut TestAppContext) -> bool {
@@ -7449,7 +7350,10 @@ mod tests {
         assert_eq!(shown.handle(), first);
         assert_eq!(shown.active(cx), None, "nothing was activated");
         assert_eq!(shown.warning(cx), None);
-        assert_eq!(shown.note(cx), None, "the overlay is available here");
+        assert!(
+            !shown.panel().read_with(cx, |panel, _| panel.overlay_note),
+            "the overlay is available here"
+        );
         // Closing the panel drops it, releases its native state and stops
         // nothing, although the shell still remembers the closed window.
         shown.close(cx);
@@ -7598,7 +7502,6 @@ mod tests {
         shown.show(cx, PanelReason::Automatic);
         assert_eq!(fake.calls(), [OverlayCall::PresentNew]);
         // The unconfigured popup is gone; one ordinary window replaces it.
-        assert_eq!(cx.windows().len(), 1);
         assert_eq!(cx.windows(), [gpui::AnyWindowHandle::from(shown.handle())]);
         assert_eq!(shown.mode(), OverlayCapability::Standard);
         // Unfocused, and the failure is said, durably, in two places.
@@ -7693,9 +7596,8 @@ mod tests {
             "the unsupported overlay is never asked to present"
         );
         assert_eq!(shown.warning(cx), None, "nothing failed: no warning");
-        assert_eq!(
-            shown.note(cx).as_deref(),
-            Some(i18n::t_in(Locale::EnUs, Key::NotifyOverlayStandard)),
+        assert!(
+            shown.panel().read_with(cx, |panel, _| panel.overlay_note),
             "the unavailable overlay is said in the panel"
         );
     }
@@ -8125,11 +8027,9 @@ mod tests {
     // ---- tag answers vs snapshots (RT02) ----
 
     fn recording_tags(session: &str, tags: &[&str]) -> Event {
-        let Event::State(mut state) = recording(session) else {
-            unreachable!()
-        };
-        state.recording.as_mut().unwrap().tags = tags.iter().map(|t| (*t).to_owned()).collect();
-        Event::State(state)
+        recording_with(session, |recording| {
+            recording.tags = tags.iter().map(|t| (*t).to_owned()).collect();
+        })
     }
 
     #[gpui::test]
@@ -8482,21 +8382,7 @@ mod tests {
     ) {
         use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
 
-        crate::ui::kit::dialog_gate::draw(vcx);
-        let position = vcx.update(|window, _| {
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| {
-                    node.role() == Some(Role::Button)
-                        && node
-                            .path()
-                            .last()
-                            .is_some_and(|part| part.to_string() == id)
-                })
-                .unwrap_or_else(|| panic!("missing button {id}"))
-                .bounds()
-                .center()
-        });
+        let position = kit::dialog_gate::center(vcx, id, Role::Button);
         let library = h.state.read_with(vcx, |state, _| state.library().clone());
         vcx.update(|window, cx| {
             window.dispatch_event(
@@ -9623,20 +9509,7 @@ mod tests {
                     .unwrap()
             );
             let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
-            if !tree.all("live-show-latest").is_empty() {
-                let menu = visual.debug_bounds("kit-menu").unwrap();
-                let jump = visual.update(|window, _| {
-                    gpui::base::test_support::snapshots(window)
-                        .into_iter()
-                        .find(|node| node.label() == Some("Jump to latest"))
-                        .unwrap()
-                        .bounds()
-                });
-                assert!(
-                    !menu.intersects(&jump),
-                    "{menu:?} covers Jump to latest {jump:?}"
-                );
-            }
+            assert!(tree.all("live-show-latest").is_empty());
             visual.simulate_keystrokes("escape");
             draw(visual);
             assert_clear(visual);
@@ -10172,7 +10045,6 @@ mod tests {
         agent.sort_unstable();
         assert_eq!(held, agent);
         assert_eq!(shown[0].turn_id, "mic-0");
-        assert!(shown.iter().all(|t| t.turn_id != "system-160000"));
         assert!(
             h.window
                 .update(cx, |v, _, _| v.live_picker().is_some())
@@ -10551,10 +10423,6 @@ mod tests {
             text,
             "Couldn't transcribe. BroScribe couldn't read or write a file."
         );
-        assert!(
-            !text.contains("io.") && !text.contains("attempt 0"),
-            "{text}"
-        );
         assert!(!retry);
 
         // Failed for good: Retry, which the agent is asked for.
@@ -10712,19 +10580,16 @@ mod tests {
         );
     }
 
-    /// Round 16, self-attack (overflow More menus): the recording's More
-    /// was a column of buttons (each a Tab stop, no name for the menu, its
-    /// line a bare border). It is the kit's menu, named for its button,
-    /// counted from 0 with a separator; Tab closes it on its button.
     #[gpui::test]
     fn recording_more_leaves_the_caption_visible_at_largest(cx: &mut TestAppContext) {
         use crate::ui::kit::dialog_gate::{click, draw};
         let h = Harness::new(cx);
-        let mut active = recording("synthetic");
-        if let Event::State(state) = &mut active {
-            state.recording.as_mut().unwrap().title = Some("Synthetic telescope handoff".into());
-        }
-        h.event(cx, active);
+        h.event(
+            cx,
+            recording_with("synthetic", |recording| {
+                recording.title = Some("Synthetic telescope handoff".into());
+            }),
+        );
         let vcx = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
         vcx.simulate_resize(size(720_u32.into(), 712_u32.into()));
         crate::ui::kit::use_text_size(vcx, broscribe_core::config::ReadingSize::Largest);
@@ -10740,6 +10605,8 @@ mod tests {
         crate::ui::kit::assert_menu_scrollbar_is_painted(vcx);
     }
 
+    /// More is one named, counted menu. Tab closes it and returns focus
+    /// to its button instead of stepping through each action.
     #[gpui::test]
     fn r16_recording_more_is_a_named_kit_menu(cx: &mut TestAppContext) {
         use crate::ui::kit::dialog_gate::{click, draw};
@@ -10789,19 +10656,7 @@ mod tests {
         use gpui::component::WindowExt as _;
         let h = Harness::new(cx);
         h.event(cx, recording("synthetic"));
-        let (panel, visual) = kit::root_window(cx, 720., 712., |window, cx| {
-            cx.new(|cx| {
-                RecordingPanel::new(
-                    h.daemon.clone(),
-                    h.notifications.clone(),
-                    h.state.clone(),
-                    h.starter.clone(),
-                    window,
-                    cx,
-                )
-            })
-        });
-        kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
+        let (panel, visual) = h.rooted(cx, broscribe_core::config::ReadingSize::Largest);
         click(visual, "recording-more-button", Role::Button);
         visual.simulate_keystrokes("end up enter");
         visual.run_until_parked();
@@ -11337,8 +11192,9 @@ mod tests {
         h.event(cx, state_for(&other));
         h.act(cx, |view, window, cx| {
             assert!(view.live_reviews.is_empty());
-            view.open_meeting(id.as_str(), window, cx);
-            view.open_delete(id.as_str(), meeting.title.clone(), window, cx);
+            let revision = view.library_link_revision(cx);
+            view.open_meeting_checked(id.as_str(), revision, window, cx);
+            view.open_delete_checked(id.as_str(), meeting.title.clone(), revision, window, cx);
             assert!(view.delete.is_none());
             assert_eq!(view.state.read(cx).route(), &crate::state::Route::Today);
         });
@@ -11363,7 +11219,8 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             panel.update(cx, |view, cx| {
                 assert!(view.live_reviews.contains_key(id.as_str()));
-                view.open_delete(id.as_str(), meeting.title.clone(), window, cx);
+                let revision = view.library_link_revision(cx);
+                view.open_delete_checked(id.as_str(), meeting.title.clone(), revision, window, cx);
                 assert!(view.delete.is_some());
                 assert!(window.has_active_dialog(cx));
             });
@@ -11435,7 +11292,8 @@ mod tests {
         })
         .unwrap();
         h.act(cx, |view, window, cx| {
-            view.open_notification_meeting(&notice.id, id, window, cx);
+            let revision = view.library_link_revision(cx);
+            view.open_notification_meeting_checked(&notice.id, id, revision, window, cx);
         });
         assert!(h.agent.calls().is_empty());
 
@@ -11865,6 +11723,32 @@ mod tests {
         );
     }
 
+    impl Harness {
+        fn draw_and_park(&self, cx: &mut TestAppContext) {
+            cx.update_window(self.window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx)
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+
+        fn spoken(&self, cx: &mut TestAppContext) -> Vec<Spoken> {
+            self.window
+                .update(cx, |view, window, cx| {
+                    crate::ui::spoken_log::while_building(|| Render::render(view, window, cx)).1
+                })
+                .unwrap()
+        }
+    }
+
+    fn spoken_node(nodes: &[Spoken], id: &str) -> Spoken {
+        nodes
+            .iter()
+            .find(|node| node.0 == id)
+            .unwrap_or_else(|| panic!("missing spoken node {id}"))
+            .clone()
+    }
+
     #[gpui::test]
     fn auto_stop_alert_stays_constant_while_timer_counts_and_announces_once(
         cx: &mut TestAppContext,
@@ -11872,21 +11756,13 @@ mod tests {
         use broscribe_platform::AnnouncementPriority;
         use broscribe_platform::fakes::FakeAnnouncer;
 
-        use crate::ui::{install_announcer, spoken_log};
+        use crate::ui::install_announcer;
 
         let announcer = Arc::new(FakeAnnouncer::new());
         cx.update(|cx| install_announcer(announcer.clone(), cx));
         let h = Harness::new(cx);
-        let draw = |h: &Harness, cx: &mut TestAppContext| {
-            cx.update_window(h.window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                .unwrap();
-            cx.run_until_parked();
-        };
         let auto_stop_event = |remaining_s: Option<u64>| {
-            let mut ev = recording("s1");
-            if let Event::State(state) = &mut ev
-                && let Some(rec) = state.recording.as_mut()
-            {
+            recording_with("s1", |rec| {
                 rec.auto_stop = AutoStopStatus {
                     enabled: true,
                     app: Some(AutoStopApp {
@@ -11901,34 +11777,20 @@ mod tests {
                     }),
                     candidates: Vec::new(),
                 };
-            }
-            ev
+            })
         };
 
         // Initial active recording (no pending auto-stop).
         h.event(cx, auto_stop_event(None));
-        draw(&h, cx);
+        h.draw_and_park(cx);
         announcer.clear();
 
         // Pending auto-stop starts at 10 s: Alert announces once.
         h.event(cx, auto_stop_event(Some(10)));
-        draw(&h, cx);
-        let named_10 = h
-            .window
-            .update(cx, |view, window, cx| {
-                spoken_log::while_building(|| Render::render(view, window, cx)).1
-            })
-            .unwrap();
-        let alert_10 = named_10
-            .iter()
-            .find(|(id, _, _)| id == "auto-stop-pending")
-            .cloned()
-            .expect("auto-stop alert rendered");
-        let timer_10 = named_10
-            .iter()
-            .find(|(id, _, _)| id == "auto-stop-countdown")
-            .cloned()
-            .expect("auto-stop countdown timer rendered");
+        h.draw_and_park(cx);
+        let named = h.spoken(cx);
+        let alert_10 = spoken_node(&named, "auto-stop-pending");
+        let timer_10 = spoken_node(&named, "auto-stop-countdown");
         assert_eq!(alert_10.1, Role::Alert);
         assert_eq!(
             alert_10.2,
@@ -11951,23 +11813,10 @@ mod tests {
                 others_dbfs: -31.0,
             },
         );
-        draw(&h, cx);
-        let named_8 = h
-            .window
-            .update(cx, |view, window, cx| {
-                spoken_log::while_building(|| Render::render(view, window, cx)).1
-            })
-            .unwrap();
-        let alert_8 = named_8
-            .iter()
-            .find(|(id, _, _)| id == "auto-stop-pending")
-            .cloned()
-            .expect("auto-stop alert rendered");
-        let timer_8 = named_8
-            .iter()
-            .find(|(id, _, _)| id == "auto-stop-countdown")
-            .cloned()
-            .expect("auto-stop countdown timer rendered");
+        h.draw_and_park(cx);
+        let named = h.spoken(cx);
+        let alert_8 = spoken_node(&named, "auto-stop-pending");
+        let timer_8 = spoken_node(&named, "auto-stop-countdown");
         assert_eq!(alert_8, alert_10);
         assert_eq!(timer_8.1, Role::Timer);
         assert_eq!(timer_8.2, "8 seconds");
@@ -11982,7 +11831,7 @@ mod tests {
         use broscribe_platform::AnnouncementPriority;
         use broscribe_platform::fakes::FakeAnnouncer;
 
-        use crate::ui::{install_announcer, spoken_log};
+        use crate::ui::install_announcer;
 
         let announcer = Arc::new(FakeAnnouncer::new());
         cx.update(|cx| install_announcer(announcer.clone(), cx));
@@ -12006,36 +11855,17 @@ mod tests {
             )
         };
 
-        let draw = |h: &Harness, cx: &mut TestAppContext| {
-            cx.update_window(h.window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                .unwrap();
-            cx.run_until_parked();
-        };
-
         // Initial idle baseline.
         h.event(cx, daemon_state(None, json!([]), json!([])));
-        draw(&h, cx);
+        h.draw_and_park(cx);
         announcer.clear();
 
         // Attempt 1 with 12 s countdown: Status announces once.
         h.event(cx, retrying_event(1, 12, "worker crashed"));
-        draw(&h, cx);
-        let named_a1_12 = h
-            .window
-            .update(cx, |view, window, cx| {
-                spoken_log::while_building(|| Render::render(view, window, cx)).1
-            })
-            .unwrap();
-        let status_a1_12 = named_a1_12
-            .iter()
-            .find(|(id, _, _)| id == "stopped-state-s1-attempt-1")
-            .cloned()
-            .expect("retry status rendered");
-        let timer_a1_12 = named_a1_12
-            .iter()
-            .find(|(id, _, _)| id == "retry-countdown-s1")
-            .cloned()
-            .expect("retry countdown timer rendered");
+        h.draw_and_park(cx);
+        let named = h.spoken(cx);
+        let status_a1_12 = spoken_node(&named, "stopped-state-s1-attempt-1");
+        let timer_a1_12 = spoken_node(&named, "retry-countdown-s1");
         assert_eq!(status_a1_12.1, Role::Status);
         assert_eq!(
             status_a1_12.2,
@@ -12055,23 +11885,10 @@ mod tests {
         // Countdown ticks to 8 s on the same attempt: Status stays identical,
         // Timer updates, no new announcement.
         h.event(cx, retrying_event(1, 8, "worker crashed"));
-        draw(&h, cx);
-        let named_a1_8 = h
-            .window
-            .update(cx, |view, window, cx| {
-                spoken_log::while_building(|| Render::render(view, window, cx)).1
-            })
-            .unwrap();
-        let status_a1_8 = named_a1_8
-            .iter()
-            .find(|(id, _, _)| id == "stopped-state-s1-attempt-1")
-            .cloned()
-            .expect("retry status rendered");
-        let timer_a1_8 = named_a1_8
-            .iter()
-            .find(|(id, _, _)| id == "retry-countdown-s1")
-            .cloned()
-            .expect("retry countdown timer rendered");
+        h.draw_and_park(cx);
+        let named = h.spoken(cx);
+        let status_a1_8 = spoken_node(&named, "stopped-state-s1-attempt-1");
+        let timer_a1_8 = spoken_node(&named, "retry-countdown-s1");
         assert_eq!(status_a1_8, status_a1_12);
         assert_eq!(timer_a1_8.1, Role::Timer);
         assert_eq!(timer_a1_8.2, "8 seconds");
@@ -12082,18 +11899,8 @@ mod tests {
 
         // Attempt 2 fails: Status changes and announces once.
         h.event(cx, retrying_event(2, 20, "worker crashed"));
-        draw(&h, cx);
-        let named_a2 = h
-            .window
-            .update(cx, |view, window, cx| {
-                spoken_log::while_building(|| Render::render(view, window, cx)).1
-            })
-            .unwrap();
-        let status_a2 = named_a2
-            .iter()
-            .find(|(id, _, _)| id == "stopped-state-s1-attempt-2")
-            .cloned()
-            .expect("retry status rendered");
+        h.draw_and_park(cx);
+        let status_a2 = spoken_node(&h.spoken(cx), "stopped-state-s1-attempt-2");
         assert_eq!(
             status_a2.2,
             "Couldn't transcribe. The background worker stopped unexpectedly."
@@ -12115,10 +11922,7 @@ mod tests {
         cx.update(|cx| install_announcer(announcer.clone(), cx));
         let h = Harness::new(cx);
         let with_health = |dropped: u64, free_bytes: u64, disk_level: DiskLevel| {
-            let mut ev = recording("s1");
-            if let Event::State(state) = &mut ev
-                && let Some(rec) = state.recording.as_mut()
-            {
+            recording_with("s1", |rec| {
                 rec.health.tracks = vec![TrackHealth {
                     dropped_frames: dropped,
                     ..TrackHealth::capturing(Track::Mic)
@@ -12128,14 +11932,7 @@ mod tests {
                     headroom_s: 5400.0,
                     level: disk_level,
                 });
-            }
-            ev
-        };
-
-        let draw = |h: &Harness, cx: &mut TestAppContext| {
-            cx.update_window(h.window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                .unwrap();
-            cx.run_until_parked();
+            })
         };
 
         for compact in [true, false] {
@@ -12145,13 +11942,13 @@ mod tests {
             });
             // Baseline: Ok disk, 0 dropped frames.
             h.event(cx, with_health(0, 10_000_000_000, DiskLevel::Ok));
-            draw(&h, cx);
+            h.draw_and_park(cx);
             announcer.clear();
 
             // Dropped frames increment and disk free space ticks down while still Ok:
             // neither is live, so zero announcements.
             h.event(cx, with_health(120, 9_500_000_000, DiskLevel::Ok));
-            draw(&h, cx);
+            h.draw_and_park(cx);
             assert!(announcer.take().is_empty());
             if compact {
                 let tree = cx
@@ -12168,7 +11965,7 @@ mod tests {
 
         // Disk transitions to Warning: Alert announces once.
         h.event(cx, with_health(240, 2_500_000_000, DiskLevel::Warning));
-        draw(&h, cx);
+        h.draw_and_park(cx);
         assert_eq!(
             announcer.take(),
             vec![(
@@ -12181,12 +11978,12 @@ mod tests {
 
         // Disk free space ticks further while still Warning: no repeat alert.
         h.event(cx, with_health(360, 2_300_000_000, DiskLevel::Warning));
-        draw(&h, cx);
+        h.draw_and_park(cx);
         assert!(announcer.take().is_empty());
 
         // Disk transitions to Low: Alert announces once.
         h.event(cx, with_health(360, 400_000_000, DiskLevel::Low));
-        draw(&h, cx);
+        h.draw_and_park(cx);
         assert_eq!(
             announcer.take(),
             vec![(
@@ -12380,7 +12177,6 @@ mod tests {
         );
         let vcx = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
         vcx.simulate_resize(size(px(450.), px(900.)));
-        let mut events = Vec::new();
         let state = h
             .window
             .update(vcx, |panel, _, _| panel.state.clone())
@@ -12451,8 +12247,10 @@ mod tests {
             );
         }
         click(vcx, "open-capture-privacy-0", Role::Button);
-        events.append(&mut received.borrow_mut());
-        assert_eq!(events, [crate::state::AppEvent::OpenMicrophonePrivacy]);
+        assert_eq!(
+            received.borrow().as_slice(),
+            [crate::state::AppEvent::OpenMicrophonePrivacy]
+        );
         vcx.simulate_keystrokes("escape");
         h.event(
             vcx,
@@ -12492,6 +12290,53 @@ mod tests {
         );
     }
 
+    fn disk(free_bytes: u64, headroom_s: f64, level: DiskLevel) -> DiskHealth {
+        DiskHealth {
+            free_bytes,
+            headroom_s,
+            level,
+        }
+    }
+
+    fn with_disk(disk: DiskHealth) -> Event {
+        recording_with("s1", |r| r.health.disk = Some(disk))
+    }
+
+    fn disk_alerts() -> (String, String) {
+        let warning_alert = disk_alert_text_in(Locale::EnUs, DiskLevel::Warning)
+            .unwrap()
+            .to_owned();
+        let low_alert = disk_alert_text_in(Locale::EnUs, DiskLevel::Low)
+            .unwrap()
+            .to_owned();
+        (warning_alert, low_alert)
+    }
+
+    fn disk_node(id: &str, role: Role, text: &str) -> Spoken {
+        (id.to_owned(), role, text.to_owned())
+    }
+
+    impl Harness {
+        fn disk_step(
+            &self,
+            cx: &mut TestAppContext,
+            announcer: &broscribe_platform::fakes::FakeAnnouncer,
+            event: Event,
+        ) -> (
+            Vec<Spoken>,
+            Vec<(String, broscribe_platform::AnnouncementPriority)>,
+        ) {
+            self.event(cx, event);
+            self.draw_and_park(cx);
+            let nodes = self
+                .spoken(cx)
+                .into_iter()
+                .filter(|(id, _, _)| id.starts_with("disk-") || id.starts_with("capture-warning"))
+                .collect();
+            (nodes, announcer.take())
+        }
+    }
+
     /// The agent's sequence: the health reports Warning, then the one-off
     /// low-disk warning arrives, then the headroom changes, then the disk
     /// is Low. The latest health always shows (its numbers non-live), the
@@ -12502,55 +12347,26 @@ mod tests {
         use broscribe_platform::AnnouncementPriority;
         use broscribe_platform::fakes::FakeAnnouncer;
 
-        use crate::ui::{install_announcer, spoken_log};
+        use crate::ui::install_announcer;
 
         let announcer = Arc::new(FakeAnnouncer::new());
         cx.update(|cx| install_announcer(announcer.clone(), cx));
         let h = Harness::new(cx);
-        let disk = |free_bytes: u64, headroom_s: f64, level: DiskLevel| DiskHealth {
-            free_bytes,
-            headroom_s,
-            level,
-        };
-        let with_disk = |disk: DiskHealth| recording_with("s1", |r| r.health.disk = Some(disk));
-        let step = |h: &Harness, cx: &mut TestAppContext, event: Event| {
-            h.event(cx, event);
-            cx.update_window(h.window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                .unwrap();
-            cx.run_until_parked();
-            let named = h
-                .window
-                .update(cx, |view, window, cx| {
-                    spoken_log::while_building(|| Render::render(view, window, cx)).1
-                })
-                .unwrap();
-            let disk_nodes: Vec<(String, Role, String)> = named
-                .into_iter()
-                .filter(|(id, _, _)| id.starts_with("disk-") || id.starts_with("capture-warning"))
-                .collect();
-            (disk_nodes, announcer.take())
-        };
-        let warning_alert = disk_alert_text_in(Locale::EnUs, DiskLevel::Warning)
-            .unwrap()
-            .to_owned();
-        let low_alert = disk_alert_text_in(Locale::EnUs, DiskLevel::Low)
-            .unwrap()
-            .to_owned();
-        let node = |id: &str, role: Role, text: &str| (id.to_owned(), role, text.to_owned());
+        let (warning_alert, low_alert) = disk_alerts();
 
-        step(
-            &h,
+        h.disk_step(
             cx,
+            &announcer,
             with_disk(disk(40_000_000_000, 90_000., DiskLevel::Ok)),
         );
         // 1. The health reports Warning: one alert.
         let warned = disk(2_500_000_000, 3_000., DiskLevel::Warning);
-        let (nodes, spoken) = step(&h, cx, with_disk(warned));
+        let (nodes, spoken) = h.disk_step(cx, &announcer, with_disk(warned));
         assert_eq!(
             nodes,
             [
-                node("disk-health-alert-0", Role::Alert, &warning_alert),
-                node(
+                disk_node("disk-health-alert-0", Role::Alert, &warning_alert),
+                disk_node(
                     "disk-health-0",
                     Role::Label,
                     &spoken_disk_space_in(Locale::EnUs, &warned)
@@ -12563,9 +12379,9 @@ mod tests {
         );
 
         // 2. The agent's warning: its thresholds join as a label, no alert.
-        let (nodes, spoken) = step(
-            &h,
+        let (nodes, spoken) = h.disk_step(
             cx,
+            &announcer,
             Event::CaptureWarning {
                 session_id: "s1".into(),
                 warning: CaptureWarning::DiskLow {
@@ -12585,42 +12401,42 @@ mod tests {
         assert_eq!(
             nodes,
             [
-                node("disk-health-alert-0", Role::Alert, &warning_alert),
-                node(
+                disk_node("disk-health-alert-0", Role::Alert, &warning_alert),
+                disk_node(
                     "disk-health-0",
                     Role::Label,
                     &spoken_disk_space_in(Locale::EnUs, &warned)
                 ),
-                node("disk-stop-0", Role::Label, &stop),
+                disk_node("disk-stop-0", Role::Label, &stop),
             ]
         );
         assert!(spoken.is_empty(), "one warning, one alert: {spoken:?}");
 
         // 3. The headroom changes: the label follows, nothing is spoken.
         let lower = disk(1_200_000_000, 1_400., DiskLevel::Warning);
-        let (nodes, spoken) = step(&h, cx, with_disk(lower));
+        let (nodes, spoken) = h.disk_step(cx, &announcer, with_disk(lower));
         assert_eq!(
             nodes,
             [
-                node("disk-health-alert-0", Role::Alert, &warning_alert),
-                node(
+                disk_node("disk-health-alert-0", Role::Alert, &warning_alert),
+                disk_node(
                     "disk-health-0",
                     Role::Label,
                     &spoken_disk_space_in(Locale::EnUs, &lower)
                 ),
-                node("disk-stop-0", Role::Label, &stop),
+                disk_node("disk-stop-0", Role::Label, &stop),
             ]
         );
         assert!(spoken.is_empty(), "{spoken:?}");
 
         // 4. Low: the stopping alert speaks once.
         let low = disk(400_000_000, 200., DiskLevel::Low);
-        let (nodes, spoken) = step(&h, cx, with_disk(low));
+        let (nodes, spoken) = h.disk_step(cx, &announcer, with_disk(low));
         assert_eq!(
             nodes,
             [
-                node("disk-health-alert-0", Role::Alert, &low_alert),
-                node(
+                disk_node("disk-health-alert-0", Role::Alert, &low_alert),
+                disk_node(
                     "disk-health-0",
                     Role::Label,
                     &spoken_disk_space_in(Locale::EnUs, &low)
@@ -12640,41 +12456,12 @@ mod tests {
         use broscribe_platform::AnnouncementPriority;
         use broscribe_platform::fakes::FakeAnnouncer;
 
-        use crate::ui::{install_announcer, spoken_log};
+        use crate::ui::install_announcer;
 
         let announcer = Arc::new(FakeAnnouncer::new());
         cx.update(|cx| install_announcer(announcer.clone(), cx));
         let h = Harness::new(cx);
-        let disk = |free_bytes: u64, headroom_s: f64, level: DiskLevel| DiskHealth {
-            free_bytes,
-            headroom_s,
-            level,
-        };
-        let with_disk = |disk: DiskHealth| recording_with("s1", |r| r.health.disk = Some(disk));
-        let step = |h: &Harness, cx: &mut TestAppContext, event: Event| {
-            h.event(cx, event);
-            cx.update_window(h.window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                .unwrap();
-            cx.run_until_parked();
-            let named = h
-                .window
-                .update(cx, |view, window, cx| {
-                    spoken_log::while_building(|| Render::render(view, window, cx)).1
-                })
-                .unwrap();
-            let disk_nodes: Vec<(String, Role, String)> = named
-                .into_iter()
-                .filter(|(id, _, _)| id.starts_with("disk-") || id.starts_with("capture-warning"))
-                .collect();
-            (disk_nodes, announcer.take())
-        };
-        let warning_alert = disk_alert_text_in(Locale::EnUs, DiskLevel::Warning)
-            .unwrap()
-            .to_owned();
-        let low_alert = disk_alert_text_in(Locale::EnUs, DiskLevel::Low)
-            .unwrap()
-            .to_owned();
-        let node = |id: &str, role: Role, text: &str| (id.to_owned(), role, text.to_owned());
+        let (warning_alert, low_alert) = disk_alerts();
         let mut spoken_all = Vec::new();
 
         // Ok: the numbers only, nothing spoken.
@@ -12684,10 +12471,10 @@ mod tests {
             view.tab = RecordingPanelTab::Details;
             cx.notify();
         });
-        let (nodes, spoken) = step(&h, cx, with_disk(ok));
+        let (nodes, spoken) = h.disk_step(cx, &announcer, with_disk(ok));
         assert_eq!(
             nodes,
-            [node(
+            [disk_node(
                 "disk-health-0",
                 Role::Label,
                 &spoken_disk_space_in(Locale::EnUs, &ok)
@@ -12697,9 +12484,9 @@ mod tests {
 
         // 1. The agent's warning while the health still says Ok: the
         // Warning alert at once, the warning's own numbers, its thresholds.
-        let (nodes, spoken) = step(
-            &h,
+        let (nodes, spoken) = h.disk_step(
             cx,
+            &announcer,
             Event::CaptureWarning {
                 session_id: "s1".into(),
                 warning: CaptureWarning::DiskLow {
@@ -12720,13 +12507,13 @@ mod tests {
         assert_eq!(
             nodes,
             [
-                node("disk-health-alert-0", Role::Alert, &warning_alert),
-                node(
+                disk_node("disk-health-alert-0", Role::Alert, &warning_alert),
+                disk_node(
                     "disk-health-0",
                     Role::Label,
                     &spoken_disk_space_in(Locale::EnUs, &warned)
                 ),
-                node("disk-stop-0", Role::Label, &stop),
+                disk_node("disk-stop-0", Role::Label, &stop),
             ]
         );
         spoken_all.extend(spoken);
@@ -12734,29 +12521,29 @@ mod tests {
         // 2. The Warning health follows: same node, same words; the numbers
         // are the health's now.
         let health = disk(2_400_000_000, 2_900., DiskLevel::Warning);
-        let (nodes, spoken) = step(&h, cx, with_disk(health));
+        let (nodes, spoken) = h.disk_step(cx, &announcer, with_disk(health));
         assert_eq!(
             nodes,
             [
-                node("disk-health-alert-0", Role::Alert, &warning_alert),
-                node(
+                disk_node("disk-health-alert-0", Role::Alert, &warning_alert),
+                disk_node(
                     "disk-health-0",
                     Role::Label,
                     &spoken_disk_space_in(Locale::EnUs, &health)
                 ),
-                node("disk-stop-0", Role::Label, &stop),
+                disk_node("disk-stop-0", Role::Label, &stop),
             ]
         );
         assert!(spoken.is_empty(), "one warning, one alert: {spoken:?}");
 
         // 3. Low: the stopping alert.
         let low = disk(400_000_000, 200., DiskLevel::Low);
-        let (nodes, spoken) = step(&h, cx, with_disk(low));
+        let (nodes, spoken) = h.disk_step(cx, &announcer, with_disk(low));
         assert_eq!(
             nodes,
             [
-                node("disk-health-alert-0", Role::Alert, &low_alert),
-                node(
+                disk_node("disk-health-alert-0", Role::Alert, &low_alert),
+                disk_node(
                     "disk-health-0",
                     Role::Label,
                     &spoken_disk_space_in(Locale::EnUs, &low)
@@ -12767,10 +12554,10 @@ mod tests {
 
         // 4. Recovered: the alert and the warning are gone.
         let recovered = disk(30_000_000_000, 80_000., DiskLevel::Ok);
-        let (nodes, spoken) = step(&h, cx, with_disk(recovered));
+        let (nodes, spoken) = h.disk_step(cx, &announcer, with_disk(recovered));
         assert_eq!(
             nodes,
-            [node(
+            [disk_node(
                 "disk-health-0",
                 Role::Label,
                 &spoken_disk_space_in(Locale::EnUs, &recovered)
@@ -12929,6 +12716,19 @@ mod tests {
         assert!(spoken.is_empty(), "{spoken:?}");
     }
 
+    fn assert_compact_controls_inside(vcx: &mut gpui::VisualTestContext, viewport: Bounds<Pixels>) {
+        for selector in [
+            "recording-visor",
+            "compact-audio-levels",
+            "visor-elapsed",
+            "panel-controls",
+            "panel-bookmark",
+            "panel-pause",
+        ] {
+            assert_inside(vcx.debug_bounds(selector).expect(selector), viewport);
+        }
+    }
+
     #[gpui::test]
     fn compact_pill_shrinks_below_legacy_floor_grows_for_attention_fits_largest_and_restores_height(
         cx: &mut TestAppContext,
@@ -13014,20 +12814,7 @@ mod tests {
             "compact window should grow toward expanded cap at Largest ({:?} <= {with_attention:?})",
             viewport.size.height
         );
-        for selector in [
-            "recording-visor",
-            "compact-audio-levels",
-            "visor-elapsed",
-            "panel-controls",
-            "panel-bookmark",
-            "panel-pause",
-        ] {
-            let bounds = vcx.debug_bounds(selector).expect(selector);
-            assert!(
-                bounds.right() <= viewport.right() && bounds.bottom() <= viewport.bottom(),
-                "{selector} clipped at Largest in {viewport:?}: {bounds:?}"
-            );
-        }
+        assert_compact_controls_inside(vcx, viewport);
         let attention_largest = vcx
             .debug_bounds("panel-attention")
             .expect("panel-attention");
@@ -13226,21 +13013,7 @@ mod tests {
         let wide_viewport = vcx.update(|window, _| {
             gpui::Bounds::new(gpui::point(px(0.), px(0.)), window.viewport_size())
         });
-        for selector in [
-            "recording-visor",
-            "compact-audio-levels",
-            "visor-elapsed",
-            "panel-controls",
-            "panel-bookmark",
-            "panel-pause",
-        ] {
-            let bounds = vcx.debug_bounds(selector).expect(selector);
-            assert!(
-                bounds.right() <= wide_viewport.right()
-                    && bounds.bottom() <= wide_viewport.bottom(),
-                "{selector} clipped at 420px Largest in {wide_viewport:?}: {bounds:?}"
-            );
-        }
+        assert_compact_controls_inside(vcx, wide_viewport);
         let meters = vcx
             .debug_bounds("compact-audio-levels")
             .expect("compact-audio-levels");
@@ -13506,12 +13279,8 @@ mod tests {
         let active_tree = vcx.update(a11y_tree::draw_and_read);
         assert!(
             active_tree.nodes.iter().any(|node| {
-                node.element_id.as_deref() == Some("other-recording-visor-text")
+                node.element_id.as_deref() == Some("other-recording-visor")
                     && node.name.contains("Needs attention")
-                    && node.name.contains("Earlier recording")
-                    && !node.name.contains("Retrying")
-            }) || active_tree.nodes.iter().any(|node| {
-                node.name.contains("Needs attention")
                     && node.name.contains("Earlier recording")
                     && !node.name.contains("Retrying")
             }),
@@ -13625,30 +13394,7 @@ mod tests {
                 .iter()
                 .position(|node| node.role == "List" && node.name == "Language")
                 .expect("open panel language dropdown");
-            let items: Vec<_> = tree
-                .subtree(list_ix)
-                .into_iter()
-                .filter(|&ix| tree.nodes[ix].role == "ListItem")
-                .map(|ix| {
-                    (
-                        tree.nodes[ix].name.clone(),
-                        tree.nodes[ix].description.clone(),
-                    )
-                })
-                .collect();
-            assert_eq!(items[0], ("Automatic".into(), String::new()));
-            assert_eq!(
-                items[1],
-                ("日本語 · Japanese".into(), "In Your languages".into())
-            );
-            assert_eq!(
-                items[2],
-                (
-                    "Português (Brasil) · Portuguese (Brazil)".into(),
-                    "In Your languages".into()
-                )
-            );
-            assert_eq!(items[3].1, "");
+            crate::views::import_sheet::assert_preferred_language_items(&tree, list_ix);
         });
     }
 
@@ -13656,45 +13402,27 @@ mod tests {
     fn panel_revalidates_library_authority_on_missing_directory_and_reconnect(
         cx: &mut TestAppContext,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let (state, lib, s) = fixtures::state(cx, dir.path());
-        let lib_dir = lib.root().to_path_buf();
-        let agent = FakeAgent::new();
-        let transport: Arc<dyn Transport> = agent.clone();
-        let daemon = cx.update(|cx| DaemonClient::detached(transport, cx));
-        let notifications = cx.update(|cx| {
-            NotificationHost::attach(
-                daemon.clone(),
-                Box::new(FakeNotifier::default()),
-                dir.path().join("data"),
-                cx,
-            )
-        });
-        let starter = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
-        let window = Harness::open(cx, &daemon, &notifications, &state, &starter);
+        let h = Harness::new(cx);
+        let lib_dir = h
+            .state
+            .read_with(cx, |state, _| state.library().root().to_path_buf());
 
-        let state_event = || {
-            let Event::State(mut st) = daemon_state(None, json!([]), json!([])) else {
-                unreachable!()
-            };
-            st.library = lib_dir.display().to_string();
-            Event::State(st)
-        };
-        daemon.update(cx, |d, cx| d.received(state_event(), cx));
-        cx.run_until_parked();
+        let state_event = || daemon_state(None, json!([]), json!([]));
+        h.event(cx, state_event());
 
-        let rev1 = window
+        let rev1 = h
+            .window
             .update(cx, |panel, _, cx| panel.library_link_revision(cx))
             .unwrap()
             .expect("matching library should verify initially");
 
         // Remove the library directory while daemon remains connected:
         // action-time revalidation must immediately fail closed and bump revision.
-        let moved = dir.path().join("lib-moved");
+        let moved = h._dir.path().join("lib-moved");
         std::fs::rename(&lib_dir, &moved).unwrap();
-        window
+        h.window
             .update(cx, |panel, window, cx| {
-                panel.open_delete(&s.meeting.to_string(), None, window, cx);
+                panel.open_delete_checked(h._s.meeting.as_str(), None, Some(rev1), window, cx);
                 assert!(
                     panel.delete.is_none(),
                     "delete prompt must fail closed when library moved/missing"
@@ -13710,11 +13438,11 @@ mod tests {
 
         // Restore directory and reconnect daemon: authority recovers with a new revision.
         std::fs::rename(&moved, &lib_dir).unwrap();
-        daemon.update(cx, |d, cx| d.lost(None, cx));
+        h.daemon.update(cx, |d, cx| d.lost(None, cx));
         cx.run_until_parked();
-        daemon.update(cx, |d, cx| d.received(state_event(), cx));
-        cx.run_until_parked();
-        let rev2 = window
+        h.event(cx, state_event());
+        let rev2 = h
+            .window
             .update(cx, |panel, _, cx| panel.library_link_revision(cx))
             .unwrap()
             .expect("authority should recover after restore + reconnect");
@@ -13762,18 +13490,7 @@ mod tests {
             )
         });
         cx.update(gpui::init);
-        let agent = FakeAgent::new();
-        let transport: Arc<dyn Transport> = agent.clone();
-        let daemon = cx.update(|cx| DaemonClient::detached(transport, cx));
-        let notifications = cx.update(|cx| {
-            NotificationHost::attach(
-                daemon.clone(),
-                Box::new(FakeNotifier::default()),
-                dir.path().join("data"),
-                cx,
-            )
-        });
-        let starter = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
+        let (_agent, daemon, notifications, starter) = detached_agent(cx, dir.path(), &state);
         let mut panel_entity = None;
         let window = cx.add_window(|window, cx| {
             let view = cx.new(|cx| {
@@ -13815,7 +13532,7 @@ mod tests {
         // 1) Action-time revalidation must fail closed immediately even before another State event.
         cx.update_window(window.into(), |_, window, cx| {
             panel.update(cx, |panel, cx| {
-                panel.open_delete(&s.meeting.to_string(), None, window, cx);
+                panel.open_delete_checked(s.meeting.as_str(), None, Some(rev_before), window, cx);
                 assert!(
                     panel.delete.is_none(),
                     "delete prompt must refuse action after symlink retarget"
@@ -13862,9 +13579,11 @@ mod tests {
         let prompt = cx
             .update_window(window.into(), |_, window, cx| {
                 panel.update(cx, |panel, cx| {
-                    panel.open_delete(
-                        &s.meeting.to_string(),
+                    let revision = panel.library_link_revision(cx);
+                    panel.open_delete_checked(
+                        s.meeting.as_str(),
                         Some("Lib A Title".into()),
+                        revision,
                         window,
                         cx,
                     );

@@ -142,17 +142,13 @@ pub fn display(binding: &HotkeyBinding, host: HostPlatform) -> String {
         HotkeyKey::Character(character) => character.to_string(),
         HotkeyKey::Function(number) => format!("F{number}"),
     };
-    let parts: Vec<&str> = if host == HostPlatform::MacOs {
+    let symbols = if host == HostPlatform::MacOs {
         [
             (modifiers.ctrl, "⌃"),
             (modifiers.option, "⌥"),
             (modifiers.shift, "⇧"),
             (modifiers.command, "⌘"),
         ]
-        .into_iter()
-        .filter_map(|(on, symbol)| on.then_some(symbol))
-        .chain([key.as_str()])
-        .collect()
     } else {
         [
             (modifiers.ctrl, "Ctrl"),
@@ -160,11 +156,12 @@ pub fn display(binding: &HotkeyBinding, host: HostPlatform) -> String {
             (modifiers.shift, "Shift"),
             (modifiers.command, "Win"),
         ]
-        .into_iter()
-        .filter_map(|(on, word)| on.then_some(word))
-        .chain([key.as_str()])
-        .collect()
     };
+    let parts: Vec<&str> = symbols
+        .into_iter()
+        .filter_map(|(on, symbol)| on.then_some(symbol))
+        .chain([key.as_str()])
+        .collect();
     parts.join(if host == HostPlatform::MacOs {
         " "
     } else {

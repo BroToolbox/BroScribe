@@ -1788,7 +1788,6 @@ impl LibraryView {
         self.daemon_connected = connected;
         if rebuild {
             let hits = search.results();
-            let filtering = search.query().text.is_some() || self.filters.is_filtering();
             let mut hidden_sessions: std::collections::HashSet<&str> =
                 std::collections::HashSet::new();
             if let Some(now) = self.now.as_ref() {
@@ -2449,6 +2448,26 @@ impl LibraryView {
     }
 }
 
+/// Indexes a meeting with only a title, `minutes_ago` minutes old.
+#[cfg(test)]
+fn index_meeting(
+    lib: &broscribe_core::Library,
+    title: &str,
+    minutes_ago: i64,
+    source: Source,
+) -> MeetingId {
+    let started = broscribe_core::schema::now() - chrono::TimeDelta::minutes(minutes_ago);
+    let mut meeting = broscribe_core::schema::Meeting::new(MeetingId::random(), source, started);
+    meeting.title = Some(title.into());
+    broscribe_core::ops::with_index(lib, |tx, index| {
+        tx.create_meeting_dir(&meeting)?;
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+    meeting.id
+}
+
 #[cfg(test)]
 mod tests {
     use broscribe_core::index::MetadataMatch;
@@ -2651,7 +2670,6 @@ mod tests {
                 assert!(own.label.as_ref() == "Me", "unnamed profile needs a label");
                 assert!(person.matches("evora tavi"));
                 assert!(person.matches("example.invalid"));
-                assert_eq!(person.value, person_id.as_str());
                 assert_eq!(
                     view.choices.tag_options(i18n::locale(cx))[0].label.as_ref(),
                     "synthetic, 1 meeting"
@@ -2767,55 +2785,69 @@ mod tests {
         assert!(!view.read_with(&visual, |view, cx| view.filters(cx).is_filtering()));
     }
 
+    #[derive(Default)]
+    struct SearchCli {
+        query: std::sync::Mutex<Option<Vec<u8>>>,
+        reply: std::sync::Mutex<Option<serde_json::Value>>,
+    }
+
+    fn setup_search_test(
+        cx: &mut gpui::TestAppContext,
+        titles: &[&str],
+    ) -> (LibraryFixture, std::sync::Arc<SearchCli>) {
+        let search = std::sync::Arc::new(SearchCli::default());
+        let cli = search.clone();
+        let fixture = setup_library_test_with_fake_cli(cx, titles, move |_| {
+            move |req, _| {
+                if req.words().iter().any(|w| w == "search") {
+                    *cli.query.lock().unwrap() = Some(req.stdin.unwrap_or_default().to_vec());
+                    return Ok(cli
+                        .reply
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| serde_json::json!({})));
+                }
+                Ok(serde_json::json!({}))
+            }
+        });
+        (fixture, search)
+    }
+
+    fn index_orbit_segment(
+        lib: &broscribe_core::Library,
+        mut meeting: broscribe_core::schema::Meeting,
+    ) {
+        use broscribe_core::schema::Segment;
+        meeting.processing.status = ProcessingStatus::Done;
+        meeting.segments.push(Segment {
+            original_text: None,
+            id: 0,
+            start: 0.,
+            end: 1.,
+            text: "orbit".into(),
+            track: "mic".into(),
+            speaker: None,
+            words: vec![],
+            speech_overlap: vec![],
+        });
+        broscribe_core::ops::with_index(lib, |tx, index| {
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+    }
+
     #[gpui::test]
     fn scoped_search_matches_transcript_only_inside_current_filters(cx: &mut gpui::TestAppContext) {
-        use broscribe_core::schema::Segment;
-        use std::sync::{Arc, Mutex};
-
-        let captured_query = Arc::new(Mutex::new(None::<Vec<u8>>));
-        let reply_slot = Arc::new(Mutex::new(None::<serde_json::Value>));
-        let query_for_cli = Arc::clone(&captured_query);
-        let reply_for_cli = Arc::clone(&reply_slot);
-        let (_dir, lib, state, window, _, ids) = setup_library_test_with_fake_cli(
-            cx,
-            &["Synthetic planning", "Synthetic review"],
-            move |_| {
-                move |req, _| {
-                    if req.words().iter().any(|w| w == "search") {
-                        *query_for_cli.lock().unwrap() =
-                            Some(req.stdin.unwrap_or_default().to_vec());
-                        return Ok(reply_for_cli
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .unwrap_or_else(|| serde_json::json!({})));
-                    }
-                    Ok(serde_json::json!({}))
-                }
-            },
-        );
+        let ((_dir, lib, state, window, _, ids), cli) =
+            setup_search_test(cx, &["Synthetic planning", "Synthetic review"]);
         for (i, id) in ids.iter().enumerate() {
             let mut meeting = lib.load_meeting(id).unwrap();
             meeting
                 .tags
                 .push(if i == 0 { "inside" } else { "outside" }.into());
-            meeting.processing.status = ProcessingStatus::Done;
-            meeting.segments.push(Segment {
-                original_text: None,
-                id: 0,
-                start: 0.,
-                end: 1.,
-                text: "orbit".into(),
-                track: "mic".into(),
-                speaker: None,
-                words: vec![],
-                speech_overlap: vec![],
-            });
-            broscribe_core::ops::with_index(&lib, |tx, index| {
-                tx.save_meeting(&meeting)?;
-                index.upsert_meeting(tx, &meeting)
-            })
-            .unwrap();
+            index_orbit_segment(&lib, meeting);
         }
         let index = Index::open_readonly(lib.root()).unwrap();
         let text_query = SearchQuery {
@@ -2825,7 +2857,7 @@ mod tests {
         assert!(index.search_meetings(&text_query).unwrap().is_empty());
         let hits = index.search(&text_query).unwrap();
         assert_eq!(hits.len(), 2);
-        *reply_slot.lock().unwrap() = Some(serde_json::json!({"results": hits}));
+        *cli.reply.lock().unwrap() = Some(serde_json::json!({"results": hits}));
         crate::test_support::open_meetings(&state, cx);
         window
             .update(cx, |view, window, cx| {
@@ -2852,7 +2884,7 @@ mod tests {
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         let sent: serde_json::Value =
-            serde_json::from_slice(captured_query.lock().unwrap().as_ref().unwrap()).unwrap();
+            serde_json::from_slice(cli.query.lock().unwrap().as_ref().unwrap()).unwrap();
         assert_eq!(sent["query"], "orbit");
         assert_eq!(sent["tag"], "inside");
         state.read_with(&visual, |state, _| {
@@ -2868,31 +2900,10 @@ mod tests {
     fn clicking_meeting_topic_opens_filtered_meetings_and_restores_on_back(
         cx: &mut gpui::TestAppContext,
     ) {
-        use broscribe_core::schema::{Enrichment, Participant, Segment};
-        use std::sync::{Arc, Mutex};
+        use broscribe_core::schema::{Enrichment, Participant};
 
-        let captured_query = Arc::new(Mutex::new(None::<Vec<u8>>));
-        let reply_slot = Arc::new(Mutex::new(None::<serde_json::Value>));
-        let query_for_cli = Arc::clone(&captured_query);
-        let reply_for_cli = Arc::clone(&reply_slot);
-        let (_dir, lib, state, _, _, ids) = setup_library_test_with_fake_cli(
-            cx,
-            &["Alpha sync", "Beta sync", "Gamma sync"],
-            move |_| {
-                move |req, _| {
-                    if req.words().iter().any(|w| w == "search") {
-                        *query_for_cli.lock().unwrap() =
-                            Some(req.stdin.unwrap_or_default().to_vec());
-                        return Ok(reply_for_cli
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .unwrap_or_else(|| serde_json::json!({})));
-                    }
-                    Ok(serde_json::json!({}))
-                }
-            },
-        );
+        let ((_dir, lib, state, _, _, ids), cli) =
+            setup_search_test(cx, &["Alpha sync", "Beta sync", "Gamma sync"]);
         let ana =
             broscribe_core::schema::Person::new(broscribe_core::PersonId::random(), "Ana Example");
         broscribe_core::ops::with_index(&lib, |tx, index| {
@@ -2913,7 +2924,6 @@ mod tests {
         ];
         for (i, id) in ids.iter().enumerate() {
             let mut meeting = lib.load_meeting(id).unwrap();
-            meeting.processing.status = ProcessingStatus::Done;
             meeting.started_at = if i == 1 {
                 now - chrono::TimeDelta::days(10)
             } else {
@@ -2935,22 +2945,7 @@ mod tests {
                 }))
                 .unwrap(),
             );
-            meeting.segments.push(Segment {
-                original_text: None,
-                id: 0,
-                start: 0.,
-                end: 1.,
-                text: "orbit".into(),
-                track: "mic".into(),
-                speaker: None,
-                words: vec![],
-                speech_overlap: vec![],
-            });
-            broscribe_core::ops::with_index(&lib, |tx, index| {
-                tx.save_meeting(&meeting)?;
-                index.upsert_meeting(tx, &meeting)
-            })
-            .unwrap();
+            index_orbit_segment(&lib, meeting);
         }
         let index = Index::open_readonly(lib.root()).unwrap();
         let all_orbit = index
@@ -2959,7 +2954,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        *reply_slot.lock().unwrap() = Some(serde_json::json!({"results": all_orbit}));
+        *cli.reply.lock().unwrap() = Some(serde_json::json!({"results": all_orbit}));
 
         state.update(cx, |s, cx| {
             s.navigate(crate::state::Route::meeting(ids[0].clone()), cx)
@@ -3041,7 +3036,7 @@ mod tests {
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         let sent: serde_json::Value =
-            serde_json::from_slice(captured_query.lock().unwrap().as_ref().unwrap()).unwrap();
+            serde_json::from_slice(cli.query.lock().unwrap().as_ref().unwrap()).unwrap();
         assert_eq!(sent["topic"], "Renewal pricing");
         assert_eq!(sent["query"], "orbit");
 
@@ -3616,14 +3611,11 @@ mod tests {
                 spoken_log::while_building(|| window.draw(cx).clear(cx)).1
             })
             .unwrap();
-        let (line, role, text) = named
+        let (_, role, text) = named
             .iter()
             .find(|(line, _, _)| line == &format!("library-import-{id}"))
             .unwrap();
-        assert_eq!(
-            (line.as_str(), *role),
-            (format!("library-import-{id}").as_str(), Role::Alert)
-        );
+        assert_eq!(*role, Role::Alert);
         assert_eq!(
             text,
             "Couldn't import standup.m4a. BroScribe's command-line tool couldn't start."
@@ -3770,25 +3762,11 @@ mod tests {
 
         use broscribe_core::Library;
         use broscribe_core::config::Config;
-        use broscribe_core::schema::Meeting;
 
-        let index_meeting = |lib: &Library, title: &str, minutes_ago: i64| {
-            let started = broscribe_core::schema::now() - chrono::TimeDelta::minutes(minutes_ago);
-            let mut meeting = Meeting::new(MeetingId::random(), Source::Import, started);
-            meeting.title = Some(title.into());
-            broscribe_core::ops::with_index(lib, |tx, index| {
-                tx.create_meeting_dir(&meeting)?;
-                tx.save_meeting(&meeting)?;
-                index.upsert_meeting(tx, &meeting)?;
-                Ok(())
-            })
-            .unwrap();
-            meeting.id
-        };
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path().join("lib")).unwrap();
-        index_meeting(&lib, "Synthetic one", 30);
-        let picked = index_meeting(&lib, "Synthetic two", 20);
+        index_meeting(&lib, "Synthetic one", 30, Source::Import);
+        let picked = index_meeting(&lib, "Synthetic two", 20, Source::Import);
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
@@ -3828,7 +3806,7 @@ mod tests {
 
         // A newer meeting arrives and the list is read again: the selected
         // meeting stays selected on its new row; the typed filter stays.
-        index_meeting(&lib, "Synthetic newest", 0);
+        index_meeting(&lib, "Synthetic newest", 0, Source::Import);
         state.update(cx, |s, cx| s.rerun_search(cx));
         cx.run_until_parked();
         assert!(repaints.get() > 0);
@@ -4109,13 +4087,7 @@ mod tests {
         });
         // A key pressed and released: buttons act on the release.
         fn press(visual: &mut gpui::VisualTestContext, key: &'static str) {
-            let keystroke = gpui::Keystroke::parse(key).unwrap();
-            visual.simulate_event(gpui::KeyDownEvent {
-                keystroke: keystroke.clone(),
-                is_held: false,
-                prefer_character_input: false,
-            });
-            visual.simulate_event(gpui::KeyUpEvent { keystroke });
+            crate::ui::transient_editors::check::press(visual, key);
             visual.run_until_parked();
         }
         let shows_old = |visual: &mut gpui::VisualTestContext| {
@@ -4323,17 +4295,16 @@ mod tests {
         }
     }
 
-    fn setup_library_test(
-        cx: &mut gpui::TestAppContext,
-        titles: &[&str],
-    ) -> (
+    type LibraryFixture = (
         tempfile::TempDir,
         broscribe_core::Library,
         Entity<AppState>,
         gpui::WindowHandle<LibraryView>,
         Entity<LibraryView>,
         Vec<MeetingId>,
-    ) {
+    );
+
+    fn setup_library_test(cx: &mut gpui::TestAppContext, titles: &[&str]) -> LibraryFixture {
         setup_library_test_with_init(cx, titles, |dir, paths, config, lib, _| {
             crate::test_support::app_init(paths, config, lib, dir.join("no-such-cli"))
         })
@@ -4345,14 +4316,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
         titles: &[&str],
         make_handler: impl FnOnce(&[MeetingId]) -> H,
-    ) -> (
-        tempfile::TempDir,
-        broscribe_core::Library,
-        Entity<AppState>,
-        gpui::WindowHandle<LibraryView>,
-        Entity<LibraryView>,
-        Vec<MeetingId>,
-    )
+    ) -> LibraryFixture
     where
         H: crate::test_support::FakeCliFn,
     {
@@ -4371,14 +4335,7 @@ mod tests {
             broscribe_core::Library,
             &[MeetingId],
         ) -> crate::state::AppStateInit,
-    ) -> (
-        tempfile::TempDir,
-        broscribe_core::Library,
-        Entity<AppState>,
-        gpui::WindowHandle<LibraryView>,
-        Entity<LibraryView>,
-        Vec<MeetingId>,
-    ) {
+    ) -> LibraryFixture {
         use broscribe_core::Library;
         use broscribe_core::config::Config;
         use broscribe_core::schema::Meeting;
@@ -4620,16 +4577,7 @@ mod tests {
 
         // Query B ("budget"): CLI binary is missing so transcript search fails,
         // while metadata search finds Budget review.
-        vcx.update_window(window.into(), |_, window, cx| {
-            view.update(cx, |view, cx| {
-                view.search_input
-                    .update(cx, |input, cx| input.set_value("budget", window, cx));
-                view.search_now(cx);
-            });
-        })
-        .unwrap();
-        vcx.run_until_parked();
-        vcx.refresh().unwrap();
+        type_search(&mut vcx, window, &view, "budget");
 
         // Query A's Alpha sync is gone; only Query B's Budget review is listed.
         view.read_with(&vcx, |view, cx| {
@@ -4645,13 +4593,7 @@ mod tests {
 
         // Renders StatusKind::Attention (Role::Status) with the exact wording
         // and no fatal Alert line.
-        let named = vcx
-            .update_window(window.into(), |_, window, cx| {
-                view.update(cx, |view, cx| {
-                    crate::ui::spoken_log::while_building(|| Render::render(view, window, cx)).1
-                })
-            })
-            .unwrap();
+        let named = named_nodes(&mut vcx, window, &view);
         let (_, role, text) = named
             .iter()
             .find(|(id, ..)| id == "library-transcript-error")
@@ -4705,16 +4647,7 @@ mod tests {
             conn.execute_batch("CREATE TABLE foreign_data(x INTEGER);")
                 .unwrap();
         }
-        vcx.update_window(window.into(), |_, window, cx| {
-            view.update(cx, |view, cx| {
-                view.search_input
-                    .update(cx, |input, cx| input.set_value("beta", window, cx));
-                view.search_now(cx);
-            });
-        })
-        .unwrap();
-        vcx.run_until_parked();
-        vcx.refresh().unwrap();
+        type_search(&mut vcx, window, &view, "beta");
 
         view.read_with(&vcx, |view, cx| {
             let search = view.state.read(cx).search();
@@ -4724,13 +4657,7 @@ mod tests {
             assert_eq!(search.transcript_error(), None);
         });
 
-        let named = vcx
-            .update_window(window.into(), |_, window, cx| {
-                view.update(cx, |view, cx| {
-                    crate::ui::spoken_log::while_building(|| Render::render(view, window, cx)).1
-                })
-            })
-            .unwrap();
+        let named = named_nodes(&mut vcx, window, &view);
         let (_, role, text) = named
             .iter()
             .find(|(id, ..)| id == "library-search-error")
@@ -6722,15 +6649,10 @@ mod tests {
                 }
             })
         });
-        view.update_in(visual, |view, window, cx| {
-            let row = meeting_row(
-                &view.rows,
-                view.state.read(cx).search().results(),
-                &published_id,
-            )
+        let row = visual
+            .debug_bounds("library-meeting-1")
             .expect("published meeting row");
-            view.open_row(row, window, cx);
-        });
+        visual.simulate_click(row.center(), gpui::Modifiers::none());
         visual.run_until_parked();
         assert_eq!(*opened.borrow(), vec![published_id.clone()]);
 

@@ -166,28 +166,26 @@ impl ImportSheet {
             .flex()
             .flex_col()
             .gap_2()
-            .when(count > 0, |el| {
-                el.child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(list_height)
-                        .child(
-                            kit::virtual_list(
-                                "import-paths-list",
-                                &self.paths_list_state,
-                                move |index, _, cx| {
-                                    view.update(cx, |this, cx| this.path_row(index, cx))
-                                        .unwrap_or_else(|_| div().into_any_element())
-                                },
-                            )
-                            .tab_items(move |_| is_draft)
-                            .size_full()
-                            .pr(kit::LIST_SCROLLBAR_GUTTER),
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(list_height)
+                    .child(
+                        kit::virtual_list(
+                            "import-paths-list",
+                            &self.paths_list_state,
+                            move |index, _, cx| {
+                                view.update(cx, |this, cx| this.path_row(index, cx))
+                                    .unwrap_or_else(|_| div().into_any_element())
+                            },
                         )
-                        .child(kit::vertical_scrollbar(&self.paths_list_state)),
-                )
-            })
+                        .tab_items(move |_| is_draft)
+                        .size_full()
+                        .pr(kit::LIST_SCROLLBAR_GUTTER),
+                    )
+                    .child(kit::vertical_scrollbar(&self.paths_list_state)),
+            )
             .children(self.field_error(Field::Paths, cx))
     }
 
@@ -227,33 +225,30 @@ impl ImportSheet {
             .filter(|e| matches!(e.field, Field::Participant(_)))
             .filter_map(|e| self.field_error(e.field, cx));
         let selected = self.participants.read(cx).selection();
-        let tokens = selected
-            .iter()
-            .map(|(index, person)| {
-                let index = *index;
-                let combo = self.participants.clone();
-                let mut label = person.token_in(i18n::locale(cx));
-                // Only qualify the generated label. A literal name stays as entered.
-                if matches!(person.label, ParticipantLabel::UnnamedSelf)
-                    && selected
-                        .iter()
-                        .any(|(i, other)| *i != index && other.value.eq_ignore_ascii_case(&label))
-                {
-                    label = i18n::fmt(Key::SearchYou, &[("name", &label)], cx);
-                }
-                Button::new(("import-participant-token", index.row))
-                    .xsmall()
-                    .outline()
-                    .label(label.clone())
-                    .icon(ui::icons::icon(gpui::assets::IconName::Close))
-                    .accessibility_label(i18n::fmt(Key::ImportRemove, &[("name", &label)], cx))
-                    .on_click(move |_, _, cx| {
-                        combo.update(cx, |combo, cx| {
-                            combo.remove_selected_index(index, cx);
-                        });
-                    })
-            })
-            .collect::<Vec<_>>();
+        let tokens = selected.iter().map(|(index, person)| {
+            let index = *index;
+            let combo = self.participants.clone();
+            let mut label = person.token_in(i18n::locale(cx));
+            // Only qualify the generated label. A literal name stays as entered.
+            if matches!(person.label, ParticipantLabel::UnnamedSelf)
+                && selected
+                    .iter()
+                    .any(|(i, other)| *i != index && other.value.eq_ignore_ascii_case(&label))
+            {
+                label = i18n::fmt(Key::SearchYou, &[("name", &label)], cx);
+            }
+            Button::new(("import-participant-token", index.row))
+                .xsmall()
+                .outline()
+                .label(label.clone())
+                .icon(ui::icons::icon(gpui::assets::IconName::Close))
+                .accessibility_label(i18n::fmt(Key::ImportRemove, &[("name", &label)], cx))
+                .on_click(move |_, _, cx| {
+                    combo.update(cx, |combo, cx| {
+                        combo.remove_selected_index(index, cx);
+                    });
+                })
+        });
         ui::kit::field(
             "import-participants-label",
             t(Key::ImportParticipants, cx),
@@ -294,26 +289,24 @@ impl ImportSheet {
                 .flex()
                 .flex_wrap()
                 .gap_1()
-                .children(tokens.into_iter().map(ui::kit::focus_target)),
+                .children(tokens.map(ui::kit::focus_target)),
         )
         .children(errors)
     }
 
     fn fields(&self, cx: &Context<Self>) -> Div {
-        let single = self.single_file();
-        let manifest_only = self.manifest_only();
+        let items = self.form_items();
+        let (single, modified) = match items.as_slice() {
+            [(_, PathInfo::File { modified, .. })] => (true, *modified),
+            _ => (false, None),
+        };
         let title = ui::kit::field(
             "import-title-label",
             t(Key::ImportTitle, cx),
             None,
             |label| Input::new(&self.title).aria_label(label),
             cx,
-        )
-        .children(self.field_error(Field::Title, cx));
-        let modified = match self.form_items().as_slice() {
-            [(_, PathInfo::File { modified, .. })] => *modified,
-            _ => None,
-        };
+        );
         let date_hint = modified.map_or_else(
             || t(Key::ImportDateHint, cx).to_owned(),
             |time| {
@@ -358,12 +351,13 @@ impl ImportSheet {
             cx,
         )
         .children(self.field_error(Field::Language, cx));
-        let has_manifest = self
-            .form_items()
+        let manifests = items
             .iter()
-            .any(|(_, kind)| matches!(kind, PathInfo::Manifest { .. }));
-        let folder = self
-            .form_items()
+            .filter(|(_, kind)| matches!(kind, PathInfo::Manifest { .. }))
+            .count();
+        let has_manifest = manifests > 0;
+        let manifest_only = has_manifest && manifests == items.len();
+        let folder = items
             .iter()
             .any(|(_, kind)| matches!(kind, PathInfo::Folder { .. }));
         column()
@@ -851,35 +845,15 @@ impl ImportSheet {
                         ),
                 )
                 .children(
-                    [
-                        (
-                            false,
-                            i18n::t_in(locale, Key::MeetingTranscriptPrevious),
-                            IconName::ChevronUp,
-                        ),
-                        (
-                            true,
-                            i18n::t_in(locale, Key::MeetingTranscriptNext),
-                            IconName::ChevronDown,
-                        ),
-                    ]
-                    .map(|(next, label, icon)| {
-                        Button::new(("import-find-step", usize::from(next)))
-                            .label(label)
-                            .icon(icon)
-                            .ghost()
-                            .small()
-                            .map(|button| {
-                                kit::disable_with_reason(
-                                    button,
-                                    find.hits.is_empty(),
-                                    i18n::t_in(locale, Key::MeetingTranscriptNoMatchesReason),
-                                    cx,
-                                )
-                            })
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.step_result_find(next, cx)),
-                            )
+                    crate::views::meeting::transcript_find_buttons(
+                        "import-find-step",
+                        find.hits.is_empty(),
+                        cx,
+                    )
+                    .map(|(next, button)| {
+                        button.on_click(
+                            cx.listener(move |this, _, _, cx| this.step_result_find(next, cx)),
+                        )
                     }),
                 )
                 .children(find_status.map(|text| {
@@ -1208,11 +1182,8 @@ impl Render for ImportSheet {
                 self.paths_list_state.splice(0..end.0, end.1);
             }
             self.paths_list_keys = self.paths.clone();
-            if self.paths_list_stamp != Some(paths_stamp) {
-                self.paths_list_stamp = Some(paths_stamp);
-                self.paths_list_state.remeasure();
-            }
-        } else if self.paths_list_stamp != Some(paths_stamp) {
+        }
+        if self.paths_list_stamp != Some(paths_stamp) {
             self.paths_list_stamp = Some(paths_stamp);
             self.paths_list_state.remeasure();
         }

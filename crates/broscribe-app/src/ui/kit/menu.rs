@@ -268,23 +268,21 @@ impl MenuItems {
 
     /// A command that opens `label`'s own menu beside it.
     pub fn submenu(
-        mut self,
+        self,
         label: impl Into<SharedString>,
         items: impl FnOnce(MenuItems) -> MenuItems,
     ) -> Self {
         let mut item = MenuItem::new(label);
         item.submenu = Some(items(MenuItems::default()));
-        self.entries.push(Entry::Item(Box::new(item)));
-        self
+        self.item(item)
     }
 
     /// A named group that replaces this menu at the same anchor.
-    pub fn page(mut self, label: impl Into<SharedString>, items: MenuItems) -> Self {
+    pub fn page(self, label: impl Into<SharedString>, items: MenuItems) -> Self {
         let mut item = MenuItem::new(label).icon(IconName::ChevronRight);
         item.submenu = Some(items);
         item.page = true;
-        self.entries.push(Entry::Item(Box::new(item)));
-        self
+        self.item(item)
     }
 
     /// The menu's width (the design gives some menus their own).
@@ -294,10 +292,7 @@ impl MenuItems {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self
-            .entries
-            .iter()
-            .any(|entry| matches!(entry, Entry::Item(_)))
+        self.entries.is_empty()
     }
 
     fn finish(mut self) -> Self {

@@ -68,21 +68,17 @@ pub(crate) const CLOSE_LABEL: &str = "Close";
 #[cfg(test)]
 pub(crate) const PANEL_CLOSE_LABEL: &str = "Close recording controls";
 
-/// The bar.
 const BAR: &str = "window-bar";
 /// The part of the bar that holds the title and moves the window.
 const DRAG: &str = "window-bar-drag";
 /// Whether a press on [`DRAG`] may still move the window.
 const DRAG_STATE: &str = "window-bar-drag-state";
-/// The window's title in the bar.
 const TITLE: &str = "window-title";
 /// The view under the bar, for the tests.
 const CONTENT: &str = "window-content";
-/// The Minimize button.
 const MINIMIZE: &str = "window-minimize";
 /// The Maximize or Restore button.
 const MAXIMIZE: &str = "window-maximize";
-/// The Close button.
 const CLOSE: &str = "window-close";
 
 /// The space before the title, as in gpui-component's `TitleBar` off macOS.
@@ -1023,7 +1019,6 @@ mod tests {
         shown.assert_first();
         assert_eq!(Some(probe_bounds(window, cx)), shown.content);
         assert_eq!(shown.control_labels(), [PANEL_CLOSE_LABEL]);
-        assert_eq!(PANEL_CLOSE_LABEL, "Close recording controls");
         assert!(!shown.focused, "the bar took focus on open");
         assert_eq!(title_heading(window, cx).as_deref(), Some(PROBE_TITLE));
 

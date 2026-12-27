@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use broscribe_core::config::normalize_preferred_language_tag;
 use broscribe_core::names::folded_name;
 use gpui::component::IndexPath;
 use gpui::component::Sizable as _;
@@ -226,7 +227,7 @@ impl Options {
         });
         self.typed_language = None;
         if self.language_codes
-            && let Some(canonical) = canonical_language_code(code)
+            && let Some(canonical) = normalize_preferred_language_tag(code)
             && !self
                 .excluded
                 .iter()
@@ -253,13 +254,6 @@ impl Options {
         }
         self.filtered = Some(indices);
     }
-}
-
-fn canonical_language_code(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    broscribe_core::config::valid_preferred_language_tag(trimmed)
-        .then(|| broscribe_core::config::normalize_language_tag(trimmed))
-        .flatten()
 }
 
 impl SearchableListDelegate for Options {
@@ -665,7 +659,7 @@ impl Picker {
         let label = label.into();
         let excluded: Vec<String> = excluded
             .iter()
-            .filter_map(|tag| canonical_language_code(tag))
+            .filter_map(|tag| normalize_preferred_language_tag(tag))
             .collect();
         let options = add_language_options(&excluded, crate::i18n::locale(cx));
         let mut picker = Self::new(id, label.clone(), options, String::new(), cx, choose)
@@ -689,14 +683,17 @@ impl RenderOnce for Picker {
             Some(chosen) => self.options[chosen.row].label.clone(),
             None => self.placeholder.clone().unwrap_or_default(),
         });
-        let state = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
-            let items = Options::new(
+        let make_items = || {
+            Options::new(
                 self.options.clone(),
                 self.language_codes,
                 self.label.clone(),
                 locale,
             )
-            .excluded(self.excluded.clone());
+            .excluded(self.excluded.clone())
+        };
+        let state = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
+            let items = make_items();
             let search = items.search.clone();
             let select = cx
                 .new(|cx| SelectState::new(items, initial, window, cx).searchable(self.searchable));
@@ -749,16 +746,10 @@ impl RenderOnce for Picker {
             || (current.search.query.borrow().is_empty()
                 && current.select.read(cx).selected_value() != initial.map(|_| &self.selected));
         if items_changed || sync_selection {
+            let new_items = items_changed.then(make_items);
             state.update(cx, |state, cx| {
                 state.select.update(cx, |select, cx| {
-                    if items_changed {
-                        let mut items = Options::new(
-                            self.options.clone(),
-                            self.language_codes,
-                            self.label.clone(),
-                            locale,
-                        )
-                        .excluded(self.excluded.clone());
+                    if let Some(mut items) = new_items {
                         if !state.search.query.borrow().is_empty() && !sync_selection {
                             items.search(&state.search.query.borrow());
                             if items.position(&self.selected).is_none() {
@@ -883,7 +874,7 @@ fn language_options(
         }
     };
     for raw in preferred {
-        let Some(canonical) = canonical_language_code(raw) else {
+        let Some(canonical) = normalize_preferred_language_tag(raw) else {
             continue;
         };
         push_unique(
@@ -904,7 +895,7 @@ fn language_options(
     }
     let selected = selected.trim();
     if !selected.is_empty() && !selected.eq_ignore_ascii_case(AUTO_LANGUAGE_TAG) {
-        if let Some(canonical) = canonical_language_code(selected) {
+        if let Some(canonical) = normalize_preferred_language_tag(selected) {
             push_unique(
                 &mut options,
                 OptionItem::new(
@@ -1022,6 +1013,22 @@ mod tests {
         }
     }
 
+    fn click_combo(visual: &mut gpui::VisualTestContext) {
+        let trigger = visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.role() == Some(gpui::Role::ComboBox))
+                .expect("picker ComboBox")
+                .bounds()
+        });
+        visual.simulate_click(
+            gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
+            Default::default(),
+        );
+        visual.run_until_parked();
+    }
+
     /// Round 15 (K6): the toolkit's dropdown list gave its rows no names
     /// (a screen reader heard "list item" five times), placed them from 1
     /// on an API that counts from 0 (the first read as 2), and left the
@@ -1054,19 +1061,7 @@ mod tests {
         }
         let (_, visual) =
             crate::ui::kit::root_window(cx, 800., 600., |_, cx| cx.new(|_| Probe(String::new())));
-        let trigger = visual.update(|window, cx| {
-            crate::ui::a11y_tree::draw_and_read(window, cx);
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| node.role() == Some(gpui::Role::ComboBox))
-                .unwrap()
-                .bounds()
-        });
-        visual.simulate_click(
-            gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
-            Default::default(),
-        );
-        visual.run_until_parked();
+        click_combo(visual);
         crate::ui::kit::assert_named_choices(visual, "The Date dropdown");
         let read = |visual: &mut gpui::VisualTestContext| {
             visual.update(|window, cx| {
@@ -1599,19 +1594,7 @@ mod tests {
             }
         }
         let (_, visual) = crate::ui::kit::root_window(cx, 800., 600., |_, cx| cx.new(|_| Probe));
-        let trigger = visual.update(|window, cx| {
-            crate::ui::a11y_tree::draw_and_read(window, cx);
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| node.role() == Some(gpui::Role::ComboBox))
-                .unwrap()
-                .bounds()
-        });
-        visual.simulate_click(
-            gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
-            Default::default(),
-        );
-        visual.run_until_parked();
+        click_combo(visual);
         let read_list_name = |visual: &mut gpui::VisualTestContext| {
             visual.update(|window, cx| {
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -1732,24 +1715,8 @@ mod tests {
 
         let (probe, visual) =
             crate::ui::kit::root_window(cx, 800., 600., |_, cx| cx.new(|_| Probe(excluded)));
-        let click_add = |visual: &mut gpui::VisualTestContext| {
-            let bounds = visual.update(|window, cx| {
-                crate::ui::a11y_tree::draw_and_read(window, cx);
-                gpui::base::test_support::snapshots(window)
-                    .into_iter()
-                    .find(|node| node.role() == Some(gpui::Role::ComboBox))
-                    .expect("add-language ComboBox")
-                    .bounds()
-            });
-            visual.simulate_click(
-                gpui::point(bounds.center().x, bounds.top() + gpui::px(12.)),
-                Default::default(),
-            );
-            visual.run_until_parked();
-        };
-
         // Exact code "es" ranks Spanish first; Enter commits it.
-        click_add(visual);
+        click_combo(visual);
         visual.simulate_input("es");
         visual.run_until_parked();
         visual.simulate_keystrokes("enter");
@@ -1760,7 +1727,7 @@ mod tests {
         );
 
         // Typing custom code "ga" prioritizes "Use language code “ga”" over "Português (Portugal)".
-        click_add(visual);
+        click_combo(visual);
         visual.simulate_input("ga");
         visual.run_until_parked();
         visual.simulate_keystrokes("enter");
@@ -1771,7 +1738,7 @@ mod tests {
         );
 
         // Once "ga" is added, live excluded updates ensure searching "ga" no longer offers "ga".
-        click_add(visual);
+        click_combo(visual);
         visual.simulate_input("ga");
         visual.run_until_parked();
         visual.update(|window, cx| {

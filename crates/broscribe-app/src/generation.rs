@@ -236,40 +236,34 @@ impl<'a> GenerationBatchReader<'a> {
             Ok(j) => match j.state {
                 JobState::Queued | JobState::Running | JobState::Analyzed => {
                     let running = j.state != JobState::Queued;
-                    if for_notification {
-                        return (
-                            Ok(JobRead::Pending(PendingJob {
-                                generation_run: None,
-                                running,
-                                since: j.updated_at,
-                                ahead: 0,
-                                provider: None,
-                                model: None,
-                            })),
-                            None,
-                        );
-                    }
-                    let ahead = if running {
-                        Ok(0)
+                    let ahead = if running || for_notification {
+                        0
                     } else {
-                        read_queue_snapshot(queue).map(|snapshot| snapshot.jobs_ahead(job))
-                    };
-                    match ahead {
-                        Ok(ahead) => {
-                            return (
-                                Ok(JobRead::Pending(PendingJob {
-                                    generation_run: j.generation_run,
-                                    running,
-                                    since: j.updated_at,
-                                    ahead,
-                                    provider: input_text(&j.input, "provider"),
-                                    model: input_text(&j.input, "model"),
-                                })),
-                                None,
-                            );
+                        match read_queue_snapshot(queue) {
+                            Ok(snapshot) => snapshot.jobs_ahead(job),
+                            Err(e) => return (Err(e), None),
                         }
-                        Err(e) => return (Err(e), None),
-                    }
+                    };
+                    let (generation_run, provider, model) = if for_notification {
+                        (None, None, None)
+                    } else {
+                        (
+                            j.generation_run,
+                            input_text(&j.input, "provider"),
+                            input_text(&j.input, "model"),
+                        )
+                    };
+                    return (
+                        Ok(JobRead::Pending(PendingJob {
+                            generation_run,
+                            running,
+                            since: j.updated_at,
+                            ahead,
+                            provider,
+                            model,
+                        })),
+                        None,
+                    );
                 }
                 JobState::Failed if j.is_claimable() => {
                     return (
@@ -859,19 +853,7 @@ mod tests {
             Queue::open(tx.root())?.remove_finished(tx, ENRICH_KIND, &FakeProcessProbe::new(4242))
         })
         .unwrap();
-        let mut batch = WorkerBatch::default();
-        batch.push(WorkerMsg::Progress(ProgressEvent {
-            event: ProgressEventKind::JobDone,
-            job_id: Some(job.to_string()),
-            kind: Some(ENRICH_KIND.into()),
-            meeting_id: None,
-            fraction: None,
-            failure_attempt: None,
-            message: None,
-            retention_stop: None,
-        }));
-        app.update(cx, |st, cx| st.apply_worker_batch(batch, cx));
-        cx.run_until_parked();
+        report(app, &job, ProgressEventKind::JobDone, None, cx);
         app.read_with(cx, |st, _| assert!(!st.generations().is_watching(&job)));
         std::mem::take(&mut *posted.borrow_mut())
     }
@@ -899,11 +881,7 @@ mod tests {
         cx.run_until_parked();
     }
 
-    #[gpui::test]
-    fn an_attempt_the_scheduler_retries_is_not_announced_as_a_failure(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (app, lib, s) =
-            fixtures::state_with_cli(cx, dir.path(), dir.path().join("no-such-cli"));
+    fn capture_notices(app: &Entity<AppState>, cx: &mut TestAppContext) -> Posted {
         let posted: Posted = Rc::default();
         app.update(cx, |st, _| {
             let posted = posted.clone();
@@ -913,6 +891,15 @@ mod tests {
                     .push(notice.request_in(crate::i18n::locale(cx)))
             }))
         });
+        posted
+    }
+
+    #[gpui::test]
+    fn an_attempt_the_scheduler_retries_is_not_announced_as_a_failure(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, lib, s) =
+            fixtures::state_with_cli(cx, dir.path(), dir.path().join("no-such-cli"));
+        let posted = capture_notices(&app, cx);
         let got = run_summary(1, true, &app, &lib, &s, &posted, cx);
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(
@@ -1038,15 +1025,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (app, lib, s) =
             fixtures::state_with_cli(cx, dir.path(), dir.path().join("no-such-cli"));
-        let posted: Posted = Rc::default();
-        app.update(cx, |st, _| {
-            let posted = posted.clone();
-            st.set_generation_sink(Rc::new(move |notice, _, cx| {
-                posted
-                    .borrow_mut()
-                    .push(notice.request_in(crate::i18n::locale(cx)))
-            }))
-        });
+        let posted = capture_notices(&app, cx);
         let id = s.meeting.clone();
         app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
         let window = cx.add_window({
@@ -1562,6 +1541,7 @@ mod submission_tests {
                 ahead: 0,
                 provider: None,
                 model: None,
+                generation_run: None,
                 ..
             })
         ));

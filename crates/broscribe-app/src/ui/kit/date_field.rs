@@ -1113,27 +1113,11 @@ mod tests {
 
     /// The focused element's accessible name.
     fn focused(visual: &mut VisualTestContext) -> String {
-        visual.update(|window, _| {
-            let tree: serde_json::Value =
-                serde_json::from_str(&window.debug_a11y_tree_json().unwrap_or_default())
-                    .unwrap_or_default();
-            tree["gpui_focus"]
-                .as_str()
-                .and_then(|node| tree["nodes"][node]["aria"]["label"].as_str())
-                .unwrap_or_default()
-                .to_owned()
-        })
+        visual.update(|window, _| kit::focused_node(window).1)
     }
 
     fn press(visual: &mut VisualTestContext, key: &'static str) {
-        let keystroke = gpui::Keystroke::parse(key).unwrap();
-        visual.simulate_event(gpui::KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        visual.simulate_event(gpui::KeyUpEvent { keystroke });
-        visual.run_until_parked();
+        kit::focus_harness::press(visual, key);
         visual.update(|window, cx| window.draw(cx).clear(cx));
     }
 
@@ -1220,31 +1204,30 @@ mod tests {
             );
             visual.update(|window, cx| {
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-                let days = tree
-                    .nodes
-                    .iter()
-                    .filter(|node| node.role == "Button")
-                    .filter(|node| {
-                        month_days(today)
-                            .iter()
-                            .any(|day| node.name.starts_with(&day_name(*day)))
-                    })
-                    .count();
-                assert_eq!(
-                    days,
-                    month_days(today).len(),
-                    "{reading:?}: every day is a named button"
-                );
+                let grid_name = format!("{month} {year}");
                 let grid = tree
                     .nodes
                     .iter()
-                    .find(|node| {
-                        node.role == "Group" && node.name == today.format("%B %Y").to_string()
-                    })
+                    .position(|node| node.role == "Group" && node.name == grid_name)
                     .unwrap_or_else(|| {
                         panic!("{reading:?}: the days are a group named for their month")
                     });
-                assert!(!grid.children.is_empty());
+                let grid = tree.subtree(grid);
+                for day in month_days(today) {
+                    let name = day_name(day);
+                    let mut buttons =
+                        tree.nodes.iter().enumerate().filter(|(_, node)| {
+                            node.role == "Button" && node.name.starts_with(&name)
+                        });
+                    assert!(
+                        buttons.next().is_some_and(|(ix, _)| grid.contains(&ix)),
+                        "{reading:?}: missing {name} button in {grid_name}"
+                    );
+                    assert!(
+                        buttons.next().is_none(),
+                        "{reading:?}: duplicate {name} button"
+                    );
+                }
             });
             press(visual, "escape");
         }

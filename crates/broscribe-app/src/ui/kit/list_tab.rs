@@ -298,9 +298,7 @@ impl ListTab {
     }
 
     fn holds(&self, focus: &FocusHandle, window: &Window) -> bool {
-        self.item_of(focus, window).is_some()
-            || self.in_any_popover(focus, window)
-            || self.is_gate(focus)
+        self.item_of(focus, window).is_some() || self.is_gate(focus)
     }
 
     fn is_drawn(&self, ix: usize) -> bool {

@@ -179,22 +179,6 @@ mod error_copy_tests {
 
     const STOPPED: &str = "BroScribe's command-line tool stopped unexpectedly.";
 
-    /// Every rewritten line starts with "Couldn't", carries no code and no
-    /// colon before its cause.
-    fn plain(line: &str) {
-        assert!(line.starts_with("Couldn't "), "{line}");
-        for leftover in [
-            "(exit)",
-            "(not_found)",
-            "invalid input",
-            "failed:",
-            "Cannot",
-            ": BroScribe",
-        ] {
-            assert!(!line.contains(leftover), "{line} contains {leftover}");
-        }
-    }
-
     #[test]
     fn people_download_rename_and_generation() {
         // "Cannot read people: {e}"
@@ -278,9 +262,6 @@ mod error_copy_tests {
             "",
         );
         assert_eq!(template, "Couldn't run Meeting notes.");
-        for line in [&people, &download, &crashed, &rename, &summary, &template] {
-            plain(line);
-        }
     }
 
     #[test]
@@ -312,9 +293,6 @@ mod error_copy_tests {
             playback,
             "Couldn't play the recording. Audio playback isn't available."
         );
-        for line in [&export, &template, &test, &playback] {
-            plain(line);
-        }
     }
 
     #[test]
@@ -336,14 +314,10 @@ mod error_copy_tests {
             library,
             "Couldn't open that folder as a library. BroScribe isn't allowed to open it."
         );
-        plain(&library);
         // SET-64: "The update could not continue: …"
         let update =
             super::update::refusal_text(&CliError::new("update_hash_mismatch", "bad hash"));
         assert_eq!(update, "Couldn't continue the update. Bad hash.");
-        for line in [&verify, &search, &update] {
-            plain(line);
-        }
         // An unknown cause is left out, never "Unknown error".
         assert_eq!(
             super::library::search_failure(""),

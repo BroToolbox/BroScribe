@@ -1,6 +1,5 @@
 //! The Live view (P10-U1): the recording panel drawn in the main window.
 
-#[cfg(test)]
 mod cases {
     use super::super::*;
     use crate::ui::a11y_tree;
@@ -99,13 +98,7 @@ mod cases {
     fn enter(visual: &mut VisualTestContext, label: &str) {
         assert!(crate::ui::kit::tab_to(visual, label));
         // A button acts when the key is released.
-        let keystroke = gpui::Keystroke::parse("enter").unwrap();
-        visual.simulate_event(gpui::KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        visual.simulate_event(gpui::KeyUpEvent { keystroke });
+        crate::ui::transient_editors::check::press(visual, "enter");
         visual.run_until_parked();
     }
 
@@ -578,14 +571,15 @@ mod cases {
                 // Settled: an answer after the event is kept until the
                 // recording ends; one before it ended with the idle state.
                 assert!(!panel.pending(Control::Start, None));
-                assert!(
-                    !event_first
-                        || matches!(
-                            panel.controls.get(&ControlKey::new(Control::Start, None)),
-                            Some(state) if matches!(state.status, ControlStatus::Done { .. })
-                        ),
-                    "event first: {event_first}"
-                );
+                let start = panel
+                    .controls
+                    .get(&ControlKey::new(Control::Start, None))
+                    .map(|state| &state.status);
+                if event_first {
+                    assert!(matches!(start, Some(ControlStatus::Done { .. })));
+                } else {
+                    assert!(start.is_none(), "start answered before the recording state");
+                }
             });
             // No follow-up language change: `auto` went with the start.
             assert!(
@@ -785,14 +779,7 @@ mod cases {
     #[gpui::test]
     fn live_title_escape_keeps_focus_off_discard(cx: &mut TestAppContext) {
         let h = Harness::new(cx);
-        let untitled = {
-            let Event::State(mut state) = recording("s1") else {
-                unreachable!()
-            };
-            state.recording.as_mut().unwrap().title = None;
-            Event::State(state)
-        };
-        h.event(cx, untitled);
+        h.event(cx, recording_with("s1", |recording| recording.title = None));
         let (panel, visual) = live(&h, cx, 1200.);
         let input = panel.read_with(visual, |panel, _| panel.title_input("s1").unwrap());
         visual.update(|window, cx| {
@@ -820,17 +807,13 @@ mod cases {
     #[gpui::test]
     fn live_shows_track_problems_while_capturing(cx: &mut TestAppContext) {
         let h = Harness::new(cx);
-        let restarting = {
-            let Event::State(mut state) = recording("s1") else {
-                unreachable!()
-            };
-            state.recording.as_mut().unwrap().health = serde_json::from_value(json!({ "tracks": [
+        let restarting = recording_with("s1", |recording| {
+            recording.health = serde_json::from_value(json!({ "tracks": [
                 { "track": "mic", "state": "restarting", "revision": 0, "dropped_frames": 0, "failures": 1 },
                 { "track": "system", "state": "capturing", "revision": 0, "dropped_frames": 3, "failures": 0 }
             ] }))
             .unwrap();
-            Event::State(state)
-        };
+        });
         h.event(cx, restarting);
         let (_, visual) = live(&h, cx, 1200.);
         assert!(shown(visual, "live-attention"));
@@ -872,7 +855,7 @@ mod cases {
             _ => Ok(json!({})),
         });
         h.event(cx, idle());
-        let (panel, visual) = live(&h, cx, 1200.);
+        let (_, visual) = live(&h, cx, 1200.);
         let has_placeholder = |visual: &mut VisualTestContext, locale: Locale| {
             let hint = i18n::t_in(locale, Key::PanelTitleInput);
             visual.update(|window, cx| {
@@ -887,7 +870,6 @@ mod cases {
         visual.run_until_parked();
         assert!(has_placeholder(visual, Locale::FrFr));
         assert!(!has_placeholder(visual, Locale::EnUs));
-        let _ = &panel;
         visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
     }
 
