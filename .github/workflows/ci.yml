@@ -492,6 +492,7 @@ jobs:
       # toolchain and the native libraries. The prebuilt Windows libraries are
       # MSVC /MT objects; they do not link with the GNU target (docs/design.md §13).
       - name: Cleanup matchers, pinned Rust toolchain and sherpa-onnx (win-x64)
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           tests=crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
@@ -572,10 +573,12 @@ jobs:
           set -euo pipefail
           notices="$RUNNER_TEMP/broscribe-notices"
           python scripts/third-party-notices.py --target x86_64-pc-windows-msvc --native-lib-dir third_party/sherpa-onnx/lib-win-x64 --out-dir "$notices" > "$notices.log" 2>&1 & licences=$!
+          # Report both results even when the compile check fails.
+          set +e
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
           export PATH="$msvc_bin:$PATH"
           scripts/build-target.sh x86_64-pc-windows-msvc check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
-          result=0
+          result=$?
           wait "$licences" || { echo "::error::Third-party licence inventory failed"; result=1; }
           cat "$notices.log"
           exit "$result"
