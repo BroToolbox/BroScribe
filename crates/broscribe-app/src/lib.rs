@@ -8,9 +8,6 @@
 // clippy.toml bans calls the shipped app must not make. Tests may make them.
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_types))]
 
-// Only gpui-component's own keys. BroScribe uses the typed app catalog in i18n.
-rust_i18n::i18n!("locales/widgets");
-
 pub mod daemon;
 pub mod dictation;
 pub mod entry;

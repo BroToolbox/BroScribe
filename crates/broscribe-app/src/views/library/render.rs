@@ -478,8 +478,6 @@ impl LibraryView {
                         Role::Label,
                         i18n::t(Key::LibraryFilterRange, cx),
                     ))
-                    // A named button that opens the calendar (the toolkit's
-                    // picker could not be named).
                     .child(self.date_picker.clone())
             },
         )

@@ -1344,11 +1344,6 @@ mod tests {
             // Review reserves row zero for the pair explicitly chosen in People.
             let ix = usize::from(!identify);
             click(&mut visual, &format!("duplicate-review-{ix}"), Role::Button);
-            click(
-                &mut visual,
-                &format!("duplicate-confirm-{ix}"),
-                Role::Button,
-            );
             let cancel_focused = |visual: &mut VisualTestContext| {
                 visual.update(|window, cx| {
                     let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -1389,29 +1384,31 @@ mod tests {
                     }));
                 });
             };
-            for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
-                visual.update(|_, cx| {
-                    i18n::apply_locale(locale, cx);
+            for key in ["enter", "escape"] {
+                click(
+                    &mut visual,
+                    &format!("duplicate-confirm-{ix}"),
+                    Role::Button,
+                );
+                for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+                    visual.update(|_, cx| {
+                        i18n::apply_locale(locale, cx);
+                    });
+                    cancel_focused(&mut visual);
+                }
+                // Enter activates the focused Cancel button on key release.
+                crate::ui::transient_editors::check::press(&mut visual, key);
+                visual.run_until_parked();
+                draw(&mut visual);
+                assert!(lib.load_person(&fixture.jose).is_ok());
+                visual.update(|window, cx| {
+                    assert!(!window.has_active_dialog(cx), "{key}");
+                    let view = view.read(cx);
+                    assert!(view.duplicate_merge_focus.is_focused(window), "{key}");
+                    assert_eq!(view.focus.is_some(), identify);
+                    assert!(view.message.is_none());
                 });
-                cancel_focused(&mut visual);
             }
-            visual.simulate_keystrokes("enter");
-            visual.simulate_event(gpui::KeyUpEvent {
-                keystroke: Keystroke::parse("enter").unwrap(),
-            });
-            visual.run_until_parked();
-            cancel_focused(&mut visual);
-            assert!(lib.load_person(&fixture.jose).is_ok());
-            visual.simulate_keystrokes("escape");
-            visual.run_until_parked();
-            draw(&mut visual);
-            visual.update(|window, cx| {
-                assert!(!window.has_active_dialog(cx));
-                let view = view.read(cx);
-                assert!(view.duplicate_merge_focus.is_focused(window));
-                assert_eq!(view.focus.is_some(), identify);
-                assert!(view.message.is_none());
-            });
         }
     }
 

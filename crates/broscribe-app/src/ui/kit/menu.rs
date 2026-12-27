@@ -1,11 +1,8 @@
 //! The kit's menus: every menu in the app (round 16, focus part 6).
 //!
-//! gpui-component's `PopupMenu` is read as "menu" with no name, exposes
-//! each line between groups as a menu item with no name, gives no item its
-//! place, has no Home or End, and leaves Tab to move focus out from under a
-//! menu that stays open. The toolkit draws its separators itself, with no
-//! content of the app's inside them, so no wrapper can fix their node: the
-//! kit draws its own menu instead.
+//! GPUI Kit 1.1's `PopupMenu` supports names and item positions. It omits
+//! separators from the accessibility tree and lacks our Home, End and Tab
+//! behavior. Keep the same navigation and focus return across all menus.
 //!
 //! What the design's menus are (prototype `.b-menu` and its keys):
 //! - a popover surface 15 rem wide unless a menu asks for another width,
@@ -944,7 +941,7 @@ impl Menu {
                     .occlude()
                     .child(submenu),
             )
-            .with_priority(gpui::base::POPUP_PRIORITY + 1),
+            .with_priority(gpui::base::layer_priority(gpui::base::POPUP_PRIORITY + 1)),
         );
         gpui::base::TestSupportExt::test_support(item).into_any_element()
     }
@@ -1685,6 +1682,54 @@ mod tests {
         assert_eq!(current(visual), "More");
         visual.simulate_keystrokes("home");
         assert_eq!(current(visual), "Command 0");
+    }
+
+    #[gpui::test]
+    fn menus_and_submenus_paint_above_their_dialog(cx: &mut TestAppContext) {
+        use crate::ui::kit::DialogBody as _;
+        use gpui::component::WindowExt as _;
+
+        let (_, visual) = root_window(cx, 1024., 720., |_, cx| cx.new(|_| gpui::Empty));
+        let chosen = visual.update(|window, cx| {
+            let probe = cx.new(|_| Probe {
+                count: 2,
+                chosen: Rc::default(),
+            });
+            let chosen = probe.read(cx).chosen.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog
+                    .width(px(800.))
+                    .bg(gpui::red())
+                    .scroll_body("menu-body", div().h(px(400.)).child(probe.clone()))
+            });
+            chosen
+        });
+        click(visual, "probe-trigger", Role::Button);
+        visual.simulate_keystrokes("end right");
+        for label in ["Command 0", "Inner 1"] {
+            let at = command_bounds(visual, label).center();
+            visual.update(|window, cx| {
+                let at = at.scale(window.scale_factor());
+                let quads = window.painted_quads();
+                let order = |color| {
+                    quads
+                        .iter()
+                        .filter(|quad| {
+                            quad.bounds.contains(&at)
+                                && quad.content_mask.bounds.contains(&at)
+                                && quad.background.as_solid() == Some(color)
+                        })
+                        .map(|quad| quad.order)
+                        .max()
+                        .unwrap()
+                };
+                assert!(order(cx.theme().popover) > order(gpui::red()), "{label}");
+            });
+        }
+        let at = command_bounds(visual, "Inner 1").center();
+        visual.simulate_click(at, Modifiers::none());
+        visual.run_until_parked();
+        assert_eq!(*chosen.borrow(), ["Inner 1"]);
     }
 
     #[gpui::test]

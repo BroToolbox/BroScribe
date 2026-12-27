@@ -2469,6 +2469,7 @@ impl IntegrationsView {
             dialog
                 .width(window.rem_size() * 26.)
                 .close_button(false)
+                .on_ok(|_, _, _| false)
                 .title(kit::dialog_title_with_close(kit::dialog_heading(
                     "calendar-chooser-title",
                     i18n::t(Key::CalAccountChooserTitle, cx),
@@ -2798,6 +2799,8 @@ impl IntegrationsView {
             dialog
                 .width(window.rem_size() * 26.)
                 .close_button(false)
+                // Only Add calendar commits the draft.
+                .on_ok(|_, _, _| false)
                 .title(kit::dialog_title_with_close(kit::dialog_heading(
                     "calendar-delegated-title",
                     i18n::t(Key::CalAccountDelegateTitle, cx),
@@ -3917,6 +3920,11 @@ mod tests {
             "calendar-delegated-body",
             &["Mailbox", "Add calendar"],
         );
+        assert!(kit::tab_to(visual, "Mailbox"));
+        visual.simulate_input("synthetic");
+        crate::ui::transient_editors::check::press(visual, "enter");
+        visual.run_until_parked();
+        assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
     }
 
     #[test]

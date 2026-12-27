@@ -81,10 +81,7 @@ pub const fn component_tag(locale: Locale) -> &'static str {
 
 /// Synchronizes `gpui-component`'s process-wide translation locale.
 pub fn sync_component_locale(locale: Locale) {
-    use gpui::component;
-    static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| rust_i18n::extend!(component));
-    component::set_locale(component_tag(locale));
+    gpui::component::set_locale(component_tag(locale));
 }
 
 /// Updates the per-`App` `ActiveLocale` global (returning `true` when it changed

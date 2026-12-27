@@ -1508,6 +1508,8 @@ impl MainWindow {
                     .entrance(gpui::component::dialog::DialogEntrance::None)
                     .overlay_closable(false)
                     .close_button(false)
+                    // The form closes itself after submission or cancellation.
+                    .on_ok(|_, _, _| false)
                     .title(crate::ui::kit::described_dialog_heading(
                         crate::ui::title("import-dialog-title", title.clone()),
                         title,
@@ -15840,9 +15842,8 @@ mod tests {
         &code[start..]
     }
 
-    /// Round 15 (K6): the toolkit's Dialog and AlertDialog take no
-    /// accessible name, so a modal was read as "dialog" and nothing more
-    /// (run options, the import sheet, the shortcuts). Every dialog the app
+    /// GPUI Kit infers the accessible name from a plain-text title.
+    /// BroScribe uses structured headings instead. Every dialog the app
     /// opens names itself from its heading, `kit::dialog_heading` (or
     /// `kit::described_dialog_heading`), in the closure that builds it; a
     /// dialog built from content it shares with a popover names itself in
