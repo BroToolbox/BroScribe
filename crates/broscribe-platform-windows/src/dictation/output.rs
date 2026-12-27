@@ -503,6 +503,7 @@ impl DictationOutput for WinDictationOutput {
         let (window, pid) = foreground()?;
         let target = TargetApp {
             pid,
+            control: None,
             window_id: Some(window.0 as usize as u64),
             bundle_id: None,
             app_name: app_name(pid),
@@ -534,6 +535,7 @@ impl DictationOutput for WinDictationOutput {
         let pinned = foreground().ok();
         let target = pinned.map(|(window, pid)| TargetApp {
             pid,
+            control: None,
             window_id: Some(window.0 as usize as u64),
             bundle_id: None,
             app_name: String::new(),

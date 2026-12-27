@@ -6251,7 +6251,7 @@
   "dictation.show_original": "Show original",
   "dictation.hide_original": "Hide original",
   "dictation.copy_only": "Copied · Copy only mode",
-  "dictation.copy_target_changed": "Copied · The window changed",
+  "dictation.copy_target_changed": "Copied · The target changed",
   "dictation.copy_target_unknown": "Copied · No window identified",
   "dictation.copy_internal_target": "Copied · BroScribe was in front",
   "dictation.copy_permission_missing": "Copied · Paste needs permission",

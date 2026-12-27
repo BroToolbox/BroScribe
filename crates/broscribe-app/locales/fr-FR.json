@@ -6044,7 +6044,7 @@
   "dictation.show_original": "Afficher l’original",
   "dictation.hide_original": "Masquer l’original",
   "dictation.copy_only": "Copié · Mode Copier seulement",
-  "dictation.copy_target_changed": "Copié · La fenêtre a changé",
+  "dictation.copy_target_changed": "Copié · La cible a changé",
   "dictation.copy_target_unknown": "Copié · Fenêtre non identifiée",
   "dictation.copy_internal_target": "Copié · BroScribe était actif",
   "dictation.copy_permission_missing": "Copié · Autorisation requise pour coller",

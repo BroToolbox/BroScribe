@@ -1,5 +1,6 @@
 //! Native shortcuts, text delivery and output muting for dictation (design §3.2).
 
+use std::any::Any;
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -244,11 +245,41 @@ pub trait GlobalHotkeyMonitor {
     ) -> Result<(Box<dyn HotkeySubscription>, HotkeyRegistrationReport)>;
 }
 
+/// A session-local reference to an editor, comparable only by its native
+/// identity. It must not contain the editor's value, title or selection.
+#[derive(Clone)]
+pub struct FocusedControl(Arc<dyn ControlIdentity>);
+
+trait ControlIdentity: Any + Send + Sync {
+    fn same(&self, other: &dyn Any) -> bool;
+}
+
+impl<T: Any + Send + Sync + Eq> ControlIdentity for T {
+    fn same(&self, other: &dyn Any) -> bool {
+        other.downcast_ref::<T>() == Some(self)
+    }
+}
+
+impl FocusedControl {
+    pub fn new(identity: impl Any + Send + Sync + Eq) -> Self {
+        Self(Arc::new(identity))
+    }
+}
+
+impl PartialEq for FocusedControl {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ref().same(other.0.as_ref())
+    }
+}
+
+impl Eq for FocusedControl {}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct TargetApp {
     pub pid: u32,
     pub bundle_id: Option<String>,
     pub window_id: Option<u64>,
+    pub control: Option<FocusedControl>,
     pub app_name: String,
     pub secure_input: bool,
 }
@@ -279,6 +310,45 @@ pub enum DeliveryOutcome {
     Pasted,
     Copied(CopyReason),
     SavedOnlySecureField,
+}
+
+impl DeliveryOptions {
+    /// Check a fresh observation against the target pinned at shortcut time.
+    /// Invoke again before Return. A successful paste cannot authorize a later key.
+    pub fn check_focus(
+        &self,
+        current: Option<&TargetApp>,
+        restriction: Option<CopyReason>,
+    ) -> std::result::Result<(), DeliveryOutcome> {
+        use DeliveryOutcome::{Copied, SavedOnlySecureField};
+        let expected = self.expected_target.as_ref();
+        if current.is_some_and(|t| t.secure_input) || expected.is_some_and(|t| t.secure_input) {
+            return Err(SavedOnlySecureField);
+        }
+        if restriction == Some(CopyReason::Unsupported) {
+            return Err(Copied(CopyReason::Unsupported));
+        }
+        if !self.paste {
+            return Err(Copied(CopyReason::CopyOnlyMode));
+        }
+        let unavailable = Copied(CopyReason::PasteUnavailable);
+        let expected = expected.ok_or(unavailable)?;
+        let current = current.ok_or(unavailable)?;
+        if expected.pid == 0 || current.pid == 0 || expected.window_id.unwrap_or(0) == 0 {
+            return Err(unavailable);
+        }
+        if !native::target_matches(expected, current) {
+            return Err(Copied(CopyReason::TargetChanged));
+        }
+        if let Some(reason) = restriction {
+            return Err(Copied(reason));
+        }
+        match (&expected.control, &current.control) {
+            (Some(a), Some(b)) if a == b => Ok(()),
+            (Some(_), Some(_)) => Err(Copied(CopyReason::TargetChanged)),
+            _ => Err(unavailable),
+        }
+    }
 }
 
 pub trait DictationOutput: Send + Sync {

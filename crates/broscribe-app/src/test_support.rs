@@ -666,6 +666,7 @@ pub(crate) fn fake_target() -> broscribe_platform::TargetApp {
         pid: 4242,
         bundle_id: Some("org.example.notes".into()),
         window_id: Some(7),
+        control: Some(broscribe_platform::FocusedControl::new(1_u32)),
         app_name: "Example Notes".into(),
         secure_input: false,
     }

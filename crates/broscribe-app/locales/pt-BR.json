@@ -6044,7 +6044,7 @@
   "dictation.show_original": "Ver original",
   "dictation.hide_original": "Ocultar original",
   "dictation.copy_only": "Copiado · Modo Só copiar",
-  "dictation.copy_target_changed": "Copiado · A janela mudou",
+  "dictation.copy_target_changed": "Copiado · O destino mudou",
   "dictation.copy_target_unknown": "Copiado · Janela não identificada",
   "dictation.copy_internal_target": "Copiado · BroScribe estava ativo",
   "dictation.copy_permission_missing": "Copiado · Colar requer permissão",

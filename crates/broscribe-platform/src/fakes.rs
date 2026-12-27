@@ -1671,10 +1671,13 @@ pub struct FakeDelivery {
     pub text: String,
     pub options: DeliveryOptions,
     pub outcome: DeliveryOutcome,
+    pub enter_sent: bool,
 }
 
 pub struct FakeDictationOutput {
     pub target: Mutex<TargetApp>,
+    /// A one-shot focus change between paste and delayed Return.
+    pub before_enter: Mutex<Option<TargetApp>>,
     /// While set, finding the app in front fails.
     pub capture_fails: std::sync::atomic::AtomicBool,
     /// Simulate a clipboard write error even when paste is disabled.
@@ -1688,6 +1691,7 @@ impl FakeDictationOutput {
     pub fn new(target: TargetApp) -> Self {
         Self {
             target: Mutex::new(target),
+            before_enter: Mutex::default(),
             capture_fails: std::sync::atomic::AtomicBool::new(false),
             deliver_fails: std::sync::atomic::AtomicBool::new(false),
             paste_failure: Mutex::default(),
@@ -1719,30 +1723,23 @@ impl DictationOutput for FakeDictationOutput {
         if self.deliver_fails.load(Ordering::Relaxed) {
             return Err(Error::Unsupported("clipboard unavailable".into()));
         }
-        let target = lock(&self.target);
-        let failure = *lock(&self.paste_failure);
-        let outcome = if target.secure_input
-            || opts
-                .expected_target
-                .as_ref()
-                .is_some_and(|t| t.secure_input)
-        {
-            DeliveryOutcome::SavedOnlySecureField
-        } else if failure == Some(CopyReason::Unsupported) {
-            DeliveryOutcome::Copied(CopyReason::Unsupported)
-        } else if !opts.paste {
-            DeliveryOutcome::Copied(CopyReason::CopyOnlyMode)
-        } else if opts.expected_target.as_ref().is_some_and(|t| {
-            t.pid != target.pid || (t.window_id.is_some() && t.window_id != target.window_id)
-        }) {
-            DeliveryOutcome::Copied(CopyReason::TargetChanged)
-        } else {
-            failure.map_or(DeliveryOutcome::Pasted, DeliveryOutcome::Copied)
+        let check = || {
+            let target = lock(&self.target);
+            let observed = target.secure_input || !self.capture_fails.load(Ordering::Relaxed);
+            opts.check_focus(observed.then_some(&target), *lock(&self.paste_failure))
+        };
+        let outcome = check().err().unwrap_or(DeliveryOutcome::Pasted);
+        let enter_sent = opts.press_enter && outcome == DeliveryOutcome::Pasted && {
+            if let Some(next) = lock(&self.before_enter).take() {
+                *lock(&self.target) = next;
+            }
+            check().is_ok()
         };
         lock(&self.deliveries).push(FakeDelivery {
             text: text.into(),
             options: opts.clone(),
             outcome,
+            enter_sent,
         });
         Ok(outcome)
     }
@@ -2737,6 +2734,7 @@ mod tests {
             pid: 3,
             bundle_id: None,
             window_id: Some(101),
+            control: Some(FocusedControl::new(1_u32)),
             app_name: "Test Editor".into(),
             secure_input: false,
         });
@@ -2749,6 +2747,18 @@ mod tests {
         assert_eq!(
             output.deliver("sample", &opts).unwrap(),
             DeliveryOutcome::Pasted
+        );
+        output.capture_fails.store(true, Ordering::Relaxed);
+        assert_eq!(
+            output.deliver("sample", &opts).unwrap(),
+            DeliveryOutcome::Copied(CopyReason::PasteUnavailable)
+        );
+        output.capture_fails.store(false, Ordering::Relaxed);
+        let mut unknown = opts.clone();
+        unknown.expected_target.as_mut().unwrap().window_id = None;
+        assert_eq!(
+            output.deliver("sample", &unknown).unwrap(),
+            DeliveryOutcome::Copied(CopyReason::PasteUnavailable)
         );
         *lock(&output.paste_failure) = Some(CopyReason::PermissionMissing);
         assert_eq!(
@@ -2781,7 +2791,54 @@ mod tests {
             output.deliver("sample", &opts).unwrap(),
             DeliveryOutcome::SavedOnlySecureField
         );
-        assert_eq!(output.take_deliveries().len(), 6);
+        let deliveries = output.take_deliveries();
+        assert!(deliveries[0].enter_sent);
+        assert!(deliveries[1..].iter().all(|d| !d.enter_sent));
+    }
+
+    #[test]
+    fn fake_dictation_rechecks_the_original_control_for_each_key() {
+        use super::*;
+
+        let original = TargetApp {
+            pid: 3,
+            bundle_id: None,
+            window_id: Some(101),
+            control: Some(FocusedControl::new(1_u32)),
+            app_name: "Test Editor".into(),
+            secure_input: false,
+        };
+        let opts = DeliveryOptions {
+            paste: true,
+            press_enter: true,
+            expected_target: Some(original.clone()),
+            ..Default::default()
+        };
+        use DeliveryOutcome::{Copied, SavedOnlySecureField};
+        let mut other_field = original.clone();
+        other_field.control = Some(FocusedControl::new(2_u32));
+        let mut unidentified = original.clone();
+        unidentified.control = None;
+        let mut other_app = original.clone();
+        other_app.pid = 4;
+        other_app.window_id = None;
+        let mut password = original.clone();
+        password.secure_input = true;
+        for (next, fallback) in [
+            (other_field, Copied(CopyReason::TargetChanged)),
+            (unidentified, Copied(CopyReason::PasteUnavailable)),
+            (other_app, Copied(CopyReason::TargetChanged)),
+            (password, SavedOnlySecureField),
+        ] {
+            let output = FakeDictationOutput::new(original.clone());
+            *lock(&output.before_enter) = Some(next);
+            assert_eq!(
+                output.deliver("first", &opts).unwrap(),
+                DeliveryOutcome::Pasted
+            );
+            assert_eq!(output.deliver("second", &opts).unwrap(), fallback);
+            assert!(output.take_deliveries().iter().all(|d| !d.enter_sent));
+        }
     }
 
     #[test]
