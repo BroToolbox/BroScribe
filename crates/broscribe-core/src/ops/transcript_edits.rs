@@ -563,7 +563,7 @@ pub fn replacement_matches(
 }
 
 /// An edit finds its segment by track, exact times and words.
-fn text_position<'a>(s: &'a Segment, text: &'a str) -> (&'a str, u64, u64, &'a str) {
+pub(super) fn text_position<'a>(s: &'a Segment, text: &'a str) -> (&'a str, u64, u64, &'a str) {
     (&s.track, s.start.to_bits(), s.end.to_bits(), text)
 }
 

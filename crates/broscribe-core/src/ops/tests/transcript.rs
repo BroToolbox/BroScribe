@@ -624,27 +624,21 @@ fn segment_positions_and_span_lookup_handle_duplicates_equal_spans_and_long_turn
     );
 }
 
-#[test]
-fn edits_at_one_span_rekey_the_original_name_once_and_reject_collisions() {
+fn shared_span(named: &[u32]) -> (TempDir, Library, Meeting) {
     let mut m = meeting(MA, 1, vec![spk(1, None)]);
+    m.speakers[0].clean_speech = vec![[0.0, 2.0]];
     m.segments = vec![
         at(1, "t0", Some(1), 0.0, "Alpha"),
         at(2, "t0", Some(1), 0.0, "Bravo"),
     ];
-    let fp = segment_fingerprint(&m.segments[0]);
-    m.utterance_people.push(UtterancePerson {
-        track: fp.track,
-        start: fp.start,
-        end: fp.end,
-        text_sha256: fp.text_sha256,
-        person_id: pid(BIA),
-        at: schema::now(),
-        live_decision: None,
-    });
-    let (_tmp, lib) = setup(
-        vec![(Person::new(pid(BIA), BIA_NAME), vec![])],
-        vec![m.clone()],
-    );
+    let (tmp, lib) = setup(vec![(Person::new(pid(BIA), BIA_NAME), vec![])], vec![m]);
+    let m = attribute(&lib, named, Some(BIA)).unwrap();
+    (tmp, lib, m)
+}
+
+#[test]
+fn edits_at_one_span_rekey_the_original_name_once_and_reject_collisions() {
+    let (_tmp, lib, m) = shared_span(&[1]);
     let edit = |i: usize, text: &str| SegmentTextEdit {
         fingerprint: segment_fingerprint(&m.segments[i]),
         text: text.into(),
@@ -671,19 +665,43 @@ fn edits_at_one_span_rekey_the_original_name_once_and_reject_collisions() {
 }
 
 #[test]
+fn spelling_history_refuses_a_name_collision_after_an_independent_edit() {
+    for redo in [false, true] {
+        let (_tmp, lib, m) = shared_span(&[1]);
+        let edit = |i: usize, text: &str| {
+            let change = SegmentTextEdit {
+                fingerprint: segment_fingerprint(&m.segments[i]),
+                text: text.into(),
+            };
+            with_index(&lib, |tx, index| {
+                record_review_edit(tx, index, MODEL, |tx, index| {
+                    edit_transcript_text(tx, index, &m.id, &[change], None, None)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        };
+        let mut history = edit(0, "Charlie");
+        if redo {
+            history.replay(&lib, false).unwrap();
+        }
+        edit(1, if redo { "Charlie" } else { "Alpha" });
+        let before = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(
+            history.replay(&lib, redo).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        let after = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(after.segments, before.segments);
+        assert_eq!(after.utterance_people, before.utterance_people);
+    }
+}
+
+#[test]
 fn history_moves_each_kept_sample_with_its_segment_at_a_shared_span() {
     let person = pid(BIA);
-    let mut m = meeting(MA, 1, vec![spk(1, None)]);
-    m.speakers[0].clean_speech = vec![[0.0, 2.0]];
-    m.segments = vec![
-        at(1, "t0", Some(1), 0.0, "Alpha"),
-        at(2, "t0", Some(1), 0.0, "Bravo"),
-    ];
-    let (_tmp, lib) = setup(
-        vec![(Person::new(person.clone(), BIA_NAME), vec![])],
-        vec![m],
-    );
-    let m = attribute(&lib, &[1, 2], Some(BIA)).unwrap();
+    let (_tmp, lib, m) = shared_span(&[1, 2]);
     assert_eq!(m.utterance_people[0].at, m.utterance_people[1].at);
     let samples = |meeting: &Meeting| {
         let mut prints = Vec::new();

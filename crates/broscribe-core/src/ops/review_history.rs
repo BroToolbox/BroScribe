@@ -15,6 +15,7 @@ use crate::{
 
 use super::{
     person_merge::{self, MergePeople, PersonPair},
+    transcript_edits::text_position,
     *,
 };
 
@@ -783,10 +784,21 @@ impl MeetingChange {
                 change.replace(action, redo, retry)?;
             }
         }
+        let mut destinations = HashMap::new();
         for (seg_id, change) in &self.segments {
             let pos = meeting.segments.iter().position(|s| s.id == *seg_id);
             let mut current = pos.map(|i| meeting.segments[i].clone());
             change.replace(&mut current, redo, retry)?;
+            let (from, to) = change.sides(redo);
+            if let Some(to) = to {
+                let key = text_position(to, &to.text);
+                if from
+                    .as_ref()
+                    .is_none_or(|s| text_position(s, &s.text) != key)
+                {
+                    destinations.insert(key, *seg_id);
+                }
+            }
             // A split or spelling edit with no line decisions in its receipt
             // must not orphan a correction made later on either piece.
             if self.lines.is_none()
@@ -822,6 +834,17 @@ impl MeetingChange {
                 }
                 (None, None) => {}
             }
+        }
+        // Another edit may have claimed a restored line's name and samples.
+        // Check the final batch so a swap at the same timestamps stays valid.
+        if !destinations.is_empty()
+            && meeting.segments.iter().any(|s| {
+                destinations
+                    .get(&text_position(s, &s.text))
+                    .is_some_and(|&id| id != s.id)
+            })
+        {
+            return Err(changed());
         }
         let allow_reidentify = speech_before.is_some() || !self.segments.is_empty();
         // A split or merge can move speech without changing the corrections.
