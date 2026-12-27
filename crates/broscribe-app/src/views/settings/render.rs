@@ -12,8 +12,6 @@ fn download_progress_in(locale: i18n::Locale, model: &str, percent: &str) -> Str
 }
 
 impl SettingsView {
-    // ---- rendering ----
-
     fn library_switch_status(&self, cx: &mut Context<Self>) -> Option<Div> {
         let (text, cancellable) = match &self.library_switch {
             LibrarySwitch::Idle => return None,
@@ -37,7 +35,7 @@ impl SettingsView {
                 i18n::t(Key::SettingsModelsLibraryCanceling, cx).to_owned(),
                 false,
             ),
-            LibrarySwitch::Waiting(path) => {
+            LibrarySwitch::Waiting(path) | LibrarySwitch::Restarting(path) => {
                 let key = if self.has_unsaved_edits(cx)
                     || self.speaker_grouping_has_unresolved_failure()
                     || super::other_window_drafts(cx)
@@ -46,18 +44,10 @@ impl SettingsView {
                 } else {
                     Key::SettingsModelsLibraryWaiting
                 };
-                (i18n::fmt(key, &[("name", &folder_name(path))], cx), true)
-            }
-            LibrarySwitch::Restarting(path) => {
-                let key = if self.has_unsaved_edits(cx)
-                    || self.speaker_grouping_has_unresolved_failure()
-                    || super::other_window_drafts(cx)
-                {
-                    Key::SettingsModelsLibraryEdits
-                } else {
-                    Key::SettingsModelsLibraryWaiting
-                };
-                (i18n::fmt(key, &[("name", &folder_name(path))], cx), false)
+                (
+                    i18n::fmt(key, &[("name", &folder_name(path))], cx),
+                    matches!(self.library_switch, LibrarySwitch::Waiting(_)),
+                )
             }
         };
         let status = kit::status_line("settings-library-switching", StatusKind::Pending, text, cx);
@@ -331,10 +321,6 @@ impl SettingsView {
                 ))
             })
             .flex_none()
-    }
-
-    fn render_speech_models(&self, cx: &mut Context<Self>) -> Div {
-        self.render_speech_models_section(cx)
     }
 
     fn local_model_option(
@@ -629,10 +615,10 @@ impl SettingsView {
                 .filter(|r| r.roles.contains(&role))
                 .collect();
             let is_search_role = role == "text_embedding";
-            let show_search_role = is_search_role
-                && (!rows.is_empty()
-                    || !broscribe_core::config::is_text_embedding_off(&active_text_embedding));
-            if rows.is_empty() && !show_search_role {
+            if rows.is_empty()
+                && (!is_search_role
+                    || broscribe_core::config::is_text_embedding_off(&active_text_embedding))
+            {
                 continue;
             }
             let mut group =
@@ -1246,6 +1232,24 @@ impl SettingsView {
             .children(self.setting_notice("setup", cx))
     }
 
+    pub(super) fn remote_search_preview(
+        config: &Config,
+        local_rows: &[&ModelRow],
+        row: &super::providers::ProviderRow,
+    ) -> Option<(String, String)> {
+        if !row.http
+            || local_rows.iter().any(|local| local.id == row.id)
+            || broscribe_core::config::is_retired_model("text_embedding", &row.id)
+            || !super::providers::http_configured(config.provider(&row.id))
+        {
+            return None;
+        }
+        let destination =
+            broscribe_core::config::SearchDestination::remote(&row.name, config, &row.id)?;
+        let preview = destination.preview().ok()?;
+        Some((preview.label?, preview.token))
+    }
+
     fn render_search_model(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::ui::select::{OptionItem, Picker};
         use broscribe_core::config::{TEXT_EMBEDDING_OFF, is_text_embedding_off};
@@ -1273,26 +1277,12 @@ impl SettingsView {
             active.to_owned()
         };
         let mut remote_active = false;
-        for row in providers.rows().filter(|row| row.http) {
-            if local.iter().any(|local| local.id == row.id)
-                || broscribe_core::config::is_retired_model("text_embedding", &row.id)
-                || !super::providers::http_configured(config.provider(&row.id))
-            {
-                continue;
-            }
-            let Some(destination) =
-                broscribe_core::config::SearchDestination::remote(&row.name, config, &row.id)
-            else {
-                continue;
-            };
-            let Ok(preview) = destination.preview() else {
-                continue;
-            };
-            let Some(label) = preview.label else {
+        for row in providers.rows() {
+            let Some((label, token)) = Self::remote_search_preview(config, &local, row) else {
                 continue;
             };
             // The picker carries the disclosure's token even if it redraws.
-            let value = format!("{}/{}", row.id, preview.token);
+            let value = format!("{}/{token}", row.id);
             if row.id == active {
                 active_value.clone_from(&value);
                 remote_active = true;
@@ -1494,22 +1484,26 @@ pub(super) fn switch_with_words(
     control: impl IntoElement,
     cx: &App,
 ) -> Div {
-    let words = crate::i18n::t(
+    row()
+        .child(kit::focus_target(control))
+        .child(switch_caption(id, label, enabled, cx))
+}
+
+fn switch_caption(id: impl Into<ElementId>, label: &str, enabled: bool, cx: &App) -> Stateful<Div> {
+    let words = i18n::t(
         if enabled {
-            crate::i18n::Key::CommonOn
+            Key::CommonOn
         } else {
-            crate::i18n::Key::CommonOff
+            Key::CommonOff
         },
         cx,
     );
-    row().child(kit::focus_target(control)).child(
-        div()
-            .id(id)
-            .spoken(Role::Label, format!("{label} · {words}"))
-            .text_role(TextRole::Caption)
-            .text_color(cx.theme().muted_foreground)
-            .child(words),
-    )
+    div()
+        .id(id)
+        .spoken(Role::Label, format!("{label} · {words}"))
+        .text_role(TextRole::Caption)
+        .text_color(cx.theme().muted_foreground)
+        .child(words)
 }
 
 pub(super) fn switch_setting(
@@ -1524,16 +1518,9 @@ pub(super) fn switch_setting(
     let label: SharedString = label.into();
     let note_text: SharedString = note.1.into();
     // Pending changes keep the focused switch mounted without announcing a stale state.
-    let words = enabled.into().map(|enabled| {
-        crate::i18n::t(
-            if enabled {
-                crate::i18n::Key::CommonOn
-            } else {
-                crate::i18n::Key::CommonOff
-            },
-            cx,
-        )
-    });
+    let caption = enabled
+        .into()
+        .map(|enabled| switch_caption(state_id, &label, enabled, cx));
     let help = muted(note.0, note_text, cx);
     #[cfg(test)]
     let help = gpui::base::TestSupportExt::test_support(help);
@@ -1559,14 +1546,7 @@ pub(super) fn switch_setting(
                                     .whitespace_normal()
                                     .text_role(TextRole::Label),
                             )
-                            .children(words.map(|words| {
-                                div()
-                                    .id(state_id)
-                                    .spoken(Role::Label, format!("{label} · {words}"))
-                                    .text_role(TextRole::Caption)
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(words)
-                            })),
+                            .children(caption),
                     )
                     .child(help),
             )
@@ -1779,7 +1759,7 @@ impl SettingsView {
                     match card {
                         SpeechModelsCard::ModelStatus => self.render_speech_model_status(cx),
                         SpeechModelsCard::SpeechModels => {
-                            card_group.child(self.render_speech_models(cx))
+                            card_group.child(self.render_speech_models_section(cx))
                         }
                         SpeechModelsCard::AdvancedModels => {
                             card_group.child(self.render_advanced_models(cx))

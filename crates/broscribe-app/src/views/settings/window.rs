@@ -136,7 +136,7 @@ pub fn prepare_to_quit(on_resolved: SettingsExit, cx: &mut App) -> bool {
     let prompt_or_open = move |cx: &mut App, continue_if_ready: bool| {
         AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
             let ready = view.update(cx, |settings, cx| {
-                settings.prepare_to_quit(window, cx, on_resolved)
+                settings.prepare_to_leave(window, cx, on_resolved)
             });
             if !ready {
                 main.update(cx, |main, cx| {
@@ -448,20 +448,9 @@ mod tests {
     /// list keeps focus in the list.
     #[gpui::test]
     fn settings_opens_on_the_first_control_of_its_page(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (state, deps) = test_state_and_deps(dir.path(), cx);
-        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
-        cx.update(|cx| {
-            crate::ui::theme::init(cx);
-            crate::ui_state::install(&data, cx);
-            cx.bind_keys(crate::menu::key_bindings(cx));
-        });
+        let (_dir, state, deps) = install_test_app(cx);
         cx.update(|cx| show(&state, &deps, Some(SettingsPage::General), cx).unwrap());
-        let (handle, main, view) = cx.update(|cx| {
-            let (handle, main) = live_host(cx).unwrap();
-            let view = main.read(cx).settings_entity().unwrap();
-            (handle, main, view)
-        });
+        let (handle, main, view) = cx.update(live_settings);
         // The first frame draws the page, the next starts on its first control.
         let settle = |vcx: &mut VisualTestContext| {
             vcx.run_until_parked();
@@ -602,22 +591,11 @@ mod tests {
         use broscribe_core::config::ReadingSize;
         use gpui::Role;
 
-        let dir = tempfile::tempdir().unwrap();
-        let (state, deps) = test_state_and_deps(dir.path(), cx);
-        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
-        cx.update(|cx| {
-            crate::ui::theme::init(cx);
-            crate::ui_state::install(&data, cx);
-            cx.bind_keys(crate::menu::key_bindings(cx));
-        });
+        let (dir, state, deps) = install_test_app(cx);
 
         // Tray-only Settings launch opens MainWindow directly in Settings.
         cx.update(|cx| show(&state, &deps, Some(SettingsPage::General), cx).unwrap());
-        let (handle, main, view) = cx.update(|cx| {
-            let (handle, main) = live_host(cx).unwrap();
-            let view = main.read(cx).settings_entity().unwrap();
-            (handle, main, view)
-        });
+        let (handle, main, view) = cx.update(live_settings);
         let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
 
         // Wide layout (>= 1040 px) renders all 14 ordered sections and short-height Owned scroll.
@@ -748,23 +726,12 @@ mod tests {
 
     #[gpui::test]
     fn setup_show_adopts_single_main_window_and_protects_dirty_drafts(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (state, deps) = test_state_and_deps(dir.path(), cx);
-        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
-        cx.update(|cx| {
-            crate::ui::theme::init(cx);
-            crate::ui_state::install(&data, cx);
-            cx.bind_keys(crate::menu::key_bindings(cx));
-        });
+        let (_dir, state, deps) = install_test_app(cx);
 
         // Setup opens Settings directly while Shell's window slot starts as None.
         let mut shell_window = None;
         cx.update(|cx| show(&state, &deps, Some(SettingsPage::SummariesAndAi), cx).unwrap());
-        let (handle, main, view) = cx.update(|cx| {
-            let (handle, main) = live_host(cx).unwrap();
-            let view = main.read(cx).settings_entity().unwrap();
-            (handle, main, view)
-        });
+        let (handle, main, view) = cx.update(live_settings);
         let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
         vcx.update(|window, cx| {
             view.update(cx, |s, cx| {
@@ -793,21 +760,10 @@ mod tests {
     fn prepare_to_quit_fails_closed_when_called_reentrantly_from_main_window(
         cx: &mut TestAppContext,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let (state, deps) = test_state_and_deps(dir.path(), cx);
-        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
-        cx.update(|cx| {
-            crate::ui::theme::init(cx);
-            crate::ui_state::install(&data, cx);
-            cx.bind_keys(crate::menu::key_bindings(cx));
-        });
+        let (_dir, state, deps) = install_test_app(cx);
 
         cx.update(|cx| show(&state, &deps, Some(SettingsPage::SummariesAndAi), cx).unwrap());
-        let (handle, main, view) = cx.update(|cx| {
-            let (handle, main) = live_host(cx).unwrap();
-            let view = main.read(cx).settings_entity().unwrap();
-            (handle, main, view)
-        });
+        let (handle, main, view) = cx.update(live_settings);
         let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
         vcx.update(|window, cx| {
             view.update(cx, |s, cx| {
@@ -835,7 +791,6 @@ mod tests {
 
     #[gpui::test]
     fn hidden_meeting_and_rename_shortcuts_are_blocked_behind_settings(cx: &mut TestAppContext) {
-        use broscribe_core::MeetingId;
         use gpui::Role;
 
         let dir = tempfile::tempdir().unwrap();
@@ -845,7 +800,6 @@ mod tests {
             let library = state.read_with(cx, |state, _| state.library().clone());
             crate::views::person_picker::fixtures::seed(&library)
         };
-        let _meeting_id: MeetingId = seed.meeting.clone();
         cx.update(|cx| {
             crate::ui::theme::init(cx);
             crate::ui_state::install(&data, cx);
@@ -911,7 +865,6 @@ mod tests {
 
     #[gpui::test]
     fn guarded_deep_link_app_section_navigation_and_in_flight_save(cx: &mut TestAppContext) {
-        use broscribe_core::config::Locale;
         use gpui::Role;
 
         let dir = tempfile::tempdir().unwrap();
@@ -926,11 +879,7 @@ mod tests {
 
         // 1. Deep-link show_calendar while instructions are dirty defers target until guard resolves.
         cx.update(|cx| show(&state, &deps, Some(SettingsPage::SummariesAndAi), cx).unwrap());
-        let (handle, main, view) = cx.update(|cx| {
-            let (handle, main) = live_host(cx).unwrap();
-            let view = main.read(cx).settings_entity().unwrap();
-            (handle, main, view)
-        });
+        let (handle, main, view) = cx.update(live_settings);
         let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
         vcx.update(|window, cx| {
             view.update(cx, |s, cx| {
@@ -1026,7 +975,6 @@ mod tests {
                 "blocked leave must preserve PendingPageSwitch while save is in flight"
             );
             view.update(cx, |s, cx| s.set_instructions_saving_for_test(false, cx));
-            let _ = Locale::EnUs;
         });
     }
 
@@ -1045,11 +993,7 @@ mod tests {
         });
 
         cx.update(|cx| show(&state, &deps, Some(SettingsPage::General), cx).unwrap());
-        let (handle, main, view) = cx.update(|cx| {
-            let (handle, main) = live_host(cx).unwrap();
-            let view = main.read(cx).settings_entity().unwrap();
-            (handle, main, view)
-        });
+        let (handle, main, view) = cx.update(live_settings);
         let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
         vcx.update(|_, cx| assert!(view.read(cx).is_active_for_test()));
 
@@ -1088,6 +1032,14 @@ mod tests {
         (dir, state, deps)
     }
 
+    fn live_settings(
+        cx: &mut App,
+    ) -> (WindowHandle<Root>, Entity<MainWindow>, Entity<SettingsView>) {
+        let (handle, main) = live_host(cx).unwrap();
+        let view = main.read(cx).settings_entity().unwrap();
+        (handle, main, view)
+    }
+
     #[gpui::test]
     fn navigate_route_leaves_settings_even_when_underlying_route_matches(cx: &mut TestAppContext) {
         use gpui::Role;
@@ -1100,11 +1052,7 @@ mod tests {
         };
 
         cx.update(|cx| show(&state, &deps, Some(SettingsPage::General), cx).unwrap());
-        let (handle, main, view) = cx.update(|cx| {
-            let (handle, main) = live_host(cx).unwrap();
-            let view = main.read(cx).settings_entity().unwrap();
-            (handle, main, view)
-        });
+        let (handle, main, view) = cx.update(live_settings);
         let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
         vcx.run_until_parked();
 
@@ -1181,11 +1129,7 @@ mod tests {
             assert!(live_host(cx).is_none());
             show_your_voice(&state, &deps, cx).unwrap();
         });
-        let (handle, main, view) = cx.update(|cx| {
-            let (handle, main) = live_host(cx).unwrap();
-            let view = main.read(cx).settings_entity().unwrap();
-            (handle, main, view)
-        });
+        let (handle, main, view) = cx.update(live_settings);
         let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
         vcx.simulate_resize(windows::px_size((1250., 900.)));
         vcx.run_until_parked();
@@ -1267,11 +1211,7 @@ mod tests {
         QUIT_RESOLVED.store(false, Ordering::SeqCst);
         let (_dir, state, deps) = install_test_app(cx);
         cx.update(|cx| show(&state, &deps, Some(SettingsPage::SummariesAndAi), cx).unwrap());
-        let (handle, _, view) = cx.update(|cx| {
-            let (handle, main) = live_host(cx).unwrap();
-            let view = main.read(cx).settings_entity().unwrap();
-            (handle, main, view)
-        });
+        let (handle, _, view) = cx.update(live_settings);
         let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
         vcx.run_until_parked();
 

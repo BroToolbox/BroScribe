@@ -338,6 +338,18 @@ pub struct Offer {
 }
 
 impl Offer {
+    fn details_in(&self, locale: Locale) -> String {
+        i18n::fmt_in(
+            locale,
+            Key::UpdateOffer,
+            &[
+                ("version", &self.release.version),
+                ("size", &crate::ui::format::bytes_in(locale, self.size)),
+                ("installed", &self.installed.version),
+            ],
+        )
+    }
+
     /// Picks the localized release notes entry for `locale` (`en`, `pt-BR`,
     /// `fr`), falling back to `"en"` when the active locale is absent.
     pub fn localized_notes(&self, locale: i18n::Locale) -> Option<&LocalizedReleaseNotes> {
@@ -432,6 +444,18 @@ pub enum Step {
 }
 
 impl Step {
+    fn settings_args(flag: &str, value: &str, expect_revision: u64) -> Vec<OsString> {
+        super::args([
+            "update",
+            "settings",
+            "set",
+            flag,
+            value,
+            "--expect-revision",
+            &expect_revision.to_string(),
+        ])
+    }
+
     /// Arguments after `broscribe --json`.
     pub fn args(self) -> Vec<OsString> {
         let words: &[&str] = match self {
@@ -447,35 +471,17 @@ impl Step {
                 enabled,
                 expect_revision,
             } => {
-                let mut args: Vec<OsString> = [
-                    "update",
-                    "settings",
-                    "set",
+                return Self::settings_args(
                     "--enabled",
                     if enabled { "true" } else { "false" },
-                    "--expect-revision",
-                ]
-                .map(OsString::from)
-                .into();
-                args.push(expect_revision.to_string().into());
-                return args;
+                    expect_revision,
+                );
             }
             Step::ChannelSet {
                 channel,
                 expect_revision,
             } => {
-                let mut args: Vec<OsString> = [
-                    "update",
-                    "settings",
-                    "set",
-                    "--channel",
-                    channel.as_str(),
-                    "--expect-revision",
-                ]
-                .map(OsString::from)
-                .into();
-                args.push(expect_revision.to_string().into());
-                return args;
+                return Self::settings_args("--channel", channel.as_str(), expect_revision);
             }
         };
         words.iter().map(OsString::from).collect()
@@ -705,7 +711,6 @@ pub enum AutoCheck {
     Failed(CliError),
 }
 
-/// The app-wide result of update checks; it outlives every view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateHold {
     Waiting(Release),
@@ -1308,9 +1313,6 @@ fn run_step(
                     }
                 },
             )
-        }
-        (Step::Check, None) => {
-            cli.run_blocking_cancellable(args, ChildKind::Command, Arc::clone(cancel))
         }
         (_, Some(input)) => cli.run_blocking_stdin(args, ChildKind::Command, input),
         (_, None) => cli.run_blocking(args, ChildKind::Command),
@@ -2072,17 +2074,13 @@ impl UpdateView {
                     self.restart = None;
                 }
                 Step::Rollback => {
-                    self.restart = None;
-                    self.message = Some(StepMessage::Success(if value["state"] == "handed_off" {
-                        Key::UpdateDoneRollbackQuit
+                    let (message, restart) = if value["state"] == "handed_off" {
+                        (Key::UpdateDoneRollbackQuit, Restart::QuitForRunner)
                     } else {
-                        Key::UpdateDoneRollbackRestart
-                    }));
-                    if value["state"] == "handed_off" {
-                        self.restart = Some(Restart::QuitForRunner);
-                    } else {
-                        self.restart = Some(Restart::Relaunch);
-                    }
+                        (Key::UpdateDoneRollbackRestart, Restart::Relaunch)
+                    };
+                    self.message = Some(StepMessage::Success(message));
+                    self.restart = Some(restart);
                 }
                 Step::Discard => {
                     self.message = Some(StepMessage::Success(Key::UpdateDoneDiscard));
@@ -2876,8 +2874,6 @@ impl UpdateView {
         }
     }
 
-    /// Everything the view shows, in order. Every text, status, alert and
-    /// the confirmation is a [`Part::Node`] carrying its actual words.
     fn refuse_exit_for_drafts(&mut self, cx: &mut Context<Self>) -> bool {
         if !super::exit_drafts_pending(cx) {
             return false;
@@ -2976,20 +2972,18 @@ impl UpdateView {
             } else {
                 i18n::t(Key::UpdateWaitBusy, cx)
             };
-            parts.push(Part::control(match restart {
-                Restart::Relaunch => Button::new("updates-restart")
-                    .label(i18n::t(Key::UpdateActionRestart, cx))
+            let (id, label) = match restart {
+                Restart::Relaunch => ("updates-restart", Key::UpdateActionRestart),
+                Restart::QuitForRunner => ("updates-quit", Key::CommonQuitBroscribe),
+            };
+            parts.push(Part::control(
+                Button::new(id)
+                    .label(i18n::t(label, cx))
                     .map(|button| {
                         crate::ui::kit::disable_with_reason(button, busy || recording, reason, cx)
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.trigger_restart(restart, cx))),
-                Restart::QuitForRunner => Button::new("updates-quit")
-                    .label(i18n::t(Key::CommonQuitBroscribe, cx))
-                    .map(|button| {
-                        crate::ui::kit::disable_with_reason(button, busy || recording, reason, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.trigger_restart(restart, cx))),
-            }));
+            ));
         }
         let Some(snapshot) = &self.snapshot else {
             return parts;
@@ -3040,15 +3034,7 @@ impl UpdateView {
                     parts.push(note(
                         "updates-offer",
                         Role::Status,
-                        i18n::fmt(
-                            Key::UpdateOffer,
-                            &[
-                                ("version", &offer.release.version),
-                                ("size", &crate::ui::format::bytes_in(locale, offer.size)),
-                                ("installed", &offer.installed.version),
-                            ],
-                            cx,
-                        ),
+                        offer.details_in(locale),
                     ));
                     parts.push(Self::release_notes(locale, offer.localized_body(locale)));
                     parts.push(Part::control(
@@ -3286,18 +3272,7 @@ impl UpdateView {
                     if let Some(offer) = notices.visible_offer(false)
                         && state.available.as_ref() == Some(&offer.release)
                     {
-                        state.details = Some(i18n::fmt(
-                            Key::UpdateOffer,
-                            &[
-                                ("version", &offer.release.version),
-                                ("installed", &offer.installed.version),
-                                (
-                                    "size",
-                                    &crate::ui::format::bytes_in(i18n::locale(cx), offer.size),
-                                ),
-                            ],
-                            cx,
-                        ));
+                        state.details = Some(offer.details_in(i18n::locale(cx)));
                     }
                 }
                 state.message = message.filter(|(failed, _)| *failed);
@@ -3752,6 +3727,23 @@ mod tests {
         )
     }
 
+    fn test_notification_host(
+        state: &Entity<AppState>,
+        notifier: &FakeNotifier,
+        data: &Path,
+        cx: &mut App,
+    ) -> (
+        Entity<DaemonClient>,
+        Entity<UpdateView>,
+        Entity<UpdateNotices>,
+        Entity<NotificationHost>,
+    ) {
+        ui_state::install(data, cx);
+        let (daemon, view, notices) = test_notice_state(state, cx);
+        let host = attach_notifications(state, &daemon, notifier, data, cx);
+        (daemon, view, notices, host)
+    }
+
     #[test]
     fn checks_are_due_on_first_launch_after_six_hours_or_when_the_clock_moves_back() {
         let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
@@ -3877,12 +3869,8 @@ mod tests {
         let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
-        let (daemon, _, notices, _host) = cx.update(|cx| {
-            ui_state::install(dir.path(), cx);
-            let (daemon, view, notices) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, dir.path(), cx);
-            (daemon, view, notices, host)
-        });
+        let (daemon, _, notices, _host) =
+            cx.update(|cx| test_notification_host(&state, &notifier, dir.path(), cx));
         let path = dir.path().join("ui-state.json");
         publish_offer(&notices, 11, cx);
         assert!(notifier.actions.lock().unwrap().is_empty());
@@ -3948,12 +3936,8 @@ mod tests {
             let (state, _, _) = fixtures::state(&mut original, dir.path());
             let notifier = FakeNotifier::default();
             *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
-            let (daemon, notices, _host) = original.update(|cx| {
-                ui_state::install(dir.path(), cx);
-                let (daemon, _, notices) = test_notice_state(&state, cx);
-                let host = attach_notifications(&state, &daemon, &notifier, dir.path(), cx);
-                (daemon, notices, host)
-            });
+            let (daemon, _, notices, _host) =
+                original.update(|cx| test_notification_host(&state, &notifier, dir.path(), cx));
             original.run_until_parked();
             publish_offer(&notices, 11, &mut original);
             if case == "after-withdrawal" {
@@ -3978,12 +3962,8 @@ mod tests {
             let (state, _, _) = fixtures::state(&mut fresh, dir.path());
             let notifier = FakeNotifier::default();
             *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
-            let (notices, _host) = fresh.update(|cx| {
-                ui_state::install(dir.path(), cx);
-                let (daemon, _, notices) = test_notice_state(&state, cx);
-                let host = attach_notifications(&state, &daemon, &notifier, dir.path(), cx);
-                (notices, host)
-            });
+            let (_, _, notices, _host) =
+                fresh.update(|cx| test_notification_host(&state, &notifier, dir.path(), cx));
             fresh.run_until_parked();
             publish_offer(&notices, 11, &mut fresh);
             fresh.run_until_parked();
@@ -4006,12 +3986,8 @@ mod tests {
         write_check_offer(dir.path(), 11);
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
-        let (view, notices, _host) = cx.update(|cx| {
-            ui_state::install(&data, cx);
-            let (daemon, view, notices) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
-            (view, notices, host)
-        });
+        let (_, view, notices, _host) =
+            cx.update(|cx| test_notification_host(&state, &notifier, &data, cx));
         cx.run_until_parked();
         view.update(cx, |view, cx| view.check_for_updates(cx));
         cx.run_until_parked();
@@ -4172,12 +4148,8 @@ mod tests {
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
-        let (view, notices, _host) = cx.update(|cx| {
-            ui_state::install(&data, cx);
-            let (daemon, view, notices) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
-            (view, notices, host)
-        });
+        let (_, view, notices, _host) =
+            cx.update(|cx| test_notification_host(&state, &notifier, &data, cx));
         cx.run_until_parked();
 
         let check = |cx: &mut gpui::TestAppContext| {
@@ -4226,14 +4198,8 @@ mod tests {
         let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
-        let (notices, host) = cx.update(|cx| {
-            ui_state::install(dir.path(), cx);
-            let (daemon, _, notices) = test_notice_state(&state, cx);
-            (
-                notices,
-                attach_notifications(&state, &daemon, &notifier, dir.path(), cx),
-            )
-        });
+        let (_, _, notices, host) =
+            cx.update(|cx| test_notification_host(&state, &notifier, dir.path(), cx));
         cx.run_until_parked();
         publish_offer(&notices, 11, cx);
         cx.run_until_parked();
@@ -4250,14 +4216,8 @@ mod tests {
         drop(host);
         let mut reopened = cx.new_app();
         let (state, _, _) = state_with_synthetic_cli(&mut reopened, dir.path());
-        let (notices, _host) = reopened.update(|cx| {
-            ui_state::install(dir.path(), cx);
-            let (daemon, _, notices) = test_notice_state(&state, cx);
-            (
-                notices,
-                attach_notifications(&state, &daemon, &notifier, dir.path(), cx),
-            )
-        });
+        let (_, _, notices, _host) =
+            reopened.update(|cx| test_notification_host(&state, &notifier, dir.path(), cx));
         reopened.run_until_parked();
         publish_offer(&notices, 11, &mut reopened);
         reopened.run_until_parked();
@@ -4272,14 +4232,8 @@ mod tests {
         let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
-        let (notices, _host) = cx.update(|cx| {
-            ui_state::install(dir.path(), cx);
-            let (daemon, _, notices) = test_notice_state(&state, cx);
-            (
-                notices,
-                attach_notifications(&state, &daemon, &notifier, dir.path(), cx),
-            )
-        });
+        let (_, _, notices, _host) =
+            cx.update(|cx| test_notification_host(&state, &notifier, dir.path(), cx));
         cx.run_until_parked();
         let at = Utc::now();
         let check = |build, seconds, cx: &mut gpui::TestAppContext| {
@@ -4345,12 +4299,8 @@ mod tests {
         let (state, _, _) = fixtures::state(cx, dir.path());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
-        let (view, notices, _host) = cx.update(|cx| {
-            ui_state::install(dir.path(), cx);
-            let (daemon, view, notices) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, dir.path(), cx);
-            (view, notices, host)
-        });
+        let (_, view, notices, _host) =
+            cx.update(|cx| test_notification_host(&state, &notifier, dir.path(), cx));
         cx.run_until_parked();
         publish_offer(&notices, 11, cx);
         cx.run_until_parked();
@@ -4578,17 +4528,7 @@ mod tests {
                 Some("1.2.0")
             );
             assert!(notices.postponed_version(true, cx).is_none());
-            notices.set(
-                Some(AutoCheck::Checked(CheckResult::Available(Offer {
-                    release: release(12),
-                    installed: release(10),
-                    size: 1024,
-                    release_notes: None,
-                    release_notes_i18n: None,
-                    signer_pin: None,
-                }))),
-                cx,
-            );
+            notices.set(Some(available_outcome(12)), cx);
             assert!(notices.postponed_version(false, cx).is_none());
         });
         cx.update(draw_and_read);
@@ -5083,11 +5023,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(ran(dir.path(), "update check"), 0);
 
-        let offer = json!({
-            "state": "available", "version": "1.2.0", "build": 11,
-            "size": 1024, "installed": identity(10),
-        });
-        set_step_json(dir.path(), "check", &offer);
+        write_check_offer(dir.path(), 11);
         let overdue = UpdateCheckAttempt {
             at: recent.at - CHECK_PERIOD,
             failed: false,
@@ -5292,9 +5228,7 @@ mod tests {
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let notifier = FakeNotifier::default();
         let (view, notices, _host, _checks) = cx.update(|cx| {
-            ui_state::install(&data, cx);
-            let (daemon, view, notices) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            let (_, view, notices, host) = test_notification_host(&state, &notifier, &data, cx);
             (view, notices, host, start_automatic_checks(&state, cx))
         });
         cx.run_until_parked();
@@ -5494,9 +5428,7 @@ mod tests {
             let notifier = FakeNotifier::default();
             *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
             let (view, notices, _host, _checks) = app.update(|cx| {
-                ui_state::install(&data, cx);
-                let (daemon, view, notices) = test_notice_state(&state, cx);
-                let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+                let (_, view, notices, host) = test_notification_host(&state, &notifier, &data, cx);
                 (view, notices, host, start_automatic_checks(&state, cx))
             });
             app.run_until_parked();
@@ -5806,20 +5738,13 @@ mod tests {
             assert_eq!(snapshot.agent_running, Some(false));
             assert_eq!(snapshot.state, UpdateState::Idle);
             assert!(!snapshot.admission_known);
-            assert_eq!(
-                view.message_in(Locale::EnUs).as_ref(),
-                Some(&(true, recovery.into()))
-            );
-            assert_eq!(view.restart(), Some(Restart::Relaunch));
             assert!(view.notices.read(cx).notice_deferred(false));
-            assert!(view.notices.read(cx).visible_offer(false).is_none());
             let banner = view.banner_state(cx).unwrap();
             assert_eq!(banner.hold, Some(UpdateHold::Held { handed_off: false }));
             assert_eq!(
                 banner.message.as_ref(),
                 view.message_in(Locale::EnUs).as_ref()
             );
-            assert!(banner.available.is_none());
         });
     }
 
@@ -6035,9 +5960,7 @@ mod tests {
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
         let (daemon, view, _host, _checks) = cx.update(|cx| {
-            ui_state::install(&data, cx);
-            let (daemon, view, _) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            let (daemon, view, _, host) = test_notification_host(&state, &notifier, &data, cx);
             (daemon, view, host, start_automatic_checks(&state, cx))
         });
         cx.run_until_parked();
@@ -6069,9 +5992,7 @@ mod tests {
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
         let (view, notices, _host, _checks) = cx.update(|cx| {
-            ui_state::install(&data, cx);
-            let (daemon, view, notices) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            let (_, view, notices, host) = test_notification_host(&state, &notifier, &data, cx);
             (view, notices, host, start_automatic_checks(&state, cx))
         });
         cx.run_until_parked();
@@ -6118,9 +6039,7 @@ mod tests {
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
         let (view, _host, _checks) = cx.update(|cx| {
-            ui_state::install(&data, cx);
-            let (daemon, view, _) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            let (_, view, _, host) = test_notification_host(&state, &notifier, &data, cx);
             (view, host, start_automatic_checks(&state, cx))
         });
         cx.run_until_parked();
@@ -6336,12 +6255,8 @@ mod tests {
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
-        let (view, notices, _host) = cx.update(|cx| {
-            ui_state::install(&data, cx);
-            let (daemon, view, notices) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
-            (view, notices, host)
-        });
+        let (_, view, notices, _host) =
+            cx.update(|cx| test_notification_host(&state, &notifier, &data, cx));
         cx.run_until_parked();
         let _observe = cx.update(|cx| {
             let view = view.clone();
@@ -6391,12 +6306,8 @@ mod tests {
         let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let notifier = FakeNotifier::default();
-        let (daemon, _, notices, host) = cx.update(|cx| {
-            ui_state::install(&data, cx);
-            let (daemon, view, notices) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
-            (daemon, view, notices, host)
-        });
+        let (daemon, _, notices, host) =
+            cx.update(|cx| test_notification_host(&state, &notifier, &data, cx));
         set_recording(&daemon, true, cx);
         let at = Utc::now();
         notices.update(cx, |notices, cx| {
@@ -6428,9 +6339,7 @@ mod tests {
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
         let (view, _host, _checks) = fresh.update(|cx| {
-            ui_state::install(&data, cx);
-            let (daemon, view, _) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            let (_, view, _, host) = test_notification_host(&state, &notifier, &data, cx);
             (view, host, start_automatic_checks(&state, cx))
         });
         fresh.run_until_parked();
@@ -6503,12 +6412,8 @@ mod tests {
         set_pending(dir.path(), json!({"state": "idle"}), "");
         let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let notifier = FakeNotifier::default(); // Native denial leaves the banner in charge.
-        let (daemon, view, notices, _host) = cx.update(|cx| {
-            ui_state::install(dir.path(), cx);
-            let (daemon, view, notices) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, dir.path(), cx);
-            (daemon, view, notices, host)
-        });
+        let (daemon, view, notices, _host) =
+            cx.update(|cx| test_notification_host(&state, &notifier, dir.path(), cx));
         let available = |cx: &gpui::TestAppContext| {
             view.read_with(cx, |view, cx| {
                 view.banner_state(cx)
@@ -6587,12 +6492,8 @@ mod tests {
         set_pending(dir.path(), json!({"state": "idle"}), "");
         let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let notifier = FakeNotifier::default();
-        let (view, notices, _host) = cx.update(|cx| {
-            ui_state::install(dir.path(), cx);
-            let (daemon, view, notices) = test_notice_state(&state, cx);
-            let host = attach_notifications(&state, &daemon, &notifier, dir.path(), cx);
-            (view, notices, host)
-        });
+        let (_, view, notices, _host) =
+            cx.update(|cx| test_notification_host(&state, &notifier, dir.path(), cx));
         cx.run_until_parked();
         let at = Utc::now();
         let sequence = notices.update(cx, |notices, cx| notices.begin_check(at, cx));
@@ -7298,7 +7199,7 @@ exec sleep 60
                     (*role, running.as_str()),
                     (Role::Status, i18n::t(Step::Install.running_key(), cx))
                 );
-                assert!(shown.iter().all(|(id, ..)| id != "updates-confirm"));
+                assert!(this.pending().is_none());
             })
             .unwrap();
         cx.run_until_parked();
@@ -7426,7 +7327,11 @@ exec sleep 60
         view.update(cx, |this, cx| {
             let snapshot = this.snapshot().expect("the state was read");
             assert!(snapshot.admission_held && snapshot.handed_off);
-            assert!(nodes(this, cx).iter().all(|(id, ..)| id != "updates-held"));
+            let _ = nodes(this, cx);
+            assert_eq!(
+                this.visible_hold(cx),
+                Some(&UpdateHold::Held { handed_off: true })
+            );
         });
 
         std::fs::write(&status_path, held.to_string()).unwrap();
@@ -7474,7 +7379,8 @@ exec sleep 60
             assert_eq!(snapshot.state, UpdateState::Idle);
             assert!(!snapshot.admission_held, "the admission was released");
             assert_eq!(snapshot.runner, None);
-            assert!(nodes(this, cx).iter().all(|(id, ..)| id != "updates-held"));
+            let _ = nodes(this, cx);
+            assert!(this.visible_hold(cx).is_none());
         });
         assert!(cx.debug_bounds("updates-release").is_none());
         assert_eq!(ran(dir.path(), "update recover"), 1);

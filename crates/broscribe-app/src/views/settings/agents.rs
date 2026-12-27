@@ -577,20 +577,13 @@ pub fn parse_items(v: &Value) -> (Vec<ItemResult>, Option<AgentsStatus>) {
         .map(|arr| {
             arr.iter()
                 .filter_map(|r| {
-                    let skipped = r["skipped"].as_str().map(str::to_owned);
-                    let ok = r["ok"].as_bool()?;
-                    let error = if ok || skipped.is_some() {
-                        None
-                    } else {
-                        Some(text_or_empty(&r["error"]))
-                    };
                     Some(ItemResult {
                         item: r["item"].as_str()?.to_owned(),
                         path: text_or_empty(&r["path"]),
-                        ok,
-                        error,
+                        ok: r["ok"].as_bool()?,
+                        error: error_of_agent(r),
                         error_code: r["error_code"].as_str().map(str::to_owned),
-                        skipped,
+                        skipped: r["skipped"].as_str().map(str::to_owned),
                     })
                 })
                 .collect()
@@ -633,36 +626,15 @@ pub fn parse_tools_report(v: &Value) -> Option<McpToolsReport> {
         })
         .collect();
 
-    let enabled_tools = obj
-        .get("enabled_tools")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let warnings = obj
-        .get("warnings")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let unknown_tools = obj
-        .get("unknown_tools")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let strings = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
 
     Some(McpToolsReport {
         mcp_enabled: obj
@@ -678,15 +650,15 @@ pub fn parse_tools_report(v: &Value) -> Option<McpToolsReport> {
             .get("defaulted_from_upgrade")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        enabled_tools,
+        enabled_tools: strings("enabled_tools"),
         enabled_count: obj
             .get("enabled_count")
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize,
         total_count: obj.get("total_count").and_then(Value::as_u64).unwrap_or(0) as usize,
         tokens: obj.get("tokens").and_then(Value::as_u64).unwrap_or(0) as usize,
-        warnings,
-        unknown_tools,
+        warnings: strings("warnings"),
+        unknown_tools: strings("unknown_tools"),
         groups,
     })
 }
@@ -857,16 +829,12 @@ fn foreign_item(status: &AgentsStatus, item: &str) -> bool {
 
 fn skill_ready_agent_names(status: &AgentsStatus) -> Vec<String> {
     let mut names = Vec::new();
-    let show_gemini = show_legacy_gemini(status);
     let canonical_current = status
         .skills
         .iter()
         .any(|s| s.target == TARGET_AGENTS && s.state == SKILL_CURRENT);
 
     for agent in &status.agents {
-        if agent.name == AGENT_GEMINI && !show_gemini {
-            continue;
-        }
         let target_state = status
             .skills
             .iter()
@@ -911,9 +879,6 @@ fn collect_details_agents<'a>(
     }
 
     for agent in &status.agents {
-        if agent.name == AGENT_GEMINI && !show_gemini {
-            continue;
-        }
         if seen.insert(agent.name.as_str()) {
             rows.push((
                 agent.name.as_str(),
@@ -1752,12 +1717,8 @@ impl AgentsView {
         cx: &App,
     ) -> Vec<gpui::Stateful<gpui::Div>> {
         let mut lines = Vec::new();
-        let show_gemini = show_legacy_gemini(status);
         for (ix, target) in status.skills.iter().enumerate() {
             if target.state != SKILL_FOREIGN {
-                continue;
-            }
-            if target.target == AGENT_GEMINI && !show_gemini {
                 continue;
             }
             let text = if target.target == TARGET_AGENTS {
@@ -2109,6 +2070,31 @@ impl AgentsView {
             .child(card)
     }
 
+    fn tools_save_feedback(&self, locale: Locale, cx: &App) -> Option<gpui::AnyElement> {
+        if self.tools_saving {
+            return Some(
+                kit::status_line(
+                    "mcp-tools-saving",
+                    StatusKind::Pending,
+                    i18n::t_in(locale, Key::CommonSaving),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        let error = self.tools_save_error.as_ref()?;
+        Some(
+            kit::banner(
+                "mcp-tools-save-error",
+                StatusKind::Failed,
+                Role::Alert,
+                error.text_in(locale, Key::SettingsAiToolsChooseSaveFailed),
+                cx,
+            )
+            .into_any_element(),
+        )
+    }
+
     fn render_mcp_section(
         &mut self,
         locale: Locale,
@@ -2190,22 +2176,7 @@ impl AgentsView {
             ));
         }
 
-        if self.tools_saving {
-            switch_row = switch_row.child(kit::status_line(
-                "mcp-tools-saving",
-                StatusKind::Pending,
-                i18n::t_in(locale, Key::CommonSaving),
-                cx,
-            ));
-        } else if let Some(error) = &self.tools_save_error {
-            switch_row = switch_row.child(kit::banner(
-                "mcp-tools-save-error",
-                StatusKind::Failed,
-                Role::Alert,
-                error.text_in(locale, Key::SettingsAiToolsChooseSaveFailed),
-                cx,
-            ));
-        }
+        switch_row = switch_row.children(self.tools_save_feedback(locale, cx));
 
         if let Some(notice) = &self.mcp_notice {
             let msg = match notice {
@@ -2704,22 +2675,7 @@ impl AgentsView {
             return root;
         };
 
-        if self.tools_saving {
-            root = root.child(kit::status_line(
-                "mcp-tools-saving",
-                StatusKind::Pending,
-                i18n::t_in(locale, Key::CommonSaving),
-                cx,
-            ));
-        } else if let Some(save_err) = &self.tools_save_error {
-            root = root.child(kit::banner(
-                "mcp-tools-save-error",
-                StatusKind::Failed,
-                Role::Alert,
-                save_err.text_in(locale, Key::SettingsAiToolsChooseSaveFailed),
-                cx,
-            ));
-        }
+        root = root.children(self.tools_save_feedback(locale, cx));
 
         let editable = self.controls_enabled();
         let preset_group = ChoiceGroup::new(
@@ -3461,17 +3417,17 @@ pub mod tests {
                 ("agents", "status", _) => read("status.json"),
                 ("agents", "install", _) => read("install.json"),
                 ("agents", "uninstall", _) => read("uninstall.json"),
-                ("mcp", "enable", _) => {
+                ("mcp", action @ ("enable" | "disable"), _) => {
                     let _g = reg_lock.lock().unwrap();
-                    let out = read("mcp-enable.json")?;
-                    let enabled = out["enabled"].as_bool().unwrap_or(true);
+                    let out = read(&format!("mcp-{action}.json"))?;
+                    let enabled = out["enabled"].as_bool().unwrap_or(action == "enable");
                     update_status(&|status| {
                         status["mcp"]["enabled"] = json!(enabled);
                         if out["registration_saved"] != false
                             && (out.get("at").is_some() || out.get("agents").is_some())
                         {
                             status["mcp"]["last"] = json!({
-                                "action": "enable",
+                                "action": action,
                                 "at": out["at"].clone(),
                                 "agents": out["agents"].clone(),
                             });
@@ -3479,92 +3435,33 @@ pub mod tests {
                     });
                     Ok(out)
                 }
-                ("mcp", "disable", _) => {
+                ("mcp", action @ ("register" | "unregister"), agent) => {
                     let _g = reg_lock.lock().unwrap();
-                    let out = read("mcp-disable.json")?;
-                    let enabled = out["enabled"].as_bool().unwrap_or(false);
-                    update_status(&|status| {
-                        status["mcp"]["enabled"] = json!(enabled);
-                        if out["registration_saved"] != false
-                            && (out.get("at").is_some() || out.get("agents").is_some())
-                        {
-                            status["mcp"]["last"] = json!({
-                                "action": "disable",
-                                "at": out["at"].clone(),
-                                "agents": out["agents"].clone(),
-                            });
-                        }
-                    });
-                    Ok(out)
-                }
-                ("mcp", "register", agent) => {
-                    let _g = reg_lock.lock().unwrap();
-                    if dir.join("fail-register-not-found").is_file() {
+                    let register = action == "register";
+                    let at = if register {
+                        "2026-12-16T10:35:00+00:00"
+                    } else {
+                        "2026-12-16T10:36:00+00:00"
+                    };
+                    if register && dir.join("fail-register-not-found").is_file() {
                         return Err(CliError::answered(ERR_NOT_FOUND, "missing binary"));
                     }
-                    if dir.join("fail-register-vendor").is_file() {
-                        let msg = "synthetic vendor refusal";
-                        persist_last_agent(
-                            agent,
-                            ACTION_REGISTER,
-                            false,
-                            Some(msg),
-                            "2026-12-16T10:35:00+00:00",
-                        );
+                    let failure = if dir.join("fail-register-vendor").is_file() {
+                        Some("synthetic vendor refusal")
+                    } else if register && dir.join("fail-register-timeout").is_file() {
+                        Some("codex mcp add timed out after 30s")
+                    } else {
+                        None
+                    };
+                    persist_last_agent(agent, action, failure.is_none(), failure, at);
+                    if let Some(msg) = failure {
                         return Err(CliError::answered(ERR_AGENT_COMMAND_FAILED, msg));
                     }
-                    if dir.join("fail-register-timeout").is_file() {
-                        let msg = "codex mcp add timed out after 30s";
-                        persist_last_agent(
-                            agent,
-                            ACTION_REGISTER,
-                            false,
-                            Some(msg),
-                            "2026-12-16T10:35:00+00:00",
-                        );
-                        return Err(CliError::answered(ERR_AGENT_COMMAND_FAILED, msg));
-                    }
-                    persist_last_agent(
-                        agent,
-                        ACTION_REGISTER,
-                        true,
-                        None,
-                        "2026-12-16T10:35:00+00:00",
-                    );
                     Ok(json!({
                         "agent": agent,
-                        "action": ACTION_REGISTER,
+                        "action": action,
                         "ok": true,
-                        "at": "2026-12-16T10:35:00+00:00",
-                        "enabled": read("status.json")?["mcp"]["enabled"],
-                        "registration_saved": registration_saved,
-                    }))
-                }
-                ("mcp", "unregister", agent) => {
-                    let _g = reg_lock.lock().unwrap();
-                    if dir.join("fail-register-vendor").is_file() {
-                        let msg = "synthetic vendor refusal";
-                        persist_last_agent(
-                            agent,
-                            ACTION_UNREGISTER,
-                            false,
-                            Some(msg),
-                            "2026-12-16T10:36:00+00:00",
-                        );
-                        return Err(CliError::answered(ERR_AGENT_COMMAND_FAILED, msg));
-                    }
-                    persist_last_agent(
-                        agent,
-                        ACTION_UNREGISTER,
-                        true,
-                        None,
-                        "2026-12-16T10:36:00+00:00",
-                    );
-                    Ok(json!({
-                        "agent": agent,
-                        "action": ACTION_UNREGISTER,
-                        "ok": true,
-                        "at": "2026-12-16T10:36:00+00:00",
+                        "at": at,
                         "enabled": read("status.json")?["mcp"]["enabled"],
                         "registration_saved": registration_saved,
                     }))

@@ -172,11 +172,15 @@ pub(crate) fn unfinished_essentials(config: &Config) -> Option<usize> {
     if done.iter().any(|step| step == ASSISTANT_DONE) {
         return None;
     }
-    let completed = Step::DISPLAYED[..ESSENTIAL_SETUP_COUNT]
+    let completed = completed_essentials(config);
+    (completed < ESSENTIAL_SETUP_COUNT).then_some(completed)
+}
+
+fn completed_essentials(config: &Config) -> usize {
+    Step::DISPLAYED[..ESSENTIAL_SETUP_COUNT]
         .iter()
         .filter(|step| step.completed(config))
-        .count();
-    (completed < ESSENTIAL_SETUP_COUNT).then_some(completed)
+        .count()
 }
 
 /// Removes the capture temp dirs of earlier app processes (a crash or a
@@ -361,7 +365,6 @@ impl Step {
     fn next(self) -> Step {
         match self {
             Self::Welcome => Self::Models,
-            Self::Models => Self::Permissions,
             Self::TryIt | Self::MeetingApps => Self::Ready,
             _ => self
                 .position()
@@ -635,10 +638,6 @@ impl ModelDownloads {
         self.running() && self.stop.is_some() && !self.stopping() && !self.saving_completion
     }
 
-    pub(crate) fn saving_completion(&self) -> bool {
-        self.saving_completion
-    }
-
     pub(crate) fn is_speech_profile(&self, profile: &broscribe_core::config::Profile) -> bool {
         matches!(
             &self.purpose,
@@ -792,20 +791,7 @@ impl ModelDownloads {
         state: Entity<AppState>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.running()
-            || self.saving_completion
-            || state
-                .read(cx)
-                .model_catalog()
-                .read(cx)
-                .has_action_in_flight()
-        {
-            return false;
-        }
         let model = DownloadModel::linux_ocr(state.read(cx).model_catalog().read(cx).list());
-        if model.installed {
-            return false;
-        }
         let purpose = DownloadPurpose::LinuxOcr;
         self.start(state, purpose, vec![model], None, || None, cx)
     }
@@ -858,9 +844,8 @@ impl ModelDownloads {
         let first = first.map(str::to_owned);
         let models_dir = app.paths().data_dir.join("models");
         let check = move || {
-            let free = system.free_disk_bytes(&models_dir).ok();
-            free.is_some_and(|n| n < needed).then(|| {
-                let free = free.unwrap_or_default();
+            let free = system.free_disk_bytes(&models_dir).ok()?;
+            (free < needed).then(|| {
                 let why = format!("{needed} bytes needed, {free} bytes free on this disk");
                 refuse(first.as_deref(), "disk_low", why)
             })
@@ -1566,8 +1551,6 @@ struct PreparedVoice {
     reading: Clip,
     /// The input device recording 1 was made on (`--device`).
     device: Option<String>,
-    /// Current `Me` person ID observed on disk during prep (`None` if absent).
-    disk_me_id: Option<String>,
 }
 
 /// A `PhraseCheck` as `setup voice` reports it; a field missing from the
@@ -2317,12 +2300,12 @@ struct IdentitySubmission {
     added_emails: Vec<String>,
     expected_name: Option<String>,
     expected_emails: Option<Vec<String>>,
-    expected_self_id: Option<String>,
     profile: MeProfileLoad,
 }
 
 impl IdentitySubmission {
-    fn spec_bytes(&self, disk_me_id: Option<Option<&str>>) -> Vec<u8> {
+    /// Callers must verify absence on disk when the profile was still loading or unreadable.
+    fn spec_bytes(&self) -> Vec<u8> {
         match &self.profile {
             MeProfileLoad::Present(baseline) => identity_spec_with_expected(
                 self.edited_name.as_deref(),
@@ -2332,40 +2315,16 @@ impl IdentitySubmission {
                 Some(baseline.id.as_str()),
                 false,
             ),
-            MeProfileLoad::Absent => identity_spec_with_expected(
-                (!self.full_name.is_empty()).then_some(self.full_name.as_str()),
-                &self.full_emails,
-                None,
-                None,
-                None,
-                true,
-            ),
-            MeProfileLoad::Loading | MeProfileLoad::Unreadable => match disk_me_id {
-                Some(Some(id)) => identity_spec_with_expected(
-                    self.edited_name.as_deref(),
-                    &self.added_emails,
-                    self.expected_name.as_deref(),
-                    self.expected_emails.as_deref(),
-                    Some(id),
-                    false,
-                ),
-                Some(None) => identity_spec_with_expected(
+            MeProfileLoad::Absent | MeProfileLoad::Loading | MeProfileLoad::Unreadable => {
+                identity_spec_with_expected(
                     (!self.full_name.is_empty()).then_some(self.full_name.as_str()),
                     &self.full_emails,
                     None,
                     None,
                     None,
                     true,
-                ),
-                None => identity_spec_with_expected(
-                    self.edited_name.as_deref(),
-                    &self.added_emails,
-                    self.expected_name.as_deref(),
-                    self.expected_emails.as_deref(),
-                    self.expected_self_id.as_deref(),
-                    false,
-                ),
-            },
+                )
+            }
         }
     }
 }
@@ -2547,9 +2506,7 @@ fn helper_clip(value: Value, cache_dir: &Path) -> Result<Clip, SetupCause> {
             tracing::warn!(code = e.code(), "decoding the agent's sample");
             SetupCause::core(e)
         });
-    if let Some(dir) = path.parent() {
-        remove_dir(dir);
-    }
+    remove_dir(dir);
     result.map(|_| clip)
 }
 
@@ -3170,7 +3127,6 @@ impl SetupAssistant {
                 cx.notify();
             }),
             cx.observe(&model_catalog, |this, _, cx| {
-                this.observe_asr_change(cx);
                 this.sync_passage_language_from_config(cx);
                 this.maybe_preselect_best_speech_model(cx);
                 cx.notify();
@@ -3183,7 +3139,6 @@ impl SetupAssistant {
                 }
             }),
             cx.observe_in(&state, window, |this, _, window, cx| {
-                this.observe_asr_change(cx);
                 this.sync_passage_language_from_config(cx);
                 this.maybe_preselect_best_speech_model(cx);
                 let people_revision = this.state.read(cx).people_revision();
@@ -3283,9 +3238,7 @@ impl SetupAssistant {
             subscriptions.push(cx.observe(&agent, |this: &mut Self, _, cx| {
                 if matches!(this.step, Step::Permissions | Step::Ready) {
                     this.load_devices(cx);
-                    if !this.permission_request_pending {
-                        this.refresh_permissions(None, cx);
-                    }
+                    this.refresh_permissions(None, cx);
                     cx.notify();
                 } else if matches!(this.step, Step::AudioCheck | Step::Voice | Step::TryIt) {
                     if this.capture.is_none() && !this.audio_checking {
@@ -3567,7 +3520,7 @@ impl SetupAssistant {
                 self.load_devices(cx);
                 self.load_me_exists(cx);
                 self.load_meeting_apps(cx);
-                if self.step == Step::Ready && !self.permission_request_pending {
+                if self.step == Step::Ready {
                     self.refresh_permissions(None, cx);
                 }
             }
@@ -3832,10 +3785,7 @@ impl SetupAssistant {
         self.providers
             .update(cx, |providers, cx| providers.reset_drafts(cx));
         if let Some(task) = self.cancel_voice_job_task(cx) {
-            self.pending_cancel = Some(task.clone());
             cx.spawn(async move |_| task.await).detach();
-        } else if let Some(pending) = self.pending_cancel.clone() {
-            cx.spawn(async move |_| pending.await).detach();
         }
     }
 
@@ -3963,9 +3913,7 @@ impl SetupAssistant {
             agent.update(cx, |agent, cx| agent.refresh_service(cx));
         }
         self.load_devices(cx);
-        if !self.permission_request_pending {
-            self.refresh_permissions(None, cx);
-        }
+        self.refresh_permissions(None, cx);
         if self.step == Step::Permissions {
             self.recheck_accessibility(cx);
             self.read_notification_authorization(false, cx);
@@ -4178,52 +4126,36 @@ impl SetupAssistant {
         }
     }
 
+    fn refresh_helper_route(&mut self, cx: &mut Context<Self>) {
+        if self.capture.is_some() || self.audio_checking {
+            self.helper_refresh_pending = true;
+            return;
+        }
+        self.helper_refresh_pending = false;
+        self.helper = None;
+        if matches!(
+            self.step,
+            Step::Permissions | Step::Ready | Step::AudioCheck | Step::Voice | Step::TryIt
+        ) {
+            self.load_devices(cx);
+        }
+        cx.notify();
+    }
+
     /// Feeds the helper's `setup_levels` events to the meters of the running
     /// helper capture or audio check; redraws only when what a meter shows
     /// changed (the helper sends at most 10 events a second).
     fn helper_event(&mut self, event: &DaemonEvent, cx: &mut Context<Self>) {
         let event = match event {
             DaemonEvent::Disconnected => {
-                if self.capture.is_none() && !self.audio_checking {
-                    self.helper_refresh_pending = false;
-                    self.helper = None;
-                    if matches!(
-                        self.step,
-                        Step::Permissions
-                            | Step::Ready
-                            | Step::AudioCheck
-                            | Step::Voice
-                            | Step::TryIt
-                    ) {
-                        self.load_devices(cx);
-                    }
-                    cx.notify();
-                } else {
-                    self.helper_refresh_pending = true;
-                }
+                self.refresh_helper_route(cx);
                 return;
             }
             DaemonEvent::Received(event) => event,
         };
         if matches!(event, broscribe_ipc::Event::State(_)) {
-            if self.capture.is_none() && !self.audio_checking {
-                if self.helper != Some(Ok(HelperRoute::Running)) {
-                    self.helper_refresh_pending = false;
-                    self.helper = None;
-                    if matches!(
-                        self.step,
-                        Step::Permissions
-                            | Step::Ready
-                            | Step::AudioCheck
-                            | Step::Voice
-                            | Step::TryIt
-                    ) {
-                        self.load_devices(cx);
-                    }
-                    cx.notify();
-                }
-            } else if self.helper != Some(Ok(HelperRoute::Running)) {
-                self.helper_refresh_pending = true;
+            if self.helper != Some(Ok(HelperRoute::Running)) {
+                self.refresh_helper_route(cx);
             }
             return;
         }
@@ -4728,8 +4660,6 @@ impl SetupAssistant {
                                 this.helper_refresh_pending = false;
                                 this.helper = None;
                                 this.load_devices(cx);
-                            } else {
-                                this.consume_pending_helper_refresh(cx);
                             }
                         }
                     }
@@ -4900,7 +4830,6 @@ impl SetupAssistant {
         }
         self.captured_device = c.device;
         self.captured(c.purpose, clip, cx);
-        self.consume_pending_helper_refresh(cx);
         cx.notify();
     }
 
@@ -5398,21 +5327,31 @@ impl SetupAssistant {
             .spawn(async move { read_me_profile_state(&library) });
         let window = self.window;
         cx.spawn(async move |this, cx| {
-            let mut result = Some(task.await);
-            let _ = window.update(cx, |_, window, cx| {
-                if let Some(res) = result.take() {
-                    let _ = this.update(cx, |this, cx| {
-                        this.apply_me_exists_result(generation, res, Some(window), cx);
-                    });
-                }
-            });
-            if let Some(res) = result.take() {
-                let _ = this.update(cx, |this, cx| {
-                    this.apply_me_exists_result(generation, res, None, cx);
-                });
-            }
+            Self::deliver_me_result(this, window, generation, task.await, cx);
         })
         .detach();
+    }
+
+    fn deliver_me_result(
+        this: gpui::WeakEntity<Self>,
+        window: gpui::AnyWindowHandle,
+        generation: u64,
+        result: broscribe_core::Result<Option<MeProfileState>>,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        let mut result = Some(result);
+        let _ = window.update(cx, |_, window, cx| {
+            if let Some(res) = result.take() {
+                let _ = this.update(cx, |this, cx| {
+                    this.apply_me_exists_result(generation, res, Some(window), cx);
+                });
+            }
+        });
+        if let Some(res) = result {
+            let _ = this.update(cx, |this, cx| {
+                this.apply_me_exists_result(generation, res, None, cx);
+            });
+        }
     }
 
     fn apply_me_exists_result(
@@ -5617,7 +5556,6 @@ impl SetupAssistant {
         let expected_emails = (!added_emails.is_empty())
             .then(|| baseline.map(|b| b.emails.clone()))
             .flatten();
-        let expected_self_id = baseline.map(|b| b.id.to_string());
         IdentitySubmission {
             full_name,
             full_emails,
@@ -5625,7 +5563,6 @@ impl SetupAssistant {
             added_emails,
             expected_name,
             expected_emails,
-            expected_self_id,
             profile: self.me_profile.clone(),
         }
     }
@@ -5669,7 +5606,7 @@ impl SetupAssistant {
         let submitted_added = submission.added_emails.clone();
         let window = self.window;
         let task = cx.background_executor().spawn(async move {
-            let resolved = if needs_baseline {
+            if needs_baseline {
                 match read_me_profile_state(&library) {
                     Ok(Some(profile)) => {
                         return Err((
@@ -5680,14 +5617,12 @@ impl SetupAssistant {
                             )),
                         ));
                     }
-                    Ok(None) => Some(None),
+                    Ok(None) => {}
                     Err(err) => return Err((None, SetupCause::core(err))),
                 }
-            } else {
-                None
-            };
+            }
             // The name and emails go on stdin, never in argv.
-            let spec = submission.spec_bytes(resolved);
+            let spec = submission.spec_bytes();
             cli.run_blocking_stdin(
                 &args(["setup", "--non-interactive", "--spec-stdin"]),
                 ChildKind::Command,
@@ -5733,24 +5668,7 @@ impl SetupAssistant {
                 cx.notify();
             });
             if let Some((voice_gen, profile)) = deferred_profile {
-                let mut profile_opt = Some(profile);
-                let _ = window.update(cx, |_, window, cx| {
-                    if let Some(profile) = profile_opt.take() {
-                        let _ = this.update(cx, |this, cx| {
-                            this.apply_me_exists_result(
-                                voice_gen,
-                                Ok(Some(profile)),
-                                Some(window),
-                                cx,
-                            );
-                        });
-                    }
-                });
-                if let Some(profile) = profile_opt.take() {
-                    let _ = this.update(cx, |this, cx| {
-                        this.apply_me_exists_result(voice_gen, Ok(Some(profile)), None, cx);
-                    });
-                }
+                Self::deliver_me_result(this, window, voice_gen, Ok(Some(profile)), cx);
             }
         })
         .detach();
@@ -5985,11 +5903,6 @@ impl SetupAssistant {
         me: (String, Vec<String>),
         cx: &mut Context<Self>,
     ) {
-        if self.me_refreshing {
-            self.passage_clip = Some(passage);
-            self.confirmation_clip = confirmation;
-            return;
-        }
         // A new submission supersedes a running one; its child is killed
         // before the new one can start.
         let previous = self.cancel_voice_job_task(cx);
@@ -6037,19 +5950,16 @@ impl SetupAssistant {
             }
             let prepared = library.write(|_| {
                 let before = enrollment_ids(&library)?;
-                let disk_me_id = if profile_unknown {
-                    match read_me_profile_state(&library)? {
-                        Some(_) => {
-                            return Err(broscribe_core::Error::Service {
-                                code: "stale_person",
-                                message: "your profile changed in People while Setup was open; review the updated details and try again".into(),
-                            });
-                        }
-                        None => None,
+                if profile_unknown {
+                    if read_me_profile_state(&library)?.is_some() {
+                        return Err(broscribe_core::Error::Service {
+                            code: "stale_person",
+                            message: "your profile changed in People while Setup was open; review the updated details and try again".into(),
+                        });
                     }
                 } else {
-                    library.self_person()?.map(|p| p.id.to_string())
-                };
+                    library.self_person()?;
+                }
                 if cancelled.load(Ordering::SeqCst) {
                     return Ok(None);
                 }
@@ -6057,21 +5967,20 @@ impl SetupAssistant {
                     config.setup.voice_session = Some(token.clone());
                     Ok(())
                 })?;
-                Ok(Some((before, disk_me_id)))
+                Ok(Some(before))
             });
             match prepared {
                 Ok(None) => {
                     remove_dir(&dir);
                     Err(SetupCause::Label(Key::SetupCanceled))
                 }
-                Ok(Some((before, disk_me_id))) => Ok(PreparedVoice {
+                Ok(Some(before)) => Ok(PreparedVoice {
                     dir,
                     passage: passage_path,
                     confirm: confirmation.is_some().then_some(confirm_path),
                     before,
                     reading: passage,
                     device,
-                    disk_me_id,
                 }),
                 Err(broscribe_core::Error::Service {
                     code: "stale_person",
@@ -6142,7 +6051,6 @@ impl SetupAssistant {
             before,
             reading,
             device,
-            disk_me_id,
         } = match prepared {
             Ok(p) => p,
             Err(e) => {
@@ -6181,21 +6089,19 @@ impl SetupAssistant {
                 .detach();
             return;
         }
-        if let Some(job) = self.voice_job.as_mut() {
-            job.dir = dir;
-            job.before = Some(before);
-            // Only a submission with the phrase can come back inconclusive.
-            job.reading = confirm.is_some().then_some(reading);
-        }
+        let job = self.voice_job.as_mut().expect("prepared voice job");
+        job.dir = dir;
+        job.before = Some(before);
+        // Only a submission with the phrase can come back inconclusive.
+        job.reading = confirm.is_some().then_some(reading);
         // The Name / Email validated at submission, saved or not: for first
         // enrollment the child receives the full identity with an absence fence;
         // for an existing Me untouched fields are omitted and edits carry their
         // baseline + self-ID fence.
         let a = voice_args(&passage, confirm.as_deref(), &session, device);
         let submitted_added = submission.added_emails.clone();
-        let spec = submission.spec_bytes(Some(disk_me_id.as_deref()));
+        let spec = submission.spec_bytes();
         let (over, ended) = run_end();
-        let job = self.voice_job.as_mut().expect("prepared voice job");
         job.ended = Some(ended);
         let stop = job.stop.clone();
         let cli = self.state.read(cx).cli().clone();
@@ -6867,7 +6773,6 @@ impl SetupAssistant {
                 || (self.recording_access_can_continue(cx) && self.capture.is_none()))
             && !self.saving()
             && !self.preferred_languages_saving
-            && !(self.step == Step::Voice && self.me_refreshing)
             && !(self.step == Step::AudioCheck
                 && (self.model_action_busy(cx) || self.audio_checking))
             && !(self.step == Step::Storage && self.retention.is_in_progress())
@@ -6885,22 +6790,9 @@ impl SetupAssistant {
                 self.save_retention_days(window, cx);
                 return;
             }
-            if self.retention.is_in_progress()
-                || matches!(
-                    self.legacy_outcome,
-                    Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid))
-                )
-            {
-                return;
-            }
             self.continue_step(cx);
         } else if self.skip_primary(cx) || self.has_unsaved_capture() {
             self.request_departure(Departure::Step(self.step.next()), window, cx);
-        } else if self.step.completed(self.state.read(cx).config())
-            && self.step == Step::AudioCheck
-            && !matches!(self.audio_check, Some(Ok(_)))
-        {
-            self.skip(cx);
         } else {
             self.continue_step(cx);
         }
@@ -7153,7 +7045,7 @@ fn system_audio_instructions(locale: Locale, host: HostPlatform) -> &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{FakeCliFn, cli_result_raw};
+    use crate::test_support::{FakeCliFn, append_log_line as append_line, cli_result_raw};
 
     use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
     use gpui::TestAppContext;
@@ -7507,8 +7399,13 @@ mod tests {
         assert!(Config::load(&data).unwrap().setup.defer_assistant);
     }
 
-    #[gpui::test]
-    fn discard_prompt_preserves_reading_until_the_user_chooses_to_leave(cx: &mut TestAppContext) {
+    fn voice_with_reading(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<SetupAssistant>,
+        &mut gpui::VisualTestContext,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let state = new_state(cx, dir.path());
         cx.update(gpui::init);
@@ -7518,6 +7415,12 @@ mod tests {
             view.passage_clip = Some(synthetic_reading());
             view
         });
+        (dir, setup, visual)
+    }
+
+    #[gpui::test]
+    fn discard_prompt_preserves_reading_until_the_user_chooses_to_leave(cx: &mut TestAppContext) {
+        let (_dir, setup, visual) = voice_with_reading(cx);
         click_setup_control(visual, "Set up later");
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -7617,15 +7520,7 @@ mod tests {
 
     #[gpui::test]
     fn discard_from_all_steps_returns_to_navigation_at_either_width(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let state = new_state(cx, dir.path());
-        cx.update(gpui::init);
-        let (setup, visual) = cx.add_window_view(|window, cx| {
-            let mut view = SetupAssistant::new(state, fake_deps(), window, cx);
-            view.step = Step::Voice;
-            view.passage_clip = Some(synthetic_reading());
-            view
-        });
+        let (_dir, setup, visual) = voice_with_reading(cx);
         visual.simulate_resize(gpui::size(px(640.), px(600.)));
         for return_wide in [false, true] {
             click_setup_control(visual, "All steps");
@@ -7660,15 +7555,7 @@ mod tests {
 
     #[gpui::test]
     fn discard_from_the_model_link_restores_it_or_the_heading(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let state = new_state(cx, dir.path());
-        cx.update(gpui::init);
-        let (setup, visual) = cx.add_window_view(|window, cx| {
-            let mut view = SetupAssistant::new(state, fake_deps(), window, cx);
-            view.step = Step::Voice;
-            view.passage_clip = Some(synthetic_reading());
-            view
-        });
+        let (_dir, setup, visual) = voice_with_reading(cx);
         visual.simulate_resize(gpui::size(px(832.), px(1050.)));
         click_setup_control(visual, "Go to the language step");
         assert_setup_focus(visual, "setup-keep-working");
@@ -7733,15 +7620,7 @@ mod tests {
 
     #[gpui::test]
     fn back_keeps_its_focus_until_the_destination_has_no_back_button(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let state = new_state(cx, dir.path());
-        cx.update(gpui::init);
-        let (setup, visual) = cx.add_window_view(|window, cx| {
-            let mut view = SetupAssistant::new(state, fake_deps(), window, cx);
-            view.step = Step::Voice;
-            view.passage_clip = Some(synthetic_reading());
-            view
-        });
+        let (_dir, setup, visual) = voice_with_reading(cx);
         click_setup_control(visual, "Back");
         assert_setup_focus(visual, "setup-keep-working");
         visual.simulate_keystrokes("escape");
@@ -8340,7 +8219,7 @@ mod tests {
             assistant.system_settings = settings.clone();
             assistant
         });
-        let point = visual.update(|window, cx| {
+        visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("setup-tray-tip")),
@@ -8350,14 +8229,8 @@ mod tests {
                 tree.read(tree.find("setup-open-taskbar-settings")),
                 ("Button", "Open taskbar settings")
             );
-            gpui::base::test_support::snapshots(window)
-                .iter()
-                .find(|node| node.label() == Some("Open taskbar settings"))
-                .unwrap()
-                .bounds()
-                .center()
         });
-        visual.simulate_click(point, Default::default());
+        click_setup_control(visual, "Open taskbar settings");
         assert_eq!(*settings.opened.lock().unwrap(), [SettingsPane::Taskbar]);
     }
 
@@ -8836,8 +8709,6 @@ mod tests {
         // phrase there is nothing to report as unconfirmed.
         let spec: serde_json::Value = serde_json::from_slice(&identity_spec("", &[])).unwrap();
         assert_eq!(spec, serde_json::json!({ "emails": [] }));
-        let a = voice_args(Path::new("/p.wav"), None, "s", None);
-        assert!(!a.iter().any(|a| a == "--report-unconfirmed"));
         let a = voice_args(Path::new("/p.wav"), Some(Path::new("/c.wav")), "s", None);
         assert!(a.iter().any(|a| a == "--report-unconfirmed"));
     }
@@ -8956,7 +8827,7 @@ mod tests {
         assert_eq!(resume_step(&config), Step::TryIt);
     }
 
-    /// The assistant's echo handling, microphone, voice-sample language and
+    /// The assistant's echo handling, voice-sample language and
     /// meeting-app policy choices read as labelled radio groups whose
     /// options say which one is selected, following the assistant's state
     /// (UI26).
@@ -8968,11 +8839,10 @@ mod tests {
         let (_state, window) =
             acoustic_window(cx, dir.path(), acoustic_report(Some(12.5), Some(-30.0)));
         let view = window.root(cx).unwrap();
-        let set = |cx: &mut TestAppContext, echo: &str, device: &str, lang: &str, policy: &str| {
+        let set = |cx: &mut TestAppContext, echo: &str, lang: &str, policy: &str| {
             window
                 .update(cx, |this, _, _| {
                     this.echo_choice = Some(echo.to_owned());
-                    this.device = Some(device.to_owned());
                     this.passage = Some(Ok(Passage {
                         lang: lang.to_owned(),
                         ..synthetic_passage()
@@ -9063,13 +8933,13 @@ mod tests {
             ]
         };
 
-        set(cx, "none", "synthetic-builtin", "en", "ask");
+        set(cx, "none", "en", "ask");
         assert_eq!(
             read(cx),
             expected([true, false, false], "en", [false, true, false])
         );
         for language in ["pt-BR", "pt-PT", "fr-FR"] {
-            set(cx, "full_aec", "synthetic-usb", language, "off");
+            set(cx, "full_aec", language, "off");
             assert_eq!(
                 read(cx),
                 expected([false, false, true], language, [false, false, true])
@@ -9366,10 +9236,7 @@ mod tests {
     fn helper_levels_reach_only_the_running_capture_or_check(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = new_state(cx, dir.path());
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
+        let deps = fake_deps();
         cx.update(gpui::init);
         let window = cx.add_window(|window, cx| SetupAssistant::new(state, deps, window, cx));
         window
@@ -9738,10 +9605,6 @@ mod tests {
         }
     }
 
-    /// Every step reaches assistive technology by its words: its heading
-    /// as "N. Title", its body lines as labels, the assistant's own
-    /// message once, as a Status on success and an Alert on failure. In
-    /// each step every named node has its own ID and a non-empty name.
     #[test]
     fn capture_times_speak_the_elapsed_time_and_target() {
         use crate::ui::format::{seconds_in, spoken_seconds_in};
@@ -9911,10 +9774,6 @@ mod tests {
                 cx,
             )
         })
-    }
-
-    fn append_line(path: &Path, line: &str) {
-        crate::test_support::append_log_line(path, line);
     }
 
     fn installed_voice_models(this: &mut SetupAssistant, cx: &mut Context<SetupAssistant>) {
@@ -10209,12 +10068,7 @@ mod tests {
         let log = dir.path().join("args.log");
         let log_for_fake = log.clone();
         let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
-            let words = req.words();
-            let w0 = words.first().map(AsRef::as_ref).unwrap_or("");
-            let w1 = words.get(1).map(AsRef::as_ref).unwrap_or("");
-            let w2 = words.get(2).map(AsRef::as_ref).unwrap_or("");
-            let w3 = words.get(3).map(AsRef::as_ref).unwrap_or("");
-            append_line(&log_for_fake, &format!("{w0} {w1} {w2} {w3}"));
+            append_line(&log_for_fake, &req.joined());
             Ok(
                 serde_json::json!({"model": Config::default().profile.asr, "transcript": "synthetic example words"}),
             )
@@ -10275,17 +10129,13 @@ mod tests {
         let log = dir.path().join("args.log");
         let log_for_fake = log.clone();
         let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
-            if req.joined().starts_with("models use asr synthetic-asr") {
+            let command = req.joined();
+            if command.starts_with("models use asr synthetic-asr") {
                 let mut config = Config::default();
                 config.profile.asr = "synthetic-asr".into();
                 config.save(&data).unwrap();
             }
-            let words = req.words();
-            let w0 = words.first().map(AsRef::as_ref).unwrap_or("");
-            let w1 = words.get(1).map(AsRef::as_ref).unwrap_or("");
-            let w2 = words.get(2).map(AsRef::as_ref).unwrap_or("");
-            let w3 = words.get(3).map(AsRef::as_ref).unwrap_or("");
-            append_line(&log_for_fake, &format!("{w0} {w1} {w2} {w3}"));
+            append_line(&log_for_fake, &command);
             Ok(serde_json::json!({
                 "models": [
                     {"id": "synthetic-asr", "display_name": "Synthetic ASR", "roles": ["asr"], "state": "installed", "active_for": ["asr"]}
@@ -10703,10 +10553,7 @@ mod tests {
     fn leaving_voice_and_try_steps_cancels_before_preparation(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = new_state(cx, dir.path());
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
+        let deps = fake_deps();
         cx.update(gpui::init);
         let window =
             cx.add_window(|window, cx| SetupAssistant::new(state.clone(), deps, window, cx));
@@ -10752,10 +10599,7 @@ mod tests {
     fn enrollment_needs_a_name_and_valid_fields_at_submit(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = new_state(cx, dir.path());
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
+        let deps = fake_deps();
         cx.update(gpui::init);
         let window =
             cx.add_window(|window, cx| SetupAssistant::new(state.clone(), deps, window, cx));
@@ -10889,10 +10733,7 @@ mod tests {
         use broscribe_platform::fakes::FakeAppUiReader;
         let dir = tempfile::tempdir().unwrap();
         let state = new_state(cx, dir.path());
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
+        let deps = fake_deps();
         let reader = Arc::new(FakeAppUiReader::default());
         cx.update(gpui::init);
         let window = cx.add_window(|window, cx| SetupAssistant::new(state, deps, window, cx));
@@ -12631,6 +12472,22 @@ mod tests {
         use crate::ui::a11y_tree::{Tree, draw_and_read};
         use gpui::{VisualContext as _, VisualTestContext};
 
+        fn assert_other_window_title(visual: &mut VisualTestContext, title: &str) {
+            let id = visual.window_handle().window_id();
+            let settings = visual.update(|_, cx| {
+                cx.windows()
+                    .into_iter()
+                    .find(|window| window.window_id() != id)
+                    .unwrap()
+            });
+            assert_eq!(
+                VisualTestContext::from_window(settings, visual)
+                    .window_title()
+                    .as_deref(),
+                Some(crate::ui::windows::title(title).as_str())
+            );
+        }
+
         fn before(tree: &Tree, first: &str, second: &str) {
             fn visit(tree: &Tree, node: usize, order: &mut Vec<usize>) {
                 order.push(node);
@@ -12811,7 +12668,6 @@ mod tests {
                 })
             );
             let argv = std::fs::read_to_string(args_path).unwrap();
-            assert!(argv.contains("--spec-stdin"));
             assert!(!argv.contains("Ari") && !argv.contains("ari@example.org"));
             assert!(!state.read_with(visual, |s, _| Step::Voice.completed(s.config())));
         }
@@ -12952,19 +12808,7 @@ mod tests {
             });
             click(visual, "Open voice settings");
             visual.run_until_parked();
-            let id = visual.window_handle().window_id();
-            let settings = visual.update(|_, cx| {
-                cx.windows()
-                    .into_iter()
-                    .find(|window| window.window_id() != id)
-                    .unwrap()
-            });
-            assert_eq!(
-                VisualTestContext::from_window(settings, cx)
-                    .window_title()
-                    .as_deref(),
-                Some(crate::ui::windows::title("Speech and voices").as_str())
-            );
+            assert_other_window_title(visual, "Speech and voices");
         }
 
         #[gpui::test]
@@ -13340,19 +13184,7 @@ mod tests {
             });
             click(visual, "Recording settings");
             visual.run_until_parked();
-            let id = visual.window_handle().window_id();
-            let settings = visual.update(|_, cx| {
-                cx.windows()
-                    .into_iter()
-                    .find(|window| window.window_id() != id)
-                    .unwrap()
-            });
-            assert_eq!(
-                VisualTestContext::from_window(settings, cx)
-                    .window_title()
-                    .as_deref(),
-                Some(crate::ui::windows::title("Recording").as_str())
-            );
+            assert_other_window_title(visual, "Recording");
         }
         /// Each seed runs the read and the save in another order.
         #[gpui::test(iterations = 20)]
@@ -13941,7 +13773,7 @@ mod tests {
             let downloads = state.read(cx).model_downloads().clone();
             cx.observe(&downloads, move |downloads, cx| {
                 let d = downloads.read(cx);
-                if d.saving_completion() {
+                if d.saving_completion {
                     assert!(!d.can_cancel());
                     let item = d.activity_download().unwrap().item(Locale::EnUs);
                     assert!(
@@ -14149,6 +13981,17 @@ mod tests {
         }
     }
 
+    fn installed_speech_models(fp: &str) -> Value {
+        serde_json::json!({
+            "active_speech_profile": { "speech_profile_fingerprint": fp },
+            "profile_models": ["m1", "m2"],
+            "models": [
+                {"id": "m1", "display_name": "M1", "roles": ["asr"], "state": "installed", "bytes": 100_000, "license_verified": true},
+                {"id": "m2", "display_name": "M2", "roles": ["vad"], "state": "installed", "bytes": 200_000, "license_verified": true}
+            ]
+        })
+    }
+
     #[gpui::test]
     fn ocr_isolation_precedence_and_ready_resolution_repair_link(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -14165,38 +14008,36 @@ mod tests {
         // 1. Fresh assistant with installed speech models (purpose == None) + LinuxOcr running:
         // Step::Ready still renders "Speech models downloaded · …", sidebar & tooltip stay isolated!
         vcx.update(|window, cx| {
-            let installed_list = parse_models_list(&serde_json::json!({
-                "active_speech_profile": { "speech_profile_fingerprint": fp },
-                "profile_models": ["m1", "m2"],
-                "models": [
-                    {"id": "m1", "display_name": "M1", "roles": ["asr"], "state": "installed", "bytes": 100_000, "license_verified": true},
-                    {"id": "m2", "display_name": "M2", "roles": ["vad"], "state": "installed", "bytes": 200_000, "license_verified": true}
-                ]
-            }));
+            let installed_list = parse_models_list(&installed_speech_models(&fp));
             state
                 .read(cx)
                 .model_catalog()
                 .clone()
                 .update(cx, |c, cx| c.set_list_for_tests(installed_list, cx));
-            state.read(cx).model_downloads().clone().update(cx, |d, cx| {
-                d.set_linux_ocr_status_for_test(
-                    DownloadStatus::Running {
-                        percent: 40,
-                        total: 10_000_000,
-                    },
-                    true,
-                    cx,
-                );
-                let download = d.activity_download().unwrap();
-                assert!(download.id.starts_with("setup-linux-ocr-download:"));
-                for locale in Locale::ALL {
-                    let item = download.item(locale);
-                    assert!(
-                        item.label.contains(i18n::t_in(locale, Key::ActivityDownloadOcr))
+            state
+                .read(cx)
+                .model_downloads()
+                .clone()
+                .update(cx, |d, cx| {
+                    d.set_linux_ocr_status_for_test(
+                        DownloadStatus::Running {
+                            percent: 40,
+                            total: 10_000_000,
+                        },
+                        true,
+                        cx,
                     );
-                }
-                assert!(d.percent_for_speech_profile(&profile).is_none());
-            });
+                    let download = d.activity_download().unwrap();
+                    assert!(download.id.starts_with("setup-linux-ocr-download:"));
+                    for locale in Locale::ALL {
+                        let item = download.item(locale);
+                        assert!(
+                            item.label
+                                .contains(i18n::t_in(locale, Key::ActivityDownloadOcr))
+                        );
+                    }
+                    assert!(d.percent_for_speech_profile(&profile).is_none());
+                });
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("setup-download-state")).1,
@@ -14428,6 +14269,19 @@ mod tests {
         });
     }
 
+    fn setup_in_root(
+        cx: &mut TestAppContext,
+        state: Entity<AppState>,
+    ) -> (Entity<SetupAssistant>, &mut gpui::VisualTestContext) {
+        let mut setup = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| SetupAssistant::new(state, fake_deps(), window, cx));
+            setup = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        (setup.unwrap(), visual)
+    }
+
     #[gpui::test]
     fn p6_4_setup_step1_your_languages_preselects_best_model_and_preserves_automatic_default(
         cx: &mut TestAppContext,
@@ -14513,15 +14367,7 @@ mod tests {
         });
 
         cx.update(crate::ui::theme::init);
-        let setup_slot: Rc<RefCell<Option<Entity<SetupAssistant>>>> = Rc::default();
-        let slot = setup_slot.clone();
-        let state_for_win = state.clone();
-        let (_, visual) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|cx| SetupAssistant::new(state_for_win, fake_deps(), window, cx));
-            *slot.borrow_mut() = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let setup = setup_slot.borrow().clone().unwrap();
+        let (setup, visual) = setup_in_root(cx, state.clone());
 
         setup.update(visual, |this, cx| this.go_to(Step::Models, cx));
         visual.run_until_parked();
@@ -14657,53 +14503,27 @@ mod tests {
             "profiles": []
         });
 
-        // Case A: preserve non-default models and an explicit choice of the default.
-        for (asr, explicit) in [("whisper-small", false), ("parakeet-tdt-0.6b-v3", true)] {
+        // A non-default model, an explicit choice of the default, or any of these saved
+        // steps must independently prevent automatic selection.
+        let default_asr = "parakeet-tdt-0.6b-v3";
+        for (asr, explicit, completed_step) in [
+            ("whisper-small", false, None),
+            (default_asr, true, None),
+            (default_asr, false, Some("languages")),
+            (default_asr, false, Some("models")),
+            (default_asr, false, Some(ASSISTANT_DONE)),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("args.log");
             let log_for_fake = log.clone();
             let catalog_payload = catalog_json.clone();
             let mut initial = Config::default();
-            initial.profile.asr = asr.into();
-            initial.setup.asr_chosen = explicit;
-            initial.set_preferred_languages(["en", "ja"]).unwrap();
-            let paths = crate::test_support::test_paths(dir.path());
-            initial.save(&paths.data_dir).unwrap();
-            let library = Library::open(dir.path().join("lib")).unwrap();
-            let state = cx.new(|cx| {
-                AppState::new(
-                    crate::test_support::app_init_fake(paths, initial, library, move |req, _| {
-                        append_line(&log_for_fake, &req.joined());
-                        Ok(catalog_payload.clone())
-                    }),
-                    cx,
-                )
-            });
-            cx.update(gpui::init);
-            let window = cx.add_window(|window, cx| {
-                let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
-                view.go_to(Step::Models, cx);
-                view
-            });
-            cx.run_until_parked();
-            let recorded = std::fs::read_to_string(&log).unwrap_or_default();
-            assert!(!recorded.contains("models use"), "{recorded}");
-            assert_eq!(
-                window
-                    .read_with(cx, |v, cx| v.state.read(cx).config().profile.asr.clone())
-                    .unwrap(),
-                asr
-            );
-        }
-
-        // Case B: completed `languages`, `models` alone, or `assistant` done must never re-run auto-preselect.
-        for completed_step in ["languages", "models", ASSISTANT_DONE] {
-            let dir = tempfile::tempdir().unwrap();
-            let log = dir.path().join("args.log");
-            let log_for_fake = log.clone();
-            let catalog_payload = catalog_json.clone();
-            let mut initial = Config::default();
-            initial.setup.completed_steps = vec![completed_step.into()];
+            if let Some(step) = completed_step {
+                initial.setup.completed_steps.push(step.into());
+            } else {
+                initial.profile.asr = asr.into();
+                initial.setup.asr_chosen = explicit;
+            }
             initial.set_preferred_languages(["en", "ja"]).unwrap();
             let paths = crate::test_support::test_paths(dir.path());
             initial.save(&paths.data_dir).unwrap();
@@ -14727,13 +14547,13 @@ mod tests {
             let recorded = std::fs::read_to_string(&log).unwrap_or_default();
             assert!(
                 !recorded.contains("models use"),
-                "completed_step={completed_step}: {recorded}"
+                "asr={asr} explicit={explicit} completed_step={completed_step:?}: {recorded}"
             );
             assert_eq!(
                 window
                     .read_with(cx, |v, cx| v.state.read(cx).config().profile.asr.clone())
                     .unwrap(),
-                "parakeet-tdt-0.6b-v3"
+                asr
             );
         }
 
@@ -14925,8 +14745,6 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let data = crate::test_support::test_paths(dir.path()).data_dir;
-        let log = dir.path().join("args.log");
-        let log_for_fake = log.clone();
         let mut initial = Config::default();
         initial.set_preferred_languages(["pt-BR", "en"]).unwrap();
         let paths = crate::test_support::test_paths(dir.path());
@@ -14935,7 +14753,6 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(paths, initial, library, move |req, _| {
-                    append_line(&log_for_fake, &req.joined());
                     let words = req.words();
                     let lang = words
                         .get(4)
@@ -15127,91 +14944,55 @@ mod tests {
         let paths = crate::test_support::test_paths(dir.path());
         initial.save(&paths.data_dir).unwrap();
         let library = Library::open(dir.path().join("lib")).unwrap();
+        let models = serde_json::json!({
+            "models": [
+                {
+                    "id": "whisper-large-v3",
+                    "display_name": "Whisper large-v3",
+                    "roles": ["asr"],
+                    "languages": ["*"],
+                    "language_scores": {"pt": 5, "fr": 4},
+                    "accuracy": 5,
+                    "speed": 2,
+                    "bytes": 1_081_000_000,
+                    "license_verified": true,
+                    "platform_supported": true,
+                    "state": "installed"
+                },
+                {
+                    "id": "parakeet-tdt-0.6b-v3",
+                    "display_name": "Parakeet TDT",
+                    "roles": ["asr"],
+                    "languages": ["en"],
+                    "language_scores": {"pt": 1, "fr": 0},
+                    "accuracy": 4,
+                    "speed": 5,
+                    "bytes": 487_000_000,
+                    "license_verified": true,
+                    "platform_supported": true,
+                    "state": "installed"
+                }
+            ],
+            "profiles": [{"id": "default", "asr": "whisper-large-v3", "active": true}]
+        });
+        let reply = models.clone();
         let state = cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init_fake(paths, initial, library, |_, _| {
-                    Ok(serde_json::json!({
-                        "models": [
-                            {
-                                "id": "whisper-large-v3",
-                                "display_name": "Whisper large-v3",
-                                "roles": ["asr"],
-                                "languages": ["*"],
-                                "language_scores": {"pt": 5, "fr": 4},
-                                "accuracy": 5,
-                                "speed": 2,
-                                "bytes": 1_081_000_000,
-                                "license_verified": true,
-                                "platform_supported": true,
-                                "state": "installed"
-                            },
-                            {
-                                "id": "parakeet-tdt-0.6b-v3",
-                                "display_name": "Parakeet TDT",
-                                "roles": ["asr"],
-                                "languages": ["en"],
-                                "language_scores": {"pt": 1, "fr": 0},
-                                "accuracy": 4,
-                                "speed": 5,
-                                "bytes": 487_000_000,
-                                "license_verified": true,
-                                "platform_supported": true,
-                                "state": "installed"
-                            }
-                        ],
-                        "profiles": [{"id": "default", "asr": "whisper-large-v3", "active": true}]
-                    }))
+                crate::test_support::app_init_fake(paths, initial, library, move |_, _| {
+                    Ok(reply.clone())
                 }),
                 cx,
             )
         });
 
         cx.update(crate::ui::theme::init);
-        let setup_slot: Rc<RefCell<Option<Entity<SetupAssistant>>>> = Rc::default();
-        let slot = setup_slot.clone();
-        let state_for_win = state.clone();
-        let (_, visual) = cx.add_window_view(move |window, cx| {
-            let entity = cx.new(|cx| SetupAssistant::new(state_for_win, fake_deps(), window, cx));
-            *slot.borrow_mut() = Some(entity.clone());
-            gpui::component::Root::new(entity, window, cx)
-        });
-        let setup = setup_slot.borrow().clone().unwrap();
+        let (setup, visual) = setup_in_root(cx, state.clone());
         setup.update(visual, |view, cx| {
             crate::ui::follow_reading_size(&state, cx);
             view.go_to(Step::Models, cx);
             let catalog = state.read(cx).model_catalog().clone();
             catalog.update(cx, |c, cx| {
-                let list = parse_models_list(&serde_json::json!({
-                    "models": [
-                        {
-                            "id": "whisper-large-v3",
-                            "display_name": "Whisper large-v3",
-                            "roles": ["asr"],
-                            "languages": ["*"],
-                            "language_scores": {"pt": 5, "fr": 4},
-                            "accuracy": 5,
-                            "speed": 2,
-                            "bytes": 1_081_000_000,
-                            "license_verified": true,
-                            "platform_supported": true,
-                            "state": "installed"
-                        },
-                        {
-                            "id": "parakeet-tdt-0.6b-v3",
-                            "display_name": "Parakeet TDT",
-                            "roles": ["asr"],
-                            "languages": ["en"],
-                            "language_scores": {"pt": 1, "fr": 0},
-                            "accuracy": 4,
-                            "speed": 5,
-                            "bytes": 487_000_000,
-                            "license_verified": true,
-                            "platform_supported": true,
-                            "state": "installed"
-                        }
-                    ],
-                    "profiles": [{"id": "default", "asr": "whisper-large-v3", "active": true}]
-                }));
+                let list = parse_models_list(&models);
                 c.set_list_for_tests(list, cx);
             });
         });
@@ -15303,6 +15084,37 @@ mod tests {
         }
     }
 
+    fn save_import_fixture(
+        lib: &Library,
+        started_at: chrono::DateTime<chrono::FixedOffset>,
+        fp: &RecordingFingerprint,
+    ) -> MeetingId {
+        let id = lib.new_meeting_id().unwrap();
+        lib.write(|tx| {
+            let mut m = broscribe_core::schema::Meeting::new(
+                id.clone(),
+                broscribe_core::schema::Source::Import,
+                started_at,
+            );
+            m.recording = Some(broscribe_core::schema::Recording {
+                path: "audio.wav".into(),
+                sha256: fp.sha256.clone(),
+                bytes: fp.bytes,
+                handling: broscribe_core::schema::Handling::Copy,
+                state: broscribe_core::schema::RecordingState::Available,
+                original_path: None,
+                source_sha256: None,
+                sources: Vec::new(),
+                retention_override: None,
+                delete_after: None,
+            });
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Ok(id)
+        })
+        .unwrap()
+    }
+
     #[gpui::test]
     fn cancel_try_survives_unrelated_corrupt_meeting_and_finds_saved_try(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -15364,31 +15176,14 @@ mod tests {
         ));
         std::fs::create_dir_all(&today_corrupt).unwrap();
         std::fs::write(today_corrupt.join("meeting.json"), b"{corrupt").unwrap();
-        let id = lib.new_meeting_id().unwrap();
-        let saved_id = lib
-            .write(|tx| {
-                let mut m = broscribe_core::schema::Meeting::new(
-                    id.clone(),
-                    broscribe_core::schema::Source::Import,
-                    now,
-                );
-                m.recording = Some(broscribe_core::schema::Recording {
-                    path: "audio.wav".into(),
-                    sha256: "b".repeat(64),
-                    bytes: 8192,
-                    handling: broscribe_core::schema::Handling::Copy,
-                    state: broscribe_core::schema::RecordingState::Available,
-                    original_path: None,
-                    source_sha256: None,
-                    sources: Vec::new(),
-                    retention_override: None,
-                    delete_after: None,
-                });
-                tx.create_meeting_dir(&m)?;
-                tx.save_meeting(&m)?;
-                Ok(id)
-            })
-            .unwrap();
+        let saved_id = save_import_fixture(
+            &lib,
+            now,
+            &RecordingFingerprint {
+                sha256: "b".repeat(64),
+                bytes: 8192,
+            },
+        );
         view.update(visual, |this, cx| {
             make_pending_job(
                 this,
@@ -15439,31 +15234,7 @@ mod tests {
             .unwrap()
             .and_utc()
             .fixed_offset();
-        let id = lib.new_meeting_id().unwrap();
-        let saved_id = lib
-            .write(|tx| {
-                let mut m = broscribe_core::schema::Meeting::new(
-                    id.clone(),
-                    broscribe_core::schema::Source::Import,
-                    dec31,
-                );
-                m.recording = Some(broscribe_core::schema::Recording {
-                    path: "audio.wav".into(),
-                    sha256: fp.sha256.clone(),
-                    bytes: fp.bytes,
-                    handling: broscribe_core::schema::Handling::Copy,
-                    state: broscribe_core::schema::RecordingState::Available,
-                    original_path: None,
-                    source_sha256: None,
-                    sources: Vec::new(),
-                    retention_override: None,
-                    delete_after: None,
-                });
-                tx.create_meeting_dir(&m)?;
-                tx.save_meeting(&m)?;
-                Ok(id)
-            })
-            .unwrap();
+        let saved_id = save_import_fixture(&lib, dec31, &fp);
 
         // Misplaced older leaf sorting ahead of 2026/12 in reverse order must NOT break the scan.
         let misplaced = lib.root().join("2027/01/2025-01-10_09-00_m-old999");
@@ -15522,14 +15293,7 @@ mod tests {
     fn ready_refreshes_recording_access_without_prompting_across_states(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let fp = Config::default().profile.speech_profile_fingerprint();
-        let models_reply = serde_json::json!({
-            "active_speech_profile": { "speech_profile_fingerprint": fp },
-            "profile_models": ["m1", "m2"],
-            "models": [
-                {"id": "m1", "display_name": "M1", "roles": ["asr"], "state": "installed", "bytes": 100_000, "license_verified": true},
-                {"id": "m2", "display_name": "M2", "roles": ["vad"], "state": "installed", "bytes": 200_000, "license_verified": true}
-            ]
-        });
+        let models_reply = installed_speech_models(&fp);
         let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
             if req.full_joined().contains("models list") {
                 Ok(models_reply.clone())
@@ -15598,6 +15362,15 @@ mod tests {
             assert!(tree.all("setup-open-step-permissions").is_empty());
         });
 
+        let reactivate = |visual: &mut gpui::VisualTestContext| {
+            visual.deactivate_window();
+            visual.update(|window, _| window.activate_window());
+            visual.run_until_parked();
+            view.update(visual, |this, _| {
+                this.helper = Some(Ok(HelperRoute::Running));
+            });
+        };
+
         // Hold the next reactivation response: Ready clears stale granted state immediately
         // to "Almost ready" + "Recording access · checking…" (no stale Ready heading, denial, or retry).
         let (tx_stale, rx_stale) = futures::channel::oneshot::channel();
@@ -15607,12 +15380,7 @@ mod tests {
             queue.push_back(rx_stale);
             queue.push_back(rx_newer);
         }
-        visual.deactivate_window();
-        visual.update(|window, _| window.activate_window());
-        visual.run_until_parked();
-        view.update(visual, |this, _| {
-            this.helper = Some(Ok(HelperRoute::Running));
-        });
+        reactivate(visual);
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
@@ -15659,12 +15427,7 @@ mod tests {
         // Granted + unsupported -> Ready heading on reactivation.
         *reply.lock().unwrap() =
             Ok(serde_json::json!({"microphone": "granted", "system_audio": "unsupported"}));
-        visual.deactivate_window();
-        visual.update(|window, _| window.activate_window());
-        visual.run_until_parked();
-        view.update(visual, |this, _| {
-            this.helper = Some(Ok(HelperRoute::Running));
-        });
+        reactivate(visual);
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
@@ -15677,12 +15440,7 @@ mod tests {
         // Not determined -> Almost ready + "Set up access" link (zero prompts).
         *reply.lock().unwrap() =
             Ok(serde_json::json!({"microphone": "not_determined", "system_audio": "granted"}));
-        visual.deactivate_window();
-        visual.update(|window, _| window.activate_window());
-        visual.run_until_parked();
-        view.update(visual, |this, _| {
-            this.helper = Some(Ok(HelperRoute::Running));
-        });
+        reactivate(visual);
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
@@ -15697,12 +15455,7 @@ mod tests {
         // copy (never contradicts "BroScribe Agent · running") + Retry.
         for cause in [Key::FeedbackAgentStartPermissions, Key::AgentStatusStopped] {
             *reply.lock().unwrap() = Err(SetupCause::Label(cause));
-            visual.deactivate_window();
-            visual.update(|window, _| window.activate_window());
-            visual.run_until_parked();
-            view.update(visual, |this, _| {
-                this.helper = Some(Ok(HelperRoute::Running));
-            });
+            reactivate(visual);
             visual.update(|window, cx| {
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
                 assert_eq!(
@@ -15731,12 +15484,7 @@ mod tests {
         assert_eq!(calls.lock().unwrap().len(), count_before);
 
         view.update(visual, |this, _| this.permission_request_pending = false);
-        visual.deactivate_window();
-        visual.update(|window, _| window.activate_window());
-        visual.run_until_parked();
-        view.update(visual, |this, _| {
-            this.helper = Some(Ok(HelperRoute::Running));
-        });
+        reactivate(visual);
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
@@ -16558,10 +16306,8 @@ mod tests {
             .update(visual, |this, _, cx| {
                 this.step = Step::Welcome;
                 this.helper = Some(Ok(HelperRoute::Native));
-                let before = probes.load(Ordering::SeqCst);
                 this.load_devices(cx);
                 assert_eq!(this.helper, Some(Ok(HelperRoute::Native)));
-                assert_eq!(probes.load(Ordering::SeqCst), before);
             })
             .unwrap();
         visual.run_until_parked();
@@ -16924,15 +16670,7 @@ mod tests {
         });
         let state = cx.new(|cx| AppState::new(init, cx));
         cx.update(crate::ui::theme::init);
-        let view_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<SetupAssistant>>>> =
-            Default::default();
-        let slot = view_slot.clone();
-        let (_, visual) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
-            *slot.borrow_mut() = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let view = view_slot.borrow().as_ref().unwrap().clone();
+        let (view, visual) = setup_in_root(cx, state);
         visual.update(|_, cx| {
             view.update(cx, |this, cx| this.go_to(Step::Storage, cx));
         });

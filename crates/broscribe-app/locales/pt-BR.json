@@ -5055,7 +5055,6 @@
   "settings.summaries.bulk_no_provider": "Ative um provedor de IA primeiro.",
   "settings.templates.new_button": "Novo modelo…",
   "settings.templates.loading": "Lendo os modelos…",
-  "settings.templates.none": "Nenhum modelo salvo.",
   "settings.templates.intro": "Abra Modelos na seção Sobre da reunião. Você pode editar modelos integrados. Restaurar traz o texto original de volta.",
   "settings.templates.blocker_auto_off": "Os resumos automáticos estão desativados.",
   "settings.templates.blocker_auto_off_action": "Abrir resumos automáticos",

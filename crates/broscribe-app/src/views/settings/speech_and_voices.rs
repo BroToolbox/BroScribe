@@ -10,8 +10,8 @@ use crate::ui::kit::Textarea;
 use super::render::{settings_card, settings_card_row, settings_group, settings_section};
 use super::*;
 
-fn saved_word_tooltip(word: String) -> gpui::component::tooltip::Tooltip {
-    gpui::component::tooltip::Tooltip::new(word)
+pub(super) fn wrapped_tooltip(text: String) -> gpui::component::tooltip::Tooltip {
+    gpui::component::tooltip::Tooltip::new(text)
         .max_w(rems(22.5))
         .whitespace_normal()
 }
@@ -268,7 +268,7 @@ impl SettingsView {
                             .min_w_0()
                             .truncate()
                             .tooltip(move |window, cx| {
-                                saved_word_tooltip(tooltip.clone()).build(window, cx)
+                                wrapped_tooltip(tooltip.clone()).build(window, cx)
                             })
                             .child(word.clone());
                         kit::tag_chip(label, cx)
@@ -388,7 +388,7 @@ mod tests {
 
     #[test]
     fn saved_word_tooltip_width_scales_with_text_size() {
-        let mut tooltip = saved_word_tooltip("Acorn Labs".into());
+        let mut tooltip = wrapped_tooltip("Acorn Labs".into());
         assert_eq!(
             tooltip.style().max_size.width,
             Some(gpui::rems(22.5).into())

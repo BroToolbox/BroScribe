@@ -5262,7 +5262,6 @@
   "settings.summaries.bulk_no_provider": "Turn on an AI provider first.",
   "settings.templates.new_button": "New template…",
   "settings.templates.loading": "Reading the templates…",
-  "settings.templates.none": "No templates saved.",
   "settings.templates.intro": "Open Templates in the meeting's About section. You can edit built-in templates. Reset restores their original text.",
   "settings.templates.blocker_auto_off": "Automatic summaries are off.",
   "settings.templates.blocker_auto_off_action": "Open automatic summaries",

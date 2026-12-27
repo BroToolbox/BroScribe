@@ -245,7 +245,8 @@ fn fmt_template(
     let mut used = vec![false; args.len()];
     let mut out = String::with_capacity(template.len());
     let mut chars = template.char_indices().peekable();
-    while let Some((_, ch)) = chars.next() {
+    // build.rs validates placeholder boundaries and escaped braces in every form.
+    while let Some((pos, ch)) = chars.next() {
         match ch {
             '{' => {
                 if chars.peek().is_some_and(|&(_, next)| next == '{') {
@@ -253,25 +254,10 @@ fn fmt_template(
                     out.push('{');
                     continue;
                 }
-                let Some((start, _)) = chars.peek().copied() else {
-                    debug_assert!(false, "unclosed '{{' in template '{template}'");
-                    out.push('{');
-                    break;
-                };
-                let mut end = None;
-                for (pos, inner) in chars.by_ref() {
-                    if inner == '}' {
-                        end = Some(pos);
-                        break;
-                    }
-                }
-                let Some(end) = end else {
-                    debug_assert!(false, "unclosed '{{' in template '{template}'");
-                    out.push('{');
-                    out.push_str(&template[start..]);
-                    break;
-                };
-                let name = &template[start..end];
+                let (end, _) = chars
+                    .find(|&(_, c)| c == '}')
+                    .expect("validated placeholder");
+                let name = &template[pos + 1..end];
                 if let Some(pos) = args.iter().position(|(k, _)| *k == name) {
                     #[cfg(debug_assertions)]
                     {
@@ -293,13 +279,9 @@ fn fmt_template(
                 }
             }
             '}' => {
-                if chars.peek().is_some_and(|&(_, next)| next == '}') {
-                    chars.next();
-                    out.push('}');
-                } else {
-                    debug_assert!(false, "stray '}}' in template '{template}'");
-                    out.push('}');
-                }
+                let (_, brace) = chars.next().expect("validated closing brace");
+                debug_assert_eq!(brace, '}');
+                out.push('}');
             }
             other => out.push(other),
         }

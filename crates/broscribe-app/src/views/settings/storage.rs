@@ -215,7 +215,6 @@ impl SettingsView {
                 },
             ))
             .children(self.setting_notice("retention-days", cx))
-            .children(self.setting_notice("retention", cx))
             .child(settings_group(cx).child(self.render_apply_retention(cx)));
         content
             .child(library_card)
@@ -513,7 +512,6 @@ impl SettingsView {
             }
         };
         let has_segments = !segments.is_empty();
-        let non_zero_bar = segments.iter().any(|(_, _, _, bytes)| *bytes > 0);
         kit::stack()
             .items_stretch()
             .gap(kit::SPACE_2)
@@ -555,18 +553,16 @@ impl SettingsView {
                             .rounded_full()
                             .bg(cx.theme().muted)
                             .overflow_hidden()
-                            .when(non_zero_bar, |bar| {
-                                bar.children(segments.iter().filter(|(_, _, _, b)| *b > 0).map(
-                                    |(_, color, _, bytes)| {
-                                        div()
-                                            .flex_grow(*bytes as f32)
-                                            .flex_basis(px(0.))
-                                            .min_w(px(4.))
-                                            .h_full()
-                                            .bg(*color)
-                                    },
-                                ))
-                            }),
+                            .children(segments.iter().filter(|(_, _, _, b)| *b > 0).map(
+                                |(_, color, _, bytes)| {
+                                    div()
+                                        .flex_grow(*bytes as f32)
+                                        .flex_basis(px(0.))
+                                        .min_w(px(4.))
+                                        .h_full()
+                                        .bg(*color)
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -1269,7 +1265,6 @@ mod tests {
             assert_eq!(tree.read(tree.find("storage-disk-use-total")).1, "1.0 GB");
             let models_line = tree.read(tree.find("storage-disk-use-models-label")).1;
             assert_eq!(models_line, "Models: 2.0 GB · 20 GB free on its disk");
-            assert!(!models_line.contains("other disk"), "{models_line}");
             assert!(tree.all("storage-disk-legend-models").is_empty());
         });
 

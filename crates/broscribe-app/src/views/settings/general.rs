@@ -792,10 +792,9 @@ mod tests {
             view.set_theme_choice(ThemeChoice::Dark, cx);
         });
         visual.run_until_parked();
-        assert_eq!(
-            Config::load(&data_dir).unwrap().app.language,
-            AppLanguage::Unknown("es-ES".into())
-        );
+        let saved = Config::load(&data_dir).unwrap();
+        assert_eq!(saved.appearance.theme, ThemeChoice::Dark);
+        assert_eq!(saved.app.language, AppLanguage::Unknown("es-ES".into()));
         assert!(
             std::fs::read_to_string(Config::path(&data_dir))
                 .unwrap()
@@ -897,18 +896,26 @@ mod tests {
                 }
             });
             let content = visual.debug_bounds("settings-page-content").unwrap();
-            let reading_size = visual.update(|window, _| {
-                gpui::base::test_support::snapshots(window)
-                    .into_iter()
-                    .find(|node| {
-                        node.role() == Some(Role::ComboBox)
-                            && node
-                                .path()
-                                .last()
-                                .is_some_and(|part| part.to_string() == "settings-reading-size")
-                    })
-                    .expect("settings-reading-size combo box")
-                    .bounds()
+            let (reading_size, theme, combo) = visual.update(|window, _| {
+                let nodes = gpui::base::test_support::snapshots(window);
+                let bounds = |role, id: &str| {
+                    nodes
+                        .iter()
+                        .find(|node| {
+                            node.role() == Some(role)
+                                && node
+                                    .path()
+                                    .last()
+                                    .is_some_and(|part| part.to_string() == id)
+                        })
+                        .unwrap_or_else(|| panic!("{locale:?}: missing {id}"))
+                        .bounds()
+                };
+                (
+                    bounds(Role::ComboBox, "settings-reading-size"),
+                    bounds(Role::RadioGroup, "settings-theme"),
+                    bounds(Role::ComboBox, "app-language"),
+                )
             });
             let sidebar = visual.debug_bounds("settings-sidebar-pages").unwrap();
             assert!(
@@ -919,36 +926,10 @@ mod tests {
                 reading_size.size.width > px(0.) && reading_size.size.height > px(0.),
                 "{locale:?}: empty reading size bounds {reading_size:?}"
             );
-            let theme = visual.update(|window, _| {
-                gpui::base::test_support::snapshots(window)
-                    .into_iter()
-                    .find(|node| {
-                        node.role() == Some(Role::RadioGroup)
-                            && node
-                                .path()
-                                .last()
-                                .is_some_and(|part| part.to_string() == "settings-theme")
-                    })
-                    .expect("settings-theme segmented group")
-                    .bounds()
-            });
             assert!(
                 theme.left() >= content.left() && theme.right() <= content.right(),
                 "{locale:?}: theme {theme:?} exceeds {content:?}"
             );
-            let combo = visual.update(|window, _| {
-                gpui::base::test_support::snapshots(window)
-                    .into_iter()
-                    .find(|node| {
-                        node.role() == Some(Role::ComboBox)
-                            && node
-                                .path()
-                                .last()
-                                .is_some_and(|part| part.to_string() == "app-language")
-                    })
-                    .expect("app-language combo box")
-                    .bounds()
-            });
             assert!(
                 combo.left() >= content.left() && combo.right() <= content.right(),
                 "{locale:?}: app-language {combo:?} exceeds {content:?}"
@@ -1036,6 +1017,19 @@ mod tests {
             );
         });
 
+        fn language_options(tree: &crate::ui::a11y_tree::Tree) -> Vec<&str> {
+            let list_ix = tree
+                .nodes
+                .iter()
+                .position(|node| node.role == "List" && node.name == "Add a language…")
+                .expect("Add a language… open list");
+            tree.subtree(list_ix)
+                .into_iter()
+                .filter(|&ix| tree.nodes[ix].role == "ListItem")
+                .map(|ix| tree.nodes[ix].name.as_str())
+                .collect()
+        }
+
         let open_add_list = |visual: &mut gpui::VisualTestContext| {
             let add_bounds = visual.update(|window, cx| {
                 crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -1058,17 +1052,7 @@ mod tests {
         open_add_list(visual);
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            let list_ix = tree
-                .nodes
-                .iter()
-                .position(|node| node.role == "List" && node.name == "Add a language…")
-                .expect("Add a language… open list");
-            let names: Vec<&str> = tree
-                .subtree(list_ix)
-                .into_iter()
-                .filter(|&ix| tree.nodes[ix].role == "ListItem")
-                .map(|ix| tree.nodes[ix].name.as_str())
-                .collect();
+            let names = language_options(&tree);
             assert!(!names.contains(&"Automatic"));
             assert!(!names.contains(&"Français · French"));
         });
@@ -1088,17 +1072,7 @@ mod tests {
         visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            let list_ix = tree
-                .nodes
-                .iter()
-                .position(|node| node.role == "List" && node.name == "Add a language…")
-                .expect("Add a language… filtered list");
-            let names: Vec<&str> = tree
-                .subtree(list_ix)
-                .into_iter()
-                .filter(|&ix| tree.nodes[ix].role == "ListItem")
-                .map(|ix| tree.nodes[ix].name.as_str())
-                .collect();
+            let names = language_options(&tree);
             assert!(
                 !names.contains(&"Português (Brasil) · Portuguese (Brazil)"),
                 "{names:?}"
@@ -1127,28 +1101,27 @@ mod tests {
         });
 
         // Keyboard focus follows "Move yue-Hant earlier" when promoted twice to index 0.
-        for _ in 0..32 {
-            let focused = visual.update(|window, cx| {
-                crate::ui::a11y_tree::draw_and_read(window, cx);
-                button_snapshot(window, "settings-your-languages-move-yue-Hant")
-                    .and_then(|n| n.focused())
-                    == Some(true)
-            });
-            if focused {
-                break;
+        let tab_to = |visual: &mut gpui::VisualTestContext, id: &str| {
+            let focused = |visual: &mut gpui::VisualTestContext| {
+                visual.update(|window, cx| {
+                    crate::ui::a11y_tree::draw_and_read(window, cx);
+                    button_snapshot(window, id).and_then(|n| n.focused())
+                })
+            };
+            for _ in 0..32 {
+                if focused(visual) == Some(true) {
+                    break;
+                }
+                visual.simulate_keystrokes("tab");
+                visual.run_until_parked();
             }
-            visual.simulate_keystrokes("tab");
-            visual.run_until_parked();
-        }
-        visual.update(|window, cx| {
-            crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
-                button_snapshot(window, "settings-your-languages-move-yue-Hant")
-                    .and_then(|n| n.focused()),
+                focused(visual),
                 Some(true),
-                "tab navigation should reach Move yue-Hant earlier"
+                "tab navigation should reach {id}"
             );
-        });
+        };
+        tab_to(visual, "settings-your-languages-move-yue-Hant");
         let press_enter = |visual: &mut gpui::VisualTestContext| {
             let keystroke = gpui::Keystroke::parse("enter").unwrap();
             visual.simulate_event(gpui::KeyDownEvent {
@@ -1202,28 +1175,7 @@ mod tests {
         });
 
         // Removing chips via keyboard preserves focus on the neighbor chip and then moves to Add.
-        for _ in 0..32 {
-            let focused = visual.update(|window, cx| {
-                crate::ui::a11y_tree::draw_and_read(window, cx);
-                button_snapshot(window, "settings-your-languages-remove-fr")
-                    .and_then(|n| n.focused())
-                    == Some(true)
-            });
-            if focused {
-                break;
-            }
-            visual.simulate_keystrokes("tab");
-            visual.run_until_parked();
-        }
-        visual.update(|window, cx| {
-            crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                button_snapshot(window, "settings-your-languages-remove-fr")
-                    .and_then(|n| n.focused()),
-                Some(true),
-                "tab navigation should reach Remove French"
-            );
-        });
+        tab_to(visual, "settings-your-languages-remove-fr");
         press_enter(visual);
         assert_eq!(
             Config::load(&data_dir)

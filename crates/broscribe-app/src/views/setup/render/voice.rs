@@ -134,7 +134,6 @@ impl SetupAssistant {
             .unwrap_or_default()
     }
 
-    /// The in-app capture's microphones as one radio group.
     fn mic_choices(&self, devices: &[AudioDevice], cx: &Context<Self>) -> impl IntoElement {
         let options = devices
             .iter()

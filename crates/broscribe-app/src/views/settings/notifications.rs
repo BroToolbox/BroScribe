@@ -186,21 +186,7 @@ impl SettingsView {
         let platform = opener.host_platform();
         let status =
             super::permission_status_badge_for_notifications(self.notifications_permission);
-        let (tone, badge_key) = match status {
-            super::PermissionStatusBadge::Allowed => {
-                (kit::BadgeTone::Strong, Key::SettingsRecordingPermAllowed)
-            }
-            super::PermissionStatusBadge::NotAllowed => (
-                kit::BadgeTone::Attention,
-                Key::SettingsRecordingPermNotAllowed,
-            ),
-            super::PermissionStatusBadge::NotAsked => {
-                (kit::BadgeTone::Quiet, Key::SettingsRecordingPermNotAsked)
-            }
-            super::PermissionStatusBadge::Unknown => {
-                (kit::BadgeTone::Quiet, Key::SettingsRecordingPermUnknown)
-            }
-        };
+        let (tone, badge_key) = status.tone_and_key();
         let badge_words = i18n::t_in(locale, badge_key);
         let open_key = match platform {
             HostPlatform::MacOs => Key::SettingsRecordingOpenSystemSettings,

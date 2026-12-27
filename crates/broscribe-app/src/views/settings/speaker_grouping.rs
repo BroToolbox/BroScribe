@@ -96,6 +96,18 @@ impl SpeakerGroupingEditor {
         self.in_flight_model.as_deref() == Some(self.model.as_str())
     }
 
+    fn effective(&self) -> SpeakerGrouping {
+        self.pending_saves
+            .get(&self.model)
+            .map(|(saved, _)| *saved)
+            .or_else(|| {
+                self.same_model_in_flight()
+                    .then_some(self.last_dispatched)
+                    .flatten()
+            })
+            .unwrap_or(self.saved)
+    }
+
     pub(super) fn sync(
         &mut self,
         model: String,
@@ -160,8 +172,12 @@ impl SpeakerGroupingEditor {
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<SettingsView>) {
-        let locale = i18n::locale(cx);
         self.custom_open = self.saved.preset == SpeakerGroupingPreset::Custom;
+        self.write_saved_values(window, cx);
+    }
+
+    fn write_saved_values(&self, window: &mut Window, cx: &mut Context<SettingsView>) {
+        let locale = i18n::locale(cx);
         self.suggest.update(cx, |input, cx| {
             input.set_value(percent_in(locale, self.saved.merge), window, cx)
         });
@@ -181,13 +197,7 @@ impl SpeakerGroupingEditor {
             || (is_unedited_value(&self.suggest.read(cx).value(), self.saved.merge)
                 && is_unedited_value(&self.automatic.read(cx).value(), self.saved.auto_merge))
         {
-            let locale = i18n::locale(cx);
-            self.suggest.update(cx, |input, cx| {
-                input.set_value(percent_in(locale, self.saved.merge), window, cx)
-            });
-            self.automatic.update(cx, |input, cx| {
-                input.set_value(percent_in(locale, self.saved.auto_merge), window, cx);
-            });
+            self.write_saved_values(window, cx);
         }
     }
 
@@ -382,7 +392,6 @@ impl SettingsView {
     pub(super) fn defer_exit_if_speaker_grouping_saving(
         &mut self,
         window: &mut Window,
-        _cx: &mut Context<Self>,
         on_resolved: super::SettingsExit,
     ) -> bool {
         if self.saving.contains(CONTROL) || !self.speaker_grouping.pending_saves.is_empty() {
@@ -423,20 +432,7 @@ impl SettingsView {
             }
             return;
         };
-        let model = &self.speaker_grouping.model;
-        let effective = self
-            .speaker_grouping
-            .pending_saves
-            .get(model)
-            .map(|(saved, _)| *saved)
-            .or_else(|| {
-                self.speaker_grouping
-                    .same_model_in_flight()
-                    .then_some(self.speaker_grouping.last_dispatched)
-                    .flatten()
-            })
-            .unwrap_or(self.speaker_grouping.saved);
-        if grouping == effective {
+        if grouping == self.speaker_grouping.effective() {
             if !self.speaker_grouping_busy() && !self.speaker_grouping.unresolved_failure {
                 self.maybe_switch_library(cx);
             }
@@ -549,12 +545,10 @@ impl SettingsView {
         revision: u64,
         cx: &mut Context<Self>,
     ) {
-        if !self.begin_save(CONTROL, cx) {
-            self.speaker_grouping
-                .pending_saves
-                .insert(model, (grouping, revision));
-            return;
-        }
+        assert!(
+            self.begin_save(CONTROL, cx),
+            "speaker grouping save already in flight"
+        );
         let state_model = model.clone();
         if model == self.speaker_grouping.model {
             self.speaker_grouping.failed_revision = None;
@@ -628,30 +622,27 @@ impl SettingsView {
                 return None;
             }
         }
-        if !self.saving.contains(CONTROL) && self.speaker_grouping.pending_saves.is_empty() {
-            if let Some(cause) = self.speaker_grouping.drain_error.take() {
-                self.speaker_grouping.unresolved_failure = true;
-                if self.speaker_grouping.saved.preset == SpeakerGroupingPreset::Custom {
-                    self.speaker_grouping.custom_open = true;
-                }
-                if self
-                    .setting_notices
-                    .get(CONTROL)
-                    .is_none_or(|n| !n.is_error())
-                {
-                    self.finish_save_cause(CONTROL, Err(cause), cx);
-                }
-                if self.exit_on_speaker_grouping_save.take().is_some() {
-                    super::clear_pending_transitions(cx);
-                }
-                return None;
+        if let Some(cause) = self.speaker_grouping.drain_error.take() {
+            self.speaker_grouping.unresolved_failure = true;
+            if self.speaker_grouping.saved.preset == SpeakerGroupingPreset::Custom {
+                self.speaker_grouping.custom_open = true;
             }
-            self.speaker_grouping.unresolved_failure = false;
-            self.speaker_grouping.failed_revision = None;
-            self.maybe_switch_library(cx);
-            return self.exit_on_speaker_grouping_save.take();
+            if self
+                .setting_notices
+                .get(CONTROL)
+                .is_none_or(|n| !n.is_error())
+            {
+                self.finish_save_cause(CONTROL, Err(cause), cx);
+            }
+            if self.exit_on_speaker_grouping_save.take().is_some() {
+                super::clear_pending_transitions(cx);
+            }
+            return None;
         }
-        None
+        self.speaker_grouping.unresolved_failure = false;
+        self.speaker_grouping.failed_revision = None;
+        self.maybe_switch_library(cx);
+        self.exit_on_speaker_grouping_save.take()
     }
 
     fn reset_speaker_grouping_and_clear_failure(
@@ -704,17 +695,7 @@ impl SettingsView {
     pub(super) fn render_speaker_grouping(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = i18n::locale(cx);
         let editor = &self.speaker_grouping;
-        let effective = editor
-            .pending_saves
-            .get(&editor.model)
-            .map(|(saved, _)| *saved)
-            .or_else(|| {
-                editor
-                    .same_model_in_flight()
-                    .then_some(editor.last_dispatched)
-                    .flatten()
-            })
-            .unwrap_or(editor.saved);
+        let effective = editor.effective();
         let selected = if editor.custom_open {
             SpeakerGroupingPreset::Custom
         } else {
@@ -1324,7 +1305,7 @@ mod tests {
             let ready = view.update(cx, |v, cx| {
                 assert!(v.needs_quit_guard(cx));
                 assert!(v.has_unsaved_edits(cx));
-                v.prepare_to_quit(window, cx, record_exit)
+                v.prepare_to_leave(window, cx, record_exit)
             });
             assert!(
                 !ready,
@@ -1623,15 +1604,15 @@ mod tests {
         });
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
-        visual.update(|_, cx| {
-            let v = view.read(cx);
+        fn assert_recovered(v: &SettingsView) {
             assert!(!v.speaker_grouping_has_unresolved_failure());
             assert!(!v.setting_notices.contains_key(CONTROL));
             assert!(!matches!(
                 v.library_switch,
                 super::super::LibrarySwitch::Waiting(_)
             ));
-        });
+        }
+        visual.update(|_, cx| assert_recovered(view.read(cx)));
 
         // R6 Astra M1 & Opus Minor #1: failed preset save recovery via rendered controls and model switch.
         let (dir2, model2, state2, view2, visual2) =
@@ -1645,14 +1626,18 @@ mod tests {
             window.refresh();
         });
 
-        let inject_failure = |visual: &mut gpui::VisualTestContext,
-                              next_lib: std::path::PathBuf| {
+        fn inject_failure(
+            visual: &mut gpui::VisualTestContext,
+            view: &Entity<SettingsView>,
+            model: &str,
+            next_lib: std::path::PathBuf,
+        ) {
             visual.update(|window, cx| {
-                view2.update(cx, |v, cx| {
+                view.update(cx, |v, cx| {
                     v.speaker_grouping.custom_open = false;
                     v.library_switch = super::super::LibrarySwitch::Waiting(next_lib);
                     assert!(v.begin_save(CONTROL, cx));
-                    v.speaker_grouping.in_flight_model = Some(model2.clone());
+                    v.speaker_grouping.in_flight_model = Some(model.to_owned());
                     v.on_speaker_grouping_save_finished(
                         Err(super::super::setup::SetupCause::Label(
                             Key::FeedbackCauseSettings,
@@ -1661,7 +1646,7 @@ mod tests {
                     );
                     assert!(v.speaker_grouping_has_unresolved_failure());
                 });
-                view2.read(cx).page_scroll.scroll_to_top_of_item(
+                view.read(cx).page_scroll.scroll_to_top_of_item(
                     super::super::SpeechAndVoicesCard::Speakers.scroll_index(),
                 );
                 window.refresh();
@@ -1672,10 +1657,10 @@ mod tests {
                 );
                 tree.find("speaker-grouping-dismiss-error");
             });
-        };
+        }
 
         // 1) Rendered click on the already-checked Standard radio clears the failure.
-        inject_failure(visual2, dir2.path().join("other-lib-2"));
+        inject_failure(visual2, &view2, &model2, dir2.path().join("other-lib-2"));
         crate::ui::kit::dialog_gate::click(
             visual2,
             "speaker-grouping-standard",
@@ -1683,13 +1668,7 @@ mod tests {
         );
         visual2.run_until_parked();
         visual2.update(|_, cx| {
-            let v = view2.read(cx);
-            assert!(!v.speaker_grouping_has_unresolved_failure());
-            assert!(!v.setting_notices.contains_key(CONTROL));
-            assert!(!matches!(
-                v.library_switch,
-                super::super::LibrarySwitch::Waiting(_)
-            ));
+            assert_recovered(view2.read(cx));
             let data_dir = &state2.read(cx).paths().data_dir;
             assert_eq!(
                 Config::load(data_dir).unwrap().speaker_grouping(&model2),
@@ -1698,7 +1677,7 @@ mod tests {
         });
 
         // 1b) Keyboard Space on the already-checked Standard radio also clears the failure.
-        inject_failure(visual2, dir2.path().join("other-lib-2b"));
+        inject_failure(visual2, &view2, &model2, dir2.path().join("other-lib-2b"));
         visual2.update(|window, cx| {
             let focus = view2.read(cx).speaker_grouping.standard_focus.clone();
             focus.focus(window, cx);
@@ -1712,18 +1691,10 @@ mod tests {
         });
         visual2.simulate_event(gpui::KeyUpEvent { keystroke: space });
         visual2.run_until_parked();
-        visual2.update(|_, cx| {
-            let v = view2.read(cx);
-            assert!(!v.speaker_grouping_has_unresolved_failure());
-            assert!(!v.setting_notices.contains_key(CONTROL));
-            assert!(!matches!(
-                v.library_switch,
-                super::super::LibrarySwitch::Waiting(_)
-            ));
-        });
+        visual2.update(|_, cx| assert_recovered(view2.read(cx)));
 
         // 2) Rendered click on Dismiss clears failure, advances library switch, and focuses the saved radio.
-        inject_failure(visual2, dir2.path().join("other-lib-3"));
+        inject_failure(visual2, &view2, &model2, dir2.path().join("other-lib-3"));
         crate::ui::kit::dialog_gate::click(
             visual2,
             "speaker-grouping-dismiss-error",
@@ -1732,17 +1703,12 @@ mod tests {
         visual2.run_until_parked();
         visual2.update(|window, cx| {
             let v = view2.read(cx);
-            assert!(!v.speaker_grouping_has_unresolved_failure());
-            assert!(!v.setting_notices.contains_key(CONTROL));
+            assert_recovered(v);
             assert!(v.speaker_grouping.standard_focus.is_focused(window));
-            assert!(!matches!(
-                v.library_switch,
-                super::super::LibrarySwitch::Waiting(_)
-            ));
         });
 
         // 3) Rendered click on Custom radio opens Custom editor and clears failure.
-        inject_failure(visual2, dir2.path().join("other-lib-4"));
+        inject_failure(visual2, &view2, &model2, dir2.path().join("other-lib-4"));
         crate::ui::kit::dialog_gate::click(
             visual2,
             "speaker-grouping-custom",
@@ -1752,16 +1718,11 @@ mod tests {
         visual2.update(|_, cx| {
             let v = view2.read(cx);
             assert!(v.speaker_grouping.custom_open);
-            assert!(!v.speaker_grouping_has_unresolved_failure());
-            assert!(!v.setting_notices.contains_key(CONTROL));
-            assert!(!matches!(
-                v.library_switch,
-                super::super::LibrarySwitch::Waiting(_)
-            ));
+            assert_recovered(v);
         });
 
         // 4) Switching active speaker embedding model clears unresolved failure and advances library switch.
-        inject_failure(visual2, dir2.path().join("other-lib-5"));
+        inject_failure(visual2, &view2, &model2, dir2.path().join("other-lib-5"));
         let model_alt = "synthetic-model-alt".to_owned();
         let data_dir2 = state2.read_with(visual2, |s, _| s.paths().data_dir.clone());
         let (alt_cfg, ()) = Config::update(&data_dir2, |cfg| {
@@ -1785,27 +1746,7 @@ mod tests {
         // 5) Rendered click on Conservative retries saving Conservative and resolves library switch when done.
         let (dir3, model3, state3, view3, visual3) =
             custom_open_in_speech_and_voices(cx, SpeakerGrouping::STANDARD);
-        visual3.update(|window, cx| {
-            view3.update(cx, |v, cx| {
-                v.speaker_grouping.custom_open = false;
-                v.library_switch =
-                    super::super::LibrarySwitch::Waiting(dir3.path().join("other-lib-6"));
-                assert!(v.begin_save(CONTROL, cx));
-                v.speaker_grouping.in_flight_model = Some(model3.clone());
-                v.on_speaker_grouping_save_finished(
-                    Err(super::super::setup::SetupCause::Label(
-                        Key::FeedbackCauseSettings,
-                    )),
-                    cx,
-                );
-                assert!(v.speaker_grouping_has_unresolved_failure());
-            });
-            view3
-                .read(cx)
-                .page_scroll
-                .scroll_to_top_of_item(super::super::SpeechAndVoicesCard::Speakers.scroll_index());
-            window.refresh();
-        });
+        inject_failure(visual3, &view3, &model3, dir3.path().join("other-lib-6"));
         crate::ui::kit::dialog_gate::click(
             visual3,
             "speaker-grouping-conservative",
@@ -1813,13 +1754,7 @@ mod tests {
         );
         visual3.run_until_parked();
         visual3.update(|_, cx| {
-            let v = view3.read(cx);
-            assert!(!v.speaker_grouping_has_unresolved_failure());
-            assert!(!v.setting_notices.contains_key(CONTROL));
-            assert!(!matches!(
-                v.library_switch,
-                super::super::LibrarySwitch::Waiting(_)
-            ));
+            assert_recovered(view3.read(cx));
             let data_dir = &state3.read(cx).paths().data_dir;
             assert_eq!(
                 Config::load(data_dir).unwrap().speaker_grouping(&model3),
@@ -2053,39 +1988,48 @@ mod tests {
         let saved_custom = SpeakerGrouping::custom(Some(50.0), Some(80.0)).unwrap();
         let (dir, model, state, view, visual) = custom_open_in_speech_and_voices(cx, saved_custom);
 
-        visual.update(|window, cx| {
-            let suggest = view.read(cx).speaker_grouping.suggest.clone();
-            suggest.focus_handle(cx).focus(window, cx);
-            suggest.update(cx, |input, cx| input.set_value("", window, cx));
-        });
-        super::super::tests::draw_twice(visual);
-        visual.simulate_input("65");
-        visual.run_until_parked();
-        visual.update(|window, cx| {
-            let suggest = view.read(cx).speaker_grouping.suggest.clone();
-            assert!(suggest.focus_handle(cx).is_focused(window));
-            view.update(cx, |v, cx| {
-                v.cancel_speaker_grouping_debounce();
-                let rev = v.speaker_grouping.draft_revision;
-                v.library_switch =
-                    super::super::LibrarySwitch::Waiting(dir.path().join("switch-on-blur"));
-                assert!(v.begin_save(CONTROL, cx));
-                v.speaker_grouping.in_flight_model = Some(model.clone());
-                v.speaker_grouping.in_flight_revision = Some(rev);
-                v.on_speaker_grouping_save_finished(
-                    Err(super::super::setup::SetupCause::Label(
-                        Key::FeedbackCauseSettings,
-                    )),
-                    cx,
-                );
-                assert!(v.speaker_grouping_has_unresolved_failure());
-                assert_eq!(v.speaker_grouping.failed_revision, Some(rev));
+        let fail_draft = |visual: &mut gpui::VisualTestContext,
+                          input: &str,
+                          switch_on_blur: bool| {
+            visual.update(|window, cx| {
+                let suggest = view.read(cx).speaker_grouping.suggest.clone();
+                suggest.focus_handle(cx).focus(window, cx);
+                suggest.update(cx, |input, cx| input.set_value("", window, cx));
             });
+            super::super::tests::draw_twice(visual);
+            visual.simulate_input(input);
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let suggest = view.read(cx).speaker_grouping.suggest.clone();
+                assert!(suggest.focus_handle(cx).is_focused(window));
+                view.update(cx, |v, cx| {
+                    v.cancel_speaker_grouping_debounce();
+                    let rev = v.speaker_grouping.draft_revision;
+                    if switch_on_blur {
+                        v.library_switch =
+                            super::super::LibrarySwitch::Waiting(dir.path().join("switch-on-blur"));
+                    }
+                    assert!(v.begin_save(CONTROL, cx));
+                    v.speaker_grouping.in_flight_model = Some(model.clone());
+                    v.speaker_grouping.in_flight_revision = Some(rev);
+                    v.on_speaker_grouping_save_finished(
+                        Err(super::super::setup::SetupCause::Label(
+                            Key::FeedbackCauseSettings,
+                        )),
+                        cx,
+                    );
+                    assert!(v.speaker_grouping_has_unresolved_failure());
+                    assert_eq!(v.speaker_grouping.failed_revision, Some(rev));
+                });
+                if switch_on_blur {
+                    // Move focus away from the focused field (triggers InputEvent::Blur) before navigation.
+                    let other = view.read(cx).pane_focus.clone();
+                    other.focus(window, cx);
+                }
+            });
+        };
 
-            // Move focus away from the focused field (triggers InputEvent::Blur) before navigation.
-            let other = view.read(cx).pane_focus.clone();
-            other.focus(window, cx);
-        });
+        fail_draft(visual, "65", true);
         super::super::tests::draw_twice(visual);
         visual.run_until_parked();
         visual.update(|window, cx| {
@@ -2125,30 +2069,7 @@ mod tests {
         });
 
         // Explicit PressEnter retries an unchanged failed revision.
-        visual.update(|window, cx| {
-            let suggest = view.read(cx).speaker_grouping.suggest.clone();
-            suggest.focus_handle(cx).focus(window, cx);
-            suggest.update(cx, |input, cx| input.set_value("", window, cx));
-        });
-        super::super::tests::draw_twice(visual);
-        visual.simulate_input("65");
-        visual.run_until_parked();
-        visual.update(|_, cx| {
-            view.update(cx, |v, cx| {
-                v.cancel_speaker_grouping_debounce();
-                let rev = v.speaker_grouping.draft_revision;
-                assert!(v.begin_save(CONTROL, cx));
-                v.speaker_grouping.in_flight_model = Some(model.clone());
-                v.speaker_grouping.in_flight_revision = Some(rev);
-                v.on_speaker_grouping_save_finished(
-                    Err(super::super::setup::SetupCause::Label(
-                        Key::FeedbackCauseSettings,
-                    )),
-                    cx,
-                );
-                assert_eq!(v.speaker_grouping.failed_revision, Some(rev));
-            });
-        });
+        fail_draft(visual, "65", false);
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         let saved_65 = SpeakerGrouping::custom(Some(65.0), Some(80.0)).unwrap();
@@ -2163,30 +2084,7 @@ mod tests {
         });
 
         // A subsequent edit after failure clears failed_revision and autosaves normally.
-        visual.update(|window, cx| {
-            let suggest = view.read(cx).speaker_grouping.suggest.clone();
-            suggest.focus_handle(cx).focus(window, cx);
-            suggest.update(cx, |input, cx| input.set_value("", window, cx));
-        });
-        super::super::tests::draw_twice(visual);
-        visual.simulate_input("70");
-        visual.run_until_parked();
-        visual.update(|_, cx| {
-            view.update(cx, |v, cx| {
-                v.cancel_speaker_grouping_debounce();
-                let rev = v.speaker_grouping.draft_revision;
-                assert!(v.begin_save(CONTROL, cx));
-                v.speaker_grouping.in_flight_model = Some(model.clone());
-                v.speaker_grouping.in_flight_revision = Some(rev);
-                v.on_speaker_grouping_save_finished(
-                    Err(super::super::setup::SetupCause::Label(
-                        Key::FeedbackCauseSettings,
-                    )),
-                    cx,
-                );
-                assert_eq!(v.speaker_grouping.failed_revision, Some(rev));
-            });
-        });
+        fail_draft(visual, "70", false);
         visual.simulate_keystrokes("backspace");
         visual.simulate_input("2");
         visual.executor().advance_clock(AUTOSAVE_DEBOUNCE);

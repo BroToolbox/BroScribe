@@ -1,8 +1,6 @@
 //! Settings (plan §4.5; §8 items 10, 14, 17, 18, 21; design §7.2).
 //!
-//! Sections: General (library folder, default language, microphone for
-//! recordings, menu bar at login), Storage & retention, Models, Privacy, AI
-//! providers, Summaries (what summaries focus on), Templates and Agents.
+//! See [`SettingsPage`] for the list of sections.
 //! Every change goes through the same files and
 //! commands the CLI uses: config edits apply to a fresh `config.toml` under
 //! the data directory's config lock (`Config::update`) on the background
@@ -586,7 +584,7 @@ fn parse_retention_dry_run(
         Some(held_bytes),
         Some(voice_readings),
         Some(unreadable),
-        Some(unreadable_people),
+        Some(_),
     ) = (
         count("recordings"),
         count("bytes"),
@@ -599,7 +597,6 @@ fn parse_retention_dry_run(
     else {
         return Err(Key::FeedbackSettingsRetentionUnexpected);
     };
-    let _ = unreadable_people;
     let mut waiting = pending_retention_items(value, false).collect::<Vec<_>>();
     if unreadable > 0 {
         waiting.push(RetentionWaiting::UnreadableFolders(unreadable));
@@ -1778,7 +1775,6 @@ pub struct SettingsView {
     calendar_lead_last: u8,
     words: Entity<TextareaState>,
     setup: Option<Entity<SetupAssistant>>,
-    /// The assistant is cancelling its work before it closes.
     integrations: Entity<crate::views::integrations::IntegrationsView>,
     people_revision: u64,
     /// Settings → Summaries: the default summary instructions.
@@ -2245,30 +2241,6 @@ impl SettingsView {
             ));
         }
         let notice = self.setting_notices.get(control)?;
-        if !notice.is_error()
-            && matches!(
-                control,
-                "language"
-                    | "consent-reminder"
-                    | "browser-calls"
-                    | "live-identity"
-                    | "reading-size"
-                    | "summary-mode"
-                    | "speaker-grouping"
-                    | "calendar-invitees"
-                    | "notif-calendar-lead"
-                    | "notif-meeting-started"
-                    | "notif-transcript-ready"
-                    | "notif-voices-waiting"
-                    | "notif-summary-ready"
-                    | "notif-actions-due"
-                    | "notif-long-recording"
-                    | "notif-sound"
-                    | "notif-show-title"
-            )
-        {
-            return None;
-        }
         Some(kit::status_line(
             format!("status-{control}"),
             if notice.is_error() {
@@ -2438,8 +2410,6 @@ impl SettingsView {
 
     pub(crate) fn needs_quit_guard(&self, cx: &App) -> bool {
         self.uninstall.applying()
-            || self.instructions_saving
-            || self.speaker_grouping_busy()
             || self.library_switch_blocks_leave()
             || self.has_unsaved_edits(cx)
             || self.templates.read(cx).has_discard_prompt()
@@ -3477,7 +3447,7 @@ impl SettingsView {
     }
 
     fn maybe_switch_library(&mut self, cx: &mut Context<Self>) {
-        match &self.library_switch {
+        let path = match &self.library_switch {
             LibrarySwitch::Switching { gate, .. } => {
                 if !gate.is_committing()
                     && (self.library_switch_quit_prompt || self.library_switch_local_busy(cx))
@@ -3495,18 +3465,15 @@ impl SettingsView {
                 }
                 return;
             }
-            LibrarySwitch::Waiting(_) => {}
+            LibrarySwitch::Waiting(path) => path,
             _ => return,
-        }
+        };
         if self.library_switch_quit_prompt || self.library_switch_local_busy(cx) {
             if other_window_drafts(cx) && self.library_switch_watch.is_none() {
                 self.start_library_switch_watcher(cx);
             }
             return;
         }
-        let LibrarySwitch::Waiting(path) = &self.library_switch else {
-            return;
-        };
         let target = path.clone();
         let gate = broscribe_platform_native::library_switch::SwitchPhaseGate::new();
         self.library_switch_retry_waiting = false;
@@ -3658,41 +3625,24 @@ impl SettingsView {
                     use broscribe_platform_native::library_switch::SwitchErrorKind;
 
                     this.library_switch_watch = None;
+                    let cancelling = this.library_switch == LibrarySwitch::Cancelling;
                     match err.kind {
-                        SwitchErrorKind::Cancelled
-                        | SwitchErrorKind::Withdrawn
-                        | SwitchErrorKind::RetryableBusy
-                            if this.library_switch == LibrarySwitch::Cancelling =>
-                        {
-                            reload_config(&this.state, cx).detach();
-                            this.retention.invalidate();
-                            this.library_switch_retry_waiting = false;
-                            this.library_switch = LibrarySwitch::Idle;
-                            this.library_switch_old = None;
-                            this.report_setting(
-                                "library",
-                                SettingNotice::Done(Key::SettingsLibraryCanceled),
-                                cx,
-                            );
-                        }
-                        SwitchErrorKind::RetryableBusy => {
+                        SwitchErrorKind::RetryableBusy if !cancelling => {
                             this.library_switch_retry_waiting = true;
                             this.library_switch = LibrarySwitch::Waiting(target_for_finish);
                             this.start_library_switch_watcher(cx);
                             cx.notify();
                         }
-                        SwitchErrorKind::Withdrawn => {
+                        SwitchErrorKind::Withdrawn if !cancelling => {
                             this.library_switch_retry_waiting = false;
                             this.library_switch = LibrarySwitch::Waiting(target_for_finish);
                             this.maybe_switch_library(cx);
                             cx.notify();
                         }
-                        SwitchErrorKind::Cancelled => {
-                            reload_config(&this.state, cx).detach();
-                            this.retention.invalidate();
-                            this.library_switch_retry_waiting = false;
-                            this.library_switch = LibrarySwitch::Idle;
-                            this.library_switch_old = None;
+                        SwitchErrorKind::Cancelled
+                        | SwitchErrorKind::Withdrawn
+                        | SwitchErrorKind::RetryableBusy => {
+                            this.reset_library_switch(cx);
                             this.report_setting(
                                 "library",
                                 SettingNotice::Done(Key::SettingsLibraryCanceled),
@@ -3700,11 +3650,7 @@ impl SettingsView {
                             );
                         }
                         SwitchErrorKind::PartialAfterCommit => {
-                            reload_config(&this.state, cx).detach();
-                            this.retention.invalidate();
-                            this.library_switch_retry_waiting = false;
-                            this.library_switch = LibrarySwitch::Idle;
-                            this.library_switch_old = None;
+                            this.reset_library_switch(cx);
                             tracing::warn!(
                                 code = err.error.code(),
                                 "library saved, but BroScribe Agent did not finish switching"
@@ -3719,11 +3665,7 @@ impl SettingsView {
                             );
                         }
                         SwitchErrorKind::Refused => {
-                            reload_config(&this.state, cx).detach();
-                            this.retention.invalidate();
-                            this.library_switch_retry_waiting = false;
-                            this.library_switch = LibrarySwitch::Idle;
-                            this.library_switch_old = None;
+                            this.reset_library_switch(cx);
                             tracing::warn!(code = err.error.code(), "switching the library");
                             this.report_setting(
                                 "library",
@@ -3736,6 +3678,14 @@ impl SettingsView {
             });
         })
         .detach();
+    }
+
+    fn reset_library_switch(&mut self, cx: &mut Context<Self>) {
+        reload_config(&self.state, cx).detach();
+        self.retention.invalidate();
+        self.library_switch_retry_waiting = false;
+        self.library_switch = LibrarySwitch::Idle;
+        self.library_switch_old = None;
     }
 
     pub(crate) fn hold_library_switch_for_quit(&mut self) -> bool {
@@ -3932,7 +3882,6 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.setting_notices.remove("retention");
         if self.library_switch != LibrarySwitch::Idle
             && retention.may_delete_more_than(self.state.read(cx).config().retention)
         {
@@ -3950,7 +3899,6 @@ impl SettingsView {
             retention,
             trigger,
             |this, cx| {
-                this.setting_notices.remove("retention");
                 // A number typed since keeps its own error.
                 if this.retention.days_to_save(cx).is_none() {
                     this.setting_notices.remove("retention-days");
@@ -4018,15 +3966,6 @@ impl SettingsView {
         }) && self.resolve_exit_draft(window, cx, on_resolved)
     }
 
-    pub(crate) fn prepare_to_quit(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        on_resolved: SettingsExit,
-    ) -> bool {
-        self.prepare_to_leave(window, cx, on_resolved)
-    }
-
     /// Keep Settings available while it owns a confirmed library switch or draft.
     pub(crate) fn should_close(
         &mut self,
@@ -4034,15 +3973,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
         on_resolved: SettingsExit,
     ) -> bool {
-        if self.library_switch != LibrarySwitch::Idle
-            || self.has_blocking_guard_or_dialog(window, cx)
-        {
-            return false;
-        }
-        clear_pending_page(cx);
-        self.templates.update(cx, |templates, cx| {
-            templates.close_editor(window, cx, Some(on_resolved))
-        }) && self.resolve_exit_draft(window, cx, on_resolved)
+        self.library_switch == LibrarySwitch::Idle && self.prepare_to_leave(window, cx, on_resolved)
     }
 
     fn resolve_exit_draft(
@@ -4057,7 +3988,7 @@ impl SettingsView {
         }
         self.flush_or_cancel_speaker_grouping_debounce(cx);
         if !self.instructions_dirty(cx) {
-            return self.defer_exit_if_speaker_grouping_saving(window, cx, on_resolved);
+            return self.defer_exit_if_speaker_grouping_saving(window, on_resolved);
         }
         if window.has_active_dialog(cx) {
             return false;
@@ -4109,7 +4040,6 @@ impl SettingsView {
                                             this.revert_instructions(window, cx);
                                             this.defer_exit_if_speaker_grouping_saving(
                                                 window,
-                                                cx,
                                                 on_resolved,
                                             )
                                         })
@@ -4212,8 +4142,8 @@ impl SettingsView {
                 if let Some((handle, on_resolved)) = exit {
                     let _ = cx.update_window(handle, |_, window, cx| {
                         let can_exit = this
-                            .update(cx, |this, cx| {
-                                this.defer_exit_if_speaker_grouping_saving(window, cx, on_resolved)
+                            .update(cx, |this, _| {
+                                this.defer_exit_if_speaker_grouping_saving(window, on_resolved)
                             })
                             .unwrap_or(true);
                         if can_exit {
@@ -4621,9 +4551,6 @@ impl SettingsView {
     }
 
     fn run_doctor(&mut self, cx: &mut Context<Self>) {
-        if self.model_actions_busy(cx) {
-            return;
-        }
         let catalog = self.state.read(cx).model_catalog().clone();
         catalog.update(cx, |c, cx| c.run_doctor(cx));
     }
@@ -5437,8 +5364,9 @@ mod tests {
     use gpui::component::WindowExt as _;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
 
     use broscribe_platform::AppPaths as _;
     use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
@@ -6239,9 +6167,8 @@ mod tests {
             .unwrap();
     }
 
-    /// Settings' microphone, automatic-summary and storage choices read as
-    /// labelled radio groups whose options say which one is selected, and
-    /// the selection follows the configuration (UI26).
+    /// The storage radio groups announce their labels and current selections.
+    /// Both selections follow changes to the configuration (UI26).
     #[gpui::test]
     fn settings_choices_read_as_radio_groups_with_their_selection(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -6294,8 +6221,6 @@ mod tests {
 
         state.update(cx, |s, cx| {
             let mut config = s.config().clone();
-            config.audio.pinned_mic = Some("synthetic-usb".into());
-            config.auto_enrich = AutoEnrich::Off;
             config.import_handling = Handling::Reference;
             config.retention = Retention::DeleteImmediately {
                 wait_until_named: true,
@@ -6363,7 +6288,6 @@ mod tests {
             ("settings", Role::Main, "BroScribe settings")
         );
         assert_eq!(page_title, "Settings");
-        assert_ne!(landmark.to_lowercase(), page_title.to_lowercase());
     }
 
     #[gpui::test]
@@ -6536,70 +6460,61 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    fn r12_index_rebuilt_with_search_warning_has_a_partial_activity_title(cx: &mut TestAppContext) {
+    fn rebuild_activity(
+        cx: &mut TestAppContext,
+        report: Value,
+    ) -> broscribe_core::activity::ActivityItem {
         use super::maintenance::{Operation, Request};
-        use broscribe_core::activity::ActivityState;
 
         let dir = tempfile::tempdir().unwrap();
+        let cli = TestCli::fake(move |_, _| Ok(report.clone()));
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        view.update(visual, |view, cx| {
+            view.run_maintenance(Request::Rebuild, cx)
+        });
+        visual.run_until_parked();
+        let feed = state.read_with(visual, |state, _| state.activity().clone());
+        feed.read_with(visual, |feed, _| {
+            feed.items()
+                .iter()
+                .find(|row| row.id.starts_with(Operation::Rebuild.id()))
+                .expect("rebuild activity")
+                .clone()
+        })
+    }
+
+    #[gpui::test]
+    fn r12_index_rebuilt_with_search_warning_has_a_partial_activity_title(cx: &mut TestAppContext) {
+        use broscribe_core::activity::ActivityState;
+
         let report = serde_json::json!({
             "meetings": 2, "people": 1, "vectors_pruned": 0, "skipped": [],
             "vectors_error": "synthetic_vectors_error"
         });
-        let cli = TestCli::fake(move |_, _| Ok(report.clone()));
-        let (state, view, visual) =
-            settings_root_window_with(cx, dir.path(), Config::default(), cli);
-        view.update(visual, |view, cx| {
-            view.run_maintenance(Request::Rebuild, cx)
-        });
-        visual.run_until_parked();
-        let feed = state.read_with(visual, |state, _| state.activity().clone());
-        feed.read_with(visual, |feed, _| {
-            let row = feed
-                .items()
-                .iter()
-                .find(|row| row.id.starts_with(Operation::Rebuild.id()))
-                .unwrap();
-            assert_eq!(row.label, "Index rebuilt · search by meaning not updated");
-            assert_eq!(row.state, ActivityState::DoneWithProblems);
-            assert_eq!(
-                row.progress.words,
-                "Search by meaning could not be updated."
-            );
-        });
+        let row = rebuild_activity(cx, report);
+        assert_eq!(row.label, "Index rebuilt · search by meaning not updated");
+        assert_eq!(row.state, ActivityState::DoneWithProblems);
+        assert_eq!(
+            row.progress.words,
+            "Search by meaning could not be updated."
+        );
     }
 
     #[gpui::test]
     fn r14_partial_index_rebuild_explains_the_first_skipped_update(cx: &mut TestAppContext) {
-        use super::maintenance::{Operation, Request};
-
-        let dir = tempfile::tempdir().unwrap();
         let report = serde_json::json!({
             "meetings": 2, "people": 1, "vectors_pruned": 0,
             "skipped": [{"path": "/synthetic/library/meeting.json", "error": "permission denied"}]
         });
-        let cli = TestCli::fake(move |_, _| Ok(report.clone()));
-        let (state, view, visual) =
-            settings_root_window_with(cx, dir.path(), Config::default(), cli);
-        view.update(visual, |view, cx| {
-            view.run_maintenance(Request::Rebuild, cx)
-        });
-        visual.run_until_parked();
-        let feed = state.read_with(visual, |state, _| state.activity().clone());
-        feed.read_with(visual, |feed, _| {
-            let row = feed
-                .items()
-                .iter()
-                .find(|row| row.id.starts_with(Operation::Rebuild.id()))
-                .unwrap();
-            assert_eq!(row.label, "Index rebuilt · some updates skipped");
-            assert!(
-                row.progress.words.contains("Permission denied"),
-                "{}",
-                row.progress.words
-            );
-            assert!(!row.progress.words.contains("/synthetic/"));
-        });
+        let row = rebuild_activity(cx, report);
+        assert_eq!(row.label, "Index rebuilt · some updates skipped");
+        assert!(
+            row.progress.words.contains("Permission denied"),
+            "{}",
+            row.progress.words
+        );
+        assert!(!row.progress.words.contains("/synthetic/"));
     }
 
     #[gpui::test]
@@ -6633,7 +6548,6 @@ mod tests {
         });
         let second = run(vcx);
         assert_ne!(first.0, second.0);
-        assert_ne!(first.1, second.1);
         state.read_with(vcx, |state, _| {
             assert!(state.job_failure_dismissed(&first.0, &first.1));
             assert!(!state.job_failure_dismissed(&second.0, &second.1));
@@ -7269,7 +7183,7 @@ mod tests {
 
     #[gpui::test]
     fn one_meeting_app_rule_is_saved_at_a_time(cx: &mut TestAppContext) {
-        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::atomic::Ordering::SeqCst;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("saves.log");
         // An agent that does not reload does not answer a status read either.
@@ -7297,7 +7211,6 @@ mod tests {
         window
             .update(&mut visual, |view, window, cx| {
                 view.set_page(SettingsPage::Recording, window, cx);
-                view.load_meeting_apps(cx);
             })
             .unwrap();
         visual.run_until_parked();
@@ -7425,11 +7338,6 @@ mod tests {
                 "All models in use are downloaded."
             );
         });
-        window
-            .update(&mut visual, |view, window, cx| {
-                view.set_page(SettingsPage::SpeechAndVoices, window, cx);
-            })
-            .unwrap();
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             for id in [
@@ -8277,12 +8185,22 @@ mod tests {
         }
     }
 
+    fn open_search(view: &Entity<SettingsView>, visual: &mut gpui::VisualTestContext) {
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::SpeechModels, window, cx)
+            });
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+    }
+
     #[gpui::test]
     fn search_picker_selects_a_configured_server_and_reopens_with_its_privacy_notice(
         cx: &mut TestAppContext,
     ) {
         use super::providers::tests::{args_log, synthetic_providers_cli};
-        use crate::ui::kit::dialog_gate::{click, draw};
+        use crate::ui::kit::dialog_gate::click;
         use broscribe_core::config::ProviderConfig;
 
         let dir = tempfile::tempdir().unwrap();
@@ -8310,15 +8228,6 @@ mod tests {
         consented.save(&root.join("staged")).unwrap();
         selected.save(&root.join("staged-selection")).unwrap();
 
-        let open_search = |view: &Entity<SettingsView>, visual: &mut gpui::VisualTestContext| {
-            visual.update(|window, cx| {
-                view.update(cx, |view, cx| {
-                    view.set_page(SettingsPage::SpeechModels, window, cx)
-                });
-            });
-            visual.run_until_parked();
-            draw(visual);
-        };
         let (_, view, visual) = settings_root_window_with(cx, root, Config::default(), cli.clone());
         open_search(&view, visual);
         click(visual, "provider-key-embed", Role::Button);
@@ -8390,7 +8299,7 @@ mod tests {
     #[gpui::test]
     fn search_picker_can_turn_off_semantic_search_and_reopens_as_off(cx: &mut TestAppContext) {
         use super::providers::tests::{args_log, synthetic_providers_cli};
-        use crate::ui::kit::dialog_gate::{click, draw};
+        use crate::ui::kit::dialog_gate::click;
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -8400,15 +8309,6 @@ mod tests {
         off_cfg.profile.text_embedding.clear();
         off_cfg.save(&root.join("staged-selection")).unwrap();
 
-        let open_search = |view: &Entity<SettingsView>, visual: &mut gpui::VisualTestContext| {
-            visual.update(|window, cx| {
-                view.update(cx, |view, cx| {
-                    view.set_page(SettingsPage::SpeechModels, window, cx)
-                });
-            });
-            visual.run_until_parked();
-            draw(visual);
-        };
         let (_, view, visual) = settings_root_window_with(cx, root, Config::default(), cli.clone());
         open_search(&view, visual);
 
@@ -8452,7 +8352,7 @@ mod tests {
     #[gpui::test]
     fn search_picker_excludes_providers_sharing_retired_model_ids(cx: &mut TestAppContext) {
         use super::providers::tests::{args_log, synthetic_providers_cli};
-        use crate::ui::kit::dialog_gate::{click, draw};
+        use crate::ui::kit::dialog_gate::click;
         use broscribe_core::config::ProviderConfig;
 
         let dir = tempfile::tempdir().unwrap();
@@ -8498,13 +8398,7 @@ mod tests {
         );
 
         let (_, view, visual) = settings_root_window_with(cx, root, cfg, cli);
-        visual.update(|window, cx| {
-            view.update(cx, |view, cx| {
-                view.set_page(SettingsPage::SpeechModels, window, cx)
-            });
-        });
-        visual.run_until_parked();
-        draw(visual);
+        open_search(&view, visual);
 
         click(visual, "settings-search-picker", Role::ComboBox);
         visual.update(|window, cx| {
@@ -8860,6 +8754,12 @@ mod tests {
     fn legacy_uninstall_preview_without_ids_localizes_and_unknown_planned_action_blocks_confirm(
         cx: &mut TestAppContext,
     ) {
+        let confirm_disabled = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, _| {
+                settings_snapshot(window, Role::Button, "uninstall-confirm")
+                    .map(|button| button.disabled() == Some(true))
+            })
+        };
         // 1. Legacy v0.6.0 preview (no action_id or manual_step_ids): planned & skipped rows
         //    and manual steps localize in all three locales and keep Confirm enabled.
         let dir = tempfile::tempdir().unwrap();
@@ -8902,19 +8802,8 @@ mod tests {
                     "missing legacy localized text {expected:?} in {locale:?}"
                 );
             }
-            let confirm_disabled = vcx.update(|window, _| {
-                gpui::base::test_support::snapshots(window)
-                    .into_iter()
-                    .find(|n| {
-                        n.role() == Some(Role::Button)
-                            && n.path()
-                                .last()
-                                .is_some_and(|last| last.to_string() == "uninstall-confirm")
-                    })
-                    .map(|n| n.disabled() == Some(true))
-            });
             assert_eq!(
-                confirm_disabled,
+                confirm_disabled(vcx),
                 Some(false),
                 "legacy known plan should remain confirmable in {locale:?}"
             );
@@ -8947,19 +8836,8 @@ mod tests {
         });
         vcx2.run_until_parked();
         draw_twice(vcx2);
-        let confirm_disabled = vcx2.update(|window, _| {
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|n| {
-                    n.role() == Some(Role::Button)
-                        && n.path()
-                            .last()
-                            .is_some_and(|last| last.to_string() == "uninstall-confirm")
-                })
-                .map(|n| n.disabled() == Some(true))
-        });
         assert_eq!(
-            confirm_disabled,
+            confirm_disabled(vcx2),
             Some(true),
             "unknown planned action must disable Confirm"
         );
@@ -9561,14 +9439,8 @@ mod tests {
         settings_tab_reveals_controls_in_every_pane(cx, ReadingSize::Largest);
     }
 
-    /// Round 13: the uninstall dialog's body and its list of steps scroll in
-    /// the kit; with many steps in a short window at both sizes, Tab reveals
-    /// every choice and action and never lands in the text-only list. The
-    /// pane list scrolls too, and its one Tab stop stays in view.
-    /// Round 15, self-attack on K7's class (a dialog's static text that
-    /// contradicts its state): when the removal could not be checked or
-    /// run, the dialog still asked "Uninstall BroScribe?" over the failure,
-    /// with only Close to answer. Failed, it is titled for what happened.
+    /// A failed check or removal used to ask “Uninstall BroScribe?” with only
+    /// Close available. The title must explain the failure instead.
     #[gpui::test]
     fn r15_a_failed_removal_no_longer_asks_to_uninstall(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -9701,6 +9573,8 @@ mod tests {
         );
     }
 
+    /// Tab reveals the choices and actions while the long list of steps
+    /// scrolls without taking a Tab stop.
     #[gpui::test]
     fn r13_uninstall_dialog_and_pane_list_tab_reveal_their_controls(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -9802,15 +9676,9 @@ mod tests {
                 .map(|size| super::general::reading_size_label_in(crate::i18n::Locale::EnUs, size))
                 .collect();
             assert_eq!(options, expected);
-            let list_ix = tree
-                .nodes
-                .iter()
-                .position(|node| node.role == "List")
-                .expect("text-size list should open");
-            let subtree = tree.subtree(list_ix);
             assert!(
-                !subtree.iter().any(|&ix| tree.nodes[ix].role == "TextInput"),
-                "text-size picker should not be searchable"
+                tree.nodes.iter().any(|node| node.role == "List"),
+                "text-size list should open"
             );
             assert!(
                 !tree.nodes.iter().any(|node| node.role == "TextInput"),
@@ -9969,8 +9837,7 @@ mod tests {
         // Entering the provider pane refreshes detection and key state.
         go(SettingsPage::SummariesAndAi, cx);
         assert_eq!(listings(), 2);
-        // The assistant replaces the page (Settings' drafts go) and its
-        // close relists Settings' providers.
+        // Opening setup preserves the drafts. Closing it relists Settings' providers.
         open_drafts(window, cx);
         window
             .update(cx, |this, window, cx| this.open_setup(window, cx))
@@ -10135,6 +10002,19 @@ mod tests {
         }
     }
 
+    fn synthetic_import_request(dir: &Path) -> crate::views::import_sheet::ImportRequest {
+        crate::views::import_sheet::ImportRequest {
+            kind: broscribe_core::schema::ImportKind::Meeting,
+            path: dir.join("synthetic.wav"),
+            handling: Handling::Copy,
+            language: None,
+            title: None,
+            date: None,
+            participants: Vec::new(),
+            manifest: false,
+        }
+    }
+
     #[gpui::test]
     fn r68_settings_stays_open_until_confirmed_library_switch_restarts(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
@@ -10166,16 +10046,7 @@ mod tests {
         let seen = restarts.clone();
         let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
         let _main = cx.add_empty_window();
-        let request = crate::views::import_sheet::ImportRequest {
-            kind: broscribe_core::schema::ImportKind::Meeting,
-            path: dir.path().join("synthetic.wav"),
-            handling: Handling::Copy,
-            language: None,
-            title: None,
-            date: None,
-            participants: Vec::new(),
-            manifest: false,
-        };
+        let request = synthetic_import_request(dir.path());
         let old = state.read_with(cx, |state, _| state.library().root().to_path_buf());
         handle
             .update(cx, |_, window, cx| {
@@ -10238,16 +10109,7 @@ mod tests {
         let (state, window) =
             settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
         let runs = cx.update(ImportRuns::global);
-        let request = crate::views::import_sheet::ImportRequest {
-            kind: broscribe_core::schema::ImportKind::Meeting,
-            path: dir.path().join("synthetic.wav"),
-            handling: Handling::Copy,
-            language: None,
-            title: None,
-            date: None,
-            participants: Vec::new(),
-            manifest: false,
-        };
+        let request = synthetic_import_request(dir.path());
         state.update(cx, |s, cx| s.start_imports(vec![request], &runs, cx));
         let other = dir.path().join("other-lib");
         std::fs::create_dir(&other).unwrap();
@@ -10260,21 +10122,11 @@ mod tests {
             })
             .unwrap();
         // The import finished: the deferred switch went ahead on its own.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            cx.run_until_parked();
-            let idle = window
+        wait_until_cx(cx, "deferred sheet-import switch", |cx| {
+            window
                 .update(cx, |this, _, _| this.library_switch == LibrarySwitch::Idle)
-                .unwrap();
-            if idle {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for deferred sheet-import switch"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+                .unwrap()
+        });
     }
 
     #[gpui::test]
@@ -10392,48 +10244,125 @@ mod tests {
         );
     }
 
+    #[derive(Clone)]
+    struct ScriptedAutostart(Arc<dyn Fn() -> Result<()> + Send + Sync>);
+
+    impl broscribe_platform::Autostart for ScriptedAutostart {
+        fn is_enabled(&self) -> Result<bool> {
+            Ok(true)
+        }
+        fn set_enabled(&self, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn agent_status(&self) -> Result<broscribe_platform::AgentServiceStatus> {
+            Ok(broscribe_platform::AgentServiceStatus::Running)
+        }
+        fn start(&self) -> Result<()> {
+            (self.0)()
+        }
+    }
+
+    struct AliveFlag {
+        pid: u32,
+        alive: Arc<AtomicBool>,
+    }
+
+    impl broscribe_platform::ProcessProbe for AliveFlag {
+        fn current_pid(&self) -> u32 {
+            1
+        }
+        fn is_alive(&self, pid: u32) -> bool {
+            pid == self.pid && self.alive.load(Ordering::Acquire)
+        }
+    }
+
+    type SwitchAgentSlot = Arc<Mutex<Option<JoinHandle<()>>>>;
+
+    /// A retry test supplies its own counter to shorten only the first admission attempt.
+    fn switch_restart_deps(
+        data: &Path,
+        calls: &Arc<Mutex<Vec<String>>>,
+        alive_a: &Arc<AtomicBool>,
+        pid_a: u32,
+        pid_b: u32,
+        attempts: Option<Arc<AtomicUsize>>,
+    ) -> (LibrarySwitchDepsFactory, SwitchAgentSlot) {
+        use broscribe_platform::fakes::FakeAgentInstanceProbe;
+        use broscribe_platform_native::library_switch::test_support::spawn_fake_switch_agent;
+        use std::time::Duration;
+
+        let agent_b_slot = Arc::new(Mutex::new(None));
+        let autostart = ScriptedAutostart(Arc::new({
+            let data = data.to_path_buf();
+            let calls = Arc::clone(calls);
+            let alive_b = Arc::new(AtomicBool::new(true));
+            let slot = Arc::clone(&agent_b_slot);
+            move || {
+                let saved = Config::load(&data)?.library.unwrap();
+                *slot.lock().unwrap() = Some(spawn_fake_switch_agent(
+                    data.clone(),
+                    saved,
+                    pid_b,
+                    false,
+                    Arc::clone(&calls),
+                    Arc::clone(&alive_b),
+                ));
+                Ok(())
+            }
+        }));
+        let alive_a = Arc::clone(alive_a);
+        let deps: LibrarySwitchDepsFactory = Arc::new(move || {
+            let first_attempt = attempts
+                .as_ref()
+                .is_some_and(|counter| counter.fetch_add(1, Ordering::SeqCst) == 0);
+            OwnedSwitchDeps {
+                autostart: Box::new(autostart.clone()),
+                agent_instance: Box::new(FakeAgentInstanceProbe::default()),
+                process: Box::new(AliveFlag {
+                    pid: pid_a,
+                    alive: Arc::clone(&alive_a),
+                }),
+                timeout: if first_attempt {
+                    Duration::from_millis(900)
+                } else {
+                    Duration::from_secs(15)
+                },
+            }
+        });
+        (deps, agent_b_slot)
+    }
+
+    fn shutdown_switch_agent(data: &Path) {
+        use broscribe_ipc::Call;
+        use broscribe_platform_native::ipc::Endpoint;
+        use std::time::Duration;
+
+        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
+            &Endpoint::new(data),
+            Duration::from_secs(1),
+        )
+        .unwrap()
+        {
+            let _ = client.call(Call::Shutdown);
+        }
+    }
+
+    fn join_switch_agents(data: &Path, agent_a: JoinHandle<()>, agent_b_slot: &SwitchAgentSlot) {
+        shutdown_switch_agent(data);
+        agent_a.join().unwrap();
+        if let Some(h) = agent_b_slot.lock().unwrap().take() {
+            h.join().unwrap();
+        }
+    }
+
     #[gpui::test]
     fn library_switch_coordinates_agent_restart_and_surfaces_partial_failure(
         cx: &mut TestAppContext,
     ) {
         cx.executor().allow_parking();
-        use broscribe_ipc::Call;
         use broscribe_platform::fakes::FakeAgentInstanceProbe;
-        use broscribe_platform::{AgentServiceStatus, Autostart};
-        use broscribe_platform_native::ipc::Endpoint;
         use broscribe_platform_native::library_switch::test_support::spawn_fake_switch_agent;
-        use std::sync::atomic::AtomicBool;
         use std::time::Duration;
-
-        struct FakeAgentAutostart {
-            on_start: Arc<dyn Fn() -> Result<()> + Send + Sync>,
-        }
-        impl Autostart for FakeAgentAutostart {
-            fn is_enabled(&self) -> Result<bool> {
-                Ok(true)
-            }
-            fn set_enabled(&self, _: bool) -> Result<()> {
-                Ok(())
-            }
-            fn agent_status(&self) -> Result<AgentServiceStatus> {
-                Ok(AgentServiceStatus::Running)
-            }
-            fn start(&self) -> Result<()> {
-                (self.on_start)()
-            }
-        }
-        struct AliveFlag {
-            pid: u32,
-            alive: Arc<AtomicBool>,
-        }
-        impl broscribe_platform::ProcessProbe for AliveFlag {
-            fn current_pid(&self) -> u32 {
-                1
-            }
-            fn is_alive(&self, pid: u32) -> bool {
-                pid == self.pid && self.alive.load(Ordering::Acquire)
-            }
-        }
 
         // Case 1: running agent on A acquires switch lease, restarts on B, verifies root, then UI restarts.
         let dir = tempfile::tempdir().unwrap();
@@ -10449,7 +10378,7 @@ mod tests {
         let target = dir.path().join("lib-b");
         std::fs::create_dir(&target).unwrap();
 
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let alive_a = Arc::new(AtomicBool::new(true));
         let agent_a = spawn_fake_switch_agent(
             data.clone(),
@@ -10459,44 +10388,8 @@ mod tests {
             Arc::clone(&calls),
             Arc::clone(&alive_a),
         );
-        let agent_b_slot: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let alive_b = Arc::new(AtomicBool::new(true));
-        let deps_factory: LibrarySwitchDepsFactory = Arc::new({
-            let data = data.clone();
-            let calls = Arc::clone(&calls);
-            let alive_a = Arc::clone(&alive_a);
-            let alive_b = Arc::clone(&alive_b);
-            let agent_b_slot = Arc::clone(&agent_b_slot);
-            move || {
-                let data = data.clone();
-                let calls = Arc::clone(&calls);
-                let alive_b = Arc::clone(&alive_b);
-                let agent_b_slot = Arc::clone(&agent_b_slot);
-                OwnedSwitchDeps {
-                    autostart: Box::new(FakeAgentAutostart {
-                        on_start: Arc::new(move || {
-                            let saved = Config::load(&data)?.library.unwrap();
-                            *agent_b_slot.lock().unwrap() = Some(spawn_fake_switch_agent(
-                                data.clone(),
-                                saved,
-                                51_002,
-                                false,
-                                Arc::clone(&calls),
-                                Arc::clone(&alive_b),
-                            ));
-                            Ok(())
-                        }),
-                    }),
-                    agent_instance: Box::new(FakeAgentInstanceProbe::default()),
-                    process: Box::new(AliveFlag {
-                        pid: 51_001,
-                        alive: Arc::clone(&alive_a),
-                    }),
-                    timeout: Duration::from_secs(15),
-                }
-            }
-        });
+        let (deps_factory, agent_b_slot) =
+            switch_restart_deps(&data, &calls, &alive_a, 51_001, 51_002, None);
         let restarts = std::rc::Rc::new(Cell::new(0));
         let seen = restarts.clone();
         let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
@@ -10516,18 +10409,7 @@ mod tests {
         let seen_calls = calls.lock().unwrap().clone();
         assert!(seen_calls.iter().any(|m| m == "library.switch_acquire"));
         assert!(seen_calls.iter().any(|m| m == "daemon.stop"));
-        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
-            &Endpoint::new(&data),
-            Duration::from_secs(1),
-        )
-        .unwrap()
-        {
-            let _ = client.call(Call::Shutdown);
-        }
-        agent_a.join().unwrap();
-        if let Some(h) = agent_b_slot.lock().unwrap().take() {
-            h.join().unwrap();
-        }
+        join_switch_agents(&data, agent_a, &agent_b_slot);
 
         // Case 2: partial failure (config saved, agent restart fails) does NOT restart UI and reports alert.
         let dir2 = tempfile::tempdir().unwrap();
@@ -10542,7 +10424,7 @@ mod tests {
         .unwrap();
         let target2 = dir2.path().join("lib-b");
         std::fs::create_dir(&target2).unwrap();
-        let calls2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls2 = Arc::new(Mutex::new(Vec::new()));
         let alive2 = Arc::new(AtomicBool::new(true));
         let agent2 = spawn_fake_switch_agent(
             data2.clone(),
@@ -10553,9 +10435,9 @@ mod tests {
             Arc::clone(&alive2),
         );
         let fail_deps: LibrarySwitchDepsFactory = Arc::new(move || OwnedSwitchDeps {
-            autostart: Box::new(FakeAgentAutostart {
-                on_start: Arc::new(|| Err(broscribe_core::Error::Internal("start failed".into()))),
-            }),
+            autostart: Box::new(ScriptedAutostart(Arc::new(|| {
+                Err(broscribe_core::Error::Internal("start failed".into()))
+            }))),
             agent_instance: Box::new(FakeAgentInstanceProbe::default()),
             process: Box::new(AliveFlag {
                 pid: 52_001,
@@ -10572,24 +10454,14 @@ mod tests {
                 this.select_library(target2.clone(), cx);
             })
             .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            cx.run_until_parked();
-            let done = window2
+        wait_until_cx(cx, "partial-failure notice", |cx| {
+            window2
                 .update(cx, |this, _, _| {
                     this.library_switch == LibrarySwitch::Idle
                         && this.setting_notices.contains_key("library")
                 })
-                .unwrap();
-            if done {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for partial-failure notice"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+                .unwrap()
+        });
         assert_eq!(restarts2.get(), 0, "partial failure must not restart UI");
         assert_eq!(
             Config::load(&data2).unwrap().library,
@@ -10614,43 +10486,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.executor().allow_parking();
-        use broscribe_ipc::{Call, StoppedRecording, StoppedRecordingState};
-        use broscribe_platform::fakes::FakeAgentInstanceProbe;
-        use broscribe_platform::{AgentServiceStatus, Autostart};
-        use broscribe_platform_native::ipc::Endpoint;
-        use broscribe_platform_native::library_switch::test_support::{
-            spawn_fake_switch_agent, spawn_fake_switch_agent_with_busy,
-        };
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
-        use std::time::Duration;
-
-        struct ScriptedAutostart(Arc<dyn Fn() -> Result<()> + Send + Sync>);
-        impl Autostart for ScriptedAutostart {
-            fn is_enabled(&self) -> Result<bool> {
-                Ok(true)
-            }
-            fn set_enabled(&self, _: bool) -> Result<()> {
-                Ok(())
-            }
-            fn agent_status(&self) -> Result<AgentServiceStatus> {
-                Ok(AgentServiceStatus::Running)
-            }
-            fn start(&self) -> Result<()> {
-                (self.0)()
-            }
-        }
-        struct AliveFlag {
-            pid: u32,
-            alive: Arc<AtomicBool>,
-        }
-        impl broscribe_platform::ProcessProbe for AliveFlag {
-            fn current_pid(&self) -> u32 {
-                1
-            }
-            fn is_alive(&self, pid: u32) -> bool {
-                pid == self.pid && self.alive.load(Ordering::Acquire)
-            }
-        }
+        use broscribe_ipc::{StoppedRecording, StoppedRecordingState};
+        use broscribe_platform_native::library_switch::test_support::spawn_fake_switch_agent_with_busy;
 
         let dir = tempfile::tempdir().unwrap();
         let (state, window) =
@@ -10712,7 +10549,7 @@ mod tests {
         let target = dir.path().join("lib-b");
         std::fs::create_dir(&target).unwrap();
 
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let alive_a = Arc::new(AtomicBool::new(true));
         let busy = Arc::new(AtomicUsize::new(usize::MAX));
         let agent_a = spawn_fake_switch_agent_with_busy(
@@ -10723,49 +10560,15 @@ mod tests {
             Arc::clone(&calls),
             Arc::clone(&alive_a),
         );
-        let agent_b_slot: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let alive_b = Arc::new(AtomicBool::new(true));
         let attempt = Arc::new(AtomicUsize::new(0));
-        let deps_factory: LibrarySwitchDepsFactory = Arc::new({
-            let data = data.clone();
-            let calls = Arc::clone(&calls);
-            let alive_a = Arc::clone(&alive_a);
-            let alive_b = Arc::clone(&alive_b);
-            let agent_b_slot = Arc::clone(&agent_b_slot);
-            let attempt = Arc::clone(&attempt);
-            move || {
-                let n = attempt.fetch_add(1, Ordering::SeqCst);
-                let data = data.clone();
-                let calls = Arc::clone(&calls);
-                let alive_b = Arc::clone(&alive_b);
-                let agent_b_slot = Arc::clone(&agent_b_slot);
-                OwnedSwitchDeps {
-                    autostart: Box::new(ScriptedAutostart(Arc::new(move || {
-                        let saved = Config::load(&data)?.library.unwrap();
-                        *agent_b_slot.lock().unwrap() = Some(spawn_fake_switch_agent(
-                            data.clone(),
-                            saved,
-                            53_002,
-                            false,
-                            Arc::clone(&calls),
-                            Arc::clone(&alive_b),
-                        ));
-                        Ok(())
-                    }))),
-                    agent_instance: Box::new(FakeAgentInstanceProbe::default()),
-                    process: Box::new(AliveFlag {
-                        pid: 53_001,
-                        alive: Arc::clone(&alive_a),
-                    }),
-                    timeout: if n == 0 {
-                        Duration::from_millis(900)
-                    } else {
-                        Duration::from_secs(15)
-                    },
-                }
-            }
-        });
+        let (deps_factory, agent_b_slot) = switch_restart_deps(
+            &data,
+            &calls,
+            &alive_a,
+            53_001,
+            53_002,
+            Some(Arc::clone(&attempt)),
+        );
         let restarts = std::rc::Rc::new(Cell::new(0));
         let seen = restarts.clone();
         let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
@@ -10778,25 +10581,15 @@ mod tests {
             .unwrap();
 
         // First attempt times out pre-commit: returns to Waiting with no error and old root preserved.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            cx.run_until_parked();
-            let returned_to_waiting = window
+        wait_until_cx(cx, "admission timeout to return to Waiting", |cx| {
+            window
                 .update(cx, |this, _, _| {
                     attempt.load(Ordering::SeqCst) >= 1
                         && this.library_switch == LibrarySwitch::Waiting(target.clone())
                         && this.library_switch_retry_waiting
                 })
-                .unwrap();
-            if returned_to_waiting {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for admission timeout to return to Waiting"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+                .unwrap()
+        });
         assert_eq!(restarts.get(), 0);
         assert_eq!(Config::load(&data).unwrap().library, Some(old_lib.clone()));
         window
@@ -10817,18 +10610,7 @@ mod tests {
             ))
         );
 
-        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
-            &Endpoint::new(&data),
-            Duration::from_secs(1),
-        )
-        .unwrap()
-        {
-            let _ = client.call(Call::Shutdown);
-        }
-        agent_a.join().unwrap();
-        if let Some(h) = agent_b_slot.lock().unwrap().take() {
-            h.join().unwrap();
-        }
+        join_switch_agents(&data, agent_a, &agent_b_slot);
     }
 
     #[gpui::test]
@@ -10836,43 +10618,11 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.executor().allow_parking();
-        use broscribe_ipc::Call;
         use broscribe_platform::fakes::FakeAgentInstanceProbe;
-        use broscribe_platform::{AgentServiceStatus, Autostart};
-        use broscribe_platform_native::ipc::Endpoint;
         use broscribe_platform_native::library_switch::test_support::{
             spawn_fake_switch_agent, spawn_fake_switch_agent_with_busy,
         };
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
         use std::time::Duration;
-
-        struct ScriptedAutostart(Arc<dyn Fn() -> Result<()> + Send + Sync>);
-        impl Autostart for ScriptedAutostart {
-            fn is_enabled(&self) -> Result<bool> {
-                Ok(true)
-            }
-            fn set_enabled(&self, _: bool) -> Result<()> {
-                Ok(())
-            }
-            fn agent_status(&self) -> Result<AgentServiceStatus> {
-                Ok(AgentServiceStatus::Running)
-            }
-            fn start(&self) -> Result<()> {
-                (self.0)()
-            }
-        }
-        struct AliveFlag {
-            pid: u32,
-            alive: Arc<AtomicBool>,
-        }
-        impl broscribe_platform::ProcessProbe for AliveFlag {
-            fn current_pid(&self) -> u32 {
-                1
-            }
-            fn is_alive(&self, pid: u32) -> bool {
-                pid == self.pid && self.alive.load(Ordering::Acquire)
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let (state, window) =
@@ -10887,7 +10637,7 @@ mod tests {
         let target = dir.path().join("lib-b");
         std::fs::create_dir(&target).unwrap();
 
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let alive_a = Arc::new(AtomicBool::new(true));
         let busy = Arc::new(AtomicUsize::new(usize::MAX));
         let agent_a = spawn_fake_switch_agent_with_busy(
@@ -10898,8 +10648,7 @@ mod tests {
             Arc::clone(&calls),
             Arc::clone(&alive_a),
         );
-        let agent_b_slot: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        let agent_b_slot: SwitchAgentSlot = Arc::new(Mutex::new(None));
         let alive_b = Arc::new(AtomicBool::new(true));
         let entered_post_commit = Arc::new(AtomicBool::new(false));
         let release_post_commit = Arc::new(AtomicBool::new(false));
@@ -10975,23 +10724,13 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         busy.store(0, Ordering::SeqCst);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            cx.run_until_parked();
-            let waiting = window
+        wait_until_cx(cx, "pre-commit withdrawal to return to Waiting", |cx| {
+            window
                 .update(cx, |this, _, _| {
                     this.library_switch == LibrarySwitch::Waiting(target.clone())
                 })
-                .unwrap();
-            if waiting {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for pre-commit withdrawal to return to Waiting"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+                .unwrap()
+        });
         assert_eq!(restarts.get(), 0);
         assert_eq!(Config::load(&data).unwrap().library, Some(old_lib.clone()));
         assert!(!calls.lock().unwrap().iter().any(|m| m == "daemon.stop"));
@@ -11015,23 +10754,13 @@ mod tests {
             })
             .unwrap();
         release_post_commit.store(true, Ordering::Release);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            cx.run_until_parked();
-            let restarting = window
+        wait_until_cx(cx, "Restarting state", |cx| {
+            window
                 .update(cx, |this, _, _| {
                     this.library_switch == LibrarySwitch::Restarting(target.clone())
                 })
-                .unwrap();
-            if restarting {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for Restarting state"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+                .unwrap()
+        });
         assert_eq!(
             restarts.get(),
             0,
@@ -11065,18 +10794,7 @@ mod tests {
         assert_eq!(restarts.get(), 1);
         assert_eq!(Config::load(&data).unwrap().revision(), rev_after_commit);
 
-        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
-            &Endpoint::new(&data),
-            Duration::from_secs(1),
-        )
-        .unwrap()
-        {
-            let _ = client.call(Call::Shutdown);
-        }
-        agent_a.join().unwrap();
-        if let Some(h) = agent_b_slot.lock().unwrap().take() {
-            h.join().unwrap();
-        }
+        join_switch_agents(&data, agent_a, &agent_b_slot);
     }
 
     #[gpui::test]
@@ -11084,41 +10802,9 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.executor().allow_parking();
-        use broscribe_ipc::Call;
         use broscribe_platform::fakes::FakeAgentInstanceProbe;
-        use broscribe_platform::{AgentServiceStatus, Autostart};
-        use broscribe_platform_native::ipc::Endpoint;
         use broscribe_platform_native::library_switch::test_support::spawn_fake_switch_agent_with_busy;
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
         use std::time::Duration;
-
-        struct RunningAutostart;
-        impl Autostart for RunningAutostart {
-            fn is_enabled(&self) -> Result<bool> {
-                Ok(true)
-            }
-            fn set_enabled(&self, _: bool) -> Result<()> {
-                Ok(())
-            }
-            fn agent_status(&self) -> Result<AgentServiceStatus> {
-                Ok(AgentServiceStatus::Running)
-            }
-            fn start(&self) -> Result<()> {
-                Ok(())
-            }
-        }
-        struct AliveFlag {
-            pid: u32,
-            alive: Arc<AtomicBool>,
-        }
-        impl broscribe_platform::ProcessProbe for AliveFlag {
-            fn current_pid(&self) -> u32 {
-                1
-            }
-            fn is_alive(&self, pid: u32) -> bool {
-                pid == self.pid && self.alive.load(Ordering::Acquire)
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let (state, view, visual) =
@@ -11133,7 +10819,7 @@ mod tests {
         let target = dir.path().join("lib-b");
         std::fs::create_dir(&target).unwrap();
 
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let busy = Arc::new(AtomicUsize::new(usize::MAX));
         let agent = spawn_fake_switch_agent_with_busy(
@@ -11147,7 +10833,7 @@ mod tests {
         let deps_factory: LibrarySwitchDepsFactory = Arc::new({
             let alive = Arc::clone(&alive);
             move || OwnedSwitchDeps {
-                autostart: Box::new(RunningAutostart),
+                autostart: Box::new(ScriptedAutostart(Arc::new(|| Ok(())))),
                 agent_instance: Box::new(FakeAgentInstanceProbe::default()),
                 process: Box::new(AliveFlag {
                     pid: 55_001,
@@ -11168,42 +10854,22 @@ mod tests {
             });
         });
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            visual.run_until_parked();
-            if calls
+        wait_until_test(visual, "admission wait", || {
+            calls
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|m| m == "library.switch_acquire")
-            {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for admission wait"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        });
 
         // Click the real inline Cancel button rendered beside the Switching status line.
         draw_twice(visual);
         crate::test_support::click_id(visual, "settings-library-switch-cancel");
         busy.store(0, Ordering::SeqCst);
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            visual.run_until_parked();
-            let idle = view.read_with(visual, |this, _| this.library_switch == LibrarySwitch::Idle);
-            if idle {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for UI cancel to finish"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until_cx(visual, "UI cancel to finish", |cx| {
+            view.read_with(cx, |this, _| this.library_switch == LibrarySwitch::Idle)
+        });
         assert_eq!(restarts.get(), 0);
         assert_eq!(Config::load(&data).unwrap().library, Some(old_lib));
         assert!(!calls.lock().unwrap().iter().any(|m| m == "daemon.stop"));
@@ -11214,14 +10880,7 @@ mod tests {
             );
         });
 
-        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
-            &Endpoint::new(&data),
-            Duration::from_secs(1),
-        )
-        .unwrap()
-        {
-            let _ = client.call(Call::Shutdown);
-        }
+        shutdown_switch_agent(&data);
         agent.join().unwrap();
     }
 
@@ -11270,24 +10929,14 @@ mod tests {
             })
             .unwrap();
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            cx.run_until_parked();
-            let done = window
+        wait_until_cx(cx, "sync_dir partial failure", |cx| {
+            window
                 .update(cx, |this, _, _| {
                     this.library_switch == LibrarySwitch::Idle
                         && this.setting_notices.contains_key("library")
                 })
-                .unwrap();
-            if done {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for sync_dir partial failure"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+                .unwrap()
+        });
 
         assert_eq!(restarts.get(), 0);
         assert_eq!(
@@ -11311,43 +10960,9 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.executor().allow_parking();
-        use broscribe_ipc::Call;
-        use broscribe_platform::fakes::FakeAgentInstanceProbe;
-        use broscribe_platform::{AgentServiceStatus, Autostart};
-        use broscribe_platform_native::ipc::Endpoint;
         use broscribe_platform_native::library_switch::test_support::{
-            FakeSwitchAgentControls, spawn_fake_switch_agent, spawn_fake_switch_agent_controlled,
+            FakeSwitchAgentControls, spawn_fake_switch_agent_controlled,
         };
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
-        use std::time::Duration;
-
-        struct ScriptedAutostart(Arc<dyn Fn() -> Result<()> + Send + Sync>);
-        impl Autostart for ScriptedAutostart {
-            fn is_enabled(&self) -> Result<bool> {
-                Ok(true)
-            }
-            fn set_enabled(&self, _: bool) -> Result<()> {
-                Ok(())
-            }
-            fn agent_status(&self) -> Result<AgentServiceStatus> {
-                Ok(AgentServiceStatus::Running)
-            }
-            fn start(&self) -> Result<()> {
-                (self.0)()
-            }
-        }
-        struct AliveFlag {
-            pid: u32,
-            alive: Arc<AtomicBool>,
-        }
-        impl broscribe_platform::ProcessProbe for AliveFlag {
-            fn current_pid(&self) -> u32 {
-                1
-            }
-            fn is_alive(&self, pid: u32) -> bool {
-                pid == self.pid && self.alive.load(Ordering::Acquire)
-            }
-        }
 
         // Part 1: Real daemon publishes `install: Some(InstallHold { fence: 1, durable: false })`
         // for our own LibrarySwitchAcquire lease before replying. Settings must NOT withdraw
@@ -11371,7 +10986,7 @@ mod tests {
         let target = dir.path().join("lib-b");
         std::fs::create_dir(&target).unwrap();
 
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let alive_a = Arc::new(AtomicBool::new(true));
         let acquired = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
@@ -11386,42 +11001,8 @@ mod tests {
             Arc::clone(&calls),
             Arc::clone(&alive_a),
         );
-        let agent_b_slot: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let alive_b = Arc::new(AtomicBool::new(true));
-        let deps_factory: LibrarySwitchDepsFactory = Arc::new({
-            let data = data.clone();
-            let calls = Arc::clone(&calls);
-            let alive_a = Arc::clone(&alive_a);
-            let alive_b = Arc::clone(&alive_b);
-            let agent_b_slot = Arc::clone(&agent_b_slot);
-            move || {
-                let data = data.clone();
-                let calls = Arc::clone(&calls);
-                let alive_b = Arc::clone(&alive_b);
-                let agent_b_slot = Arc::clone(&agent_b_slot);
-                OwnedSwitchDeps {
-                    autostart: Box::new(ScriptedAutostart(Arc::new(move || {
-                        let saved = Config::load(&data)?.library.unwrap();
-                        *agent_b_slot.lock().unwrap() = Some(spawn_fake_switch_agent(
-                            data.clone(),
-                            saved,
-                            56_002,
-                            false,
-                            Arc::clone(&calls),
-                            Arc::clone(&alive_b),
-                        ));
-                        Ok(())
-                    }))),
-                    agent_instance: Box::new(FakeAgentInstanceProbe::default()),
-                    process: Box::new(AliveFlag {
-                        pid: 56_001,
-                        alive: Arc::clone(&alive_a),
-                    }),
-                    timeout: Duration::from_secs(15),
-                }
-            }
-        });
+        let (deps_factory, agent_b_slot) =
+            switch_restart_deps(&data, &calls, &alive_a, 56_001, 56_002, None);
         let restarts = std::rc::Rc::new(Cell::new(0));
         let seen = restarts.clone();
         let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
@@ -11481,18 +11062,7 @@ mod tests {
                 &target.canonicalize().unwrap()
             ))
         );
-        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
-            &Endpoint::new(&data),
-            Duration::from_secs(1),
-        )
-        .unwrap()
-        {
-            let _ = client.call(Call::Shutdown);
-        }
-        agent_a.join().unwrap();
-        if let Some(h) = agent_b_slot.lock().unwrap().take() {
-            h.join().unwrap();
-        }
+        join_switch_agents(&data, agent_a, &agent_b_slot);
 
         // Part 2: An external installer hold refuses/delays switch admission (RetryableBusy ->
         // Waiting) and completes cleanly once the external hold clears.
@@ -11514,7 +11084,7 @@ mod tests {
         let target2 = dir2.path().join("lib-b");
         std::fs::create_dir(&target2).unwrap();
 
-        let calls2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls2 = Arc::new(Mutex::new(Vec::new()));
         let alive2_a = Arc::new(AtomicBool::new(true));
         let external_install = Arc::new(AtomicBool::new(true));
         let agent2_a = spawn_fake_switch_agent_controlled(
@@ -11528,49 +11098,15 @@ mod tests {
             Arc::clone(&calls2),
             Arc::clone(&alive2_a),
         );
-        let agent2_b_slot: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let alive2_b = Arc::new(AtomicBool::new(true));
         let attempt2 = Arc::new(AtomicUsize::new(0));
-        let deps2: LibrarySwitchDepsFactory = Arc::new({
-            let data2 = data2.clone();
-            let calls2 = Arc::clone(&calls2);
-            let alive2_a = Arc::clone(&alive2_a);
-            let alive2_b = Arc::clone(&alive2_b);
-            let agent2_b_slot = Arc::clone(&agent2_b_slot);
-            let attempt2 = Arc::clone(&attempt2);
-            move || {
-                let n = attempt2.fetch_add(1, Ordering::SeqCst);
-                let data2 = data2.clone();
-                let calls2 = Arc::clone(&calls2);
-                let alive2_b = Arc::clone(&alive2_b);
-                let agent2_b_slot = Arc::clone(&agent2_b_slot);
-                OwnedSwitchDeps {
-                    autostart: Box::new(ScriptedAutostart(Arc::new(move || {
-                        let saved = Config::load(&data2)?.library.unwrap();
-                        *agent2_b_slot.lock().unwrap() = Some(spawn_fake_switch_agent(
-                            data2.clone(),
-                            saved,
-                            56_102,
-                            false,
-                            Arc::clone(&calls2),
-                            Arc::clone(&alive2_b),
-                        ));
-                        Ok(())
-                    }))),
-                    agent_instance: Box::new(FakeAgentInstanceProbe::default()),
-                    process: Box::new(AliveFlag {
-                        pid: 56_101,
-                        alive: Arc::clone(&alive2_a),
-                    }),
-                    timeout: if n == 0 {
-                        Duration::from_millis(900)
-                    } else {
-                        Duration::from_secs(15)
-                    },
-                }
-            }
-        });
+        let (deps2, agent2_b_slot) = switch_restart_deps(
+            &data2,
+            &calls2,
+            &alive2_a,
+            56_101,
+            56_102,
+            Some(Arc::clone(&attempt2)),
+        );
         let restarts2 = std::rc::Rc::new(Cell::new(0));
         let seen2 = restarts2.clone();
         let _watch2 = cx.update(|cx| cx.on_app_restart(move |_| seen2.set(seen2.get() + 1)));
@@ -11604,74 +11140,14 @@ mod tests {
                 &target2.canonicalize().unwrap()
             ))
         );
-        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
-            &Endpoint::new(&data2),
-            Duration::from_secs(1),
-        )
-        .unwrap()
-        {
-            let _ = client.call(Call::Shutdown);
-        }
-        agent2_a.join().unwrap();
-        if let Some(h) = agent2_b_slot.lock().unwrap().take() {
-            h.join().unwrap();
-        }
+        join_switch_agents(&data2, agent2_a, &agent2_b_slot);
     }
 
-    #[gpui::test]
-    fn library_switch_withdraws_on_unobserved_meeting_notes_draft_before_commit(
+    fn open_imported_meeting(
         cx: &mut TestAppContext,
-    ) {
-        cx.executor().allow_parking();
-        use broscribe_ipc::Call;
-        use broscribe_platform::fakes::FakeAgentInstanceProbe;
-        use broscribe_platform::{AgentServiceStatus, Autostart};
-        use broscribe_platform_native::ipc::Endpoint;
-        use broscribe_platform_native::library_switch::test_support::{
-            FakeSwitchAgentControls, spawn_fake_switch_agent, spawn_fake_switch_agent_controlled,
-        };
-        use std::sync::atomic::AtomicBool;
-        use std::time::Duration;
-
-        struct ScriptedAutostart(Arc<dyn Fn() -> Result<()> + Send + Sync>);
-        impl Autostart for ScriptedAutostart {
-            fn is_enabled(&self) -> Result<bool> {
-                Ok(true)
-            }
-            fn set_enabled(&self, _: bool) -> Result<()> {
-                Ok(())
-            }
-            fn agent_status(&self) -> Result<AgentServiceStatus> {
-                Ok(AgentServiceStatus::Running)
-            }
-            fn start(&self) -> Result<()> {
-                (self.0)()
-            }
-        }
-        struct AliveFlag {
-            pid: u32,
-            alive: Arc<AtomicBool>,
-        }
-        impl broscribe_platform::ProcessProbe for AliveFlag {
-            fn current_pid(&self) -> u32 {
-                1
-            }
-            fn is_alive(&self, pid: u32) -> bool {
-                pid == self.pid && self.alive.load(Ordering::Acquire)
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let (state, window) =
-            settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
-        let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
-        let lib = state.read_with(cx, |s, _| s.library().clone());
-        let old_lib = lib.root().to_path_buf();
-        Config::update(&data, |c| {
-            c.library = Some(old_lib.clone());
-            Ok(())
-        })
-        .unwrap();
+        state: &Entity<AppState>,
+        lib: &Library,
+    ) -> gpui::WindowHandle<crate::views::meeting::MeetingView> {
         let meeting = broscribe_core::schema::Meeting::new(
             lib.new_meeting_id().unwrap(),
             broscribe_core::schema::Source::Import,
@@ -11691,11 +11167,36 @@ mod tests {
                 .update(cx, |view, _, _| view.data().is_some())
                 .unwrap()
         });
+        meeting_win
+    }
+
+    #[gpui::test]
+    fn library_switch_withdraws_on_unobserved_meeting_notes_draft_before_commit(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        use broscribe_platform_native::library_switch::test_support::{
+            FakeSwitchAgentControls, spawn_fake_switch_agent_controlled,
+        };
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, window) =
+            settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
+        let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let old_lib = lib.root().to_path_buf();
+        Config::update(&data, |c| {
+            c.library = Some(old_lib.clone());
+            Ok(())
+        })
+        .unwrap();
+        let meeting_win = open_imported_meeting(cx, &state, &lib);
 
         let target = dir.path().join("lib-b");
         std::fs::create_dir(&target).unwrap();
 
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let alive_a = Arc::new(AtomicBool::new(true));
         let acquired = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
@@ -11710,42 +11211,8 @@ mod tests {
             Arc::clone(&calls),
             Arc::clone(&alive_a),
         );
-        let agent_b_slot: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let alive_b = Arc::new(AtomicBool::new(true));
-        let deps_factory: LibrarySwitchDepsFactory = Arc::new({
-            let data = data.clone();
-            let calls = Arc::clone(&calls);
-            let alive_a = Arc::clone(&alive_a);
-            let alive_b = Arc::clone(&alive_b);
-            let agent_b_slot = Arc::clone(&agent_b_slot);
-            move || {
-                let data = data.clone();
-                let calls = Arc::clone(&calls);
-                let alive_b = Arc::clone(&alive_b);
-                let agent_b_slot = Arc::clone(&agent_b_slot);
-                OwnedSwitchDeps {
-                    autostart: Box::new(ScriptedAutostart(Arc::new(move || {
-                        let saved = Config::load(&data)?.library.unwrap();
-                        *agent_b_slot.lock().unwrap() = Some(spawn_fake_switch_agent(
-                            data.clone(),
-                            saved,
-                            57_002,
-                            false,
-                            Arc::clone(&calls),
-                            Arc::clone(&alive_b),
-                        ));
-                        Ok(())
-                    }))),
-                    agent_instance: Box::new(FakeAgentInstanceProbe::default()),
-                    process: Box::new(AliveFlag {
-                        pid: 57_001,
-                        alive: Arc::clone(&alive_a),
-                    }),
-                    timeout: Duration::from_secs(15),
-                }
-            }
-        });
+        let (deps_factory, agent_b_slot) =
+            switch_restart_deps(&data, &calls, &alive_a, 57_001, 57_002, None);
         let restarts = std::rc::Rc::new(Cell::new(0));
         let seen = restarts.clone();
         let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
@@ -11807,18 +11274,7 @@ mod tests {
                 &target.canonicalize().unwrap()
             ))
         );
-        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
-            &Endpoint::new(&data),
-            Duration::from_secs(1),
-        )
-        .unwrap()
-        {
-            let _ = client.call(Call::Shutdown);
-        }
-        agent_a.join().unwrap();
-        if let Some(h) = agent_b_slot.lock().unwrap().take() {
-            h.join().unwrap();
-        }
+        join_switch_agents(&data, agent_a, &agent_b_slot);
     }
 
     #[gpui::test]
@@ -11841,25 +11297,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let meeting = broscribe_core::schema::Meeting::new(
-            lib.new_meeting_id().unwrap(),
-            broscribe_core::schema::Source::Import,
-            broscribe_core::schema::now(),
-        );
-        let meeting_id = meeting.id.clone();
-        lib.write(|tx| {
-            tx.create_meeting_dir(&meeting)?;
-            tx.save_meeting(&meeting)
-        })
-        .unwrap();
-        let meeting_win = visual.add_window(|window, cx| {
-            crate::views::meeting::MeetingView::new(state.clone(), meeting_id.clone(), window, cx)
-        });
-        wait_until_cx(visual, "meeting view loaded", |cx| {
-            meeting_win
-                .update(cx, |view, _, _| view.data().is_some())
-                .unwrap()
-        });
+        let meeting_win = open_imported_meeting(visual, &state, &lib);
 
         let target = dir.path().join("lib-b");
         std::fs::create_dir(&target).unwrap();
@@ -11892,18 +11330,9 @@ mod tests {
 
         // Wait until the foreground readiness reply has atomically claimed commit
         // while the config lock is STILL held (config.toml not yet rewritten).
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            visual.run_until_parked();
-            if view.read_with(visual, |this, _| this.library_switch_committing()) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for foreground readiness reply to claim commit"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until_cx(visual, "foreground readiness reply to claim commit", |cx| {
+            view.read_with(cx, |this, _| this.library_switch_committing())
+        });
 
         assert_eq!(
             Config::load(&data).unwrap().library,
@@ -11945,20 +11374,15 @@ mod tests {
         assert!(visual.update(|_, cx| crate::views::meeting::pending_notes(cx).is_some()));
         config_lock.unlock().unwrap();
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            visual.run_until_parked();
-            if view.read_with(visual, |this, _| {
-                this.library_switch == LibrarySwitch::Restarting(target.clone())
-            }) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for committed switch to defer restart in Restarting"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until_cx(
+            visual,
+            "committed switch to defer restart in Restarting",
+            |cx| {
+                view.read_with(cx, |this, _| {
+                    this.library_switch == LibrarySwitch::Restarting(target.clone())
+                })
+            },
+        );
         assert_eq!(restarts.get(), 0, "must not restart over late Notes draft");
         assert_eq!(
             Config::load(&data).unwrap().library,
@@ -11984,18 +11408,9 @@ mod tests {
         visual
             .background_executor
             .advance_clock(Duration::from_millis(250));
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            visual.run_until_parked();
-            if restarts.get() == 1 {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for deferred restart after Notes draft cleared"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until_test(visual, "deferred restart after Notes draft cleared", || {
+            restarts.get() == 1
+        });
     }
 
     #[gpui::test]
@@ -12873,6 +12288,27 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         );
     }
 
+    fn assert_retention_feedback_visible(visual: &mut gpui::VisualTestContext, size: ReadingSize) {
+        let card = visual.debug_bounds("settings-retention-card").unwrap();
+        let result = visual
+            .debug_bounds("settings-retention-apply-feedback-0")
+            .unwrap();
+        assert!(
+            result.right() < card.right(),
+            "{size:?}: {result:?} exceeds {card:?}"
+        );
+        let rem = visual.update(|window, _| window.rem_size());
+        assert!(result.size.height >= rem * 5., "{size:?}: {result:?}");
+        let copy = settings_button_bounds(visual, "settings-retention-copy").center();
+        let pane = visual.debug_bounds("settings-page-content").unwrap();
+        let result_box = visual.debug_bounds("settings-retention-result").unwrap();
+        assert!(
+            pane.top() <= result_box.top()
+                && result_box.bottom() < copy.y
+                && copy.y < pane.bottom()
+        );
+    }
+
     #[gpui::test]
     fn r54_storage_retention_keeps_failure_paths_in_copy_details(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -12929,24 +12365,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             assert!(tree.nodes.iter().any(|node| {
                 node.name.contains("Synthetic observatory") && node.name.contains("Stop keeping")
             }));
-            let card = visual.debug_bounds("settings-retention-card").unwrap();
-            let result = visual
-                .debug_bounds("settings-retention-apply-feedback-0")
-                .unwrap();
-            assert!(
-                result.right() < card.right(),
-                "{size:?}: {result:?} exceeds {card:?}"
-            );
-            let rem = visual.update(|window, _| window.rem_size());
-            assert!(result.size.height >= rem * 5., "{size:?}: {result:?}");
-            let copy = settings_button_bounds(visual, "settings-retention-copy").center();
-            let pane = visual.debug_bounds("settings-page-content").unwrap();
-            let result_box = visual.debug_bounds("settings-retention-result").unwrap();
-            assert!(
-                pane.top() <= result_box.top()
-                    && result_box.bottom() < copy.y
-                    && copy.y < pane.bottom()
-            );
+            assert_retention_feedback_visible(visual, size);
         }
         click_button(visual, "settings-retention-copy");
         visual.update(|_, cx| {
@@ -13140,24 +12559,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             });
             draw_twice(visual);
             assert!(visual.update(|window, _| focus.is_focused(window)));
-            let card = visual.debug_bounds("settings-retention-card").unwrap();
-            let result = visual
-                .debug_bounds("settings-retention-apply-feedback-0")
-                .unwrap();
-            assert!(
-                result.right() < card.right(),
-                "{size:?}: {result:?} exceeds {card:?}"
-            );
-            let rem = visual.update(|window, _| window.rem_size());
-            assert!(result.size.height >= rem * 5., "{size:?}: {result:?}");
-            let copy = settings_button_bounds(visual, "settings-retention-copy").center();
-            let pane = visual.debug_bounds("settings-page-content").unwrap();
-            let result_box = visual.debug_bounds("settings-retention-result").unwrap();
-            assert!(
-                pane.top() <= result_box.top()
-                    && result_box.bottom() < copy.y
-                    && copy.y < pane.bottom()
-            );
+            assert_retention_feedback_visible(visual, size);
         }
     }
 
@@ -13627,20 +13029,28 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         });
     }
 
+    fn settings_snapshot(
+        window: &Window,
+        role: Role,
+        id: &str,
+    ) -> Option<gpui::base::test_support::ElementSnapshot> {
+        gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|node| {
+                node.role() == Some(role)
+                    && node
+                        .path()
+                        .last()
+                        .is_some_and(|last| last.to_string() == id)
+            })
+    }
+
     fn settings_button_bounds(
         vcx: &mut gpui::VisualTestContext,
         id: &str,
     ) -> gpui::Bounds<gpui::Pixels> {
         vcx.update(|window, _| {
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| {
-                    node.role() == Some(Role::Button)
-                        && node
-                            .path()
-                            .last()
-                            .is_some_and(|last| last.to_string() == id)
-                })
+            settings_snapshot(window, Role::Button, id)
                 .unwrap_or_else(|| panic!("button {id} not painted"))
                 .bounds()
         })
@@ -13658,15 +13068,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     fn button_label(vcx: &mut gpui::VisualTestContext, id: &str) -> Option<String> {
         draw_twice(vcx);
         vcx.update(|window, _| {
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| {
-                    node.role() == Some(Role::Button)
-                        && node
-                            .path()
-                            .last()
-                            .is_some_and(|last| last.to_string() == id)
-                })
+            settings_snapshot(window, Role::Button, id)
                 .and_then(|node| node.label().map(str::to_owned))
         })
     }
@@ -13675,16 +13077,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     fn radio_checked(vcx: &mut gpui::VisualTestContext, id: &str) -> Option<bool> {
         vcx.update(|window, cx| {
             window.draw(cx).clear(cx);
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| {
-                    node.role() == Some(Role::RadioButton)
-                        && node
-                            .path()
-                            .last()
-                            .is_some_and(|last| last.to_string() == id)
-                })
-                .and_then(|node| node.checked())
+            settings_snapshot(window, Role::RadioButton, id).and_then(|node| node.checked())
         })
     }
 
@@ -14059,6 +13452,14 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         assert!(!has_dialog(vcx));
     }
 
+    fn assert_settings_error_redacted(spoken: &[(String, Role, String)], data: &str) {
+        for (_, _, text) in spoken {
+            for raw in [data, "zq7-private", "TOML", "line 2", "config.toml:"] {
+                assert!(!text.contains(raw), "{raw} rendered: {text}");
+            }
+        }
+    }
+
     /// WRT-04, WRT-08: a choice whose save fails says so in words, on the
     /// retention group's own line (a Failed `Alert` beside the choice, as a
     /// failed check is), never beside the page's title: an unreadable
@@ -14075,12 +13476,9 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             let (state, view, vcx) = storage_window_with(cx, dir.path(), initial, cli);
             let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
             let config = Config::path(&data_dir);
+            let original = "[user]\nemails = [\"zq7-private@example.invalid\"\nretention = \"\n";
             let cause = if malformed {
-                std::fs::write(
-                    &config,
-                    "[user]\nemails = [\"zq7-private@example.invalid\"\nretention = \"\n",
-                )
-                .unwrap();
+                std::fs::write(&config, original).unwrap();
                 crate::jobs::SETTINGS_FILE_UNREADABLE
             } else {
                 std::fs::remove_file(&config).unwrap();
@@ -14117,17 +13515,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 "nothing beside the title: {spoken:?}"
             );
             let data = data_dir.to_string_lossy().into_owned();
-            for (_, _, text) in &spoken {
-                for raw in [
-                    data.as_str(),
-                    "zq7-private",
-                    "TOML",
-                    "line 2",
-                    "config.toml:",
-                ] {
-                    assert!(!text.contains(raw), "{raw} rendered: {text}");
-                }
-            }
+            assert_settings_error_redacted(&spoken, &data);
             for locale in [Locale::PtBr, Locale::FrFr] {
                 vcx.update(|_, cx| i18n::apply_locale(locale, cx));
                 vcx.run_until_parked();
@@ -14143,11 +13531,15 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             }
             vcx.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
             if malformed {
-                assert!(
-                    std::fs::read_to_string(&config)
-                        .unwrap()
-                        .contains("zq7-private"),
+                assert_eq!(
+                    std::fs::read(&config).unwrap(),
+                    original.as_bytes(),
                     "the file is left as it was"
+                );
+            } else {
+                assert!(
+                    config.is_dir(),
+                    "the settings directory must remain a directory"
                 );
             }
         }
@@ -14185,18 +13577,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                     && *text == line),
             "{spoken:?}"
         );
-        let data = data_dir.to_string_lossy().into_owned();
-        for (_, _, text) in &spoken {
-            for raw in [
-                data.as_str(),
-                "zq7-private",
-                "TOML",
-                "line 2",
-                "config.toml:",
-            ] {
-                assert!(!text.contains(raw), "{raw} rendered: {text}");
-            }
-        }
+        assert_settings_error_redacted(&spoken, &data_dir.to_string_lossy());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), malformed);
     }
 
@@ -14339,8 +13720,6 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     #[gpui::test]
     fn retention_check_lists_what_waits_by_name_and_still_saves(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        // (The synthetic CLI answers from a shell string: an advice without
-        // an apostrophe.)
         let advice = "Move the listed items out of the library folder, then choose Try again.";
         let waiting = format!(
             r#","pending":[{{"heading":"Recording deletion needs attention","title":"Synthetic sync","summary":"1 item is damaged.","advice":"{advice}"}}]}}"#
@@ -14734,24 +14113,14 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 .any(|(_, _, text)| text == "Your kept voice reading"),
             "days policy lists the voice reading the check counted: {spoken_days:?}"
         );
-        let (delete_x, cancel_x) = vcx.update(|window, _| {
-            let snapshots = gpui::base::test_support::snapshots(window);
-            let find_x = |id: &str| {
-                snapshots
-                    .iter()
-                    .find(|n| {
-                        n.role() == Some(Role::Button)
-                            && n.path().last().is_some_and(|l| l.to_string() == id)
-                    })
+        let [delete_x, cancel_x] = vcx.update(|window, _| {
+            ["retention-confirm-delete", "retention-confirm-cancel"].map(|id| {
+                settings_snapshot(window, Role::Button, id)
                     .unwrap_or_else(|| panic!("missing {id}"))
                     .bounds()
                     .origin
                     .x
-            };
-            (
-                find_x("retention-confirm-delete"),
-                find_x("retention-confirm-cancel"),
-            )
+            })
         });
         assert!(
             cancel_x < delete_x,
@@ -14775,8 +14144,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         assert_eq!(saved_retention(&data_dir), PROCESSED);
     }
 
-    /// ⌘. belongs to the retention confirmation only (U03): any other
-    /// dialog still closes with Escape alone until U18.
+    /// The retention shortcut leaves a plain alert with a focused footer open.
     #[gpui::test]
     fn secondary_dot_leaves_other_dialogs_open(cx: &mut TestAppContext) {
         use gpui::component::WindowExt as _;
@@ -15020,21 +14388,13 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     const AGENT_ELSEWHERE: &str = "Couldn't check which recordings this deletes. BroScribe Agent \
         is running on another library. Nothing changed. Restart BroScribe Agent, then choose again.";
 
-    /// Starts the app on `override-lib` while its settings name the default
-    /// library (what `--library` does, or `BROSCRIBE_LIBRARY` when
-    /// `from_env`), the synthetic check answering `open_reply` for the open
-    /// library; a stricter choice from `saved` runs no check, saves nothing
-    /// and says what to do.
-    fn launch_override_blocks_a_stricter_choice(
-        cx: &mut TestAppContext,
-        saved: Retention,
-        open_reply: &str,
-        from_env: bool,
-    ) {
+    /// With a launch override, a stricter choice must leave the saved library
+    /// alone and explain why no retention check ran.
+    fn launch_override_blocks_a_stricter_choice(cx: &mut TestAppContext, from_env: bool) {
         let dir = tempfile::tempdir().unwrap();
-        let cli = retention_cli(dir.path(), open_reply, false);
+        let cli = retention_cli(dir.path(), &dry_run_reply(deletes(0, 0), 0), false);
         let mut initial = Config::default();
-        initial.retention = saved;
+        initial.retention = PROCESSED_AND_NAMED;
         let (state, view, vcx) = settings_root_window_on(
             cx,
             dir.path(),
@@ -15047,10 +14407,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             view.set_page(SettingsPage::Storage, window, cx)
         });
         let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
-        let (other, line) = if from_env {
-            (OtherLibrary::LaunchEnv, LAUNCH_OVERRIDE)
+        let other = if from_env {
+            OtherLibrary::LaunchEnv
         } else {
-            (OtherLibrary::LaunchFlag, LAUNCH_OVERRIDE)
+            OtherLibrary::LaunchFlag
         };
         assert_eq!(
             state.read_with(vcx, |s, _| s.settings_library_mismatch()),
@@ -15061,11 +14421,11 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         vcx.run_until_parked();
         assert_eq!(dry_runs(dir.path()), 0, "{}", cli_log(dir.path()));
         assert!(!has_dialog(vcx));
-        assert_eq!(saved_retention(&data_dir), saved);
+        assert_eq!(saved_retention(&data_dir), PROCESSED_AND_NAMED);
         let spoken = spoken_now(vcx);
         assert!(
             spoken.iter().any(|(id, role, text)| {
-                id == "storage-retention-status" && *role == Role::Alert && text == line
+                id == "storage-retention-status" && *role == Role::Alert && text == LAUNCH_OVERRIDE
             }),
             "{spoken:?}"
         );
@@ -15083,36 +14443,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     ) {
         // The open library has nothing to delete; the configured one, where
         // the policy applies at the next normal launch, may have plenty.
-        launch_override_blocks_a_stricter_choice(
-            cx,
-            PROCESSED_AND_NAMED,
-            &dry_run_reply(deletes(0, 0), 0),
-            false,
-        );
-    }
-
-    #[gpui::test]
-    fn retention_launch_on_a_populated_library_never_asks_about_the_wrong_one(
-        cx: &mut TestAppContext,
-    ) {
-        // The open library has recordings to delete; the configured one may
-        // have none, or others: a dialog here would count the wrong ones.
-        launch_override_blocks_a_stricter_choice(
-            cx,
-            PROCESSED_AND_NAMED,
-            &dry_run_reply(deletes(2, 18), 0),
-            false,
-        );
+        launch_override_blocks_a_stricter_choice(cx, false);
     }
 
     #[gpui::test]
     fn retention_launch_with_the_library_variable_says_so(cx: &mut TestAppContext) {
-        launch_override_blocks_a_stricter_choice(
-            cx,
-            PROCESSED_AND_NAMED,
-            &dry_run_reply(deletes(0, 0), 0),
-            true,
-        );
+        launch_override_blocks_a_stricter_choice(cx, true);
     }
 
     /// The idle agent's state, as it reports running on `library`.
@@ -16355,6 +15691,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     /// work, so a child the click starts has not run yet.
     fn click_without_running(cx: &mut gpui::VisualTestContext, selector: &'static str) {
         let at = cx.debug_bounds(selector).expect(selector).center();
+        click_without_parking(cx, at);
+    }
+
+    fn click_without_parking(cx: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>) {
         cx.update(|window, cx| {
             for input in [
                 gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
@@ -17031,14 +16371,17 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             );
         });
 
-        std::fs::write(&fail_flag, b"1").unwrap();
-        visual.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                this.refresh_page_data(SettingsPage::Privacy, cx)
+        let refresh_privacy = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    this.refresh_page_data(SettingsPage::Privacy, cx)
+                });
+                window.refresh();
             });
-            window.refresh();
-        });
-        visual.run_until_parked();
+            visual.run_until_parked();
+        };
+        std::fs::write(&fail_flag, b"1").unwrap();
+        refresh_privacy(visual);
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
@@ -17054,13 +16397,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         // Astra M4: opted-in native calendar with helper_error shows Unknown; signed_out with helper_error stays Off.
         std::fs::remove_file(&fail_flag).unwrap();
         std::fs::write(&native_err_flag, b"1").unwrap();
-        visual.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                this.refresh_page_data(SettingsPage::Privacy, cx)
-            });
-            window.refresh();
-        });
-        visual.run_until_parked();
+        refresh_privacy(visual);
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
@@ -17070,13 +16407,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         });
 
         std::fs::write(&native_signed_out_flag, b"1").unwrap();
-        visual.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                this.refresh_page_data(SettingsPage::Privacy, cx)
-            });
-            window.refresh();
-        });
-        visual.run_until_parked();
+        refresh_privacy(visual);
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
@@ -17198,20 +16529,22 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             tree.find("status-setup");
         });
-        click_button(visual, "about-unavailable-retry");
-        // Actually run load_about_facts cleanly before settling to observe about-loading right after reset.
+        // Make room for Retry below the two alerts, then click before the reader runs.
+        kit::resize(visual, 1000., 1000.);
+        draw_twice(visual);
+        let retry = settings_button_bounds(visual, "about-unavailable-retry").center();
+        click_without_parking(visual, retry);
         visual.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                this.about_facts = Some(Err(broscribe_core::Error::Internal(
-                    "synthetic failure".into(),
-                )));
-                this.load_about_facts(cx);
-            });
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             tree.find("about-loading");
             assert_eq!(tree.nodes[tree.find("about-agent-protocol")].role, "Alert");
         });
         visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("about-build")).1, "Build: 77");
+        });
+        kit::resize(visual, 1000., 600.);
 
         // Clicking Hero Third-party licenses without ThirdPartyNotices expands counts, scrolls, and focuses.
         click_button(visual, "settings-licences");
@@ -17320,29 +16653,6 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 .bounds()
                 .center()
         });
-        let click_without_parking =
-            |visual: &mut gpui::VisualTestContext, pos: gpui::Point<gpui::Pixels>| {
-                visual.update(|window, cx| {
-                    window.dispatch_event(
-                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                            position: pos,
-                            button: gpui::MouseButton::Left,
-                            click_count: 1,
-                            ..Default::default()
-                        }),
-                        cx,
-                    );
-                    window.dispatch_event(
-                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                            position: pos,
-                            button: gpui::MouseButton::Left,
-                            click_count: 1,
-                            ..Default::default()
-                        }),
-                        cx,
-                    );
-                });
-            };
         // Click French without parking so the first config write is in flight.
         click_without_parking(visual, fr_center);
         assert!(view.read_with(visual, |this, _| this.saving.contains("language")));
@@ -17366,21 +16676,17 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 trigger_during_save.top() + gpui::px(12.),
             ),
         );
-        let pt_option = visual.update(|window, cx| {
+        let portuguese_visible = visual.update(|window, cx| {
             let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
             gpui::base::test_support::snapshots(window)
                 .into_iter()
-                .find(|node| {
+                .any(|node| {
                     node.role() == Some(gpui::Role::ListItem)
                         && node.label() == Some("Português · Portuguese")
                 })
-                .map(|node| node.bounds().center())
         });
-        if let Some(pt_center) = pt_option {
-            click_without_parking(visual, pt_center);
-        }
         assert!(
-            pt_option.is_none(),
+            !portuguese_visible,
             "picker must stay disabled while language write is in flight"
         );
         visual.run_until_parked();

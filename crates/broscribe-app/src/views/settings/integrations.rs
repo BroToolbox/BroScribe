@@ -1162,14 +1162,9 @@ impl IntegrationsModel {
                     .collect::<BTreeSet<_>>()
             })
             .unwrap_or_default();
-        self.selection.get(&source).is_some_and(|draft| {
-            draft
-                .ids
-                .iter()
-                .map(String::as_str)
-                .collect::<BTreeSet<_>>()
-                != saved
-        })
+        self.selection
+            .get(&source)
+            .is_some_and(|draft| draft.ids.iter().map(String::as_str).ne(saved))
     }
     /// Exactly the checked calendars of one source, never all of them, as the
     /// `integrations setup <source> --spec-stdin` child: the calendar IDs (which can
@@ -1872,13 +1867,12 @@ impl IntegrationsView {
         label: &'static str,
         command: &'static str,
         action: Action,
-        enabled: bool,
         cx: &Context<Self>,
     ) -> Button {
         Button::new(SharedString::from(format!("{source}-{command}")))
             .label(label)
             .debug_selector(move || format!("{source}-{command}"))
-            .disabled(self.model.busy(source) || !enabled)
+            .disabled(self.model.busy(source))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let args = if action == Action::Connect {
                     IntegrationsModel::connect_args(source)
@@ -2050,7 +2044,6 @@ impl IntegrationsView {
                             i18n::t(Key::CalendarNativeConnect, cx),
                             "login",
                             Action::Connect,
-                            true,
                             cx,
                         ))
                     },
@@ -2061,7 +2054,6 @@ impl IntegrationsView {
                         i18n::t(Key::CalAccountSyncNow, cx),
                         "sync",
                         Action::Sync,
-                        true,
                         cx,
                     ))
                 })
@@ -4035,10 +4027,6 @@ mod tests {
             ]
             .map(OsString::from)
         );
-        assert!(
-            args.iter()
-                .all(|arg| !arg.to_string_lossy().contains(secret))
-        );
         assert_eq!(stdin, Some(secret.as_bytes().to_vec()));
     }
     #[test]
@@ -4239,7 +4227,6 @@ mod tests {
         assert!(
             matches!(&state, NativeState::ListFailed { code, .. } if code == "calendar_unavailable")
         );
-        assert_ne!(state, NativeState::Connected);
         assert!(!model.selection.contains_key(&NATIVE));
         assert!(model.native_selection(NATIVE).is_err());
         // WRT-04: the guidance says what failed and why in words.
@@ -4296,8 +4283,13 @@ mod tests {
         assert_eq!(listed, "Something went wrong inside BroScribe.");
     }
 
-    #[gpui::test]
-    fn native_view_only_changes_explicit_calendar_selection(cx: &mut gpui::TestAppContext) {
+    fn native_window_without_cli(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<IntegrationsView>,
+        &mut gpui::VisualTestContext,
+    ) {
         use broscribe_core::Library;
 
         let dir = tempfile::tempdir().unwrap();
@@ -4316,6 +4308,12 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(move |_, cx| IntegrationsView::with_native_support(state, true, cx));
         cx.run_until_parked();
+        (dir, view, cx)
+    }
+
+    #[gpui::test]
+    fn native_view_only_changes_explicit_calendar_selection(cx: &mut gpui::TestAppContext) {
+        let (_dir, view, cx) = native_window_without_cli(cx);
         cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(1600.)));
         view.update(cx, |this, cx| {
             this.model
@@ -4652,24 +4650,7 @@ mod tests {
     #[gpui::test]
     fn one_accounts_alert_stays_drawn_while_another_account_acts(cx: &mut gpui::TestAppContext) {
         use crate::ui::spoken_log::{self, assert_distinct, node};
-        use broscribe_core::Library;
-
-        let dir = tempfile::tempdir().unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    crate::test_support::test_paths(dir.path()),
-                    Default::default(),
-                    Library::open(dir.path().join("lib")).unwrap(),
-                    dir.path().join("no-such-cli"),
-                ),
-                cx,
-            )
-        });
-        cx.update(gpui::init);
-        let (view, cx) =
-            cx.add_window_view(move |_, cx| IntegrationsView::with_native_support(state, true, cx));
-        cx.run_until_parked();
+        let (_dir, view, cx) = native_window_without_cli(cx);
         let named = |cx: &mut gpui::VisualTestContext| {
             cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
@@ -5435,24 +5416,7 @@ mod tests {
     #[gpui::test]
     fn calendar_texts_are_named_and_outcomes_carry_a_role(cx: &mut gpui::TestAppContext) {
         use crate::ui::spoken_log::{self, assert_distinct, has, node};
-        use broscribe_core::Library;
-
-        let dir = tempfile::tempdir().unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    crate::test_support::test_paths(dir.path()),
-                    Default::default(),
-                    Library::open(dir.path().join("lib")).unwrap(),
-                    dir.path().join("no-such-cli"),
-                ),
-                cx,
-            )
-        });
-        cx.update(gpui::init);
-        let (view, cx) =
-            cx.add_window_view(move |_, cx| IntegrationsView::with_native_support(state, true, cx));
-        cx.run_until_parked();
+        let (_dir, view, cx) = native_window_without_cli(cx);
         cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(6000.)));
         let named = |cx: &mut gpui::VisualTestContext| {
             cx.update(|window, cx| {

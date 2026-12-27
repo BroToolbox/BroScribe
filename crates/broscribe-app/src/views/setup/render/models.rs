@@ -525,10 +525,7 @@ impl SetupAssistant {
                         && let Some(err) = downloads.completion_save_error_for(profile)
                     {
                         let fp = profile.speech_profile_fingerprint();
-                        let retry_disabled = downloads.saving_completion()
-                            || downloads.running()
-                            || self.busy
-                            || catalog.has_action_in_flight();
+                        let retry_disabled = self.busy || catalog.is_busy(cx);
                         body = body
                             .child(kit::status_line(
                                 "setup-models-save-error",
@@ -595,8 +592,7 @@ impl SetupAssistant {
                         ));
                         let mut missing = rows.into_iter().filter(|row| !row.installed());
                         if self.step == Step::Models && missing.all(setup_can_download) {
-                            let retry_disabled =
-                                self.busy || downloads.running() || catalog.has_action_in_flight();
+                            let retry_disabled = self.model_action_busy(cx);
                             body = body.child(kit::focus_target(
                                 Button::new("setup-download-retry")
                                     .outline()

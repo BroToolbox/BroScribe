@@ -5055,7 +5055,6 @@
   "settings.summaries.bulk_no_provider": "Activez d’abord un fournisseur d’IA.",
   "settings.templates.new_button": "Nouveau modèle…",
   "settings.templates.loading": "Lecture des modèles…",
-  "settings.templates.none": "Aucun modèle enregistré.",
   "settings.templates.intro": "Ouvrez Modèles dans la section À propos de la réunion. Vous pouvez modifier les modèles intégrés. Réinitialiser rétablit leur texte d’origine.",
   "settings.templates.blocker_auto_off": "Les résumés automatiques sont désactivés.",
   "settings.templates.blocker_auto_off_action": "Ouvrir les résumés automatiques",

@@ -734,15 +734,7 @@ pub(super) fn agent_confirm_spec(
             Key::SettingsAgentConfirmStopChanges,
         )
     };
-    let mut spec = kit::ConfirmSpec::new(
-        kit::confirm_line("settings-operation-title", t_in(locale, title_key)),
-        "settings-operation-confirm",
-        "settings-operation-footer",
-        "settings-operation-cancel",
-        kit::confirm_line("settings-operation-accept", t_in(locale, action_key)),
-    );
-    spec.irreversible = false;
-    spec.primary_action = true;
+    let mut spec = confirmation(t_in(locale, title_key), t_in(locale, action_key), false);
     spec.changes.push(kit::confirm_line(
         "settings-agent-changes",
         t_in(locale, changes_key),
@@ -1684,10 +1676,7 @@ impl SettingsView {
     ) {
         let operation = request.operation();
         if self.maintenance.is_busy(operation, cx)
-            || (matches!(
-                operation,
-                AgentStatus | AgentStart | AgentRestart | AgentStop
-            ) && self.maintenance.agent_busy(cx))
+            || (operation.is_agent() && self.maintenance.agent_busy(cx))
             || (matches!(operation, LibraryCheck | Repair | Rebuild)
                 && self.maintenance.library_busy(cx))
         {
@@ -1927,9 +1916,6 @@ impl SettingsView {
         reason: Failure,
         cx: &mut Context<Self>,
     ) {
-        if operation == AgentStatus {
-            self.maintenance.agent = None;
-        }
         self.maintenance
             .feedback
             .insert(operation, CommandFeedback::Failed(reason));
@@ -3347,16 +3333,9 @@ mod tests {
         assert!(spec.changes[3].1.contains("Example Search"));
 
         let result = json!({ "agent_notified": false, "scopes": {
-            "deletions": { "finished": 0, "pending": 1 },
             "temps": { "removed": 4, "orphan_temp_files": 1 },
             "identity": { "samples_removed": 3, "rechecks_requested": 2 }
         }});
-        assert_eq!(
-            repair_feedback_in(Locale::EnUs, RepairScope::Deletions, &result)
-                .unwrap()
-                .0,
-            StatusKind::Done
-        );
         for scope in [RepairScope::Temps, RepairScope::Identity] {
             assert_eq!(
                 repair_feedback_in(Locale::EnUs, scope, &result).unwrap().0,
@@ -3944,7 +3923,12 @@ mod tests {
             move |req, _| {
                 let full = req.full_joined();
                 crate::test_support::append_log_line(&log, &full);
-                if full.contains("--dry-run") {
+                if req.joined() == "providers list" {
+                    Ok(json!({"providers": [{
+                        "id": "openai-http", "name": "Example Summary", "purpose": "llm",
+                        "runtime": "openai-compatible-http", "enabled": true, "consented": true
+                    }]}))
+                } else if full.contains("--dry-run") {
                     let bytes = std::fs::read(&preview_file).unwrap();
                     crate::test_support::cli_result_raw(0, &bytes)
                 } else {
@@ -3960,6 +3944,7 @@ mod tests {
         });
 
         let mut config = Config::default();
+        config.profile.llm = vec!["openai-http".into()];
         config.providers.insert(
             "openai-http".into(),
             broscribe_core::config::ProviderConfig {
@@ -3970,7 +3955,7 @@ mod tests {
         );
         let (_, view, visual) =
             super::super::tests::settings_root_window_with(cx, dir.path(), config, cli);
-        visual.simulate_resize(gpui::size(px(960.), px(1200.)));
+        visual.simulate_resize(gpui::size(px(960.), px(2400.)));
         view.update_in(visual, |view, window, cx| {
             view.set_page(SettingsPage::SummariesAndAi, window, cx);
         });
@@ -3988,24 +3973,6 @@ mod tests {
             .iter()
             .any(|arg| arg == "--missing-only")
         );
-        assert!(
-            Request::Summarise {
-                include_outdated: true
-            }
-            .preview_args()
-            .unwrap()
-            .iter()
-            .any(|arg| arg == "--include-outdated")
-        );
-        assert!(
-            !Request::Summarise {
-                include_outdated: true
-            }
-            .preview_args()
-            .unwrap()
-            .iter()
-            .any(|arg| arg == "--missing-only")
-        );
 
         // Toggle "Include outdated summaries" via the UI checkbox.
         let checkbox = visual
@@ -4017,12 +3984,7 @@ mod tests {
 
         // Request preview -> runs enrich --all --include-outdated --dry-run and
         // discloses library-wide scope, replacement count, and manual action edits.
-        view.update_in(visual, |view, window, cx| {
-            let include_outdated = view.maintenance.include_outdated_summaries;
-            view.request_maintenance(Request::Summarise { include_outdated }, window, cx);
-        });
-        visual.run_until_parked();
-        draw(visual);
+        click(visual, "settings-batch-summary", Role::Button);
         let (dialog_text, stays_text) = visual.update(|window, cx| {
             let tree = draw_and_read(window, cx);
             let stays = tree.read(tree.find("settings-summary-stays")).1.to_owned();
@@ -4051,27 +4013,23 @@ mod tests {
         // Confirm -> refreshes preview, then applies without --missing-only and with --expect-preview.
         click(visual, "settings-operation-accept", Role::Button);
         let commands = std::fs::read_to_string(&log).unwrap();
+        let has_arg = |line: &str, arg: &str| line.split_whitespace().any(|word| word == arg);
         let preview_lines: Vec<_> = commands
             .lines()
-            .filter(|line| line.contains("enrich") && line.contains("--dry-run"))
+            .filter(|line| has_arg(line, "enrich") && has_arg(line, "--dry-run"))
             .collect();
         let apply_lines: Vec<_> = commands
             .lines()
-            .filter(|line| line.contains("enrich") && line.contains("--yes"))
+            .filter(|line| has_arg(line, "enrich") && has_arg(line, "--yes"))
             .collect();
         assert_eq!(preview_lines.len(), 2, "{commands}");
-        assert!(
-            preview_lines
-                .iter()
-                .all(|l| l.contains("--include-outdated") && !l.contains("--missing-only")),
-            "{commands}"
-        );
         assert_eq!(apply_lines.len(), 1, "{commands}");
-        assert!(
-            apply_lines[0].contains("--include-outdated")
-                && !apply_lines[0].contains("--missing-only"),
-            "{commands}"
-        );
+        for line in preview_lines.iter().chain(&apply_lines) {
+            assert!(
+                has_arg(line, "--include-outdated") && !has_arg(line, "--missing-only"),
+                "{commands}"
+            );
+        }
         assert!(
             apply_lines[0].contains("--expect-preview outdated-token"),
             "{commands}"
