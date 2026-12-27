@@ -1497,13 +1497,13 @@ impl Daemon {
     /// detection poller.
     pub fn start_background(&self) {
         let startup = self.clone();
-        tokio::task::spawn_blocking(move || startup.finish_startup());
+        let startup = tokio::task::spawn_blocking(move || startup.finish_startup());
         tokio::spawn(crate::detection::run(self.clone()));
         tokio::spawn(crate::dictation::run(Arc::clone(&self.shared)));
         let s = Arc::clone(&self.shared);
         *lock(&self.shared.scheduler_task) = Some(tokio::spawn(scheduler::run(s)));
         let s = Arc::clone(&self.shared);
-        tokio::spawn(retention_loop(s));
+        tokio::spawn(retention_loop(s, startup));
         tokio::spawn(crate::integrations::run(Arc::clone(&self.shared)));
         tokio::spawn(crate::reminders::run(
             Arc::clone(&self.shared),
@@ -3208,10 +3208,6 @@ fn maintain_lifecycle(s: &Arc<Shared>) {
     }
     retire_absent_discards(s);
     register_interrupted_discards(s);
-    // Atomic-write temps of writers that died long ago (never a live one).
-    if let Err(error) = lifecycle::sweep_orphan_temps(&s.lib, &s.cfg.data_dir, s.probe.as_ref()) {
-        tracing::warn!(code = error.code(), "removing abandoned temporary files");
-    }
     let mut swept_provisional = false;
     if let Ok(Some(queue)) = broscribe_core::queue::Queue::open_existing(s.lib.root()) {
         match s
@@ -6752,6 +6748,15 @@ fn install_locked<'a>(
 
 // ---- retention ----
 
+fn sweep_orphan_temps(s: &Shared) {
+    if s.is_shutting_down() || !s.lib.profile_location_confirmed() {
+        return;
+    }
+    if let Err(error) = lifecycle::sweep_orphan_temps(&s.lib, &s.cfg.data_dir, s.probe.as_ref()) {
+        tracing::warn!(code = error.code(), "removing abandoned temporary files");
+    }
+}
+
 /// Retention and housekeeping at startup, then every `retention_every`.
 /// Between those passes an index shown current is checked at the queue's
 /// re-scan cadence (`poll_every`, 30 s by default), so one another process
@@ -6763,9 +6768,16 @@ fn install_locked<'a>(
 /// published only when it changed; never per status or meter, and never a
 /// session or capture lock. An index already shown pending or failed is
 /// left to the next pass rather than repaired at every poll.
-async fn retention_loop(s: Arc<Shared>) {
+async fn retention_loop(s: Arc<Shared>, startup: tokio::task::JoinHandle<()>) {
+    let mut startup = Some(startup);
     loop {
         run_retention(Arc::clone(&s)).await;
+        // The worker can finish (or fail to launch) before recovery. Let it
+        // run concurrently, but never let the full-library temp sweep take
+        // the writer ahead of startup. Only this loop needs to sweep temps.
+        if let Some(startup) = startup.take() {
+            let _ = startup.await;
+        }
         if s.shutdown.is_triggered() {
             return;
         }
@@ -6781,8 +6793,8 @@ async fn retention_loop(s: Arc<Shared>) {
                     retry_journal_recovery(&swept);
                 }
             }
-            // Report legacy markers and sweep abandoned atomic-write temporaries.
             maintain_lifecycle(&swept);
+            sweep_orphan_temps(&swept);
             maintain_index(&swept);
             compact_vectors(&swept);
         })
@@ -15263,6 +15275,77 @@ pub(crate) mod tests {
         d.finish_startup();
         start(&d).await;
         d.finish().await;
+    }
+
+    fn abandoned_temp(root: &std::path::Path) -> PathBuf {
+        let path = root.join(".fixture.tmp-4294967295-0000abcd");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn retention_sweeps_temps_after_recovery_without_blocking_recording_start() {
+        struct TempProbe(Gate);
+        impl ProcessProbe for TempProbe {
+            fn current_pid(&self) -> u32 {
+                std::process::id()
+            }
+            fn is_alive(&self, pid: u32) -> bool {
+                if pid == u32::MAX {
+                    self.0.pass();
+                }
+                pid == self.current_pid()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let stale = abandoned_temp(lib.root());
+        let mut d = daemon_with_worker(
+            tmp.path(),
+            Arc::new(Engine::default()),
+            WorkerCommand::new(tmp.path().join("missing-worker")),
+        );
+        assert!(!d.shared.startup_pending());
+        assert!(stale.is_file(), "startup recovery must not scan for temps");
+        // Even when the worker fails to spawn, housekeeping runs. Stall
+        // its first sweep inside the writer and actually start a recording.
+        let (entered, reached) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let shared = Arc::get_mut(&mut d.shared).unwrap();
+        shared.cfg.accessory = Some(shared.cfg.worker.clone());
+        shared.cfg.retention_every = Duration::from_millis(50);
+        shared.probe = Arc::new(TempProbe(Gate(Mutex::new(Some((entered, resume))))));
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::default(),
+        ));
+        d.start_background();
+        until("checking the stale temp", || reached.try_recv().is_ok()).await;
+        start(&d).await;
+        release.send(()).unwrap();
+        until("the first retention sweep", || !stale.exists()).await;
+        let next = abandoned_temp(lib.root());
+        until("the periodic retention sweep", || !next.exists()).await;
+        d.finish().await;
+        let last = abandoned_temp(lib.root());
+        sweep_orphan_temps(&d.shared);
+        assert!(last.is_file(), "no new sweep during shutdown");
+    }
+
+    #[test]
+    fn temp_sweep_requires_a_confirmed_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        drop(broscribe_core::maintenance::ModeLease::acquire(&data, Duration::ZERO).unwrap());
+        std::fs::write(data.join(".broscribe-profile-location"), "0".repeat(64)).unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        assert!(!d.shared.lib.profile_location_confirmed());
+        let stale = abandoned_temp(d.shared.lib.root());
+        sweep_orphan_temps(&d.shared);
+        assert!(stale.is_file());
     }
 
     /// SH23: an agent is identified by its build, not its version: two
