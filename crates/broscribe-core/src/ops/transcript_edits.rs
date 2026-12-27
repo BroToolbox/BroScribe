@@ -883,10 +883,20 @@ fn apply_transcript_text_edits_inner(
     // Preflight voiceprint ownership for any person with line attributions on
     // the edited segments before writing.
     let mut affected_people = BTreeSet::new();
-    for &(idx, _) in &resolved_plan {
-        let old_fp = segment_fingerprint(&meeting.segments[idx]);
+    for (idx, text) in &resolved_plan {
+        let segment = &meeting.segments[*idx];
+        let old_fp = segment_fingerprint(segment);
         for up in &meeting.utterance_people {
             if old_fp.matches_utterance(up) && up.live_decision.is_none() {
+                // An emptied line has no new key for its samples and Keep
+                // decisions. Don't let another edit take that key before withdrawal.
+                if text.is_empty()
+                    && destinations.contains_key(&text_position(segment, &segment.text))
+                {
+                    return Err(Error::InvalidInput(
+                        "cannot clear a named segment and give its text to another segment with the same timestamps".into(),
+                    ));
+                }
                 affected_people.insert(up.person_id.clone());
             }
         }

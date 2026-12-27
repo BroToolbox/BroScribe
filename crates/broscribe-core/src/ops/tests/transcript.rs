@@ -716,7 +716,7 @@ fn history_moves_each_kept_sample_with_its_segment_at_a_shared_span() {
         identity_checks::write_kept(tx, &person, &kept)
     })
     .unwrap();
-    let edits = ["Bravo", "Charlie"]
+    let mut edits = ["Bravo", ""]
         .into_iter()
         .enumerate()
         .map(|(i, text)| SegmentTextEdit {
@@ -724,12 +724,21 @@ fn history_moves_each_kept_sample_with_its_segment_at_a_shared_span() {
             text: text.into(),
         })
         .collect::<Vec<_>>();
-    let (_, edit) = with_index(&lib, |tx, index| {
-        record_review_edit(tx, index, MODEL, |tx, index| {
-            edit_transcript_text(tx, index, &m.id, &edits, None, None)
+    let apply = |edits: &[SegmentTextEdit]| {
+        with_index(&lib, |tx, index| {
+            record_review_edit(tx, index, MODEL, |tx, index| {
+                edit_transcript_text(tx, index, &m.id, edits, None, None)
+            })
         })
-    })
-    .unwrap();
+    };
+    let before = lib.load_voiceprints(&person).unwrap().embeddings;
+    assert!(matches!(apply(&edits), Err(Error::InvalidInput(_))));
+    assert_eq!(lib.load_meeting(&m.id).unwrap().segments, m.segments);
+    assert_eq!(lib.load_voiceprints(&person).unwrap().embeddings, before);
+    assert_eq!(identity_checks::read_kept(&lib, &person).unwrap(), kept);
+
+    edits[1].text = "Charlie".into();
+    let (_, edit) = apply(&edits).unwrap();
     let mut edit = edit.unwrap();
     for redo in [false, true] {
         edit.replay(&lib, redo).unwrap();
