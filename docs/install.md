@@ -75,7 +75,7 @@ Permissions belong to the agent (it records and reads calendars), and macOS show
 The CLI is `BroScribe.app/Contents/MacOS/broscribe`.
 
 - `broscribe agents install` links `~/.local/bin/broscribe` to it and writes the BroScribe skill for detected agent CLIs. It never replaces files BroScribe did not write; `broscribe agents status` shows the link, the skills and their owners.
-- `broscribe mcp enable` allows MCP access and registers `broscribe mcp` with each detected agent CLI (Claude Code, Codex, Gemini) using the CLI's canonical path inside the app. `broscribe mcp disable` refuses access and removes those registrations; `broscribe mcp status` shows both.
+- `broscribe mcp enable` allows MCP access and registers `broscribe mcp` with each detected agent CLI (Claude Code, Codex, Gemini CLI, Antigravity CLI) using the CLI's canonical path inside the app. `broscribe mcp disable` refuses access and removes those registrations; `broscribe mcp status` shows both.
 - Registrations hold the app's path. After moving or renaming the app, run `broscribe agents install` and `broscribe mcp enable` again from the new location.
 
 ### Credentials
