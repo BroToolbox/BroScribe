@@ -794,7 +794,7 @@ impl LinuxAutostart {
             if is_executable(&sibling) {
                 sibling
             } else {
-                resolve_child_executable("broscribed")?
+                resolve_daemon_executable()?
             }
         };
         Ok(LinuxDaemon::with_executable(executable))
@@ -821,9 +821,6 @@ impl LinuxAutostart {
                 serves_profile: None,
             },
         }
-    }
-    fn contents(&self) -> &'static str {
-        DESKTOP_ENTRY
     }
 }
 
@@ -927,15 +924,8 @@ impl Autostart for LinuxAutostart {
         LinuxDaemon::with_executable(self.executable.clone()).agent_status()
     }
     fn is_enabled(&self) -> Result<bool> {
-        match fs::read_to_string(self.path()) {
-            Ok(text) => Ok(matches!(
-                text.as_str(),
-                DESKTOP_ENTRY | PREVIOUS_DESKTOP_ENTRY | LEGACY_DESKTOP_ENTRY
-            ) && LinuxDaemon::with_executable(self.executable.clone())
-                .unit_installed()?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        Ok(known_desktop_entry(&self.path())?
+            && LinuxDaemon::with_executable(self.executable.clone()).unit_installed()?)
     }
     fn set_enabled(&self, enabled: bool) -> Result<()> {
         let registration = self.lock_login_registration(LoginRegistrationGuard::DEFAULT_WAIT)?;
@@ -948,7 +938,7 @@ impl Autostart for LinuxAutostart {
     ) -> Result<()> {
         if enabled {
             self.daemon()?.install(registration)?;
-            write_config(&self.path(), self.contents().as_bytes())
+            write_config(&self.path(), DESKTOP_ENTRY.as_bytes())
         } else {
             let daemon = LinuxDaemon::with_executable(self.executable.clone());
             if daemon.unit_installed()? {
@@ -1391,10 +1381,9 @@ fn user_manager_absent(stderr: &[u8]) -> bool {
 /// The daemon is an ordinary systemd *user* process, never a root service.
 ///
 /// Only [`install`](Self::install) writes the unit's executable and folder
-/// overrides (the installer's selection). `start` and `restart` keep an
-/// installed unit byte for byte, whatever environment their caller has, so a
-/// CLI run without `BROSCRIBE_DATA_DIR` never moves the daemon to another
-/// data folder; they create the unit only when none is installed yet.
+/// overrides (the installer's selection). `start` creates a missing unit
+/// and keeps an installed one byte for byte, so a CLI run without
+/// `BROSCRIBE_DATA_DIR` never moves the daemon to another data folder.
 #[derive(Clone)]
 pub struct LinuxDaemon {
     executable: PathBuf,
@@ -1542,11 +1531,6 @@ impl LinuxDaemon {
         }
         self.systemctl(&["stop", "broscribed.service"])
     }
-    #[cfg(test)]
-    fn restart(&self, _: &LoginRegistrationGuard) -> Result<()> {
-        self.ensure_unit()?;
-        self.systemctl(&["restart", "broscribed.service"])
-    }
     fn agent_status(&self) -> Result<AgentServiceStatus> {
         Ok(if self.is_running()? {
             AgentServiceStatus::Running
@@ -1618,17 +1602,9 @@ impl LinuxDaemon {
     }
 }
 
-/// Resolve only BroScribe's known helpers. Prefer the installed sibling over
-/// PATH, avoiding a shell and preserving non-UTF8 directory names.
-fn resolve_child_executable(name: &str) -> Result<PathBuf> {
-    if !matches!(
-        name,
-        "broscribed" | "broscribe-worker" | "broscribe-app" | "broscribe"
-    ) {
-        return Err(Error::InvalidInput(
-            "unknown BroScribe child executable".into(),
-        ));
-    }
+/// Prefer the installed sibling over PATH, preserving non-UTF8 directory names.
+fn resolve_daemon_executable() -> Result<PathBuf> {
+    let name = "broscribed";
     let current = std::env::current_exe()?;
     if let Some(parent) = current.parent() {
         let sibling = parent.join(name);
@@ -1804,9 +1780,8 @@ mod tests {
     }
     fn recorder() -> (ActionCallback, mpsc::Receiver<NotificationAction>) {
         let (tx, rx) = mpsc::channel();
-        let tx = Mutex::new(tx);
         let callback: ActionCallback = Arc::new(move |action| {
-            let _ = tx.lock().unwrap().send(action);
+            let _ = tx.send(action);
         });
         (callback, rx)
     }
@@ -2124,8 +2099,6 @@ mod tests {
             .unwrap()
     }
 
-    /// The unit `install` selected (here: a data folder the starting
-    /// process does not have) survives `start` and `restart` byte for byte.
     #[test]
     fn offline_unit_profile_accepts_generated_config_and_rejects_wrappers() {
         let exe = unit_quoted("/example/agent folder/broscribed", true).unwrap();
@@ -2193,7 +2166,7 @@ mod tests {
     }
 
     #[test]
-    fn start_and_restart_keep_the_installed_unit() {
+    fn start_keeps_the_installed_unit() {
         let tmp = tempfile::tempdir().unwrap();
         let (daemon, calls) = fake_daemon(tmp.path(), 0);
         let executable = quoted_executable(&daemon.executable).unwrap();
@@ -2205,56 +2178,39 @@ mod tests {
         write_config(&daemon.unit_path, installed.as_bytes()).unwrap();
         let registration = test_registration(tmp.path());
         daemon.start(&registration).unwrap();
-        daemon.restart(&registration).unwrap();
         assert_eq!(fs::read_to_string(&daemon.unit_path).unwrap(), installed);
-        assert_eq!(
-            calls.entries(),
-            ["start broscribed.service", "restart broscribed.service"]
-        );
+        assert_eq!(calls.entries(), ["start broscribed.service"]);
     }
 
-    #[test]
-    fn login_job_uses_main_pid_after_the_manager_environment_changes() {
-        use std::num::NonZeroU32;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let (mut daemon, _) = fake_daemon(tmp.path(), 0);
-        let manager_environment = Arc::new(Mutex::new("BROSCRIBE_DATA_DIR=/synthetic/started"));
-        let current = manager_environment.clone();
-        daemon.systemctl = Arc::new(move |args| {
-            let stdout = match args {
-                ["show-environment"] => current.lock().unwrap().as_bytes().to_vec(),
+    fn loaded_unit(main_pid: u32) -> Systemctl {
+        Arc::new(move |args| {
+            assert_eq!(
+                args,
                 [
                     "show",
                     "--property=LoadState",
                     "--property=MainPID",
                     "broscribed.service",
-                ] => b"MainPID=4242\nLoadState=loaded\n".to_vec(),
-                _ => panic!("unexpected systemctl call: {args:?}"),
-            };
+                ]
+            );
             Ok(Output {
                 status: ExitStatus::from_raw(0),
-                stdout,
+                stdout: format!("MainPID={main_pid}\nLoadState=loaded\n").into_bytes(),
                 stderr: Vec::new(),
             })
-        });
-        let running = LoginJob::Running(NonZeroU32::new(4242).unwrap());
-        assert_eq!(
-            (daemon.systemctl)(&["show-environment"]).unwrap().stdout,
-            b"BROSCRIBE_DATA_DIR=/synthetic/started"
-        );
-        assert_eq!(
-            daemon.login_job(Path::new("/synthetic/started"), || unreachable!()),
-            running
-        );
-        *manager_environment.lock().unwrap() = "BROSCRIBE_DATA_DIR=/synthetic/changed";
-        assert_eq!(
-            (daemon.systemctl)(&["show-environment"]).unwrap().stdout,
-            b"BROSCRIBE_DATA_DIR=/synthetic/changed"
-        );
+        })
+    }
+
+    #[test]
+    fn running_login_job_uses_main_pid_without_looking_up_the_profile() {
+        use std::num::NonZeroU32;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut daemon, _) = fake_daemon(tmp.path(), 0);
+        daemon.systemctl = loaded_unit(4242);
         assert_eq!(
             daemon.login_job(Path::new("/synthetic/started"), || unreachable!()),
-            running
+            LoginJob::Running(NonZeroU32::new(4242).unwrap())
         );
     }
 
@@ -2366,13 +2322,7 @@ mod tests {
     fn systemd_idle_job_uses_the_loaded_unit_and_manager_environment() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut daemon, _) = fake_daemon(tmp.path(), 0);
-        daemon.systemctl = Arc::new(|_| {
-            Ok(Output {
-                status: ExitStatus::from_raw(0),
-                stdout: b"MainPID=0\nLoadState=loaded\n".to_vec(),
-                stderr: Vec::new(),
-            })
-        });
+        daemon.systemctl = loaded_unit(0);
         let manager = [
             "HOME=/synthetic/home".into(),
             "XDG_DATA_HOME=/synthetic/xdg".into(),
@@ -2406,37 +2356,20 @@ mod tests {
     }
 
     #[test]
-    fn systemd_idle_job_loads_a_collected_unit_to_verify_its_profile() {
+    fn login_unit_lookup_selects_load_unit_for_the_agent() {
+        assert_eq!(
+            load_login_unit(|method, name| (method, name)),
+            ("LoadUnit", "broscribed.service")
+        );
+    }
+
+    #[test]
+    fn idle_login_job_recognizes_an_explicit_profile_without_manager_overrides() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut daemon, _) = fake_daemon(tmp.path(), 0);
-        daemon.systemctl = Arc::new(|args| {
-            assert_eq!(
-                args,
-                [
-                    "show",
-                    "--property=LoadState",
-                    "--property=MainPID",
-                    "broscribed.service"
-                ]
-            );
-            Ok(Output {
-                status: ExitStatus::from_raw(0),
-                stdout: b"MainPID=0\nLoadState=loaded\n".to_vec(),
-                stderr: Vec::new(),
-            })
-        });
+        daemon.systemctl = loaded_unit(0);
         let profile = Path::new("/synthetic/profile");
         let job = daemon.login_job(profile, || {
-            // After show has exited the inactive unit is gone from memory,
-            // but the manager can load its definition from disk.
-            let _: zbus::zvariant::OwnedObjectPath = load_login_unit(|method, name| {
-                assert_eq!(name, "broscribed.service");
-                (method == "LoadUnit").then(|| {
-                    "/org/freedesktop/systemd1/unit/broscribed_2eservice"
-                        .try_into()
-                        .unwrap()
-                })
-            })?;
             login_data_dir(&["BROSCRIBE_DATA_DIR=/synthetic/profile".into()], &[])
         });
         assert_eq!(
@@ -2505,7 +2438,7 @@ mod tests {
         let (failing, _) = fake_daemon(tmp.path(), 1);
         assert!(failing.is_running().is_err());
         write_config(&failing.unit_path, b"[Unit]\n").unwrap();
-        assert!(failing.restart(&registration).is_err());
+        assert!(failing.start(&registration).is_err());
     }
 
     #[test]
@@ -2748,8 +2681,6 @@ mod tests {
             exec,
             "sh -c \"timeout -s KILL 10s systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE DBUS_SESSION_BUS_ADDRESS; exec timeout -s KILL 10s systemctl --user start broscribed.service\""
         );
-        let import = exec.find("import-environment").unwrap();
-        assert!(import < exec.find("start broscribed.service").unwrap());
         assert!(DESKTOP_ENTRY.contains("\nName=BroScribe Agent\n"));
         assert!(DESKTOP_ENTRY.contains("\nComment=Records meetings in the background\n"));
         let previous_exec = exec.replace("timeout -s KILL 10s ", "");

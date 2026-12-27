@@ -563,26 +563,20 @@ impl LinuxStatusItem {
             _main_thread: PhantomData,
         })
     }
+    fn emit_change(&self, member: &str, context: &str) -> Result<()> {
+        self.connection
+            .emit_signal(
+                None::<&str>,
+                "/StatusNotifierItem",
+                "org.kde.StatusNotifierItem",
+                member,
+                &(),
+            )
+            .map_err(|e| crate::platform_error(context, e))
+    }
     fn changed(&self) -> Result<()> {
-        self.connection
-            .emit_signal(
-                None::<&str>,
-                "/StatusNotifierItem",
-                "org.kde.StatusNotifierItem",
-                "NewTitle",
-                &(),
-            )
-            .map_err(|e| crate::platform_error("updating status title", e))?;
-        self.connection
-            .emit_signal(
-                None::<&str>,
-                "/StatusNotifierItem",
-                "org.kde.StatusNotifierItem",
-                "NewToolTip",
-                &(),
-            )
-            .map_err(|e| crate::platform_error("updating status tooltip", e))?;
-        Ok(())
+        self.emit_change("NewTitle", "updating status title")?;
+        self.emit_change("NewToolTip", "updating status tooltip")
     }
 }
 impl StatusItem for LinuxStatusItem {
@@ -593,15 +587,7 @@ impl StatusItem for LinuxStatusItem {
     /// The waveform glyph for `icon`; the title says the state in words.
     fn set_icon(&mut self, icon: StatusIcon) -> Result<()> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).icon = icon;
-        self.connection
-            .emit_signal(
-                None::<&str>,
-                "/StatusNotifierItem",
-                "org.kde.StatusNotifierItem",
-                "NewIcon",
-                &(),
-            )
-            .map_err(|e| crate::platform_error("updating the system tray item", e))?;
+        self.emit_change("NewIcon", "updating the system tray item")?;
         self.changed()
     }
     fn set_badge_count(&mut self, n: usize) -> Result<()> {
@@ -687,11 +673,8 @@ mod tests {
         );
     }
 
-    /// A watcher restart is a `NameOwnerChanged` for its well-known name
-    /// with a new owner: the item registers again. Its disappearance, or
-    /// another name changing owner, registers nothing.
     #[test]
-    fn a_restarted_watcher_triggers_registration_again() {
+    fn watcher_appearance_requires_its_well_known_name_and_a_nonempty_owner() {
         assert!(watcher_appeared(WATCHER, Some(":1.42")));
         assert!(!watcher_appeared(WATCHER, None));
         assert!(!watcher_appeared(WATCHER, Some("")));

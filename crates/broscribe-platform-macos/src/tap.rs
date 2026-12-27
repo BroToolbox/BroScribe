@@ -1188,7 +1188,6 @@ fn remember_error(first: &mut Option<Error>, status: i32, context: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::process::Command;
 
     /// Feeds one IO cycle of `frames` constant samples through the real IOProc.
@@ -1363,28 +1362,7 @@ mod tests {
         // outside its automatically removed temporary directory.
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("synthetic.wav");
-        let rate = 48_000u32;
-        let frames = rate * 3;
-        let mut wav = std::fs::File::create(&path).unwrap();
-        wav.write_all(b"RIFF").unwrap();
-        wav.write_all(&(36 + frames * 2).to_le_bytes()).unwrap();
-        wav.write_all(b"WAVEfmt ").unwrap();
-        wav.write_all(&16u32.to_le_bytes()).unwrap();
-        wav.write_all(&1u16.to_le_bytes()).unwrap();
-        wav.write_all(&1u16.to_le_bytes()).unwrap();
-        wav.write_all(&rate.to_le_bytes()).unwrap();
-        wav.write_all(&(rate * 2).to_le_bytes()).unwrap();
-        wav.write_all(&2u16.to_le_bytes()).unwrap();
-        wav.write_all(&16u16.to_le_bytes()).unwrap();
-        wav.write_all(b"data").unwrap();
-        wav.write_all(&(frames * 2).to_le_bytes()).unwrap();
-        for frame in 0..frames {
-            let sample = ((f64::from(frame) * 440.0 * std::f64::consts::TAU / f64::from(rate))
-                .sin()
-                * 4_000.0) as i16;
-            wav.write_all(&sample.to_le_bytes()).unwrap();
-        }
-        drop(wav);
+        crate::test_audio::write_tone_wav(&path, 3, 48_000, 4_000.0);
         let (tx, rx) = std::sync::mpsc::channel();
         let capture = MacSystemAudioCapture::new();
         capture.set_excluded_pids(&[std::process::id()]).unwrap();

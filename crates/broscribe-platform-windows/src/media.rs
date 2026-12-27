@@ -134,9 +134,7 @@ impl MediaDecoder for WinMediaDecoder {
     }
 
     fn probe(&self, path: &Path) -> Result<MediaInfo> {
-        let _com = crate::Com::new()?;
-        let _mf = Foundation::new()?;
-        Ok(open(path, 0)?.info)
+        self.probe_track(path, 0)
     }
     fn probe_track(&self, path: &Path, index: usize) -> Result<MediaInfo> {
         let _com = crate::Com::new()?;

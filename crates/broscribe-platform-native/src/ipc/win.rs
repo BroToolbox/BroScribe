@@ -13,15 +13,16 @@ use std::time::{Duration, Instant};
 use broscribe_platform::release_layout::is_reparse;
 pub(super) use broscribe_platform_windows::agent_instance_held;
 use broscribe_platform_windows::{PipeSecurity, SessionEndAck, SessionEndWatcher, WinPipeStream};
-use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+use tokio::net::windows::named_pipe::NamedPipeServer;
+
+use crate::named_pipe::create;
+pub(super) use crate::named_pipe::is_absent;
 
 use super::framing;
 use super::{Endpoint, ListenError};
 
 /// `ERROR_ACCESS_DENIED`: a first instance of this pipe name already exists.
 const ACCESS_DENIED: i32 = 5;
-/// `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`: no daemon pipe.
-const NOT_FOUND: [i32; 2] = [2, 3];
 /// `ERROR_NO_DATA`: the client connected and left before `connect` returned.
 const NO_DATA: i32 = 232;
 /// Longest pause while waiting for a nonblocking pipe to accept writes.
@@ -42,13 +43,6 @@ impl framing::Wire for Wire {
 /// Connects and authenticates the server's user before anything is sent.
 pub(super) fn connect(endpoint: &Endpoint, deadline: Instant) -> io::Result<Wire> {
     WinPipeStream::connect(endpoint.data_dir(), deadline).map(Wire)
-}
-
-pub(super) fn is_absent(error: &io::Error) -> bool {
-    error.kind() == ErrorKind::NotFound
-        || error
-            .raw_os_error()
-            .is_some_and(|code| NOT_FOUND.contains(&code))
 }
 
 /// The pipe's ACL and server SID check are verified on every connection.
@@ -99,19 +93,6 @@ impl ServerListener {
             }
         }
     }
-}
-
-fn create(name: &str, security: &mut PipeSecurity, first: bool) -> io::Result<NamedPipeServer> {
-    let mut options = ServerOptions::new();
-    options
-        .first_pipe_instance(first)
-        .reject_remote_clients(true)
-        .access_inbound(true)
-        .access_outbound(true)
-        .pipe_mode(PipeMode::Byte);
-    // SAFETY: `security` holds a valid SECURITY_ATTRIBUTES (current-user
-    // DACL) that outlives this call.
-    unsafe { options.create_with_security_attributes_raw(name, security.as_ptr()) }
 }
 
 pub(super) type ServerStream = NamedPipeServer;

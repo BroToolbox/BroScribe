@@ -507,7 +507,7 @@ fn mute_for_dictation_with(backend: &dyn AudioBackend, path: &Path) -> Result<Mu
         ));
     }
     journal.devices.push(Marker {
-        device_uid: device_uid.clone(),
+        device_uid,
         control,
         pending: true,
     });
@@ -515,9 +515,7 @@ fn mute_for_dictation_with(backend: &dyn AudioBackend, path: &Path) -> Result<Mu
 
     if let Err(err) = control.set(backend, device, true) {
         // Core Audio rejected the write synchronously, so no mute occurred.
-        journal
-            .devices
-            .retain(|entry| entry.device_uid != device_uid);
+        journal.devices.pop();
         if let Err(rollback_err) = journal.write(path) {
             return Err(Error::Unsupported(format!(
                 "{err}; additionally failed to roll back mute crash marker (recovery required): {rollback_err}"
@@ -666,14 +664,10 @@ mod tests {
 
     impl AudioBackend for FakeAudioBackend {
         fn default_output_device(&self) -> Result<Option<AudioObjectID>> {
-            let uid = self.default_uid.borrow().clone();
-            Ok(uid.and_then(|uid| {
-                self.devices
-                    .borrow()
-                    .values()
-                    .find(|d| d.connected && d.uid == uid)
-                    .map(|d| d.id)
-            }))
+            match self.default_uid.borrow().as_deref() {
+                Some(uid) => self.device_for_uid(uid),
+                None => Ok(None),
+            }
         }
 
         fn device_uid(&self, device: AudioObjectID) -> Result<String> {

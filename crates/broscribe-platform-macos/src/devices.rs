@@ -44,7 +44,8 @@ impl DeviceInfo for MacDeviceInfo {
                 }
                 .into())
             }),
-            "system_audio" => Ok(audio_capture_tcc()
+            "system_audio" => Ok(TCC
+                .as_ref()
                 .map_or("not_determined", |tcc| tcc.status())
                 .into()),
             _ => Err(Error::Unsupported("unknown capture permission".into())),
@@ -70,7 +71,7 @@ impl DeviceInfo for MacDeviceInfo {
                 .map(|granted| if granted { "granted" } else { "denied" }.into())
                 .map_err(|_| Error::Internal("microphone permission request timed out".into()))
         } else if permission == "system_audio" {
-            if let Some(tcc) = audio_capture_tcc() {
+            if let Some(tcc) = TCC.as_ref() {
                 let status = tcc.status();
                 if status != "not_determined" {
                     return Ok(status.into());
@@ -129,10 +130,6 @@ static TCC: std::sync::LazyLock<Option<AudioCaptureTcc>> = std::sync::LazyLock::
         })
     }
 });
-
-fn audio_capture_tcc() -> Option<&'static AudioCaptureTcc> {
-    TCC.as_ref()
-}
 
 impl AudioCaptureTcc {
     fn status(&self) -> &'static str {
@@ -375,7 +372,6 @@ impl HalListeners {
                 )
             };
             if status != 0 {
-                bundle.close();
                 return Err(status);
             }
             bundle.registered.push((object, addr));
@@ -535,7 +531,7 @@ mod tests {
         // resolve on this macOS (no prompt, no tap started), and never a
         // guessed grant when they do not.
         let status = MacDeviceInfo.permission_status("system_audio").unwrap();
-        match audio_capture_tcc() {
+        match TCC.as_ref() {
             Some(tcc) => assert_eq!(status, tcc.status()),
             None => assert_eq!(status, "not_determined"),
         }

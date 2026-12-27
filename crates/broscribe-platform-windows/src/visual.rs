@@ -188,18 +188,12 @@ impl WindowImage {
 impl Drop for WindowImage {
     fn drop(&mut self) {
         unsafe {
-            if !self.prev.is_invalid() && !self.mem_dc.0.is_null() {
+            if !self.prev.is_invalid() {
                 let _ = SelectObject(self.mem_dc, self.prev);
             }
-            if !self.bitmap.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
-            }
-            if !self.mem_dc.0.is_null() {
-                let _ = DeleteDC(self.mem_dc);
-            }
-            if !self.screen_dc.0.is_null() {
-                let _ = ReleaseDC(None, self.screen_dc);
-            }
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.mem_dc);
+            let _ = ReleaseDC(None, self.screen_dc);
         }
     }
 }

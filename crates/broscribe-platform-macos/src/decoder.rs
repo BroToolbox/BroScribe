@@ -794,6 +794,7 @@ fn is_mp4_box(kind: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_audio::{energy, write_wav};
     use broscribe_platform::encoder::SliceSource;
     use broscribe_platform::fakes::{CollectSink, FakeDecoder};
     use broscribe_platform::{AudioEncoder, DecoderChain, EncodeSettings, EncoderTrack};
@@ -819,38 +820,6 @@ mod tests {
             mBitsPerChannel: 32,
             mReserved: 0,
         }
-    }
-
-    /// 16-bit PCM WAV with `channels` interleaved channels.
-    fn write_wav(path: &Path, rate: u32, channels: u16, interleaved: &[i16]) {
-        let data = (interleaved.len() * 2) as u32;
-        let mut bytes = Vec::with_capacity(44 + data as usize);
-        bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&(36 + data).to_le_bytes());
-        bytes.extend_from_slice(b"WAVEfmt ");
-        bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&channels.to_le_bytes());
-        bytes.extend_from_slice(&rate.to_le_bytes());
-        bytes.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
-        bytes.extend_from_slice(&(channels * 2).to_le_bytes());
-        bytes.extend_from_slice(&16u16.to_le_bytes());
-        bytes.extend_from_slice(b"data");
-        bytes.extend_from_slice(&data.to_le_bytes());
-        for sample in interleaved {
-            bytes.extend_from_slice(&sample.to_le_bytes());
-        }
-        std::fs::write(path, bytes).unwrap();
-    }
-
-    fn energy(samples: &[f32], frequency: f64, rate: f64) -> f64 {
-        let (mut real, mut imaginary) = (0.0, 0.0);
-        for (index, sample) in samples.iter().enumerate() {
-            let phase = std::f64::consts::TAU * frequency * index as f64 / rate;
-            real += f64::from(*sample) * phase.cos();
-            imaginary += f64::from(*sample) * phase.sin();
-        }
-        real * real + imaginary * imaginary
     }
 
     fn tone(frequency: f32, rate: u32, frames: usize) -> Vec<f32> {

@@ -217,7 +217,6 @@ fn drain_ffmpeg_stderr(
     let mut line_truncated = false;
     let mut chunk = [0u8; 8 * 1024];
     let mut phase = StderrPhase::BeforeInputDump;
-    let mut saw_ffmpeg_tag = false;
     let mut last_level: Option<&'static str> = None;
     let nonce_suffix = format!(": {sync_nonce}");
     let filter_name = format!("aresample@broscribe_{sync_nonce}");
@@ -244,7 +243,6 @@ fn drain_ffmpeg_stderr(
         // Unix path) still transitions into `InputDump`.
         if phase == StderrPhase::BeforeInputDump && raw.starts_with(b"[info] Input #") {
             phase = StderrPhase::InputDump;
-            saw_ffmpeg_tag = true;
             return;
         }
         let text = String::from_utf8_lossy(raw);
@@ -261,27 +259,21 @@ fn drain_ffmpeg_stderr(
             StderrPhase::BeforeInputDump => {
                 if is_output_sync {
                     phase = StderrPhase::AfterOutputSync;
-                    saw_ffmpeg_tag = true;
                     last_level = Some("info");
                     counters.saw_sync.store(true, Ordering::Release);
                     return;
                 }
                 if !truncated && let Some(event) = parse_swr_line(text, Some(&filter_name)) {
-                    saw_ffmpeg_tag = true;
                     last_level = Some("verbose");
                     record_swr(event);
                     return;
                 }
-                let detected = ffmpeg_log_level(text);
-                if let Some(level) = detected {
-                    saw_ffmpeg_tag = true;
-                    last_level = Some(level);
-                }
-                match detected.or(last_level) {
+                last_level = ffmpeg_log_level(text).or(last_level);
+                match last_level {
                     Some("panic" | "fatal" | "error") => {
                         push_bounded(&mut error_tail, text.as_bytes(), cap);
                     }
-                    None if !saw_ffmpeg_tag => {
+                    None => {
                         push_bounded(&mut untagged_tail, text.as_bytes(), cap);
                     }
                     _ => {}
@@ -300,11 +292,8 @@ fn drain_ffmpeg_stderr(
                 if !truncated && let Some(event) = parse_swr_line(text, None) {
                     record_swr(event);
                 }
-                let detected = ffmpeg_log_level(text);
-                if let Some(level) = detected {
-                    last_level = Some(level);
-                }
-                if matches!(detected.or(last_level), Some("panic" | "fatal" | "error")) {
+                last_level = ffmpeg_log_level(text).or(last_level);
+                if matches!(last_level, Some("panic" | "fatal" | "error")) {
                     push_bounded(&mut error_tail, text.as_bytes(), cap);
                 }
             }
@@ -1157,14 +1146,15 @@ mod tests {
         // allowing long continuous audio without gaps.
         for dur in [None, Some(1e40)] {
             let b = DecodeBounds::new(dur, 48_000);
+            let limit = 300 * 48_000;
+            assert_eq!(b.silence_budget, limit);
+            assert!(b.check_final(limit, limit).is_ok());
             assert_eq!(
-                b.check_final(b.silence_budget + 1, b.silence_budget + 1)
-                    .unwrap_err()
-                    .code(),
+                b.check_final(limit + 1, limit + 1).unwrap_err().code(),
                 "decode"
             );
-            assert!(b.check_chunk(b.silence_budget * 4, false).is_ok());
-            assert!(b.check_final(b.silence_budget * 4, 0).is_ok());
+            assert!(b.check_chunk(limit * 4, false).is_ok());
+            assert!(b.check_final(limit * 4, 0).is_ok());
         }
 
         // Slow clock drift (~56 ppm over 3 hours: 6 x 0.1 s = 0.6 s total) warns
@@ -1323,24 +1313,12 @@ mod tests {
 
     #[test]
     fn drain_tail_matches_naive_suffix_across_chunk_sizes() {
-        struct ChunkReader<'a> {
-            data: &'a [u8],
-            chunk: usize,
-        }
-        impl Read for ChunkReader<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let n = self.data.len().min(self.chunk).min(buf.len());
-                buf[..n].copy_from_slice(&self.data[..n]);
-                self.data = &self.data[n..];
-                Ok(n)
-            }
-        }
         let data: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
         for cap in [0, 1, 7, 16, 64, 500, 1024] {
             let expected = &data[data.len().saturating_sub(cap)..];
-            for chunk in [1, 3, 7, 15, 16, 17, 63, 64, 128, 600] {
-                let got = drain_tail(ChunkReader { data: &data, chunk }, cap);
-                assert_eq!(got.as_slice(), expected, "cap={cap}, chunk={chunk}");
+            for step in [1, 3, 7, 15, 16, 17, 63, 64, 128, 600] {
+                let got = drain_tail(Trickle { data: &data, step }, cap);
+                assert_eq!(got.as_slice(), expected, "cap={cap}, chunk={step}");
             }
         }
         // Untrusted `Input #0` lines — including multiline Matroska tag keys,
@@ -1390,9 +1368,9 @@ mod tests {
             let counters = SwrCounters::default();
             let killed = AtomicBool::new(false);
             let filtered = drain_ffmpeg_stderr(
-                ChunkReader {
+                Trickle {
                     data: &log,
-                    chunk: 13,
+                    step: 13,
                 },
                 1024,
                 nonce,
@@ -1409,6 +1387,7 @@ mod tests {
             assert!(err_text.contains("moov atom not found"), "{err_text}");
             assert!(!err_text.contains("Secret"), "{err_text}");
             assert!(!err_text.contains("LEAKED_KEY_SECRET"), "{err_text}");
+            assert!(!err_text.contains("LEAKED_KEY_CANARY"), "{err_text}");
             assert!(!err_text.contains("Private line"), "{err_text}");
             assert!(!err_text.contains("Exiting with"), "{err_text}");
 
@@ -1426,9 +1405,9 @@ mod tests {
             );
             let fail_counters = SwrCounters::default();
             let fail_tail = drain_ffmpeg_stderr(
-                ChunkReader {
+                Trickle {
                     data: &fail_before_sync,
-                    chunk: 17,
+                    step: 17,
                 },
                 1024,
                 nonce,
@@ -1460,9 +1439,9 @@ mod tests {
             );
             let split_sync_counters = SwrCounters::default();
             let split_sync_tail = drain_ffmpeg_stderr(
-                ChunkReader {
+                Trickle {
                     data: &split_sync_log,
-                    chunk: 23,
+                    step: 23,
                 },
                 1024,
                 nonce,
@@ -1486,9 +1465,9 @@ mod tests {
                 let budget_counters = SwrCounters::default();
                 let budget_killed = AtomicBool::new(false);
                 let _ = drain_ffmpeg_stderr(
-                    ChunkReader {
+                    Trickle {
                         data: &log,
-                        chunk: 19,
+                        step: 19,
                     },
                     1024,
                     nonce,
@@ -1506,9 +1485,9 @@ mod tests {
             let safe_counters = SwrCounters::default();
             let safe_killed = AtomicBool::new(false);
             let _ = drain_ffmpeg_stderr(
-                ChunkReader {
+                Trickle {
                     data: &log,
-                    chunk: 19,
+                    step: 19,
                 },
                 1024,
                 nonce,

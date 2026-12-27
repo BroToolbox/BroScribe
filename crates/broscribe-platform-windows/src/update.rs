@@ -482,10 +482,7 @@ impl UpdatePlatform for WindowsUpdatePlatform {
         _: &SignerIdentity,
         has_inventory: bool,
     ) -> Result<()> {
-        if has_inventory {
-            return Ok(());
-        }
-        broscribe_platform::release_layout::ReleaseLayout::Windows.validate(root, false)
+        crate::uninstall::validate_installation(root, has_inventory)
     }
 
     fn inspect(&self, root: &Path) -> Result<PayloadIdentity> {

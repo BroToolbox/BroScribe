@@ -374,10 +374,7 @@ impl AxLimits {
                 "accessibility snapshot needs a nonzero node budget".into(),
             ));
         }
-        if self.element_timeout.is_zero()
-            || self.budget.is_zero()
-            || self.element_timeout > self.budget
-        {
+        if self.element_timeout.is_zero() || self.element_timeout > self.budget {
             return Err(Error::InvalidInput(
                 "accessibility snapshot needs a positive element timeout within its budget".into(),
             ));

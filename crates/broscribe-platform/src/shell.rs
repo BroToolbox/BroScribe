@@ -252,17 +252,10 @@ impl Handoff {
     pub fn new_with_ack(
         request: HandoffRequest,
     ) -> (Self, mpsc::Receiver<&'static str>, HandoffAck) {
-        let (answered, receiver) = mpsc::sync_channel(1);
+        let (mut handoff, receiver) = Self::new(request);
         let (flush_tx, flush_rx) = futures::channel::oneshot::channel();
-        (
-            Self {
-                request,
-                answered,
-                flushed: Some(flush_rx),
-            },
-            receiver,
-            HandoffAck(Some(flush_tx)),
-        )
+        handoff.flushed = Some(flush_rx);
+        (handoff, receiver, HandoffAck(Some(flush_tx)))
     }
 
     /// The app handled the request.

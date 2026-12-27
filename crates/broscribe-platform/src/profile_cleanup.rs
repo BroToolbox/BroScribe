@@ -331,7 +331,7 @@ pub fn library_evidence(root: &Path, require_meeting_identity: bool) -> Result<b
 /// its first meeting or index write. Recognize only a wholly empty skeleton.
 pub fn empty_library_skeleton(root: &Path) -> Result<bool> {
     use std::io::ErrorKind::NotFound;
-    if !std::fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir() && !is_reparse(&meta)) {
+    if !regular_path(root, true) {
         return Ok(false);
     }
     let mut entries = match std::fs::read_dir(root) {
@@ -368,10 +368,7 @@ fn refuse_library(path: &Path) -> Result<()> {
     // evidence for recursively deleting one on the user's request.
     let library_skeleton = [paths::INDEX_DIR, paths::PEOPLE_DIR, paths::QUEUE_DIR]
         .iter()
-        .all(|name| {
-            std::fs::symlink_metadata(path.join(name))
-                .is_ok_and(|meta| meta.is_dir() && !is_reparse(&meta))
-        });
+        .all(|name| regular_path(&path.join(name), true));
     if library_skeleton || library_evidence(path, false)? {
         return Err(Error::InvalidInput(format!(
             "The removal path contains a BroScribe library at {}. Move it out or remove that library explicitly.",
@@ -529,10 +526,7 @@ fn verified_marker(root: &Path, id: &str) -> Result<Option<VerifiedMarkerRecord>
 /// marker (with at least one listed file) or a valid `.partial/.partial.json`
 /// staging record matching the folder's ID.
 pub fn has_recognised_model_record(root: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(root) else {
-        return false;
-    };
-    if !meta.is_dir() || is_reparse(&meta) {
+    if !regular_path(root, true) {
         return false;
     }
     let Some(id) = root.file_name().and_then(|name| name.to_str()) else {
@@ -636,10 +630,6 @@ pub struct Cleanup {
     pub kept: Vec<PathBuf>,
 }
 
-fn same_name(a: &str, b: &str, ignore_case: bool) -> bool {
-    a == b || (ignore_case && a.eq_ignore_ascii_case(b))
-}
-
 fn is_ownership_record(path: &Path, ignore_case: bool) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -659,7 +649,7 @@ fn is_ownership_record(path: &Path, ignore_case: bool) -> bool {
     ];
     records
         .iter()
-        .any(|record| same_name(name, record, ignore_case))
+        .any(|record| matches_literal(name, record, ignore_case))
 }
 
 /// Tie-breaker within tier 1 at equal path depth:
@@ -676,11 +666,11 @@ fn ownership_record_role_rank(path: &Path, ignore_case: bool) -> u8 {
         .parent()
         .and_then(|parent| parent.file_name())
         .and_then(|parent| parent.to_str())
-        .is_some_and(|parent| same_name(parent, ".partial", ignore_case));
+        .is_some_and(|parent| matches_literal(parent, ".partial", ignore_case));
     if in_partial {
-        u8::from(same_name(name, MODEL_PARTIAL_RECORD, ignore_case))
+        u8::from(matches_literal(name, MODEL_PARTIAL_RECORD, ignore_case))
     } else {
-        u8::from(same_name(name, ".verified", ignore_case))
+        u8::from(matches_literal(name, ".verified", ignore_case))
     }
 }
 
@@ -952,10 +942,7 @@ fn finish_cleanup(root: &Path, (mut cleanup, tasks): CleanupPlan, apply: bool) -
                 .ancestors()
                 .skip(1)
                 .take_while(|part| part.starts_with(root))
-                .any(|parent| {
-                    !std::fs::symlink_metadata(parent)
-                        .is_ok_and(|meta| meta.is_dir() && !is_reparse(&meta))
-                });
+                .any(|parent| !regular_path(parent, true));
             if is_reparse(&meta) || parent_changed {
                 cleanup.kept.push(path);
                 continue;
@@ -1230,8 +1217,7 @@ mod tests {
         }
         .save(&partial)
         .unwrap();
-        let mut cleanup = clean(root.path(), "data", true, &[], false).unwrap();
-        cleanup.kept.sort();
+        let cleanup = clean(root.path(), "data", true, &[], false).unwrap();
         // Unclaimed root folders are kept whole, with the user's files.
         assert_eq!(
             cleanup.kept,
@@ -2069,6 +2055,13 @@ mod parity {
         );
     }
 
+    fn task_position(tasks: &[(PathBuf, Task)], suffix: &str, kind: &str) -> usize {
+        tasks
+            .iter()
+            .position(|(path, _)| path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing {kind} for {suffix}"))
+    }
+
     #[test]
     fn bulk_cleanup_deletes_payloads_before_ownership_records_so_retries_keep_proving_ownership() {
         let dir = tempfile::tempdir().unwrap();
@@ -2111,12 +2104,7 @@ mod parity {
 
         let mut plan = plan_cleanup(&lib_root, &SHAPES["library"], &[], false, false).unwrap();
         sort_cleanup_tasks(&mut plan.1, false);
-        let pos = |suffix: &str| {
-            plan.1
-                .iter()
-                .position(|(p, _)| p.ends_with(suffix))
-                .unwrap_or_else(|| panic!("missing task for {suffix}"))
-        };
+        let pos = |suffix: &str| task_position(&plan.1, suffix, "task");
         assert!(pos("audio.m4a") < pos(paths::MEETING_JSON));
         assert!(pos("audio.m4a") < pos(paths::MEETING_MD));
         assert!(pos("roster.json") < pos(paths::MEETING_JSON));
@@ -2164,13 +2152,7 @@ mod parity {
 
         let mut data_plan = plan_cleanup(&data_root, &SHAPES["data"], &[], false, false).unwrap();
         sort_cleanup_tasks(&mut data_plan.1, false);
-        let dpos = |suffix: &str| {
-            data_plan
-                .1
-                .iter()
-                .position(|(p, _)| p.ends_with(suffix))
-                .unwrap_or_else(|| panic!("missing data task for {suffix}"))
-        };
+        let dpos = |suffix: &str| task_position(&data_plan.1, suffix, "data task");
         assert!(dpos("weights.bin") < dpos(".verified"));
         assert!(dpos("weights.bin") < dpos(".broscribe-profile"));
         assert!(dpos(".verified") < dpos("synth-model"));
@@ -2245,12 +2227,7 @@ mod parity {
             let model_dir = setup(dir.path());
             let mut plan = plan_cleanup(dir.path(), &SHAPES["data"], &[], false, false).unwrap();
             sort_cleanup_tasks(&mut plan.1, false);
-            let pos = |suffix: &str| {
-                plan.1
-                    .iter()
-                    .position(|(p, _)| p.ends_with(suffix))
-                    .unwrap_or_else(|| panic!("missing task for {suffix}"))
-            };
+            let pos = |suffix: &str| task_position(&plan.1, suffix, "task");
             assert!(pos(".partial/staged.bin") < pos(".partial/.verified"));
             assert!(pos(".partial/.verified") < pos(".partial/.entries.json"));
             assert!(pos(".partial/.entries.json") < pos("pub-model/.entries.json"));

@@ -12,12 +12,13 @@ use broscribe_platform::shell::{HANDOFF_MAX_LINE, HandoffAck, answer_request_wit
 use broscribe_platform::{HandoffListener, HandoffSender};
 use broscribe_platform_windows::{PipeSecurity, WinPipeStream, app_pipe_name, verify_pipe_client};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+use tokio::net::windows::named_pipe::NamedPipeServer;
+
+use crate::named_pipe::create;
+pub(super) use crate::named_pipe::is_absent;
 
 use super::{REQUEST_WAIT, remaining};
 
-/// `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`: nobody listens.
-const NOT_FOUND: [i32; 2] = [2, 3];
 /// How long waking the listener on drop may take.
 const WAKE_WAIT: Duration = Duration::from_millis(200);
 const CREATE_RETRY: Duration = Duration::from_millis(25);
@@ -172,19 +173,6 @@ async fn read_line(server: &mut NamedPipeServer) -> io::Result<String> {
     String::from_utf8(line).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
 }
 
-fn create(name: &str, security: &mut PipeSecurity, first: bool) -> io::Result<NamedPipeServer> {
-    let mut options = ServerOptions::new();
-    options
-        .first_pipe_instance(first)
-        .reject_remote_clients(true)
-        .access_inbound(true)
-        .access_outbound(true)
-        .pipe_mode(PipeMode::Byte);
-    // SAFETY: `security` holds a valid SECURITY_ATTRIBUTES (current-user
-    // DACL) that outlives this call.
-    unsafe { options.create_with_security_attributes_raw(name, security.as_ptr()) }
-}
-
 /// Sends `word` to the running app and reads its answer, all before
 /// `deadline`.
 pub(super) fn exchange(data_dir: &Path, word: &str, deadline: Instant) -> io::Result<String> {
@@ -192,14 +180,6 @@ pub(super) fn exchange(data_dir: &Path, word: &str, deadline: Instant) -> io::Re
     let mut stream = WinPipeStream::connect_named(&name, deadline)?;
     stream.write_all_within(format!("{word}\n").as_bytes(), deadline)?;
     stream.read_line(remaining(deadline)?, HANDOFF_MAX_LINE)
-}
-
-/// Nobody listens (yet).
-pub(super) fn is_absent(error: &io::Error) -> bool {
-    error.kind() == ErrorKind::NotFound
-        || error
-            .raw_os_error()
-            .is_some_and(|code| NOT_FOUND.contains(&code))
 }
 
 struct WinHandoffListener {

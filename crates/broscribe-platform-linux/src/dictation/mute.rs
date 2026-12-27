@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use broscribe_platform::dictation::native::{MuteControl, MuteJournal, MuteRecovery};
 use broscribe_platform::{Error, MuteOutcome, Result, SystemAudioMuter};
 
-use super::{Graph, NodeBinding, pw, roundtrip, spa, watch_core_errors};
-use std::cell::{Cell, RefCell};
+use super::{LiveGraph, NodeBinding, pw, roundtrip, spa};
+use std::cell::Cell;
 use std::rc::Rc;
 
 pub struct LinuxSystemAudioMuter;
@@ -26,34 +26,9 @@ fn private(file: &File) -> Result<()> {
     Ok(())
 }
 
-struct SinkGraph {
-    graph: Graph,
-    _registry: pw::registry::RegistryRc,
-    _error_listener: pw::core::Listener,
-    error: Rc<RefCell<Option<String>>>,
-    core: pw::core::CoreRc,
-    _context: pw::context::ContextRc,
-    loop_: pw::main_loop::MainLoopRc,
-}
-
-impl SinkGraph {
-    fn open() -> Result<Self> {
-        pw::init();
-        let loop_ = pw::main_loop::MainLoopRc::new(None).map_err(error)?;
-        let context = pw::context::ContextRc::new(&loop_, None).map_err(error)?;
-        let core = context.connect_rc(None).map_err(error)?;
-        let (failure, bound, error_listener) = watch_core_errors(&core);
-        let registry = core.get_registry_rc().map_err(error)?;
-        let graph = Graph::new(&registry, bound);
-        let value = Self {
-            loop_,
-            _context: context,
-            core,
-            error: failure,
-            _error_listener: error_listener,
-            _registry: registry,
-            graph,
-        };
+impl LiveGraph {
+    fn open_for_mute() -> Result<Self> {
+        let value = Self::open().map_err(error)?;
         value.sync()?;
         value.sync()?;
         Ok(value)
@@ -183,7 +158,7 @@ impl LinuxSystemAudioMuter {
         if journal.is_empty() {
             return journal.recover_status(path, |_| Ok(false));
         }
-        let Ok(graph) = SinkGraph::open() else {
+        let Ok(graph) = LiveGraph::open_for_mute() else {
             return Ok(MuteRecovery {
                 recovered: false,
                 pending: true,
@@ -215,7 +190,7 @@ impl LinuxSystemAudioMuter {
 impl SystemAudioMuter for LinuxSystemAudioMuter {
     fn mute_for_dictation(&self, path: &Path) -> Result<MuteOutcome> {
         let _guard = OPERATION.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(graph) = SinkGraph::open() else {
+        let Ok(graph) = LiveGraph::open_for_mute() else {
             return Ok(MuteOutcome::Unsupported);
         };
         let Some(name) = graph.graph.defaults.borrow().sink.clone() else {

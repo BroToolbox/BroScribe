@@ -145,14 +145,7 @@ pub(crate) fn home_dir() -> PathBuf {
 pub struct LinuxProcessProbe;
 impl ProcessProbe for LinuxProcessProbe {
     fn is_alive(&self, pid: u32) -> bool {
-        if pid == 0 || pid > i32::MAX as u32 {
-            return false;
-        }
-        // SAFETY: signal zero probes without delivering a signal.
-        unsafe {
-            libc::kill(pid as i32, 0) == 0
-                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-        }
+        broscribe_platform_unix::process_is_alive(pid)
     }
     fn current_pid(&self) -> u32 {
         std::process::id()

@@ -35,13 +35,11 @@ where
     if n == 0 && buf.is_empty() {
         return Ok(None);
     }
-    let line = std::mem::take(buf);
-    let len = line.len();
-    finish_line(line, len, max)
+    finish_line(std::mem::take(buf), max)
 }
 
-pub(crate) fn finish_line(mut buf: Vec<u8>, n: usize, max: usize) -> io::Result<Option<String>> {
-    if n == 0 {
+pub(crate) fn finish_line(mut buf: Vec<u8>, max: usize) -> io::Result<Option<String>> {
+    if buf.is_empty() {
         return Ok(None);
     }
     if buf.last() == Some(&b'\n') {
@@ -197,8 +195,7 @@ impl<W: Wire> Lines<W> {
                 self.buf.clear();
                 self.start = 0;
                 self.scanned = 0;
-                let len = rest.len();
-                return finish_line(rest, len, max);
+                return finish_line(rest, max);
             }
             self.buf.extend_from_slice(&chunk[..n]);
         }
@@ -344,7 +341,11 @@ mod tests {
 
     #[tokio::test]
     async fn async_lines_and_limit() {
-        let mut reader = tokio::io::BufReader::new(&b"{\"v\":1}\nsecond\nlast"[..]);
+        let mut reader = tokio::io::BufReader::new(&b"\n{\"v\":1}\nsecond\nlast"[..]);
+        assert_eq!(
+            read_line(&mut reader, 64).await.unwrap().as_deref(),
+            Some("")
+        );
         assert_eq!(
             read_line(&mut reader, 64).await.unwrap().as_deref(),
             Some("{\"v\":1}")
@@ -374,16 +375,13 @@ mod tests {
         let mut partial = Vec::new();
 
         writer.write_all(b"{\"id\":1").await.unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         tokio::select! {
             biased;
-            _ = rx => unreachable!("sender still open"),
             res = read_line_into(&mut reader, &mut partial, 64) => {
                 panic!("unexpected completion before newline: {res:?}");
             }
             _ = tokio::task::yield_now() => {}
         }
-        drop(tx);
         assert_eq!(partial, b"{\"id\":1");
 
         writer.write_all(b",\"ok\":true}\n").await.unwrap();

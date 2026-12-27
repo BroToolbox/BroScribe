@@ -493,11 +493,7 @@ function Plan-Owned($folder, $shape, $prefix, $skip, $tasks) {
     if ((Has-Type $child $false) -and $fileMatch -and !($shape -eq $shapes.run -and $name.EndsWith('.sock', [StringComparison]::OrdinalIgnoreCase))) {
       $tasks.Add(@{ path = $child; kind = 'file' })
     } elseif ((Has-Type $child $true) -and (Matches-CleanupRule $relative $shape 'models')) {
-      $model = Read-ModelShape $child
-      if ($model) {
-        Plan-Owned $child $model '' @() $tasks
-      } elseif ($dirMatch) { Plan-Owned $child $shape ($relative + '/') $skip $tasks }
-      else { $kept.Add($child) }
+      Plan-Owned $child (Read-ModelShape $child) '' @() $tasks
     } elseif ((Has-Type $child $true) -and (Matches-CleanupRule $relative $shape 'trees')) {
       Assert-NoNestedLibrary $child
       Assert-BackupLayout $child

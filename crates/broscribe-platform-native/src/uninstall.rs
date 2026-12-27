@@ -22,31 +22,19 @@ impl DesktopUninstall for NativeUninstall {
         super::imp::uninstall::remove_desktop_entry(executable, path, root)
     }
 
+    #[cfg(target_os = "windows")]
     fn shortcut_profiles(&self) -> Result<Vec<PathBuf>> {
-        #[cfg(target_os = "windows")]
-        return super::imp::uninstall::shortcut_profiles();
-        #[cfg(not(target_os = "windows"))]
-        Ok(Vec::new())
+        super::imp::uninstall::shortcut_profiles()
     }
 
+    #[cfg(target_os = "windows")]
     fn remove_shortcuts(&self, profiles: &[PathBuf]) -> Result<usize> {
-        #[cfg(target_os = "windows")]
-        return super::imp::uninstall::remove_shortcuts(profiles);
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = profiles;
-            Ok(0)
-        }
+        super::imp::uninstall::remove_shortcuts(profiles)
     }
 
+    #[cfg(unix)]
     fn runtime_paths(&self, data_dir: &Path) -> Result<Vec<PathBuf>> {
-        #[cfg(unix)]
-        return super::imp::uninstall::runtime_paths(data_dir);
-        #[cfg(not(unix))]
-        {
-            let _ = data_dir;
-            Ok(Vec::new())
-        }
+        super::imp::uninstall::runtime_paths(data_dir)
     }
 
     #[cfg(target_os = "linux")]

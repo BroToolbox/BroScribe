@@ -45,6 +45,32 @@ impl From<io::Error> for InstanceError {
     }
 }
 
+fn acquire_lock(path: &Path, invalid_file: &'static str) -> Result<File, InstanceError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidData, invalid_file).into());
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            let mut text = String::new();
+            let pid = file
+                .read_to_string(&mut text)
+                .ok()
+                .and_then(|_| text.trim().parse().ok());
+            Err(InstanceError::AlreadyRunning { pid })
+        }
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 /// An exclusively locked pid file holding this process's ID; removed and
 /// unlocked on drop.
 #[derive(Debug)]
@@ -55,33 +81,7 @@ pub struct PidFile {
 
 impl PidFile {
     pub fn acquire(path: &Path) -> Result<Self, InstanceError> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "agent pid file is not a regular file",
-            )
-            .into());
-        }
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                let mut text = String::new();
-                let pid = file
-                    .read_to_string(&mut text)
-                    .ok()
-                    .and_then(|_| text.trim().parse().ok());
-                return Err(InstanceError::AlreadyRunning { pid });
-            }
-            Err(TryLockError::Error(e)) => return Err(e.into()),
-        }
+        let file = acquire_lock(path, "agent pid file is not a regular file")?;
         // Owned from here on, so a failed write still unlocks (and removes
         // the half-written file) on drop.
         let mut pid = Self {
@@ -231,33 +231,10 @@ impl Instance {
 /// locations. Claim the endpoint itself before deciding its socket is stale.
 #[cfg(target_os = "linux")]
 fn lock_endpoint(socket: &Path) -> Result<EndpointLock, InstanceError> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(socket.with_extension("lock"))?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "endpoint lock is not a regular file",
-        )
-        .into());
-    }
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            let mut text = String::new();
-            let pid = file
-                .read_to_string(&mut text)
-                .ok()
-                .and_then(|_| text.trim().parse().ok());
-            return Err(InstanceError::AlreadyRunning { pid });
-        }
-        Err(TryLockError::Error(error)) => return Err(error.into()),
-    }
+    let file = acquire_lock(
+        &socket.with_extension("lock"),
+        "endpoint lock is not a regular file",
+    )?;
     let mut lock = EndpointLock(file);
     lock.0.set_len(0)?;
     writeln!(lock.0, "{}", std::process::id())?;
@@ -379,29 +356,6 @@ mod tests {
 
     #[test]
     fn stale_socket_is_replaced_but_other_files_are_not() {
-        // The crashed daemon is simulated by binding and dropping a listener
-        // here. A sibling test that forks between the bind and the drop holds
-        // a copy of the descriptor for a moment, so the socket still accepts.
-        // Run alone so the dropped listener is really gone.
-        const CHILD: &str = "BROSCRIBE_TEST_ISOLATED_STALE_DAEMON_SOCKET";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .env(CHILD, "1")
-                .args([
-                    "--exact",
-                    "instance::tests::stale_socket_is_replaced_but_other_files_are_not",
-                    "--test-threads=1",
-                ])
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
         let tmp = tempfile::tempdir().unwrap();
         let loc = location(tmp.path());
         ensure_private_dir(&loc.dir).unwrap();

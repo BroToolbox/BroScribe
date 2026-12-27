@@ -180,6 +180,24 @@ impl Client {
         reconcile_window: Duration,
         cancel: &CancelToken,
     ) -> Result<Value, CallError> {
+        Self::call_mutating_within_pause(
+            endpoint,
+            call,
+            timeout,
+            reconcile_window,
+            RECONCILE_PAUSE,
+            cancel,
+        )
+    }
+
+    pub(super) fn call_mutating_within_pause(
+        endpoint: &Endpoint,
+        call: Call,
+        timeout: Duration,
+        reconcile_window: Duration,
+        reconcile_pause: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Value, CallError> {
         let deadline = Instant::now() + timeout;
         let lines =
             Self::connect_by(endpoint, deadline, Some(cancel)).map_err(CallError::NotSent)?;
@@ -193,35 +211,8 @@ impl Client {
             call,
             deadline,
             reconcile_window,
-            RECONCILE_PAUSE,
-            cancel,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn call_mutating_within_pause(
-        endpoint: &Endpoint,
-        call: Call,
-        timeout: Duration,
-        reconcile_window: Duration,
-        reconcile_pause: Duration,
-    ) -> Result<Value, CallError> {
-        let cancel = CancelToken::new();
-        let deadline = Instant::now() + timeout;
-        let lines =
-            Self::connect_by(endpoint, deadline, Some(&cancel)).map_err(CallError::NotSent)?;
-        Self {
-            lines,
-            timeout,
-            dictation: VecDeque::new(),
-        }
-        .mutate_by(
-            endpoint,
-            call,
-            deadline,
-            reconcile_window,
             reconcile_pause,
-            &cancel,
+            cancel,
         )
     }
 

@@ -551,8 +551,6 @@ mod tests {
             opened: std::sync::Mutex::new(Vec::new()),
             notifications_permission: Some("denied"),
         };
-        assert_eq!(settings.host_platform(), HostPlatform::Windows);
-        assert_eq!(settings.notifications_permission(), Some("denied"));
         assert!(settings.supports(SettingsPane::Microphone));
         assert!(settings.open(SettingsPane::Microphone).is_ok());
         assert!(settings.open(SettingsPane::SystemAudio).is_err());

@@ -281,27 +281,25 @@ impl DecoderChain {
 
     /// The first successful probe; the last error otherwise.
     pub fn probe(&self, path: &Path) -> Result<MediaInfo> {
-        let mut last = None;
-        for d in &self.0 {
-            if !d.is_available() {
-                continue;
-            }
-            match d.probe(path) {
-                Ok(info) => return Ok(info),
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| no_decoder(path)))
+        self.probe_with(path, |d| d.probe(path))
     }
 
     /// The first successful track probe; the last error otherwise.
     pub fn probe_track(&self, path: &Path, index: usize) -> Result<MediaInfo> {
+        self.probe_with(path, |d| d.probe_track(path, index))
+    }
+
+    fn probe_with(
+        &self,
+        path: &Path,
+        probe: impl Fn(&dyn MediaDecoder) -> Result<MediaInfo>,
+    ) -> Result<MediaInfo> {
         let mut last = None;
         for d in &self.0 {
             if !d.is_available() {
                 continue;
             }
-            match d.probe_track(path, index) {
+            match probe(d.as_ref()) {
                 Ok(info) => return Ok(info),
                 Err(e) => last = Some(e),
             }
@@ -363,11 +361,10 @@ impl DecoderChain {
             let mut tracked = TrackingSink {
                 inner: &mut *sink,
                 emitted: false,
-                sink_failed: false,
             };
             match run(d.as_ref(), &mut tracked) {
                 Ok(info) => return Ok((info, d.name())),
-                Err(e) if tracked.emitted || tracked.sink_failed => return Err(e),
+                Err(e) if tracked.emitted => return Err(e),
                 Err(e) => last = Some(e),
             }
         }
@@ -382,15 +379,12 @@ fn no_decoder(path: &Path) -> Error {
 struct TrackingSink<'a> {
     inner: &'a mut dyn PcmSink,
     emitted: bool,
-    sink_failed: bool,
 }
 
 impl PcmSink for TrackingSink<'_> {
     fn format(&mut self, sample_rate: u32) -> Result<()> {
         self.emitted = true;
-        self.inner
-            .format(sample_rate)
-            .inspect_err(|_| self.sink_failed = true)
+        self.inner.format(sample_rate)
     }
 
     fn reserve_hint(&mut self, frames: usize) {
@@ -403,9 +397,7 @@ impl PcmSink for TrackingSink<'_> {
 
     fn samples(&mut self, mono: &[f32]) -> Result<()> {
         self.emitted = true;
-        self.inner
-            .samples(mono)
-            .inspect_err(|_| self.sink_failed = true)
+        self.inner.samples(mono)
     }
 }
 
@@ -586,17 +578,15 @@ mod tests {
         // min_gap_frames = 48) must accumulate until they cross 1 ms and get
         // padded cleanly rather than silently drifting.
         let mut drifting = DecodeTimeline::new(Some(10.0), RATE);
-        let mut emitted = 0u64;
         let mut padded = 0u64;
         for packet in 0..4i128 {
             let pts = Some(packet * (1024 + 20));
             let gap = drifting.gap_before(pts, 1024).unwrap();
             padded += gap;
-            emitted += gap + 1024;
             drifting.advance(pts, gap, 1024);
         }
         assert_eq!(padded, 60, "3x20-frame drift should pad once it exceeds 48");
-        assert_eq!(emitted, 4 * 1024 + 60);
+        assert_eq!(drifting.emitted_frames, 4 * 1024 + 60);
 
         // Short declared header (10 s -> 11 s silence budget) with 10.5 s of
         // real audio and a 1 s gap (whether early OR trailing) stays allowed
@@ -661,6 +651,7 @@ mod tests {
         // Multi-day plausible header (7 days) still clamps its silence budget
         // to the 24-hour output ceiling.
         let mut seven_day = DecodeTimeline::new(Some(MAX_PLAUSIBLE_DURATION_S), RATE);
+        assert_eq!(seven_day.silence_budget, 86_400 * u64::from(RATE));
         seven_day.advance(Some(0), 0, u64::from(RATE));
         let twenty_five_hours = Some(i128::from(RATE) * (1 + 25 * 3600));
         assert_eq!(
@@ -672,16 +663,21 @@ mod tests {
         );
 
         // Missing duration_s and huge finite duration_s (1e40, no i128 overflow)
-        // must still enforce the finite silence budget on a huge timestamp jump,
+        // must allow exactly 300 s of silence and reject one more frame,
         // while allowing long continuous recordings without gaps.
         for bad_duration in [None, Some(1e40)] {
             let mut bounded = DecodeTimeline::new(bad_duration, RATE);
             bounded.advance(Some(0), 0, 1024);
-            let one_day = Some(i128::from(RATE) * 86_400);
-            assert_eq!(
-                bounded.gap_before(one_day, 1024).unwrap_err().code(),
-                "decode"
-            );
+            let limit = 300 * u64::from(RATE);
+            let at_limit = 1024 + i128::from(limit);
+            assert_eq!(bounded.gap_before(Some(at_limit), 1024).unwrap(), limit);
+            for pts in [at_limit + 1, i128::from(RATE) * 86_400] {
+                assert_eq!(
+                    bounded.gap_before(Some(pts), 1024).unwrap_err().code(),
+                    "decode",
+                    "duration={bad_duration:?}, pts={pts}"
+                );
+            }
 
             // Continuous long stream (> MAX_INJECTED_SILENCE_S) stays valid.
             let mut continuous = DecodeTimeline::new(bad_duration, RATE);

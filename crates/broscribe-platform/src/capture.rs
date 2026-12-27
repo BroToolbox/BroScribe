@@ -1,8 +1,7 @@
 //! Audio capture and microphone usage.
 //!
-//! `MicCapture` is used by the app (M3) for the voice enrollment passage and
-//! the setup "Try it" step; `SystemAudioCapture` and `MicUsageMonitor` arrive
-//! with the recorder (M4).
+//! The app uses `MicCapture` for voice enrollment and setup. The agent detects
+//! meetings with `MicUsageMonitor` and records mic and system audio separately.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};

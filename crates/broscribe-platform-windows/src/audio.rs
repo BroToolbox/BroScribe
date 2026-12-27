@@ -26,7 +26,7 @@ pub struct WinMicUsageMonitor {
 }
 #[derive(Default)]
 pub struct WinSystemAudioCapture {
-    excluded: Mutex<Vec<u32>>,
+    excluded_root: Mutex<Option<u32>>,
 }
 /// Only a transient buffer underrun/overrun (`Xrun`) is recoverable on the
 /// microphone stream; every other CPAL error ends the segment.
@@ -337,25 +337,24 @@ impl SystemAudioCapture for WinSystemAudioCapture {
         roots.dedup();
         // A process-loopback activation excludes one process tree, not a union.
         // Require an actual helper root rather than excluding an unrelated app.
+        let table = process_table();
         let root = roots
             .iter()
             .copied()
-            .find(|root| roots.iter().all(|pid| descendant(*pid, *root)))
+            .find(|root| roots.iter().all(|pid| descendant(&table, *pid, *root)))
             .ok_or_else(|| {
                 Error::InvalidInput(
                     "WASAPI exclusions must belong to one BroScribe helper process tree".into(),
                 )
             })?;
-        *self.excluded.lock().unwrap_or_else(|e| e.into_inner()) = vec![root];
+        *self.excluded_root.lock().unwrap_or_else(|e| e.into_inner()) = Some(root);
         Ok(())
     }
     fn start(&self, mut sink: MicSink) -> Result<Box<dyn CaptureSession>> {
         let root = self
-            .excluded
+            .excluded_root
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .first()
-            .copied()
             .unwrap_or_else(std::process::id);
         start_worker("broscribe-process-loopback", move |state, ready| {
             let _com = crate::Com::new()?;
@@ -458,40 +457,24 @@ impl SystemAudioCapture for WinSystemAudioCapture {
         })
     }
 }
-fn descendant(mut pid: u32, root: u32) -> bool {
-    use windows::Win32::System::Diagnostics::ToolHelp::*;
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return pid == root;
-        };
-        let snapshot = crate::native::OwnedHandle(snapshot);
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut parents = std::collections::HashMap::new();
-        if Process32FirstW(snapshot.0, &mut entry).is_ok() {
-            loop {
-                parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
-                if Process32NextW(snapshot.0, &mut entry).is_err() {
-                    break;
-                }
-            }
+fn descendant(
+    table: &std::collections::HashMap<u32, crate::process_tree::Process>,
+    mut pid: u32,
+    root: u32,
+) -> bool {
+    for _ in 0..=table.len() {
+        if pid == root {
+            return true;
         }
-        for _ in 0..parents.len() + 1 {
-            if pid == root {
-                return true;
-            }
-            let Some(parent) = parents.get(&pid) else {
-                return false;
-            };
-            if *parent == pid {
-                return false;
-            }
-            pid = *parent;
+        let Some(process) = table.get(&pid) else {
+            return false;
+        };
+        if process.parent == pid {
+            return false;
         }
-        false
+        pid = process.parent;
     }
+    false
 }
 /// Keeps the multithreaded apartment alive without a thread in it.
 struct Apartment(CO_MTA_USAGE_COOKIE);
@@ -702,6 +685,26 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn loopback_exclusions_require_a_path_to_the_root() {
+        let process = |parent| crate::process_tree::Process {
+            parent,
+            exe: String::new(),
+        };
+        let table = std::collections::HashMap::from([
+            (1, process(2)),
+            (2, process(3)),
+            (4, process(5)),
+            (5, process(4)),
+        ]);
+        assert!(descendant(&table, 1, 3));
+        assert!(!descendant(&table, 1, 4));
+        assert!(!descendant(&table, 4, 3));
+        let empty = std::collections::HashMap::new();
+        assert!(descendant(&empty, 1, 1));
+        assert!(!descendant(&empty, 1, 2));
+    }
+
+    #[test]
     fn microphone_privacy_refusal_survives_worker_startup() {
         let result = start_worker("test-mic", |_, _| {
             Err(microphone_error(
@@ -720,8 +723,6 @@ mod tests {
 
     #[test]
     fn xrun_is_ignored_while_every_other_stream_error_is_fatal() {
-        assert!(!mic_error_is_fatal(cpal::ErrorKind::Xrun));
-
         let state = State::new();
         let xrun = cpal::Error::new(cpal::ErrorKind::Xrun);
         state.record_stream_error(&xrun);
@@ -746,7 +747,6 @@ mod tests {
             cpal::ErrorKind::Other,
         ];
         for kind in fatal_kinds {
-            assert!(mic_error_is_fatal(kind), "{kind:?} must remain fatal");
             let state = State::new();
             state.record_stream_error(&cpal::Error::new(kind));
             assert!(

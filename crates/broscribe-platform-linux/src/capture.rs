@@ -114,6 +114,21 @@ fn default_ids(host: &cpal::Host) -> (Option<String>, Option<String>) {
         default_device_id(&listed, nodes.sink.as_deref(), output),
     )
 }
+
+fn sample_rates(ranges: impl Iterator<Item = cpal::SupportedStreamConfigRange>) -> Vec<u32> {
+    let mut rates = BTreeSet::new();
+    for range in ranges {
+        rates.insert(range.min_sample_rate());
+        rates.insert(range.max_sample_rate());
+        for rate in [8000, 16000, 24000, 32000, 44100, 48000, 96000] {
+            if range.contains_rate(rate) {
+                rates.insert(rate);
+            }
+        }
+    }
+    rates.into_iter().collect()
+}
+
 #[derive(Default)]
 pub struct LinuxMicCapture;
 impl MicCapture for LinuxMicCapture {
@@ -140,21 +155,12 @@ impl MicCapture for LinuxMicCapture {
             if !lists_device(&id, is_default) {
                 return Ok(None);
             }
-            let mut sample_rates = BTreeSet::new();
-            for range in device.supported_input_configs().into_iter().flatten() {
-                sample_rates.insert(range.min_sample_rate());
-                sample_rates.insert(range.max_sample_rate());
-                for rate in [8000, 16000, 24000, 32000, 44100, 48000, 96000] {
-                    if range.contains_rate(rate) {
-                        sample_rates.insert(rate);
-                    }
-                }
-            }
+            let sample_rates = sample_rates(device.supported_input_configs().into_iter().flatten());
             Ok(Some(AudioDevice {
                 is_default,
                 id,
                 name: device.to_string(),
-                sample_rates: sample_rates.into_iter().collect(),
+                sample_rates,
             }))
         })
     }
@@ -336,21 +342,13 @@ impl DeviceInfo for LinuxDeviceInfo {
                 .or(output_format.as_ref())
                 .map(|f| f.sample_rate())
                 .unwrap_or(0);
-            let mut rates = BTreeSet::new();
-            for format in device
-                .supported_input_configs()
-                .into_iter()
-                .flatten()
-                .chain(device.supported_output_configs().into_iter().flatten())
-            {
-                rates.insert(format.min_sample_rate());
-                rates.insert(format.max_sample_rate());
-                for rate in [8000, 16000, 24000, 32000, 44100, 48000, 96000] {
-                    if format.contains_rate(rate) {
-                        rates.insert(rate);
-                    }
-                }
-            }
+            let available_rates = sample_rates(
+                device
+                    .supported_input_configs()
+                    .into_iter()
+                    .flatten()
+                    .chain(device.supported_output_configs().into_iter().flatten()),
+            );
             let transport = match description.interface_type() {
                 cpal::InterfaceType::BuiltIn => DeviceTransport::BuiltIn,
                 cpal::InterfaceType::Usb => DeviceTransport::Usb,
@@ -372,7 +370,7 @@ impl DeviceInfo for LinuxDeviceInfo {
                 output_data_source: None,
                 input_data_source: None,
                 nominal_rate,
-                available_rates: rates.into_iter().collect(),
+                available_rates,
                 input_channels,
                 output_channels,
                 is_default_input,
@@ -1046,7 +1044,6 @@ impl SystemAudioCapture for LinuxSystemAudioCapture {
                     &generation,
                     initial_generation,
                     &thread_stop,
-                    &thread_failure,
                     &ready,
                 );
                 if let Err(error) = result {
@@ -1130,6 +1127,35 @@ struct CaptureData {
     failed: Arc<AtomicBool>,
     negotiated: Arc<AtomicBool>,
 }
+
+fn parse_audio_format(parameter: &spa::pod::Pod) -> NegotiatedAudioFormat {
+    // SPA leaves omitted fields untouched, so each update needs a fresh value.
+    let mut info = spa::param::audio::AudioInfoRaw::new();
+    NegotiatedAudioFormat {
+        parsed_ok: info.parse(parameter).is_ok(),
+        rate: info.rate(),
+        channels: info.channels(),
+        is_f32le: info.format() == spa::param::audio::AudioFormat::F32LE,
+    }
+}
+
+fn audio_format_bytes(
+    id: spa::param::ParamType,
+    format: spa::param::audio::AudioInfoRaw,
+) -> Result<Vec<u8>> {
+    let object = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: id.as_raw(),
+        properties: format.into(),
+    };
+    let (bytes, _) = spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(object),
+    )
+    .map_err(|e| crate::platform_error("serializing PipeWire audio format", e))?;
+    Ok(bytes.into_inner())
+}
+
 struct Monitor {
     // Drop listener before stream, and keep both on the PipeWire owner thread.
     _listener: pw::stream::StreamListener<CaptureData>,
@@ -1144,10 +1170,9 @@ impl Monitor {
         core: &pw::core::CoreRc,
         clock_sink: Option<&str>,
         target: Option<TargetIdentity>,
-        record: bool,
-        clock: bool,
         invalid_audio: &Arc<AtomicBool>,
     ) -> Result<Self> {
+        let clock = target.is_none();
         let mut props = properties! { "media.type" => "Audio", "media.category" => "Capture", "media.role" => "Production", "application.name" => "BroScribe", "stream.capture.sink" => "true", "node.passive" => "true", "node.dont-reconnect" => "true" };
         if clock {
             props.insert("node.always-process", "true");
@@ -1158,7 +1183,7 @@ impl Monitor {
         let stream = pw::stream::StreamRc::new(core.clone(), "BroScribe system capture", props)
             .map_err(|e| crate::platform_error("creating PipeWire monitor stream", e))?;
         // The clock monitor keeps cycle metadata only: no PCM storage.
-        let ring = Arc::new(TimedRing::new(if record { CAPACITY } else { 0 }));
+        let ring = Arc::new(TimedRing::new(if clock { 0 } else { CAPACITY }));
         let failed = Arc::new(AtomicBool::new(false));
         let negotiated = Arc::new(AtomicBool::new(false));
         let data = CaptureData {
@@ -1181,17 +1206,7 @@ impl Monitor {
                 if id != spa::param::ParamType::Format.as_raw() {
                     return;
                 }
-                let parsed = parameter.map(|parameter| {
-                    // Always parse into a fresh `AudioInfoRaw` because SPA leaves
-                    // omitted fields untouched instead of clearing prior state.
-                    let mut info = spa::param::audio::AudioInfoRaw::new();
-                    NegotiatedAudioFormat {
-                        parsed_ok: info.parse(parameter).is_ok(),
-                        rate: info.rate(),
-                        channels: info.channels(),
-                        is_f32le: info.format() == spa::param::audio::AudioFormat::F32LE,
-                    }
-                });
+                let parsed = parameter.map(parse_audio_format);
                 match classify_negotiated_format(parsed, RATE) {
                     FormatUpdate::Valid => data.negotiated.store(true, Ordering::Release),
                     FormatUpdate::Cleared => {
@@ -1277,18 +1292,7 @@ impl Monitor {
         format.set_format(spa::param::audio::AudioFormat::F32LE);
         format.set_rate(RATE);
         format.set_channels(1);
-        let object = spa::pod::Object {
-            type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
-            id: spa::param::ParamType::EnumFormat.as_raw(),
-            properties: format.into(),
-        };
-        let bytes = spa::pod::serialize::PodSerializer::serialize(
-            std::io::Cursor::new(Vec::new()),
-            &spa::pod::Value::Object(object),
-        )
-        .map_err(|e| crate::platform_error("serializing PipeWire audio format", e))?
-        .0
-        .into_inner();
+        let bytes = audio_format_bytes(spa::param::ParamType::EnumFormat, format)?;
         let parameter = spa::pod::Pod::from_bytes(&bytes)
             .ok_or_else(|| Error::Internal("invalid PipeWire audio parameter".into()))?;
         stream
@@ -1334,7 +1338,6 @@ fn system_worker(
     generation: &AtomicU64,
     initial_generation: u64,
     stop: &AtomicBool,
-    failure: &Failure,
     ready: &mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
     pw::init();
@@ -1366,14 +1369,7 @@ fn system_worker(
     // leave out BroScribe's own playback and the excluded processes.
     monitors.insert(
         CLOCK_MONITOR,
-        Monitor::new(
-            &core,
-            initial.sink.as_deref(),
-            None,
-            false,
-            true,
-            &invalid_audio,
-        )?,
+        Monitor::new(&core, initial.sink.as_deref(), None, &invalid_audio)?,
     );
     let clock = monitors[&CLOCK_MONITOR].ring.clone();
     let mut ended_rings = Vec::new();
@@ -1417,14 +1413,7 @@ fn system_worker(
                 }
                 for (id, target) in targets {
                     if let std::collections::hash_map::Entry::Vacant(entry) = monitors.entry(id) {
-                        entry.insert(Monitor::new(
-                            &core,
-                            None,
-                            Some(target),
-                            true,
-                            false,
-                            &invalid_audio,
-                        )?);
+                        entry.insert(Monitor::new(&core, None, Some(target), &invalid_audio)?);
                     }
                 }
                 graph_revision = graph.revision.get();
@@ -1478,44 +1467,27 @@ fn system_worker(
             {
                 break;
             }
-            if announced {
-                let now = Instant::now();
-                let timed_out = {
-                    let nodes = graph.nodes.borrow();
-                    active_negotiations.check(
-                        monitors.iter().map(|(&id, m)| {
-                            (id, m.target.as_ref(), m.negotiated.load(Ordering::Acquire))
-                        }),
-                        |id, target| {
-                            let node = nodes.get(&id)?;
-                            node_matches_target(target, Some((node.generation, &node.properties)))
-                                .then_some(node.running)
-                        },
-                        now,
-                        NEGOTIATION_TIMEOUT,
-                    )
+            {
+                let nodes = graph.nodes.borrow();
+                let formats = monitors
+                    .iter()
+                    .map(|(&id, m)| (id, m.target.as_ref(), m.negotiated.load(Ordering::Acquire)));
+                let target_running = |id: u32, target: &TargetIdentity| {
+                    let node = nodes.get(&id)?;
+                    node_matches_target(target, Some((node.generation, &node.properties)))
+                        .then_some(node.running)
                 };
-                if timed_out.is_some() {
-                    return Err(crate::platform_error(
-                        "capturing system audio",
-                        "PipeWire active stream format negotiation timed out",
-                    ));
-                }
-            } else {
-                let configured = {
-                    let nodes = graph.nodes.borrow();
-                    startup_ready(
-                        monitors.iter().map(|(&id, m)| {
-                            (id, m.target.as_ref(), m.negotiated.load(Ordering::Acquire))
-                        }),
-                        |id, target| {
-                            let node = nodes.get(&id)?;
-                            node_matches_target(target, Some((node.generation, &node.properties)))
-                                .then_some(node.running)
-                        },
-                    )
-                };
-                if configured {
+                if announced {
+                    if active_negotiations
+                        .check(formats, target_running, Instant::now(), NEGOTIATION_TIMEOUT)
+                        .is_some()
+                    {
+                        return Err(crate::platform_error(
+                            "capturing system audio",
+                            "PipeWire active stream format negotiation timed out",
+                        ));
+                    }
+                } else if startup_ready(formats, target_running) {
                     ready
                         .send(Ok(()))
                         .map_err(|e| crate::platform_error("starting system capture", e))?;
@@ -1588,12 +1560,6 @@ fn system_worker(
             "delivery overrun",
         ));
     }
-    if !announced {
-        fail(
-            failure,
-            "system capture stopped before its format was negotiated",
-        );
-    }
     disconnected
 }
 
@@ -1613,6 +1579,37 @@ fn reap(monitor: Monitor, ended: &mut Vec<Arc<TimedRing>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_audio_pods_cannot_inherit_omitted_fields() {
+        let parse = |rate, channels, f32le| {
+            // AudioInfoRaw omits zero rates and channel counts and unset formats.
+            let mut format = spa::param::audio::AudioInfoRaw::new();
+            format.set_rate(rate);
+            format.set_channels(channels);
+            if f32le {
+                format.set_format(spa::param::audio::AudioFormat::F32LE);
+            }
+            let bytes = audio_format_bytes(spa::param::ParamType::Format, format).unwrap();
+            parse_audio_format(spa::pod::Pod::from_bytes(&bytes).unwrap())
+        };
+        for (rate, channels, f32le) in [(0, 1, true), (RATE, 0, true), (RATE, 1, false)] {
+            let complete = parse(RATE, 1, true);
+            assert_eq!(
+                classify_negotiated_format(Some(complete), RATE),
+                FormatUpdate::Valid
+            );
+            let parsed = parse(rate, channels, f32le);
+            assert_eq!(
+                (parsed.rate, parsed.channels, parsed.is_f32le),
+                (rate, channels, f32le)
+            );
+            assert_eq!(
+                classify_negotiated_format(Some(parsed), RATE),
+                FormatUpdate::Invalid
+            );
+        }
+    }
 
     #[test]
     fn anonymous_capture_stream_does_not_hide_identified_mic_users() {

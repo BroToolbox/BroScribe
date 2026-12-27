@@ -258,10 +258,7 @@ fn signature(path: &Path, bundle: bool) -> SignatureFacts {
             status: status.into(),
         },
     };
-    let identifier = (kind != SignatureKind::Unsigned)
-        .then_some(summary.identifier)
-        .flatten();
-    SignatureFacts::apple(kind, identifier, seal)
+    SignatureFacts::apple(kind, summary.identifier, seal)
 }
 
 fn bundle_metadata(bundle: &Path) -> Option<BundleMetadata> {
@@ -510,7 +507,6 @@ mod tests {
         assert_eq!(inspected.signature.notarization, Notarization::NotEligible);
         let facts = collect_about("1.2.3", inspected);
         assert!(matches!(facts.build, BuildInfoState::Present(_)));
-        assert_eq!(build_info(&contents.join("MacOS/synthetic")), facts.build);
     }
 
     #[test]

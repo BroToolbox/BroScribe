@@ -26,6 +26,22 @@ pub use dirs::{SocketLocation, check_private_dir, current_uid, ensure_private_di
 pub use instance::{Instance, InstanceError, PidFile};
 pub use peer::{FixedPeerUid, PeerCredentials, verify_same_user};
 
+/// Probe a positive process ID without delivering a signal. Count a process
+/// we lack permission to signal as alive.
+pub fn process_is_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 performs only the existence and permission checks.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// Whether an `accept` failure is descriptor exhaustion, which only a pause
 /// (not an immediate retry) can relieve.
 pub fn is_resource_exhaustion(error: &std::io::Error) -> bool {

@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,7 +7,7 @@ use broscribe_platform::{
     CopyReason, DeliveryOptions, DeliveryOutcome, DictationOutput, Error, Result, TargetApp,
 };
 use windows::Win32::{
-    Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, VARIANT_FALSE, VARIANT_TRUE},
+    Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, VARIANT_FALSE, VARIANT_TRUE},
     Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
         TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
@@ -26,12 +25,13 @@ use windows::Win32::{
         WindowsAndMessaging::*,
     },
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{PCWSTR, w};
 
 use crate::dictation_policy::{
     EXCLUDE_CLOUD, EXCLUDE_HISTORY, EXCLUDE_MONITOR, PrivacyMarker, Snapshot, SnapshotBudget,
     delivery_state, is_elevated_target, skip_format, snapshot_with_privacy,
 };
+use crate::native::{OwnedHandle, app_identity, process_path};
 
 pub struct WinDictationOutput;
 
@@ -39,13 +39,6 @@ static DELIVERY_GENERATION: DeliveryGeneration = DeliveryGeneration::new();
 static CLIPBOARD: Mutex<Option<PendingRestore>> = Mutex::new(None);
 const SETTLE: Duration = Duration::from_millis(180);
 const ENTER_DELAY: Duration = Duration::from_millis(40);
-
-struct OwnedHandle(HANDLE);
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        unsafe { CloseHandle(self.0) }.ok();
-    }
-}
 
 fn foreground() -> Result<(HWND, u32)> {
     let window = unsafe { GetForegroundWindow() };
@@ -109,24 +102,9 @@ fn process(pid: u32) -> windows::core::Result<OwnedHandle> {
 }
 
 fn app_name(pid: u32) -> String {
-    let mut buffer = [0u16; 1024];
-    let mut len = buffer.len() as u32;
-    process(pid)
-        .and_then(|process| unsafe {
-            QueryFullProcessImageNameW(
-                process.0,
-                PROCESS_NAME_WIN32,
-                PWSTR(buffer.as_mut_ptr()),
-                &mut len,
-            )
-        })
-        .ok()
-        .and_then(|_| {
-            let path = String::from_utf16_lossy(&buffer[..len as usize]);
-            Path::new(&path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        })
+    process_path(pid)
+        .as_deref()
+        .and_then(app_identity)
         .unwrap_or_else(|| format!("Process {pid}"))
 }
 

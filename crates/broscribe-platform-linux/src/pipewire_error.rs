@@ -313,13 +313,7 @@ mod tests {
         assert!(!is_bound_sink_class(Some("Stream/Output/Audio")));
         assert!(!is_bound_sink_class(None));
 
-        let mut bound_sinks = HashSet::new();
-        if is_bound_sink_class(Some("Audio/Sink")) {
-            bound_sinks.insert(9);
-        }
-        if is_bound_sink_class(Some("Stream/Input/Audio")) {
-            bound_sinks.insert(16);
-        }
+        let bound_sinks = HashSet::from([9]);
 
         // Pending bind race plus both WirePlumber `-ENOENT` deliveries on a
         // dying-target monitor (stream proxy 15 and Graph's monitor proxy 16).
@@ -864,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn format_renegotiation_rejects_incomplete_replacement_pods() {
+    fn format_classification_distinguishes_valid_cleared_and_invalid_audio() {
         const RATE: u32 = 48_000;
         let valid = NegotiatedAudioFormat {
             parsed_ok: true,
@@ -873,19 +867,16 @@ mod tests {
             is_f32le: true,
         };
 
-        // 1. Valid initial format -> negotiated.
         assert_eq!(
             classify_negotiated_format(Some(valid), RATE),
             FormatUpdate::Valid
         );
-        // 2. Suspension clears format (`None`) without marking audio invalid.
+        // Suspension clears the format without marking audio invalid.
         assert_eq!(
             classify_negotiated_format(None, RATE),
             FormatUpdate::Cleared
         );
-        // 3. Incomplete replacements parsed into a fresh zeroed `AudioInfoRaw`
-        //    (omitting rate, channels, or format, or failing parse) must be
-        //    rejected as invalid rather than inheriting prior valid fields.
+        // These are classifier inputs after parsing, including missing fields.
         for incomplete in [
             NegotiatedAudioFormat { rate: 0, ..valid },
             NegotiatedAudioFormat {
@@ -906,10 +897,5 @@ mod tests {
                 FormatUpdate::Invalid
             );
         }
-        // 4. Complete replacement succeeds.
-        assert_eq!(
-            classify_negotiated_format(Some(valid), RATE),
-            FormatUpdate::Valid
-        );
     }
 }

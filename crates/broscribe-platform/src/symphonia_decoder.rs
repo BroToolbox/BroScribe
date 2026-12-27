@@ -112,10 +112,7 @@ fn decode_selected(path: &Path, index: Option<usize>, sink: &mut dyn PcmSink) ->
                 )));
             };
             if rate.is_none() {
-                sink.format(r)?;
-                if let Some(dur) = info.duration_s.filter(|d| d.is_finite() && *d > 0.0) {
-                    sink.reserve_hint((dur * f64::from(r)).ceil().min(usize::MAX as f64) as usize);
-                }
+                format_sink(sink, r, info.duration_s)?;
                 rate = Some(r);
             }
             frames += emit_silence(sink, silence, &mut mono)?;
@@ -141,12 +138,7 @@ fn decode_selected(path: &Path, index: Option<usize>, sink: &mut dyn PcmSink) ->
         let buf_rate = buf.spec().rate();
         match rate {
             None => {
-                sink.format(buf_rate)?;
-                if let Some(dur) = info.duration_s.filter(|d| d.is_finite() && *d > 0.0) {
-                    sink.reserve_hint(
-                        (dur * f64::from(buf_rate)).ceil().min(usize::MAX as f64) as usize
-                    );
-                }
+                format_sink(sink, buf_rate, info.duration_s)?;
                 rate = Some(buf_rate);
             }
             Some(r) if r != buf_rate => {
@@ -199,6 +191,14 @@ fn decode_selected(path: &Path, index: Option<usize>, sink: &mut dyn PcmSink) ->
         info.duration_s = Some(frames as f64 / f64::from(rate));
     }
     Ok(info)
+}
+
+fn format_sink(sink: &mut dyn PcmSink, rate: u32, duration_s: Option<f64>) -> Result<()> {
+    sink.format(rate)?;
+    if let Some(dur) = duration_s.filter(|d| d.is_finite() && *d > 0.0) {
+        sink.reserve_hint((dur * f64::from(rate)).ceil().min(usize::MAX as f64) as usize);
+    }
+    Ok(())
 }
 
 /// The rate silence is sized in: the decoded rate, else the codec's declared
@@ -375,13 +375,18 @@ fn make_decoder(track: &Track, path: &Path) -> Result<Box<dyn AudioDecoder>> {
         .map_err(|e| convert(e, path))
 }
 
-fn media_info(format: &mut dyn FormatReader, track: &Track, path: &Path) -> Result<MediaInfo> {
+fn track_format(track: &Track) -> (u32, u16) {
     let params = track.codec_params.as_ref().and_then(|p| p.audio());
     let sample_rate = params.and_then(|p| p.sample_rate).unwrap_or(0);
     let channels = params
         .and_then(|p| p.channels.as_ref())
         .map(|c| u16::try_from(c.count()).unwrap_or(u16::MAX))
         .unwrap_or(0);
+    (sample_rate, channels)
+}
+
+fn media_info(format: &mut dyn FormatReader, track: &Track, path: &Path) -> Result<MediaInfo> {
+    let (sample_rate, channels) = track_format(track);
     let duration_s = match (track.num_frames, sample_rate) {
         (Some(n), r) if r > 0 => Some(n as f64 / f64::from(r)),
         _ => track
@@ -396,19 +401,13 @@ fn media_info(format: &mut dyn FormatReader, track: &Track, path: &Path) -> Resu
         .filter(|track| is_audio(track))
         .enumerate()
         .map(|(index, track)| {
-            let params = track
-                .codec_params
-                .as_ref()
-                .and_then(|params| params.audio());
+            let (sample_rate, channels) = track_format(track);
             (
                 track.id,
                 crate::TrackInfo {
                     index,
-                    sample_rate: params.and_then(|params| params.sample_rate).unwrap_or(0),
-                    channels: params
-                        .and_then(|params| params.channels.as_ref())
-                        .map(|channels| u16::try_from(channels.count()).unwrap_or(u16::MAX))
-                        .unwrap_or(0),
+                    sample_rate,
+                    channels,
                     language: track.language.clone(),
                     title: None,
                 },

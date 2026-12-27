@@ -468,47 +468,23 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use crate::test_audio::write_tone_wav;
     use std::path::PathBuf;
 
     use super::*;
 
-    /// Writes a mono 16-bit PCM WAV of a 440 Hz tone.
-    fn write_tone_wav(path: &Path, seconds: f32, rate: u32) {
-        let n = (seconds * rate as f32) as u32;
-        let mut f = std::fs::File::create(path).unwrap();
-        let data_len = n * 2;
-        f.write_all(b"RIFF").unwrap();
-        f.write_all(&(36 + data_len).to_le_bytes()).unwrap();
-        f.write_all(b"WAVEfmt ").unwrap();
-        f.write_all(&16u32.to_le_bytes()).unwrap();
-        f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
-        f.write_all(&1u16.to_le_bytes()).unwrap(); // mono
-        f.write_all(&rate.to_le_bytes()).unwrap();
-        f.write_all(&(rate * 2).to_le_bytes()).unwrap();
-        f.write_all(&2u16.to_le_bytes()).unwrap();
-        f.write_all(&16u16.to_le_bytes()).unwrap();
-        f.write_all(b"data").unwrap();
-        f.write_all(&data_len.to_le_bytes()).unwrap();
-        for i in 0..n {
-            let t = i as f32 / rate as f32;
-            let s = (0.2 * (std::f32::consts::TAU * 440.0 * t).sin() * f32::from(i16::MAX)) as i16;
-            f.write_all(&s.to_le_bytes()).unwrap();
-        }
-    }
+    const TONE_PEAK: f64 = 0.2 * i16::MAX as f64;
 
     fn tone(dir: &Path) -> PathBuf {
         let path = dir.join("tone.wav");
-        write_tone_wav(&path, 1.0, 16_000);
+        write_tone_wav(&path, 1, 16_000, TONE_PEAK);
         path
     }
 
     #[test]
-    fn generated_wav_is_natively_playable() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = tone(dir.path());
+    fn native_playback_is_selected_by_extension() {
         let player = MacAudioPlayer::new();
-        assert!(player.can_play_natively(&path));
+        assert!(player.can_play_natively(Path::new("tone.wav")));
         assert!(player.can_play_natively(Path::new("x.M4A")));
         assert!(!player.can_play_natively(Path::new("x.ogg")));
         assert!(!player.can_play_natively(Path::new("x.mp4")));
@@ -521,7 +497,7 @@ mod tests {
         let path = tone(dir.path());
         let file = File::open(&path).unwrap();
         let replacement = dir.path().join("replacement.wav");
-        write_tone_wav(&replacement, 2.0, 16_000);
+        write_tone_wav(&replacement, 2, 16_000, TONE_PEAK);
         std::fs::rename(replacement, &path).unwrap();
 
         let Engine::Single(player) = MacAudioPlayer::open_cache(&file, 0.0).unwrap() else {

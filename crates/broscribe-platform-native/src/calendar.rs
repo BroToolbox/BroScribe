@@ -96,7 +96,6 @@ impl CalendarAuthority for HelperCalendarAuthority {
             return Err(invalid());
         }
         #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct Answer {
             authority: Option<broscribe_core::calendar::AccountAuthority>,
         }
@@ -129,7 +128,6 @@ fn google_stamp(value: Value) -> Result<Option<broscribe_core::calendar::GoogleC
         selection_generation: u64,
     }
     #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Answer {
         authority: Option<Stamp>,
     }

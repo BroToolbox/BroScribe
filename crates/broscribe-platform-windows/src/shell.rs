@@ -26,7 +26,7 @@ use windows::{
         },
         System::{
             Com::{
-                CLSCTX_INPROC_SERVER, CoCreateGuid, CoCreateInstance, CoTaskMemFree, IPersistFile,
+                CLSCTX_INPROC_SERVER, CoCreateGuid, CoCreateInstance, IPersistFile,
                 StructuredStorage::*,
             },
             Memory::{GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapFree},
@@ -170,7 +170,7 @@ pub struct WinBrowserLauncher;
 impl BrowserLauncher for WinBrowserLauncher {
     fn open(&self, url: &str) -> Result<()> {
         broscribe_platform::system::check_web_url(url)?;
-        open_url(url, "opening default browser")
+        open_shell_target(url, "opening default browser")
     }
 }
 
@@ -287,12 +287,8 @@ impl SystemSettingsOpener for WinSystemSettings {
     fn open(&self, pane: SettingsPane) -> Result<()> {
         let url = settings_url(pane)
             .ok_or_else(|| Error::Unsupported("system settings pane unavailable".into()))?;
-        open_url(url, "opening Windows Settings")
+        open_shell_target(url, "opening Windows Settings")
     }
-}
-
-fn open_url(url: &str, operation: &'static str) -> Result<()> {
-    open_shell_target(url, operation)
 }
 
 fn open_shell_target(target: impl AsRef<std::ffi::OsStr>, operation: &'static str) -> Result<()> {
@@ -1154,15 +1150,9 @@ impl WinNotifier {
         static REGISTERED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
         let registered = || REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
         let _com = crate::Com::new()?;
+        let folder = crate::native::known_folder(&FOLDERID_Programs)
+            .map_err(|e| crate::error("Start menu programs folder", e))?;
         unsafe {
-            let programs = SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None)
-                .map_err(|e| crate::error("Start menu programs folder", e))?;
-            let folder = programs
-                .to_string()
-                .map(PathBuf::from)
-                .map_err(|e| crate::error("Start menu folder", e));
-            CoTaskMemFree(Some(programs.0.cast()));
-            let folder = folder?;
             let suffix = self.app_id.strip_prefix(SERVICE).unwrap_or(&self.app_id);
             let shortcut = folder.join(format!("BroScribe{suffix}.lnk"));
             if registered().contains(&self.app_id) && shortcut.exists() {

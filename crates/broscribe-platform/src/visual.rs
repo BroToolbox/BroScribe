@@ -81,6 +81,15 @@ struct VisualState {
     backoff_until: Option<Instant>,
 }
 
+impl VisualState {
+    fn fresh_ocr_name(&self, key: &TileCacheKey, now: Instant) -> Option<String> {
+        self.ocr_cache
+            .get(key)
+            .filter(|(at, _)| now.duration_since(*at) <= OCR_CACHE_TTL)
+            .and_then(|(_, name)| name.clone())
+    }
+}
+
 /// Thread-safe throttle, failure-backoff, and epoch-scoped cache shared by all
 /// native [`crate::VisualTileReader`] implementations.
 #[derive(Default)]
@@ -227,11 +236,7 @@ impl VisualCache {
         if guard.cache_epoch != epoch {
             return Err(CaptureAbort::Stale);
         }
-        Ok(guard
-            .ocr_cache
-            .get(key)
-            .filter(|(at, _)| now.duration_since(*at) <= OCR_CACHE_TTL)
-            .and_then(|(_, name)| name.clone()))
+        Ok(guard.fresh_ocr_name(key, now))
     }
 
     /// The one of `tiles` whose turn it is to be read, when the rate limit
@@ -373,13 +378,7 @@ fn cached_throttle_results(
                     *spk && now.duration_since(*at) <= MIN_CAPTURE_INTERVAL
                 });
             let ocr_name = if q.needs_name {
-                state
-                    .ocr_cache
-                    .get(&key)
-                    .and_then(|(at, name)| {
-                        (now.duration_since(*at) <= OCR_CACHE_TTL).then(|| name.clone())
-                    })
-                    .flatten()
+                state.fresh_ocr_name(&key, now)
             } else {
                 None
             };

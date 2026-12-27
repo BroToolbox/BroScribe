@@ -276,7 +276,6 @@ mod tests {
 
         let recording = button_presentation("BroScribe · Recording", 0, true);
         assert_eq!(recording.title, "");
-        assert!(recording.accessibility_label.contains("Recording"));
         assert_eq!(recording.accessibility_label, "BroScribe · Recording");
         assert_eq!(recording.tooltip, recording.accessibility_label);
         assert_eq!(recording.image_position, NSCellImagePosition::ImageOnly);
@@ -284,11 +283,6 @@ mod tests {
         let recording_with_count =
             button_presentation("BroScribe · Recording · 3 speakers to review", 3, true);
         assert_eq!(recording_with_count.title, "3");
-        assert!(
-            recording_with_count
-                .accessibility_label
-                .contains("Recording")
-        );
         assert_eq!(
             recording_with_count.accessibility_label,
             "BroScribe · Recording · 3 speakers to review"

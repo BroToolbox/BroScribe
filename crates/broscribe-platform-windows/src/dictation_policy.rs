@@ -1,6 +1,3 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use broscribe_platform::{CopyReason, DeliveryOutcome, HotkeyBinding, HotkeyKey};
 
 pub const RIGHT_CTRL: u32 = 0xa3;
@@ -63,19 +60,6 @@ pub fn snapshot_with_privacy(
     }
     read_payload(&mut budget, &mut contents);
     contents
-}
-
-#[derive(Default)]
-pub struct AbandonOnDrop(pub Arc<AtomicBool>);
-
-impl Drop for AbandonOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-pub fn live_command<T>(command: T, abandoned: &AtomicBool) -> Option<T> {
-    (!abandoned.load(Ordering::Acquire)).then_some(command)
 }
 
 pub fn chord(binding: HotkeyBinding) -> Option<(u32, u32)> {
@@ -217,21 +201,6 @@ mod tests {
                 (13, vec![b'x', 0, 0, 0]),
             ]
         );
-    }
-
-    #[test]
-    fn abandoned_queued_command_is_skipped() {
-        let (send, receive) = std::sync::mpsc::channel();
-        let abandoned = AbandonOnDrop::default();
-        let live = AbandonOnDrop::default();
-        send.send((1, abandoned.0.clone())).unwrap();
-        send.send((2, live.0.clone())).unwrap();
-        drop(abandoned);
-        let live: Vec<_> = receive
-            .try_iter()
-            .filter_map(|(command, abandoned)| live_command(command, &abandoned))
-            .collect();
-        assert_eq!(live, [2]);
     }
 
     #[test]

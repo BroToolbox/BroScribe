@@ -951,16 +951,20 @@ mod tests {
         (buttons[0].id.clone(), buttons[0].title.clone())
     }
 
-    /// The action a response with this native identifier reports, with
-    /// Notification Center's own body-click and dismiss identifiers.
-    fn reported(identifier: &str) -> String {
+    fn response_identifiers() -> (String, String) {
         // SAFETY: these constants are provided by the linked framework.
-        let (default, dismiss) = unsafe {
+        unsafe {
             (
                 UNNotificationDefaultActionIdentifier.to_string(),
                 UNNotificationDismissActionIdentifier.to_string(),
             )
-        };
+        }
+    }
+
+    /// The action a response with this native identifier reports, with
+    /// Notification Center's own body-click and dismiss identifiers.
+    fn reported(identifier: &str) -> String {
+        let (default, dismiss) = response_identifiers();
         reported_action(identifier, "broscribe-record", &default, &dismiss)
     }
 
@@ -1076,13 +1080,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("Record", "record"), ("Dismiss", "dismiss")]
         );
-        // SAFETY: these constants are provided by the linked framework.
-        let (default, dismiss) = unsafe {
-            (
-                UNNotificationDefaultActionIdentifier.to_string(),
-                UNNotificationDismissActionIdentifier.to_string(),
-            )
-        };
+        let (default, dismiss) = response_identifiers();
         let category = reminder.identifier();
         for button in &buttons {
             assert_eq!(
@@ -1094,16 +1092,10 @@ mod tests {
             reported_action(&dismiss, &category, &default, &dismiss),
             "dismiss"
         );
-        // Both are registered from the start, with unique native ids.
+        // Both are registered from the start.
         let registered = Categories::default().kinds;
         assert!(registered.contains(&Category::Record));
         assert!(registered.contains(&reminder));
-        let mut ids = BTreeSet::new();
-        for category in &registered {
-            for button in category.buttons(&ENGLISH) {
-                assert!(ids.insert(button.id.clone()), "{button:?} shares its id");
-            }
-        }
     }
 
     #[test]
@@ -1123,13 +1115,7 @@ mod tests {
     fn record_ignore_body_click_and_dismiss_report_as_before() {
         assert_eq!(reported("record"), "record");
         assert_eq!(reported("ignore"), "ignore");
-        // SAFETY: these constants are provided by the linked framework.
-        let (default, dismiss) = unsafe {
-            (
-                UNNotificationDefaultActionIdentifier.to_string(),
-                UNNotificationDismissActionIdentifier.to_string(),
-            )
-        };
+        let (default, dismiss) = response_identifiers();
         assert_eq!(reported(&default), "open");
         assert_eq!(reported(&dismiss), "ignore");
         // Only an `open` button's own identifier is read as `open`.

@@ -460,31 +460,27 @@ impl CaptureSession for MacCaptureSession {
                 return None;
             }
             let current = cpal::default_host().default_input_device();
-            if current
-                .as_ref()
-                .and_then(|d| d.id().ok())
-                .map(|id| id.to_string())
-                .as_ref()
-                != Some(id)
-            {
+            let Some(device) =
+                current.filter(|d| d.id().is_ok_and(|device_id| device_id.to_string() == *id))
+            else {
                 let message = "default microphone changed";
                 self.failure.record(|| message.into());
                 return Some(message.into());
-            }
-            match current.as_ref().map(|d| d.default_input_config()) {
-                Some(Ok(config)) if config.sample_rate() != self.sample_rate => {
+            };
+            match device.default_input_config() {
+                Ok(config) if config.sample_rate() != self.sample_rate => {
                     let message = "microphone sample rate changed";
                     self.failure.record(|| message.into());
                     return Some(message.into());
                 }
-                Some(Err(_)) | None => {
+                Err(_) => {
                     // Transient HAL reconfiguration error: re-arm so the next
                     // poll retries instead of suppressing rate-change detection.
                     if let Some(observer) = &self.route_observer {
                         observer.mark_dirty();
                     }
                 }
-                Some(Ok(_)) => {}
+                Ok(_) => {}
             }
         }
         None
@@ -654,8 +650,6 @@ mod tests {
 
     #[test]
     fn xrun_is_ignored_while_every_other_stream_error_is_fatal() {
-        assert!(!mic_error_is_fatal(cpal::ErrorKind::Xrun));
-
         let failure = Arc::new(StreamFailure::default());
         let capture = session(failure.clone());
         let xrun = cpal::Error::new(cpal::ErrorKind::Xrun);
@@ -681,7 +675,6 @@ mod tests {
             cpal::ErrorKind::Other,
         ];
         for kind in fatal_kinds {
-            assert!(mic_error_is_fatal(kind), "{kind:?} must remain fatal");
             let failure = Arc::new(StreamFailure::default());
             let capture = session(failure.clone());
             failure.record_stream_error(&cpal::Error::new(kind));

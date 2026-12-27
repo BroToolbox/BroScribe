@@ -34,11 +34,14 @@ use objc2_core_foundation::{
 
 /// Seconds an unresponsive app may block one observer or switch call.
 const MESSAGING_TIMEOUT_S: f32 = 1.0;
+
+struct BooleanAttribute(&'static str);
+
 /// Chromium's switch for building the web accessibility tree without a
 /// screen reader (Chromium-based browsers, Electron).
-const MANUAL_ACCESSIBILITY: &str = "AXManualAccessibility";
+const MANUAL_ACCESSIBILITY: BooleanAttribute = BooleanAttribute("AXManualAccessibility");
 /// Enhanced UI accessibility switch (e.g. Teams desktop web content).
-const ENHANCED_USER_INTERFACE: &str = "AXEnhancedUserInterface";
+const ENHANCED_USER_INTERFACE: BooleanAttribute = BooleanAttribute("AXEnhancedUserInterface");
 
 /// Attributes read per element, in one `AXUIElementCopyMultipleAttributeValues`
 /// call (indices used by [`Walk::node`]).
@@ -311,9 +314,6 @@ fn class_list(value: Option<&CFType>) -> Vec<String> {
     };
     // SAFETY: every AXDOMClassList CFArray holds CF objects.
     let array: &CFArray<CFType> = unsafe { array.cast_unchecked() };
-    if array.is_empty() {
-        return Vec::new();
-    }
     array
         .iter()
         .filter_map(|c| c.downcast_ref::<CFString>().map(|s| s.to_string()))
@@ -692,46 +692,43 @@ impl AppUiReader for MacAppUiReader {
     }
 
     fn manual_accessibility(&self, pid: u32) -> Result<Option<bool>> {
-        let app = application(pid, MESSAGING_TIMEOUT_S)?;
-        match copy_attribute(&app, MANUAL_ACCESSIBILITY) {
-            Ok(v) => Ok(v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool)),
-            Err(AXError::AttributeUnsupported | AXError::NoValue) => Ok(None),
-            Err(e) => Err(ax_error("AXManualAccessibility", pid, e)),
-        }
+        MANUAL_ACCESSIBILITY.get(pid)
     }
 
     fn set_manual_accessibility(&self, pid: u32, enabled: bool) -> Result<()> {
-        let app = application(pid, MESSAGING_TIMEOUT_S)?;
-        let name = CFString::from_str(MANUAL_ACCESSIBILITY);
-        let value: &CFType = CFBoolean::new(enabled);
-        // SAFETY: Chromium documents a CFBoolean value for this attribute.
-        let err = unsafe { app.set_attribute_value(&name, value) };
-        if err == AXError::Success {
-            Ok(())
-        } else {
-            Err(ax_error("AXManualAccessibility", pid, err))
-        }
+        MANUAL_ACCESSIBILITY.set(pid, enabled)
     }
 
     fn enhanced_user_interface(&self, pid: u32) -> Result<Option<bool>> {
-        let app = application(pid, MESSAGING_TIMEOUT_S)?;
-        match copy_attribute(&app, ENHANCED_USER_INTERFACE) {
-            Ok(v) => Ok(v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool)),
-            Err(AXError::AttributeUnsupported | AXError::NoValue) => Ok(None),
-            Err(e) => Err(ax_error("AXEnhancedUserInterface", pid, e)),
-        }
+        ENHANCED_USER_INTERFACE.get(pid)
     }
 
     fn set_enhanced_user_interface(&self, pid: u32, enabled: bool) -> Result<()> {
+        ENHANCED_USER_INTERFACE.set(pid, enabled)
+    }
+}
+
+impl BooleanAttribute {
+    fn get(&self, pid: u32) -> Result<Option<bool>> {
         let app = application(pid, MESSAGING_TIMEOUT_S)?;
-        let name = CFString::from_str(ENHANCED_USER_INTERFACE);
+        match copy_attribute(&app, self.0) {
+            Ok(v) => Ok(v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool)),
+            Err(AXError::AttributeUnsupported | AXError::NoValue) => Ok(None),
+            Err(e) => Err(ax_error(self.0, pid, e)),
+        }
+    }
+
+    fn set(&self, pid: u32, enabled: bool) -> Result<()> {
+        let app = application(pid, MESSAGING_TIMEOUT_S)?;
+        let name = CFString::from_str(self.0);
         let value: &CFType = CFBoolean::new(enabled);
-        // SAFETY: macOS documents a CFBoolean value for AXEnhancedUserInterface.
+        // SAFETY: Chromium documents AXManualAccessibility and macOS documents
+        // AXEnhancedUserInterface as accepting CFBoolean values.
         let err = unsafe { app.set_attribute_value(&name, value) };
         if err == AXError::Success {
             Ok(())
         } else {
-            Err(ax_error("AXEnhancedUserInterface", pid, err))
+            Err(ax_error(self.0, pid, err))
         }
     }
 }

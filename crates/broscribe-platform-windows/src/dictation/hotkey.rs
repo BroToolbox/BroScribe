@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -17,7 +16,7 @@ use windows::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-use crate::dictation_policy::{AbandonOnDrop, ESCAPE, RIGHT_CTRL, chord, is_hold, live_command};
+use crate::dictation_policy::{ESCAPE, RIGHT_CTRL, chord, is_hold};
 
 const COMMAND: u32 = WM_APP + 1;
 const TOGGLE: i32 = 1;
@@ -31,13 +30,8 @@ enum Command {
     Cancel(bool, mpsc::SyncSender<Result<()>>),
 }
 
-struct QueuedCommand {
-    command: Command,
-    abandoned: Arc<AtomicBool>,
-}
-
 struct Subscription {
-    commands: mpsc::Sender<QueuedCommand>,
+    commands: mpsc::Sender<Command>,
     posting: Arc<Mutex<()>>,
     thread_id: u32,
     worker: Option<thread::JoinHandle<()>>,
@@ -50,18 +44,14 @@ fn closed() -> Error {
 impl Subscription {
     fn request<T>(&self, command: impl FnOnce(mpsc::SyncSender<T>) -> Command) -> Result<T> {
         let (reply, result) = mpsc::sync_channel(1);
-        let abandon = AbandonOnDrop::default();
-        let queued = QueuedCommand {
-            command: command(reply),
-            abandoned: abandon.0.clone(),
-        };
+        let command = command(reply);
         loop {
             let posting = self.posting.lock().unwrap_or_else(|e| e.into_inner());
             match unsafe { PostThreadMessageW(self.thread_id, COMMAND, WPARAM(0), LPARAM(0)) } {
                 Ok(()) => {
                     // Publish under the same lock the receiver uses to drain a wake.
                     // Earlier wakes cannot execute a command whose post may fail.
-                    self.commands.send(queued).map_err(|_| closed())?;
+                    self.commands.send(command).map_err(|_| closed())?;
                     break;
                 }
                 Err(e) => {
@@ -332,7 +322,7 @@ impl Drop for Registrations {
 }
 
 fn run(
-    commands: mpsc::Receiver<QueuedCommand>,
+    commands: mpsc::Receiver<Command>,
     posting: &Mutex<()>,
     ready: mpsc::SyncSender<u32>,
     callback: HotkeyCallback,
@@ -350,19 +340,13 @@ fn run(
                     let _posting = posting.lock().unwrap_or_else(|e| e.into_inner());
                     commands.try_recv()
                 };
-                let QueuedCommand { command, abandoned } = match queued {
-                    Ok(command) => command,
+                match queued {
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => return,
-                };
-                let Some(command) = live_command(command, &abandoned) else {
-                    continue;
-                };
-                match command {
-                    Command::Bind(value, reply) => {
+                    Ok(Command::Bind(value, reply)) => {
                         reply.send(bindings.bind(value, &callback)).ok();
                     }
-                    Command::Cancel(active, reply) => {
+                    Ok(Command::Cancel(active, reply)) => {
                         reply.send(bindings.set_cancel(active)).ok();
                     }
                 }

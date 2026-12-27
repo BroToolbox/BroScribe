@@ -280,7 +280,6 @@ fn the_answer_budget_outlasts_a_first_answer_a_short_probe_misses() {
     let delay = Duration::from_millis(600);
     let short_budget = Duration::from_millis(250);
     let answer_budget = Duration::from_secs(2);
-    assert!(answer_budget > delay + Duration::from_millis(200));
     let daemon = FakeDaemon::start_after(delay, |request| {
         Reply::Respond(Response::ok(request.id.clone(), json!({"pong": true})))
     });
@@ -351,6 +350,7 @@ fn a_late_completion_inside_the_window_is_returned_without_resending() {
         Duration::from_secs(5),
         Duration::from_secs(30),
         Duration::from_millis(30),
+        &CancelToken::new(),
     )
     .unwrap();
     assert_eq!(value, json!({"connected": true}));
@@ -364,7 +364,7 @@ fn a_late_completion_inside_the_window_is_returned_without_resending() {
 #[test]
 fn a_request_still_running_or_unknown_stays_uncertain() {
     for (states, window) in [
-        (vec![RequestState::Running], Duration::from_millis(150)),
+        (vec![RequestState::Running], Duration::from_secs(1)),
         (vec![RequestState::Unknown], Duration::from_secs(30)),
     ] {
         let daemon = lossy(states);
@@ -375,17 +375,11 @@ fn a_request_still_running_or_unknown_stays_uncertain() {
             Duration::from_secs(5),
             window,
             Duration::from_millis(30),
+            &CancelToken::new(),
         )
         .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(10));
-        let mutations = daemon.mutations();
-        assert_eq!(mutations.len(), 1, "the write was sent again");
-        let CallError::Uncertain { request_id, .. } = err else {
-            panic!("{err}");
-        };
-        // The caller learns the original ID; no other ID was asked about.
-        assert_eq!(request_id, mutations[0]);
-        assert!(daemon.asked().iter().all(|id| *id == request_id));
+        assert_reconciled_without_resending(&daemon, err);
     }
 }
 
