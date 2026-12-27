@@ -13642,10 +13642,7 @@ mod tests {
         let s = fixtures::seed(&opened);
         let cli_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cli_calls_for_fake = cli_calls.clone();
-        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-            dir.path(),
-        ))
-        .unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(

@@ -353,8 +353,7 @@ mod tests {
         use std::rc::Rc;
 
         use broscribe_core::config::Config;
-        use broscribe_platform::fakes::{FakeLibraryWatcher, FakePaths};
-        use broscribe_platform::resolve_paths;
+        use broscribe_platform::fakes::FakeLibraryWatcher;
         use gpui::AppContext as _;
 
         use crate::state::AppEvent;
@@ -365,7 +364,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     library,
                     dir.path().join("no-such-cli"),
@@ -619,15 +618,12 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use broscribe_core::config::Config;
-        use broscribe_platform::fakes::{FakeLibraryWatcher, FakePaths};
-        use broscribe_platform::resolve_paths;
+        use broscribe_platform::fakes::FakeLibraryWatcher;
         use gpui::AppContext as _;
 
         let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir_all(&data).unwrap();
         let lib = Library::open(dir.path().join("lib")).unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         // Ensure data_dir exists so both library root and data_dir are watched.
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let state = cx.new(|cx| {
@@ -662,8 +658,8 @@ mod tests {
         // Missing data_dir degrades cleanly without failing attach_watcher.
         let dir2 = tempfile::tempdir().unwrap();
         let lib2 = Library::open(dir2.path().join("lib")).unwrap();
-        let paths2 = resolve_paths(&FakePaths::new(dir2.path())).unwrap();
-        let data_dir2 = paths2.data_dir.clone();
+        let paths2 = crate::test_support::test_paths(dir2.path());
+        assert_eq!(paths2.data_dir, dir2.path().join("data"));
         let state2 = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
@@ -675,7 +671,7 @@ mod tests {
                 cx,
             )
         });
-        let _ = std::fs::remove_dir_all(&data_dir2);
+        std::fs::remove_dir_all(dir2.path().join("data")).unwrap();
         let watcher2 = FakeLibraryWatcher::default();
         state2.update(cx, |s, cx| s.attach_watcher(&watcher2, cx).unwrap());
         assert!(!state2.read_with(cx, |s, _| s.data_dir_watched()));

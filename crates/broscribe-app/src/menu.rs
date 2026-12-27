@@ -3371,8 +3371,6 @@ mod tests {
     use std::cell::RefCell;
 
     use broscribe_core::Library;
-    use broscribe_platform::fakes::FakePaths;
-    use broscribe_platform::resolve_paths;
     use gpui::{AppContext as _, Context, IntoElement, OwnedMenuItem, Render, TestAppContext, div};
 
     use super::*;
@@ -5362,7 +5360,7 @@ mod tests {
         cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    crate::test_support::test_paths(dir),
                     Config::default(),
                     Library::open(dir.join("lib")).unwrap(),
                     dir.join("no-such-cli"),
@@ -5950,7 +5948,7 @@ mod tests {
         let app = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config,
                     Library::open(dir.path().join("lib")).unwrap(),
                     dir.path().join("no-such-cli"),

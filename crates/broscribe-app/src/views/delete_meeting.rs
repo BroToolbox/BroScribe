@@ -1889,10 +1889,7 @@ mod tests {
         use gpui::AppContext as _;
         let dir = tempfile::tempdir().unwrap();
         let lib = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
-        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-            dir.path(),
-        ))
-        .unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(

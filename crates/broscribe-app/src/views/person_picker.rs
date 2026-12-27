@@ -1684,8 +1684,6 @@ pub(crate) mod fixtures {
         Assignment, Meeting, Person, ProcessingStatus, Segment, Source, Speaker, Suggestion,
     };
     use broscribe_core::{Library, MeetingId, PersonId, SpeakerId};
-    use broscribe_platform::fakes::FakePaths;
-    use broscribe_platform::resolve_paths;
     use chrono::DateTime;
     use gpui::{AppContext as _, Entity, TestAppContext};
 
@@ -1799,7 +1797,7 @@ pub(crate) mod fixtures {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    crate::test_support::test_paths(dir),
                     Default::default(),
                     library,
                     cli,
@@ -1827,7 +1825,7 @@ pub(crate) mod fixtures {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    crate::test_support::test_paths(dir),
                     Default::default(),
                     library,
                     handler,

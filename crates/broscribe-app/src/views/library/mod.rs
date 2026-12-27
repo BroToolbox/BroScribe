@@ -3568,8 +3568,6 @@ mod tests {
         use broscribe_core::Library;
         use broscribe_core::config::Config;
         use broscribe_core::schema::Handling;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
 
         use crate::ui::spoken_log;
         use crate::views::import_sheet::ImportRequest;
@@ -3578,7 +3576,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     dir.path().join("no-such-cli"),
@@ -3642,8 +3640,6 @@ mod tests {
         use broscribe_core::Library;
         use broscribe_core::config::Config;
         use broscribe_core::schema::Handling;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
         use std::sync::{Arc, Mutex};
 
         use crate::ui::spoken_log;
@@ -3659,7 +3655,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |req, _| {
@@ -3774,8 +3770,6 @@ mod tests {
         use broscribe_core::Library;
         use broscribe_core::config::Config;
         use broscribe_core::schema::Meeting;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
 
         let index_meeting = |lib: &Library, title: &str, minutes_ago: i64| {
             let started = broscribe_core::schema::now() - chrono::TimeDelta::minutes(minutes_ago);
@@ -3797,7 +3791,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     dir.path().join("no-such-cli"),
@@ -4387,8 +4381,6 @@ mod tests {
         use broscribe_core::Library;
         use broscribe_core::config::Config;
         use broscribe_core::schema::Meeting;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
 
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path().join("lib")).unwrap();
@@ -4409,7 +4401,7 @@ mod tests {
         }
         let init = make_init(
             dir.path(),
-            resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+            crate::test_support::test_paths(dir.path()),
             Config::default(),
             Library::open(dir.path().join("lib")).unwrap(),
             &ids,
@@ -4945,8 +4937,8 @@ mod tests {
         use broscribe_core::Library;
         use broscribe_core::config::Config;
         use broscribe_core::schema::Meeting;
-        use broscribe_platform::fakes::{FakeAnnouncer, FakeMicCapture, FakePaths, FakeSystemInfo};
-        use broscribe_platform::{AnnouncementPriority, resolve_paths};
+        use broscribe_platform::AnnouncementPriority;
+        use broscribe_platform::fakes::{FakeAnnouncer, FakeMicCapture, FakeSystemInfo};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -4970,7 +4962,7 @@ mod tests {
         })
         .unwrap();
 
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let fail_cli = Arc::new(AtomicBool::new(true));
         let fail_for_cli = Arc::clone(&fail_cli);
@@ -5717,10 +5709,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-                        dir,
-                    ))
-                    .unwrap(),
+                    crate::test_support::test_paths(dir),
                     broscribe_core::config::Config::default(),
                     lib,
                     dir.join("no-cli"),

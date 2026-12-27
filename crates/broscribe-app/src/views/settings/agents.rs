@@ -3134,8 +3134,6 @@ pub mod tests {
     use super::*;
     use broscribe_core::Library;
     use broscribe_core::config::Config;
-    use broscribe_platform::fakes::FakePaths;
-    use broscribe_platform::resolve_paths;
     use gpui::{Entity, TestAppContext};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -3601,7 +3599,7 @@ pub mod tests {
     }
 
     pub(crate) fn agents_state(cx: &mut TestAppContext, dir: &Path) -> Entity<AppState> {
-        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let paths = crate::test_support::test_paths(dir);
         let handler = synthetic_agents_fake(dir);
         let library = Library::open(dir.join("lib")).unwrap();
         cx.new(|cx| {

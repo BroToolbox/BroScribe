@@ -270,7 +270,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config,
                     library,
                     move |req, _| {

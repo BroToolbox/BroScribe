@@ -2046,8 +2046,6 @@ mod tests {
     use super::*;
     use broscribe_core::Library;
     use broscribe_core::config::Config;
-    use broscribe_platform::fakes::FakePaths;
-    use broscribe_platform::resolve_paths;
     use gpui::{AppContext as _, TestAppContext};
     use std::sync::atomic::AtomicUsize;
 
@@ -2062,7 +2060,7 @@ mod tests {
         + Sync
         + 'static,
     ) -> Entity<AppState> {
-        let paths = resolve_paths(&FakePaths::new(root)).unwrap();
+        let paths = crate::test_support::test_paths(root);
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let library = Library::open(root.join("lib")).unwrap();
         let mut init = crate::test_support::app_init(
@@ -2487,7 +2485,7 @@ mod tests {
     #[gpui::test]
     fn a_reverted_model_switch_cannot_claim_success(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let data = crate::test_support::test_paths(dir.path()).data_dir;
         let state = state_with_cli(cx, dir.path(), move |req, _| {
             if req.joined().starts_with("models use asr acorn") {
                 let mut config = Config::default();
@@ -2547,7 +2545,7 @@ mod tests {
     #[gpui::test]
     fn remote_search_provider_display_name_is_preserved_in_outcome(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let data = crate::test_support::test_paths(dir.path()).data_dir;
         let state = state_with_cli(cx, dir.path(), move |req, _| {
             if req
                 .joined()

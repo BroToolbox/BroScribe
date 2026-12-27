@@ -3697,7 +3697,6 @@ mod tests {
     ) {
         use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let dir = tempfile::tempdir().unwrap();
         let first = "11111111111111111111111111111111";
@@ -3729,7 +3728,7 @@ mod tests {
             let account_flag = format!("--account {first}");
             AppState::new(
                 app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |req, _| {
@@ -3830,7 +3829,6 @@ mod tests {
     fn r13_calendar_dialogs_tab_reveal_every_control(cx: &mut gpui::TestAppContext) {
         use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let dir = tempfile::tempdir().unwrap();
         let handle = "11111111111111111111111111111111";
@@ -3851,7 +3849,7 @@ mod tests {
             let status = status.clone();
             AppState::new(
                 app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |req, _| {
@@ -4293,13 +4291,12 @@ mod tests {
     #[gpui::test]
     fn native_view_only_changes_explicit_calendar_selection(cx: &mut gpui::TestAppContext) {
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let dir = tempfile::tempdir().unwrap();
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     dir.path().join("no-such-cli"),
@@ -4376,7 +4373,6 @@ mod tests {
     fn native_selection_child_carries_calendar_ids_only_on_stdin(cx: &mut gpui::TestAppContext) {
         use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let address = "synthetic.owner@example.invalid";
         let dir = tempfile::tempdir().unwrap();
@@ -4390,7 +4386,7 @@ mod tests {
             let status = status.clone();
             AppState::new(
                 app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |req, _| {
@@ -4649,13 +4645,12 @@ mod tests {
     fn one_accounts_alert_stays_drawn_while_another_account_acts(cx: &mut gpui::TestAppContext) {
         use crate::ui::spoken_log::{self, assert_distinct, node};
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let dir = tempfile::tempdir().unwrap();
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     dir.path().join("no-such-cli"),
@@ -5065,7 +5060,6 @@ mod tests {
     ) {
         use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("argv");
@@ -5076,7 +5070,7 @@ mod tests {
             let log = log.clone();
             AppState::new(
                 app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |req, _| {
@@ -5257,7 +5251,6 @@ mod tests {
     ) {
         use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let dir = tempfile::tempdir().unwrap();
         let status_path = dir.path().join("status.json");
@@ -5278,7 +5271,7 @@ mod tests {
             let status_path = status_path.clone();
             AppState::new(
                 app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |req, _| {
@@ -5433,13 +5426,12 @@ mod tests {
     fn calendar_texts_are_named_and_outcomes_carry_a_role(cx: &mut gpui::TestAppContext) {
         use crate::ui::spoken_log::{self, assert_distinct, has, node};
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let dir = tempfile::tempdir().unwrap();
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     dir.path().join("no-such-cli"),

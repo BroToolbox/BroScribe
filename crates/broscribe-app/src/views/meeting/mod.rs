@@ -17267,9 +17267,6 @@ mod tests {
     fn save_audio_clip_cooperative_cancel_late_publish_and_single_inflight(
         cx: &mut TestAppContext,
     ) {
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
-
         let dir = tempfile::tempdir().unwrap();
         let audio_dir = tempfile::tempdir().unwrap();
         let source_audio = audio_dir.path().join("synthetic.m4a");
@@ -17355,7 +17352,7 @@ mod tests {
             m.segments[1].start = 10.0;
             m.segments[1].end = 13.5;
         });
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let app = cx.new(|cx| {
             let mut st = AppState::new(
                 crate::test_support::app_init(paths, Config::default(), lib.clone(), cli_path),

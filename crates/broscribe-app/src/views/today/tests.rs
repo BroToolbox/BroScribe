@@ -16,10 +16,7 @@ mod cases {
         Call, CaptureAccess, CapturePermission, DaemonState, Event, IpcError, SavedRecording,
         StoppedRecording, StoppedRecordingState,
     };
-    use broscribe_platform::{
-        fakes::{FakeBrowserLauncher, FakePaths},
-        resolve_paths,
-    };
+    use broscribe_platform::fakes::FakeBrowserLauncher;
     use chrono::{DateTime, TimeDelta, Utc};
     use gpui::{
         AppContext as _, Entity, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext,
@@ -40,7 +37,7 @@ mod cases {
         cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    crate::test_support::test_paths(dir),
                     Config::default(),
                     Library::open(dir.join("library")).unwrap(),
                     dir.join("no-cli"),

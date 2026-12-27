@@ -4035,10 +4035,7 @@ mod tests {
         let app = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-                        dir.path(),
-                    ))
-                    .unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     library,
                     dir.path().join("no-such-cli"),
@@ -4771,8 +4768,6 @@ mod tests {
         use broscribe_core::learning::REIDENTIFY_KIND;
         use broscribe_core::queue::Queue;
         use broscribe_core::schema::{ProcessingStatus, Source, Speaker};
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
 
         use crate::views::person_picker::fixtures::{set_voice, voice, voice_model};
 
@@ -4828,7 +4823,7 @@ mod tests {
         let app = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config.clone(),
                     library,
                     dir.path().join("broscribe"),

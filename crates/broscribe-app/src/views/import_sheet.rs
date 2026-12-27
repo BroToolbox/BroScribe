@@ -3824,15 +3824,13 @@ mod tests {
     fn imports_run_one_at_a_time_and_report_failures(cx: &mut gpui::TestAppContext) {
         use broscribe_core::Library;
         use broscribe_core::config::Config;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
 
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path().join("lib")).unwrap();
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     library,
                     dir.path().join("no-such-cli"),
@@ -3907,8 +3905,6 @@ mod tests {
     fn r15_the_empty_date_says_the_recording_date_is_used(cx: &mut gpui::TestAppContext) {
         use broscribe_core::Library;
         use broscribe_core::config::Config;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("synthetic call.wav");
@@ -3917,7 +3913,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     library,
                     dir.path().join("no-such-cli"),
@@ -3984,8 +3980,6 @@ mod tests {
     fn sheet_sends_only_edited_title_and_date(cx: &mut gpui::TestAppContext) {
         use broscribe_core::Library;
         use broscribe_core::config::Config;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("synthetic call.wav");
@@ -3994,7 +3988,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     library,
                     dir.path().join("no-such-cli"),
@@ -4043,8 +4037,6 @@ mod tests {
     ) {
         use broscribe_core::Library;
         use broscribe_core::config::Config;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("synthetic call.wav");
@@ -4053,7 +4045,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     library,
                     dir.path().join("no-such-cli"),

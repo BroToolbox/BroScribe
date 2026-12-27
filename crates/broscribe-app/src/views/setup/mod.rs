@@ -7122,8 +7122,7 @@ mod tests {
     use super::*;
     use crate::test_support::{FakeCliFn, cli_result_raw};
 
-    use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
-    use broscribe_platform::resolve_paths;
+    use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
     use gpui::TestAppContext;
 
     fn click_setup_control(visual: &mut gpui::VisualTestContext, label: &str) {
@@ -9820,7 +9819,7 @@ mod tests {
 
     fn state_with_cli(cx: &mut TestAppContext, dir: &Path, cli: PathBuf) -> Entity<AppState> {
         let library = Library::open(dir.join("lib")).unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let paths = crate::test_support::test_paths(dir);
         cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(paths, Config::default(), library, cli),
@@ -9835,7 +9834,7 @@ mod tests {
         handler: impl FakeCliFn,
     ) -> Entity<AppState> {
         let library = Library::open(dir.join("lib")).unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let paths = crate::test_support::test_paths(dir);
         cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(paths, Config::default(), library, handler),
@@ -10202,7 +10201,7 @@ mod tests {
     #[gpui::test]
     fn choosing_a_speech_model_persists_only_asr_then_relists(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let data = crate::test_support::test_paths(dir.path()).data_dir;
         let log = dir.path().join("args.log");
         let log_for_fake = log.clone();
         let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
@@ -12262,7 +12261,7 @@ mod tests {
         use std::sync::atomic::{AtomicI64, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
-        let mut paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let mut paths = crate::test_support::test_paths(dir.path());
         paths.library_from_env = None;
         // The library the settings name, so its policy may change here.
         let library = Library::open(&paths.default_library_dir).unwrap();
@@ -12429,7 +12428,7 @@ mod tests {
             "bytes": 0, "kept_for_live_jobs": 0, "kept_for_live_jobs_bytes": 0,
             "enrollment_files_removed": 0, "unreadable": 0, "unreadable_people": 0,
         });
-        let mut paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let mut paths = crate::test_support::test_paths(dir.path());
         paths.library_from_env = None;
         let mut config = Config::default();
         config.setup.completed_steps = vec!["languages".into(), "models".into()];
@@ -13513,11 +13512,7 @@ mod tests {
         // Case (a): A is installed -> Continue -> external switch to B before Config::update
         // acquires the lock -> delayed language save must NOT re-mark "models" complete.
         let dir = tempfile::tempdir().unwrap();
-        let data_for_cli = broscribe_platform::resolve_paths(
-            &broscribe_platform::fakes::FakePaths::new(dir.path()),
-        )
-        .unwrap()
-        .data_dir;
+        let data_for_cli = crate::test_support::test_paths(dir.path()).data_dir;
         std::fs::create_dir_all(&data_for_cli).unwrap();
         let mut cfg_a = Config::default();
         cfg_a.profile.asr = "parakeet-tdt-0.6b-v3".into();
@@ -13576,11 +13571,7 @@ mod tests {
         // Case (b): Same-fingerprint live_model dependency added before Continue ->
         // fresh refresh_checked sees newly missing model and does NOT mark "models" complete.
         let dir2 = tempfile::tempdir().unwrap();
-        let data2 = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-            dir2.path(),
-        ))
-        .unwrap()
-        .data_dir;
+        let data2 = crate::test_support::test_paths(dir2.path()).data_dir;
         std::fs::create_dir_all(&data2).unwrap();
         let mut cfg2 = Config::default();
         cfg2.save(&data2).unwrap();
@@ -13813,11 +13804,7 @@ mod tests {
         // debounce timer invokes `models list` EXACTLY ONCE after transfer ends, marks
         // "models" complete, and omits Cancel in Activity & Setup while saving_completion.
         let dir = tempfile::tempdir().unwrap();
-        let data = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-            dir.path(),
-        ))
-        .unwrap()
-        .data_dir;
+        let data = crate::test_support::test_paths(dir.path()).data_dir;
         std::fs::create_dir_all(&data).unwrap();
         let mut cfg = Config::default();
         cfg.save(&data).unwrap();
@@ -14371,7 +14358,7 @@ mod tests {
         use crate::ui::preferred_languages::PreferredLanguageAction;
 
         let dir = tempfile::tempdir().unwrap();
-        let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let data = crate::test_support::test_paths(dir.path()).data_dir;
         let log = dir.path().join("args.log");
         let log_for_fake = log.clone();
         let data_for_fake = data.clone();
@@ -14603,7 +14590,7 @@ mod tests {
             initial.profile.asr = asr.into();
             initial.setup.asr_chosen = explicit;
             initial.set_preferred_languages(["en", "ja"]).unwrap();
-            let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+            let paths = crate::test_support::test_paths(dir.path());
             initial.save(&paths.data_dir).unwrap();
             let library = Library::open(dir.path().join("lib")).unwrap();
             let state = cx.new(|cx| {
@@ -14641,7 +14628,7 @@ mod tests {
             let mut initial = Config::default();
             initial.setup.completed_steps = vec![completed_step.into()];
             initial.set_preferred_languages(["en", "ja"]).unwrap();
-            let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+            let paths = crate::test_support::test_paths(dir.path());
             initial.save(&paths.data_dir).unwrap();
             let library = Library::open(dir.path().join("lib")).unwrap();
             let state = cx.new(|cx| {
@@ -14723,7 +14710,7 @@ mod tests {
         // relinquishes auto-preselect and is never reverted.
         {
             let dir = tempfile::tempdir().unwrap();
-            let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+            let data = crate::test_support::test_paths(dir.path()).data_dir;
             let data_for_fake = data.clone();
             let log = dir.path().join("args.log");
             let log_for_fake = log.clone();
@@ -14827,7 +14814,7 @@ mod tests {
             });
             let mut initial = Config::default();
             initial.set_preferred_languages(["en", "ja"]).unwrap();
-            let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+            let paths = crate::test_support::test_paths(dir.path());
             initial.save(&paths.data_dir).unwrap();
             let library = Library::open(dir.path().join("lib")).unwrap();
             let state = cx.new(|cx| {
@@ -14860,12 +14847,12 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let data = crate::test_support::test_paths(dir.path()).data_dir;
         let log = dir.path().join("args.log");
         let log_for_fake = log.clone();
         let mut initial = Config::default();
         initial.set_preferred_languages(["pt-BR", "en"]).unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         initial.save(&paths.data_dir).unwrap();
         let library = Library::open(dir.path().join("lib")).unwrap();
         let state = cx.new(|cx| {
@@ -15060,7 +15047,7 @@ mod tests {
         initial
             .set_preferred_languages(["pt-BR", "fr-CA", "yue-Hant"])
             .unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         initial.save(&paths.data_dir).unwrap();
         let library = Library::open(dir.path().join("lib")).unwrap();
         let state = cx.new(|cx| {
@@ -15941,7 +15928,7 @@ mod tests {
         let mut config = Config::default();
         config.setup.name = Some("Old Setup Name".into());
         config.setup.emails = vec!["old@example.org".into()];
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let lib = Library::open(dir.path().join("lib")).unwrap();
         let mut me = Person::new(lib.new_person_id(), "People Renamed");
         me.is_self = true;
@@ -16109,7 +16096,7 @@ mod tests {
         let dir2 = tempfile::tempdir().unwrap();
         let first_specs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let first_bg = Arc::clone(&first_specs);
-        let paths2 = resolve_paths(&FakePaths::new(dir2.path())).unwrap();
+        let paths2 = crate::test_support::test_paths(dir2.path());
         let lib2 = Library::open(dir2.path().join("lib")).unwrap();
         let state2 = cx.new(|cx| {
             AppState::new(
@@ -16184,7 +16171,7 @@ mod tests {
         let mut config = Config::default();
         config.setup.name = Some("Stale Config Name".into());
         config.setup.emails = vec!["stale@example.org".into()];
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let lib = Library::open(dir.path().join("lib")).unwrap();
         let mut me = Person::new(lib.new_person_id(), "People Current");
         me.is_self = true;
@@ -16233,7 +16220,7 @@ mod tests {
         let mut config2 = Config::default();
         config2.setup.name = Some("Stale Config Name".into());
         config2.setup.emails = vec!["stale@example.org".into()];
-        let paths2 = resolve_paths(&FakePaths::new(dir2.path())).unwrap();
+        let paths2 = crate::test_support::test_paths(dir2.path());
         let lib2 = Library::open(dir2.path().join("lib")).unwrap();
         let mut me2 = Person::new(lib2.new_person_id(), "People Authoritative");
         me2.is_self = true;
@@ -16279,7 +16266,7 @@ mod tests {
         // start [A], edit Setup to [A, B], remove A in People -> stale_person -> refresh
         // reconciles to [B] -> retry persists ONLY [B] (never re-adding A).
         let dir3 = tempfile::tempdir().unwrap();
-        let paths3 = resolve_paths(&FakePaths::new(dir3.path())).unwrap();
+        let paths3 = crate::test_support::test_paths(dir3.path());
         let lib3 = Library::open(dir3.path().join("lib")).unwrap();
         let mut me3 = Person::new(lib3.new_person_id(), "Alex");
         me3.is_self = true;
@@ -16398,7 +16385,7 @@ mod tests {
         // (`expected_absent: true`), then Me is created concurrently before commit ->
         // CLI returns `stale_person`, Setup refreshes and does not overwrite the new Me.
         let dir4 = tempfile::tempdir().unwrap();
-        let paths4 = resolve_paths(&FakePaths::new(dir4.path())).unwrap();
+        let paths4 = crate::test_support::test_paths(dir4.path());
         let lib4 = Library::open(dir4.path().join("lib")).unwrap();
         let lib4_cli = lib4.clone();
         let seen_absent_fence = Arc::new(AtomicUsize::new(0));
@@ -16825,7 +16812,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = futures::channel::oneshot::channel();
         let rx = Arc::new(Mutex::new(Some(rx)));
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let library = Library::open(&paths.default_library_dir).unwrap();
         let mut init =
             crate::test_support::app_init_fake(paths, Config::default(), library, move |req, _| {

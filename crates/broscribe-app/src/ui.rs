@@ -6270,8 +6270,7 @@ mod tests {
 
     use broscribe_core::Library;
     use broscribe_core::config::Config;
-    use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
-    use broscribe_platform::resolve_paths;
+    use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
     use gpui::TestAppContext;
 
     use super::*;
@@ -6288,7 +6287,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config,
                     library,
                     dir.path().join("no-such-cli"),
@@ -6382,7 +6381,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     dir.path().join("no-such-cli"),
@@ -6433,7 +6432,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config,
                     Library::open(dir.path().join("lib")).unwrap(),
                     dir.path().join("no-such-cli"),
@@ -6868,7 +6867,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    crate::test_support::test_paths(dir),
                     config,
                     Library::open(dir.join("lib")).unwrap(),
                     crate::test_support::native_cli_path(&dir.join("no-such-cli")),
@@ -6890,7 +6889,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    crate::test_support::test_paths(dir),
                     config,
                     Library::open(dir.join("lib")).unwrap(),
                     handler,
@@ -8233,7 +8232,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config,
                     Library::open(dir.path().join("lib")).unwrap(),
                     |_, _| Ok(serde_json::json!({ "results": [] })),
@@ -10629,8 +10628,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let original = dir.path().join("original");
         let copy = dir.path().join("copy");
-        let original_data = resolve_paths(&FakePaths::new(&original)).unwrap().data_dir;
-        let copy_data = resolve_paths(&FakePaths::new(&copy)).unwrap().data_dir;
+        let original_data = crate::test_support::test_paths(&original).data_dir;
+        let copy_data = crate::test_support::test_paths(&copy).data_dir;
         let _original = crate::test_support::admission(&original_data);
         std::fs::create_dir_all(&copy_data).unwrap();
         for file in [PROFILE_MARKER, ".broscribe-profile-location"] {
@@ -11798,7 +11797,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config,
                     lib.clone(),
                     {
@@ -11903,7 +11902,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config,
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |_, _| Ok(report.clone()),
@@ -12027,7 +12026,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config,
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |_, _| Ok(report.clone()),
@@ -13323,7 +13322,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config,
                     Library::open(dir.path().join("lib")).unwrap(),
                     crate::test_support::native_cli_path(&dir.path().join("no-such-cli")),
@@ -15676,7 +15675,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config,
                     library,
                     dir.path().join("no-such-cli"),

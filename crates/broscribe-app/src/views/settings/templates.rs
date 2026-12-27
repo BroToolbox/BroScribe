@@ -3022,10 +3022,7 @@ mod tests {
         let (tx2, rx2) = futures::channel::oneshot::channel();
         let gates: Arc<Mutex<std::collections::VecDeque<futures::channel::oneshot::Receiver<()>>>> =
             Arc::new(Mutex::new([rx1, rx2].into()));
-        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-            dir.path(),
-        ))
-        .unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let data_dir = paths.data_dir.clone();
         templates::save_user(&data_dir, "weekly", "Weekly", "Notes", "Pre-save body").unwrap();
         let library = broscribe_core::Library::open(&paths.default_library_dir).unwrap();

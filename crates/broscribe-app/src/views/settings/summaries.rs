@@ -349,8 +349,7 @@ mod tests {
 
     use broscribe_core::Library;
     use broscribe_core::config::{Config, ProviderConfig};
-    use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
-    use broscribe_platform::resolve_paths;
+    use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
     use gpui::{AppContext as _, Entity, TestAppContext};
 
     use super::super::SettingsView;
@@ -488,7 +487,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         config.save(&paths.data_dir).unwrap();
         // The command line reads the settings file; this one follows the test.
@@ -602,7 +601,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         config.save(&paths.data_dir).unwrap();
         let log = dir.path().join("args.log");

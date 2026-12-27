@@ -4219,8 +4219,6 @@ fn needs_setup_import_discard(lib: &Library) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use broscribe_platform::fakes::FakePaths;
-    use broscribe_platform::resolve_paths;
     use gpui::{Entity, TestAppContext};
 
     use super::*;
@@ -4228,7 +4226,7 @@ mod tests {
 
     fn new_state(cx: &mut TestAppContext, dir: &Path) -> Entity<AppState> {
         let library = Library::open(dir.join("lib")).unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let paths = crate::test_support::test_paths(dir);
         cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
@@ -4679,7 +4677,7 @@ mod tests {
         let launches: Rc<RefCell<Vec<Vec<OsString>>>> = Rc::default();
         let count = || launches.borrow().len();
         let library = Library::open(dir.path().join("lib")).unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let data = paths.data_dir.clone();
         let config = Config::default();
         let model = config.profile.speaker_embedding.clone();
@@ -4836,7 +4834,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     library,
                     dir.path().join("broscribe"),
@@ -5098,7 +5096,7 @@ license = "MIT"
         let dir = tempfile::tempdir().unwrap();
         let list_calls = Arc::new(AtomicUsize::new(0));
         let calls_for_cli = Arc::clone(&list_calls);
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let library = Library::open(dir.path().join("lib")).unwrap();
         let mut init = crate::test_support::app_init(
@@ -5151,7 +5149,7 @@ license = "MIT"
         let dir = tempfile::tempdir().unwrap();
         let search_calls = Arc::new(AtomicUsize::new(0));
         let calls_for_cli = Arc::clone(&search_calls);
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let library = Library::open(dir.path().join("lib")).unwrap();
         let meeting = broscribe_core::schema::Meeting::new(
@@ -5304,7 +5302,7 @@ license = "MIT"
 
         let run_case = |cx: &mut TestAppContext, setup: &dyn Fn(&Library)| -> usize {
             let dir = tempfile::tempdir().unwrap();
-            let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+            let paths = crate::test_support::test_paths(dir.path());
             let lib = Library::open(dir.path().join("lib")).unwrap();
             setup(&lib);
             let calls = Arc::new(AtomicUsize::new(0));
@@ -5721,7 +5719,7 @@ license = "MIT"
         let unmounted_state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(unmounted_dir.path())).unwrap(),
+                    crate::test_support::test_paths(unmounted_dir.path()),
                     Config::default(),
                     unmounted_lib,
                     unmounted_dir.path().join("no-cli"),
@@ -5761,7 +5759,7 @@ license = "MIT"
         let dir = tempfile::tempdir().unwrap();
         let search_calls = Arc::new(AtomicUsize::new(0));
         let calls_for_cli = Arc::clone(&search_calls);
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let library = Library::open(dir.path().join("lib")).unwrap();
         let meeting = broscribe_core::schema::Meeting::new(

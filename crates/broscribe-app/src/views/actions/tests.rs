@@ -6,8 +6,7 @@ use broscribe_core::config::{Config, ReadingSize};
 use broscribe_core::index::{ActionItem, ActionQuery, Index};
 use broscribe_core::schema::{Meeting, Person, Segment, Source as MeetingSource, StatusSource};
 use broscribe_core::{Library, PersonId, ops};
-use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
-use broscribe_platform::resolve_paths;
+use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
 use gpui::component::Root;
 use gpui::component::searchable_list::SearchableListItem as _;
 use gpui::{App, AppContext as _, Focusable as _, TestAppContext, VisualTestContext, px, size};
@@ -782,7 +781,7 @@ fn state_with_fake_cli(
     let state = cx.new(|cx| {
         AppState::new(
             crate::test_support::app_init_fake(
-                resolve_paths(&FakePaths::new(dir)).unwrap(),
+                crate::test_support::test_paths(dir),
                 config,
                 lib,
                 handler,
@@ -807,12 +806,7 @@ fn state_with_cli(
         .push(crate::views::setup::ASSISTANT_DONE.into());
     let state = cx.new(|cx| {
         AppState::new(
-            crate::test_support::app_init(
-                resolve_paths(&FakePaths::new(dir)).unwrap(),
-                config,
-                lib,
-                cli,
-            ),
+            crate::test_support::app_init(crate::test_support::test_paths(dir), config, lib, cli),
             cx,
         )
     });

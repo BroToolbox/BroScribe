@@ -1520,7 +1520,7 @@ mod tests {
     use broscribe_ipc::{Call, Event};
     use broscribe_platform::{
         HostPlatform,
-        fakes::{FakeMicCapture, FakeNotifier, FakePaths, FakeStatusIconPlace, FakeSystemInfo},
+        fakes::{FakeMicCapture, FakeNotifier, FakeStatusIconPlace, FakeSystemInfo},
         overlay::StandardOverlay,
     };
     use gpui::TestAppContext;
@@ -1577,7 +1577,7 @@ mod tests {
     ) -> Rc<RefCell<Option<Shell>>> {
         cx.update(|cx| {
             ui::theme::init(cx);
-            let mut paths = broscribe_platform::resolve_paths(&FakePaths::new(dir)).unwrap();
+            let mut paths = crate::test_support::test_paths(dir);
             paths.data_dir_overridden = true;
             let mut config = Config::default();
             config.setup.defer_assistant = true;
@@ -3439,7 +3439,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let search_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let calls_for_cli = Arc::clone(&search_calls);
-        let paths = broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let library = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
         let meeting = broscribe_core::schema::Meeting::new(

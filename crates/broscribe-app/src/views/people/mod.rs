@@ -4978,10 +4978,7 @@ mod tests {
         let requests_for_cli = Arc::clone(&requests);
         let photo = dir.path().join("synthetic-photo.jpg");
         let expected_photo = format!("people photo {} --account microsoft-graph/{selected}", p.id);
-        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-            dir.path(),
-        ))
-        .unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
@@ -5522,10 +5519,7 @@ mod tests {
         let wav = lib.person_dir(&person).join(ENROLLMENT_DIR).join("sha.wav");
         std::fs::create_dir_all(wav.parent().unwrap()).unwrap();
         std::fs::write(&wav, b"synthetic").unwrap();
-        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-            dir.path(),
-        ))
-        .unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
@@ -6003,10 +5997,7 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path().join("lib")).unwrap();
-        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-            dir.path(),
-        ))
-        .unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let ids = seed_people(&lib, 70);
         let p65 = ids[64].clone();
         let p66 = ids[65].clone();
@@ -6087,10 +6078,7 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path().join("lib")).unwrap();
-        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-            dir.path(),
-        ))
-        .unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let total = EAGER_PHOTO_LIMIT + MAX_CACHED_PHOTOS;
         let ids = seed_people(&lib, total);
         std::fs::create_dir_all(&paths.data_dir).unwrap();
@@ -6191,10 +6179,7 @@ mod tests {
             tx.save_person(&b)
         })
         .unwrap();
-        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-            dir.path(),
-        ))
-        .unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
@@ -6259,9 +6244,7 @@ mod tests {
         lib: Library,
         cx: &mut gpui::TestAppContext,
     ) -> (Entity<AppState>, gpui::WindowHandle<PeopleView>) {
-        let paths =
-            broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(dir))
-                .unwrap();
+        let paths = crate::test_support::test_paths(dir);
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
@@ -6628,10 +6611,7 @@ mod tests {
         let args_for_cli = Arc::clone(&args_log);
         let stdin_for_cli = Arc::clone(&stdin_bytes);
         let root = lib.root().to_owned();
-        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-            dir.path(),
-        ))
-        .unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
@@ -7047,9 +7027,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) -> Entity<AppState> {
         let lib = Library::open(dir.join("lib")).unwrap();
-        let paths =
-            broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(dir))
-                .unwrap();
+        let paths = crate::test_support::test_paths(dir);
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(

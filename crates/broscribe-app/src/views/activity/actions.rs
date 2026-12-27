@@ -1592,15 +1592,13 @@ mod tests {
         use broscribe_core::activity::{ActivityProgress, ActivityState};
         use broscribe_core::config::Config;
         use broscribe_core::library::Library;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
         use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
         use gpui::AppContext as _;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let library = Library::open(dir.path().join("lib")).unwrap();
 

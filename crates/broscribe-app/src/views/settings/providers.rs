@@ -3655,8 +3655,6 @@ pub(crate) mod tests {
 
     use broscribe_core::Library;
     use broscribe_core::config::ProviderConfig;
-    use broscribe_platform::fakes::FakePaths;
-    use broscribe_platform::resolve_paths;
     use gpui::TestAppContext;
 
     use super::*;
@@ -3816,7 +3814,7 @@ pub(crate) mod tests {
         dir: &Path,
         mut config: Option<Config>,
     ) -> Entity<AppState> {
-        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let paths = crate::test_support::test_paths(dir);
         let cli = synthetic_providers_cli(dir, &paths.data_dir);
         if let Some(config) = &mut config {
             config.save(&paths.data_dir).unwrap();
@@ -4560,7 +4558,7 @@ pub(crate) mod tests {
         // A model is configured, but the agent CLI can't be given it and
         // runs its own default: the reply names no model, so neither does
         // the line.
-        let data_dir = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let data_dir = crate::test_support::test_paths(dir.path()).data_dir;
         let mut config = Config::default();
         config.providers.insert(
             AGENT.into(),
@@ -5320,7 +5318,7 @@ pub(crate) mod tests {
                 },
             );
             config.profile.llm = vec!["http-b".into()];
-            let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+            let paths = crate::test_support::test_paths(dir.path());
             let list_path = dir.path().join("providers.json");
             let models_path = dir.path().join("models.json");
             let log_path = dir.path().join("args.log");
@@ -5441,7 +5439,7 @@ pub(crate) mod tests {
              "consent_text": "Terms B.", "has_key": true}
         ]});
 
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let cli = synthetic_providers_cli(dir.path(), &paths.data_dir);
         std::fs::write(dir.path().join("providers.json"), list_payload.to_string()).unwrap();
         write_models_file(
@@ -5623,7 +5621,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut config, list_payload) = cli_pair_config_and_list(&["cli-a", "cli-b"]);
 
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let log = dir.path().join("args.log");
         let list_path = dir.path().join("providers.json");
         let models_path = dir.path().join("models.json");
@@ -5944,7 +5942,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut config, list_payload) = cli_pair_config_and_list(&["cli-a", "cli-b"]);
 
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let cli = synthetic_providers_cli(dir.path(), &paths.data_dir);
         std::fs::write(dir.path().join("providers.json"), list_payload.to_string()).unwrap();
         write_models_file(
@@ -6491,7 +6489,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut config, list_payload) = cli_pair_config_and_list(&["cli-a"]);
 
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let list_path = dir.path().join("providers.json");
         let models_path = dir.path().join("models.json");
         let log_path = dir.path().join("args.log");
@@ -6968,7 +6966,7 @@ pub(crate) mod tests {
             ]})
         };
 
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let log_path = dir.path().join("args.log");
         let list_calls = Arc::new(AtomicUsize::new(0));
         let models_path = dir.path().join("models.json");
@@ -7059,7 +7057,7 @@ pub(crate) mod tests {
         use broscribe_models::llm::ProviderRegistry;
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let data_dir = paths.data_dir.clone();
         let custom_id = "openai-http-0123456789ab";
         let added_id = "openai-http-abcdef012345";
@@ -7382,7 +7380,7 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let added_id = "openai-http-000000123456";
         let mut config = Config::default();
         config.save(&paths.data_dir).unwrap();
@@ -7551,7 +7549,7 @@ pub(crate) mod tests {
         use broscribe_models::llm::ProviderRegistry;
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let id_a = "openai-http-000001aaaaaa";
         let id_b = "openai-http-000002aaaaaa";
         let long_name = "L".repeat(80);
@@ -7737,7 +7735,7 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let data_dir = paths.data_dir.clone();
         let mut config = Config::default();
         config.save(&data_dir).unwrap();
@@ -8004,7 +8002,7 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let mut config = Config::default();
         for (id, port) in [("http-a", 11434), ("http-b", 11435)] {
             config.providers.insert(
@@ -8169,7 +8167,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
         );
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let library = Library::open(dir.path().join("lib")).unwrap();
         let init = crate::test_support::app_init_fake(paths, config, library, |_, _| {
             Ok(serde_json::json!({ "providers": [] }))

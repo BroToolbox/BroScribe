@@ -34,6 +34,12 @@ use std::sync::{Arc, Mutex};
 
 use broscribe_platform::{HostPlatform, HotkeyPermissions, SettingsPane, SystemSettingsOpener};
 
+/// Fixture setup and cleanup must never follow the caller's profile or library.
+pub(crate) fn test_paths(root: &Path) -> broscribe_platform::ResolvedPaths {
+    let paths = broscribe_platform::fakes::FakePaths::new(root);
+    broscribe_platform::paths::resolve_paths_from(&paths, |_| None).unwrap()
+}
+
 /// Fail the index update after a canonical meeting write, on any platform.
 pub(crate) fn reject_meeting_index_updates(library: &broscribe_core::Library) {
     rusqlite::Connection::open(broscribe_core::index::Index::path(library.root()))
@@ -116,9 +122,7 @@ pub(crate) fn open_meetings(
 }
 
 pub(crate) fn runner(cli: PathBuf, library: PathBuf) -> crate::jobs::CliRunner {
-    let mut paths =
-        broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(&library))
-            .unwrap();
+    let mut paths = test_paths(&library);
     paths.data_dir_overridden = true;
     let admission = std::sync::Arc::new(
         broscribe_core::maintenance::ModeLease::acquire(&paths.data_dir, std::time::Duration::ZERO)
@@ -510,9 +514,8 @@ pub(crate) fn dictation_state(
     dir: &Path,
     edit: impl FnOnce(&mut broscribe_core::config::Config),
 ) -> gpui::Entity<crate::state::AppState> {
-    use broscribe_platform::fakes::FakePaths;
     use gpui::AppContext as _;
-    let paths = broscribe_platform::resolve_paths(&FakePaths::new(dir)).unwrap();
+    let paths = crate::test_support::test_paths(dir);
     let mut config = broscribe_core::config::Config::default();
     config
         .setup

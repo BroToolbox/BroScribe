@@ -4,7 +4,7 @@ use crate::ui::kit::dialog_gate::{click, draw};
 use broscribe_core::config::ReadingSize;
 use broscribe_core::ops::playback_cache_path;
 use broscribe_core::schema::{Meeting, ProcessingStatus, RecordingState, Source, VoiceprintSource};
-use broscribe_platform::fakes::{FakeAudioPlayer, FakeMicCapture, FakePaths, FakeSystemInfo};
+use broscribe_platform::fakes::{FakeAudioPlayer, FakeMicCapture, FakeSystemInfo};
 use gpui::component::Root;
 use gpui::{TestAppContext, VisualTestContext, WindowHandle};
 
@@ -28,7 +28,7 @@ fn save_people(lib: &Library, people: &[&Person]) {
 }
 
 fn state(dir: &Path, lib: Library, cli: PathBuf, cx: &mut TestAppContext) -> Entity<AppState> {
-    let paths = broscribe_platform::resolve_paths(&FakePaths::new(dir)).unwrap();
+    let paths = crate::test_support::test_paths(dir);
     cx.update(|cx| {
         crate::ui::theme::init(cx);
         cx.bind_keys(crate::ui::keymap::key_bindings(cx));
@@ -49,7 +49,7 @@ fn state_with_fake_cli(
     handler: impl crate::test_support::FakeCliFn,
     cx: &mut TestAppContext,
 ) -> Entity<AppState> {
-    let paths = broscribe_platform::resolve_paths(&FakePaths::new(dir)).unwrap();
+    let paths = crate::test_support::test_paths(dir);
     cx.update(|cx| {
         crate::ui::theme::init(cx);
         cx.bind_keys(crate::ui::keymap::key_bindings(cx));

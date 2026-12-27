@@ -331,8 +331,7 @@ fn show_with_follow_up(
 mod tests {
     use super::*;
     use broscribe_core::{Library, config::Config};
-    use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
-    use broscribe_platform::resolve_paths;
+    use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
     use gpui::component::ActiveTheme as _;
     use gpui::{AppContext as _, TestAppContext, VisualContext as _, VisualTestContext, px};
     use std::sync::Arc;
@@ -344,7 +343,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    crate::test_support::test_paths(dir),
                     Config::default(),
                     Library::open(dir.join("library")).unwrap(),
                     dir.join("synthetic-cli"),

@@ -1564,7 +1564,6 @@ mod tests {
 
     use broscribe_core::{Library, config::Config};
     use broscribe_ipc::{IpcError, RecordingState, StoppedRecording};
-    use broscribe_platform::fakes::FakePaths;
     use gpui::{TestAppContext, VisualTestContext, px};
     use serde_json::json;
 
@@ -1607,7 +1606,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     Library::open(dir.path().join("library")).unwrap(),
                     |_, _| Ok(json!({"installed": false})),
@@ -1969,7 +1968,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     Library::open(dir.path().join("library")).unwrap(),
                     |_, _| Ok(json!({"installed": false})),
@@ -2105,7 +2104,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     Library::open(dir.path().join("library")).unwrap(),
                     |_, _| Ok(json!({"installed": false})),
@@ -2203,7 +2202,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     Library::open(dir.path().join("library")).unwrap(),
                     |_, _| Ok(json!({"installed": false})),
@@ -2366,7 +2365,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     Library::open(dir.path().join("library")).unwrap(),
                     |_, _| Ok(json!({"installed": false})),

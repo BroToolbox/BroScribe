@@ -5435,8 +5435,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
+    use broscribe_platform::AppPaths as _;
     use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
-    use broscribe_platform::{AppPaths as _, resolve_paths};
     use gpui::TestAppContext;
 
     use crate::state::Route;
@@ -5798,7 +5798,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 cli.into_init(
-                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    crate::test_support::test_paths(dir),
                     Config::default(),
                     Library::open(dir.join("lib")).unwrap(),
                 ),
@@ -8282,7 +8282,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let paths = resolve_paths(&FakePaths::new(root)).unwrap();
+        let paths = crate::test_support::test_paths(root);
         let cli = synthetic_providers_cli(root, &paths.data_dir);
         let mut setup = Config::default();
         let address = "https://embedding.example.test/v1";
@@ -8389,7 +8389,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let paths = resolve_paths(&FakePaths::new(root)).unwrap();
+        let paths = crate::test_support::test_paths(root);
         let cli = synthetic_providers_cli(root, &paths.data_dir);
         let mut off_cfg = Config::default();
         off_cfg.profile.text_embedding.clear();
@@ -8452,7 +8452,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let paths = resolve_paths(&FakePaths::new(root)).unwrap();
+        let paths = crate::test_support::test_paths(root);
         let cli = synthetic_providers_cli(root, &paths.data_dir);
         std::fs::write(
             root.join("providers.json"),
@@ -9080,7 +9080,7 @@ mod tests {
         ids: &[&str],
         broken: bool,
     ) -> (Entity<AppState>, gpui::VisualTestContext) {
-        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let paths = crate::test_support::test_paths(dir);
         let cli = TestCli::fake(move |req, _| {
             if broken {
                 return Err(CliError::answered("synthetic", "Synthetic cause."));
@@ -10282,7 +10282,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 synthetic_cli(dir.path()).into_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                 ),
@@ -12452,7 +12452,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    crate::test_support::test_paths(dir),
                     Config::default(),
                     Library::open(dir.join("lib")).unwrap(),
                     dir.join("no-cli"),
@@ -13393,7 +13393,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         &'a mut gpui::VisualTestContext,
     ) {
         let cli = cli.into();
-        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let paths = crate::test_support::test_paths(dir);
         let library = initial
             .library
             .clone()
@@ -13496,7 +13496,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         &'a mut gpui::VisualTestContext,
     ) {
         let cli = cli.into();
-        let mut paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let mut paths = crate::test_support::test_paths(dir);
         paths.library_from_env = from_env.then(|| library.clone());
         initial.save(&paths.data_dir).unwrap();
         let state = cx.new(|cx| {
@@ -15470,7 +15470,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     handler,
@@ -15825,7 +15825,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let data_for_cli = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let data_for_cli = crate::test_support::test_paths(dir.path()).data_dir;
         std::fs::create_dir_all(&data_for_cli).unwrap();
         let mut initial_cfg = Config::default();
         initial_cfg.profile.asr = "parakeet-tdt-0.6b-v3".into();

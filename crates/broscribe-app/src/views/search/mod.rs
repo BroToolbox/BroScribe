@@ -749,7 +749,6 @@ fn advance<'a>(
 mod tests {
     use std::sync::Mutex;
 
-    use broscribe_platform::fakes::FakePaths;
     use gpui::{TestAppContext, VisualTestContext};
     use serde_json::json;
 
@@ -802,7 +801,7 @@ mod tests {
             let next = (from + size < 5_000).then(|| format!("c{}", from + size));
             Ok(json!({"mode": "hybrid", "results": results, "next_cursor": next}))
         };
-        let paths = broscribe_platform::resolve_paths(&FakePaths::new(dir)).unwrap();
+        let paths = crate::test_support::test_paths(dir);
         let library = broscribe_core::Library::open(dir.join("lib")).unwrap();
         let id = MeetingId::parse("m-00000a").unwrap();
         let source = broscribe_core::schema::Source::Import;
