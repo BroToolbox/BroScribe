@@ -18,6 +18,8 @@ case "$suite" in
   workspace)
     # `--exclude broscribe-app` would change the features of about 50 cached
     # dependencies. Switch off that one test target in this checkout instead.
+    # A later full run here would skip the app's tests, so only a CI checkout may do it.
+    [[ -n "${GITHUB_ACTIONS:-}" ]] || { echo "the workspace suite edits $manifest: CI only" >&2; exit 1; }
     [[ "$(grep -c '^\[lib\]$' "$manifest")" == 1 ]] || { echo "$manifest: expected one [lib] section" >&2; exit 1; }
     awk '{ print } $0 == "[lib]" { print "test = false" }' "$manifest" > "$manifest.ci"
     mv "$manifest.ci" "$manifest"

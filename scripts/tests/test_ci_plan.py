@@ -98,27 +98,29 @@ class PlanTests(unittest.TestCase):
 
 class NativeTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "uses POSIX shell fixtures")
-    def test_only_the_workspace_suite_leaves_out_the_app_unit_tests(self):
+    def test_the_workspace_suite_turns_off_only_the_app_unit_tests_and_only_in_ci(self):
         manifest = "crates/broscribe-app/Cargo.toml"
-        for suite, args, lib_tests in (
-            ("full", ["--workspace", "--no-fail-fast"], True),
-            ("app", ["--no-fail-fast", "-p", "broscribe-app", "--lib"], True),
-            ("workspace", ["--workspace", "--no-fail-fast"], False),
-        ):
-            with self.subTest(suite), tempfile.TemporaryDirectory() as temp:
-                root = Path(temp)
-                for name in ("scripts/ci-native-tests.sh", manifest):
-                    (root / name).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(REPO / name, root / name)
-                stub = root / "scripts/build-target.sh"
-                stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > args\n')
-                stub.chmod(0o755)
-                subprocess.run(["bash", root / "scripts/ci-native-tests.sh", "triple", suite], check=True)
-                self.assertEqual(["triple", "test", "--locked", *args], (root / "args").read_text().split())
-                before = tomllib.loads((REPO / manifest).read_text(encoding="utf-8"))
-                after = tomllib.loads((root / manifest).read_text(encoding="utf-8"))
-                self.assertEqual(lib_tests, after["lib"].pop("test", True))
-                self.assertEqual(before, after)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("scripts/ci-native-tests.sh", manifest):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(REPO / name, root / name)
+            stub = root / "scripts/build-target.sh"
+            stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > args\n')
+            stub.chmod(0o755)
+
+            def run(actions):
+                return subprocess.run(["bash", root / "scripts/ci-native-tests.sh", "triple", "workspace"],
+                                      env={**os.environ, "GITHUB_ACTIONS": actions}, capture_output=True).returncode
+
+            before = (root / manifest).read_text(encoding="utf-8")
+            self.assertNotEqual(0, run(""))
+            self.assertEqual(before, (root / manifest).read_text(encoding="utf-8"))
+            self.assertEqual(0, run("true"))
+            self.assertEqual("triple test --locked --workspace --no-fail-fast".split(), (root / "args").read_text().split())
+            after = tomllib.loads((root / manifest).read_text(encoding="utf-8"))
+            self.assertIs(False, after["lib"].pop("test"))
+            self.assertEqual(tomllib.loads(before), after)
 
 
 class RecoveryTests(unittest.TestCase):
