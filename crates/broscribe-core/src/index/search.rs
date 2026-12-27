@@ -886,9 +886,9 @@ impl Sql {
         Ok(())
     }
 
-    /// Matches the transcript's full text. In one meeting the scan is bounded
-    /// to the range of its rows; [`Sql::meeting_filters`] still decides.
-    fn transcript_match(&mut self, q: &SearchQuery, text: &str) {
+    /// Bounds narrow the FTS scan only. Meetings can be out of order or
+    /// interleaved, so [`Sql::meeting_filters`] still decides membership.
+    fn transcript_match(&mut self, index: &Index, q: &SearchQuery, text: &str) -> Result<()> {
         let n = self.bind(text.to_owned());
         self.push(&format!(" AND utterances_fts MATCH ?{n}"));
         if let Some(id) = &q.meeting {
@@ -898,7 +898,19 @@ impl Sql {
                       (SELECT min(id) FROM utterances WHERE meeting_id = ?{n})
                       AND (SELECT max(id) FROM utterances WHERE meeting_id = ?{n})"
             ));
+        } else if let Some((first, last)) = index.transcript_bounds(q, text)? {
+            if first > last {
+                // An inverted rowid range alone can still run the FTS intersection.
+                self.push(" AND 0");
+                return Ok(());
+            }
+            let lo = self.bind(first);
+            let hi = self.bind(last);
+            self.push(&format!(
+                " AND utterances_fts.rowid BETWEEN ?{lo} AND ?{hi}"
+            ));
         }
+        Ok(())
     }
 
     /// Filters on the named person of utterance or window alias `alias`.
@@ -1575,6 +1587,78 @@ impl Index {
         Ok(out)
     }
 
+    /// Find a single rowid range in the ranking query's read snapshot.
+    /// This keeps one BM25 ranking even when many meetings match.
+    fn transcript_bounds(&self, q: &SearchQuery, text: &str) -> Result<Option<(i64, i64)>> {
+        let scope = if q.since.is_some() || q.until.is_some() {
+            if self.version < INDEX_V18_VERSION {
+                return Ok(None);
+            }
+            let mut dates = Sql::new("SELECT m.id FROM meetings m WHERE 1 = 1");
+            dates.date_and_meeting_filters(q.since.as_ref(), q.until.as_ref(), None);
+            dates
+        } else if let Some(tag) = &q.tag {
+            let mut tags = Sql::new("SELECT meeting_id FROM tags WHERE tag_fold = ?1");
+            tags.bind(fold(tag));
+            tags
+        } else {
+            return Ok(None);
+        };
+        // Let SQLite decide whether to evaluate MATCH. A probe can force
+        // parsing under LIMIT 0 or hide a malformed term in an empty scope.
+        if q.limit == Some(0) || text.contains('\0') {
+            return Ok(None);
+        }
+        // Only probe utterances for at most a quarter of the library, capped
+        // at 128 meetings. Both sides stop early even for all-time searches.
+        let broad = format!(
+            "{} LIMIT 1 OFFSET (SELECT count(*) / 4 FROM (SELECT 1 FROM meetings LIMIT 512))",
+            scope.text
+        );
+        if self
+            .conn
+            .prepare(&broad)
+            .and_then(|mut s| s.exists(params_from_iter(&scope.params)))
+            .map_err(db)?
+        {
+            return Ok(None);
+        }
+        // Avoid scanning up to 64K index entries for a rare match. Reuse
+        // an empty intersection instead of computing it twice. Only skip
+        // the probe when typing actually expands a prefix.
+        if !(q.prefix && q.text.as_deref().is_some_and(open_word)) {
+            let matches: i64 = self
+                .conn
+                .prepare_cached(
+                    "SELECT count(*) FROM (
+                         SELECT 1 FROM utterances_fts WHERE utterances_fts MATCH ?1 LIMIT 4097
+                     )",
+                )
+                .and_then(|mut s| s.query_row([text], |r| r.get(0)))
+                .map_err(db)?;
+            if matches == 0 {
+                return Ok(Some((1, 0)));
+            }
+            if matches <= 4096 {
+                return Ok(None);
+            }
+        }
+        // Scan only the covering utterances_meeting index. Discard partial
+        // bounds for long transcripts. An empty scope gets an empty range.
+        let sql = format!(
+            "SELECT coalesce(min(id), 1), coalesce(max(id), 0) FROM (
+                 SELECT id FROM utterances WHERE meeting_id IN ({}) LIMIT 65537
+             ) HAVING count(*) <= 65536",
+            scope.text
+        );
+        self.conn
+            .query_row(&sql, params_from_iter(&scope.params), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(db)
+    }
+
     /// The best `take` matches of `text` after `after`, by score, then newest
     /// meeting first in transcript order: `uid`, `score`, `started`, `mid`,
     /// `st`, `seg` and the `extra` columns of line `u` and meeting `m`.
@@ -1592,7 +1676,7 @@ impl Index {
         voices: &MeetingVoices,
     ) -> Result<Sql> {
         let mut sql = Sql::default();
-        sql.transcript_match(q, text);
+        sql.transcript_match(self, q, text)?;
         let unfiltered = sql.text.len();
         sql.person_filter(q, "u");
         sql.meeting_filters(q, voices)?;
@@ -1744,7 +1828,7 @@ impl Index {
                      JOIN {meetings} m ON m.id = u.meeting_id
                      WHERE 1 = 1",
                 ));
-                sql.transcript_match(q, &text);
+                sql.transcript_match(self, q, &text)?;
                 sql.person_filter(q, "u");
                 sql.meeting_filters(q, &voices)?;
                 sql.push(
@@ -2005,7 +2089,7 @@ impl Index {
         }
         sql.push(" WHERE 1 = 1");
         if let Some(text) = text {
-            sql.transcript_match(q, text);
+            sql.transcript_match(self, q, text)?;
         }
         sql.person_filter(q, "u");
         sql.meeting_filters(q, voices)?;
