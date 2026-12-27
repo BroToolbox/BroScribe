@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 
 use crate::ranges::Range;
 
+mod two_track;
+
 /// One analysis track's address in stored or externally referenced audio.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrackSource {
@@ -166,7 +168,7 @@ fn read_track_with<T>(
     source: &TrackSource,
     checked: &mut CheckedFiles,
     verify_owned: bool,
-    read: impl FnOnce(&Path) -> Result<T>,
+    read: impl FnOnce(&Path, &mut CheckedFiles) -> Result<T>,
 ) -> Result<T> {
     let path = crate::confirm::resolve_confirmation_track_path(lib, meeting, source)?;
     let owned_guard = if verify_owned && !source.path.is_absolute() {
@@ -180,7 +182,7 @@ fn read_track_with<T>(
         None
     };
     checked.check_track(source)?;
-    let samples = read(&path)?;
+    let samples = read(&path, checked)?;
     checked.check_track(source)?;
     if let Some((root, version)) = owned_guard
         && root.file_version(&path) != Some(version)
@@ -197,7 +199,7 @@ fn read_track<T>(
     checked: &mut CheckedFiles,
     read: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<T> {
-    read_track_with(lib, meeting, source, checked, false, read)
+    read_track_with(lib, meeting, source, checked, false, |path, _| read(path))
 }
 
 /// Playback alone mixes tracks. Analysis and voice identity never do.
@@ -223,9 +225,16 @@ fn playback_mix_with(
             return Err(clip_cancelled());
         }
         let offset = crate::multitrack::offset_frames(source.offset_s)?;
-        let samples = read_track_with(lib, meeting, &source, &mut checked, verify_owned, |path| {
-            Ok(decode_whole_with(decoders, path, Some(source.track_index), stop)?.samples)
-        })?;
+        let samples = read_track_with(
+            lib,
+            meeting,
+            &source,
+            &mut checked,
+            verify_owned,
+            |path, _| {
+                Ok(decode_whole_with(decoders, path, Some(source.track_index), stop)?.samples)
+            },
+        )?;
         let skip = offset.saturating_neg().max(0) as usize;
         let start = offset.max(0) as usize;
         if mix.is_empty() && skip == 0 && start == 0 {
@@ -250,8 +259,8 @@ fn playback_mix_with(
 }
 
 /// Samples `clip` of [`playback_mix`], `None` outside the recording. A single
-/// track is decoded keeping only the clip; several are mixed whole, because
-/// the peak of the whole mix sets the level.
+/// track or a pair with independent decoders keeps only the clip and the
+/// peak over the entire recording. Other mixes use the whole playback buffer.
 pub fn playback_clip(
     lib: &broscribe_core::Library,
     decoders: &DecoderChain,
@@ -278,42 +287,58 @@ pub fn playback_clip_checked(
     }
     let tracks = meeting_tracks(meeting);
     let [source] = tracks.as_slice() else {
+        if let [a, b] = tracks.as_slice()
+            && decoders.0.iter().all(|d| d.independent_track_reads())
+        {
+            // Keep both before/after checks around every pass, including a
+            // duration retry. Share the file hash for a common container.
+            let mut checked = CheckedFiles::default();
+            let first = crate::multitrack::offset_frames(a.offset_s)?;
+            return read_track_with(
+                lib,
+                meeting,
+                a,
+                &mut checked,
+                verify_owned,
+                |pa, checked| {
+                    if stop() {
+                        return Err(clip_cancelled());
+                    }
+                    let second = crate::multitrack::offset_frames(b.offset_s)?;
+                    read_track_with(lib, meeting, b, checked, verify_owned, |pb, _| {
+                        two_track::clip(
+                            decoders,
+                            [(pa, a.track_index, first), (pb, b.track_index, second)],
+                            clip,
+                            clamp_end,
+                            stop,
+                        )
+                    })
+                },
+            );
+        }
         let mix = playback_mix_with(lib, decoders, meeting, verify_owned, stop)?;
-        let available = mix.len();
-        let end = if clamp_end {
-            if clip.start >= available || clip.end <= clip.start {
-                return Ok(None);
-            }
-            clip.end.min(available)
-        } else {
-            if clip.start > clip.end || clip.end > available {
-                return Ok(None);
-            }
-            clip.end
-        };
-        return Ok(Some(mix[clip.start..end].to_vec()));
+        return Ok(clip_end(&clip, mix.len(), clamp_end).map(|end| mix[clip.start..end].to_vec()));
     };
     let offset = crate::multitrack::offset_frames(source.offset_s)?;
     let (skip, start) = crate::multitrack::placement(offset, usize::MAX);
     let local = |frame: usize| frame.saturating_sub(start).saturating_add(skip);
     let part = local(clip.start)..local(clip.end);
     let mut checked = CheckedFiles::default();
-    let (mut kept, peak) =
-        read_track_with(lib, meeting, source, &mut checked, verify_owned, |path| {
+    let (mut kept, peak) = read_track_with(
+        lib,
+        meeting,
+        source,
+        &mut checked,
+        verify_owned,
+        |path, _| {
             let parts = std::slice::from_ref(&part);
             decode_parts_with(decoders, path, Some(source.track_index), parts, skip, stop)
-        })?;
+        },
+    )?;
     let available_end = start + kept.total().saturating_sub(skip);
-    let effective_end = if clamp_end {
-        if clip.start >= available_end || clip.end <= clip.start {
-            return Ok(None);
-        }
-        clip.end.min(available_end)
-    } else {
-        if clip.start > clip.end || clip.end > available_end {
-            return Ok(None);
-        }
-        clip.end
+    let Some(effective_end) = clip_end(&clip, available_end, clamp_end) else {
+        return Ok(None);
     };
     let mut samples = kept.parts.remove(0).1;
     // Silence before a track that starts later.
@@ -327,6 +352,14 @@ pub fn playback_clip_checked(
         }
     }
     Ok(Some(samples))
+}
+
+fn clip_end(clip: &Part<usize>, available: usize, clamp: bool) -> Option<usize> {
+    if clamp {
+        (clip.start < available && !clip.is_empty()).then_some(clip.end.min(available))
+    } else {
+        (clip.start <= clip.end && clip.end <= available).then_some(clip.end)
+    }
 }
 
 fn clip_cancelled() -> Error {
@@ -611,11 +644,33 @@ fn decode_checked<S: PcmSink>(
     emitted_s: impl Fn(&S) -> Option<f64>,
 ) -> Result<(S, MediaInfo, bool)> {
     let mut sink = new();
+    let (info, retry) = first_decode(chain, path, index, &mut sink, emitted_s)?;
+    if let Some(ffmpeg) = retry {
+        drop(sink);
+        let mut sink = new();
+        let info = match index {
+            None => ffmpeg.decode(path, &mut sink)?,
+            Some(i) => ffmpeg.decode_track(path, i, &mut sink)?,
+        };
+        return Ok((sink, info, true));
+    }
+    Ok((sink, info, false))
+}
+
+/// Choose a duration retry before committing any output. A streaming mix
+/// must discard both tracks' provisional samples if either needs a retry.
+fn first_decode<'a, S: PcmSink>(
+    chain: &'a DecoderChain,
+    path: &Path,
+    index: Option<usize>,
+    sink: &mut S,
+    emitted_s: impl Fn(&S) -> Option<f64>,
+) -> Result<(MediaInfo, Option<&'a dyn broscribe_platform::MediaDecoder>)> {
     let (info, used_decoder) = match index {
-        None => chain.decode_with_name(path, &mut sink)?,
-        Some(i) => chain.decode_track_with_name(path, i, &mut sink)?,
+        None => chain.decode_with_name(path, sink)?,
+        Some(i) => chain.decode_track_with_name(path, i, sink)?,
     };
-    if used_decoder != FfmpegDecoder::NAME && duration_mismatch(emitted_s(&sink), info.duration_s) {
+    if used_decoder != FfmpegDecoder::NAME && duration_mismatch(emitted_s(sink), info.duration_s) {
         match chain
             .0
             .iter()
@@ -625,28 +680,22 @@ fn decode_checked<S: PcmSink>(
                 tracing::warn!(
                     container = %info.container,
                     track = index,
-                    emitted_s = emitted_s(&sink),
+                    emitted_s = emitted_s(sink),
                     container_s = info.duration_s,
                     "decoded duration differs from the container's; decoding again with ffmpeg"
                 );
-                drop(sink);
-                let mut sink = new();
-                let info = match index {
-                    None => ffmpeg.decode(path, &mut sink)?,
-                    Some(i) => ffmpeg.decode_track(path, i, &mut sink)?,
-                };
-                return Ok((sink, info, true));
+                return Ok((info, Some(ffmpeg.as_ref())));
             }
             None => tracing::warn!(
                 container = %info.container,
                 track = index,
-                emitted_s = emitted_s(&sink),
+                emitted_s = emitted_s(sink),
                 container_s = info.duration_s,
                 "decoded duration differs from the container's and ffmpeg is not installed"
             ),
         }
     }
-    Ok((sink, info, false))
+    Ok((info, None))
 }
 
 fn duration_mismatch(emitted: Option<f64>, container: Option<f64>) -> bool {

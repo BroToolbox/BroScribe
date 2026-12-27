@@ -4,7 +4,7 @@
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::{Error, Result};
@@ -71,6 +71,16 @@ pub fn hide_console_window(command: &mut Command) {
     }
 }
 
+/// On systems that set close-on-exec after creating a pipe, a concurrent
+/// ffmpeg or ffprobe launch could inherit the other track's writer. Its
+/// reader would then wait for EOF while the second track waits for it.
+/// Serialize only the spawn, never the reads or the wait for the child.
+pub(crate) fn spawn_piped(command: &mut Command) -> std::io::Result<Child> {
+    static SPAWN: Mutex<()> = Mutex::new(());
+    let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    command.spawn()
+}
+
 pub(crate) fn capture(
     command: &mut Command,
     timeout: Duration,
@@ -81,16 +91,15 @@ pub(crate) fn capture(
 ) -> Result<Output> {
     let deadline = Instant::now() + timeout;
     hide_console_window(command);
-    let mut child = command
+    command
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(if capture_stderr {
             Stdio::piped()
         } else {
             Stdio::null()
-        })
-        .spawn()
-        .map_err(|e| Error::io("starting a helper tool", e))?;
+        });
+    let mut child = spawn_piped(command).map_err(|e| Error::io("starting a helper tool", e))?;
     let stdout = read_pipe(child.stdout.take().expect("piped stdout"), limit);
     let stderr = child.stderr.take().map(|pipe| read_pipe(pipe, limit));
     let mut pause = Duration::from_millis(1);

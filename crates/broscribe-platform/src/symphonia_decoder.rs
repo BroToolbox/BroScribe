@@ -38,6 +38,10 @@ impl MediaDecoder for SymphoniaDecoder {
         Self::NAME
     }
 
+    fn independent_track_reads(&self) -> bool {
+        true
+    }
+
     fn probe(&self, path: &Path) -> Result<MediaInfo> {
         let mut format = open(path)?;
         let track = audio_track(format.as_ref(), path)?.clone();

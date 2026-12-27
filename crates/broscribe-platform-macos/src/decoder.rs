@@ -71,6 +71,10 @@ impl MediaDecoder for MacMediaDecoder {
         Self::NAME
     }
 
+    fn independent_track_reads(&self) -> bool {
+        true
+    }
+
     fn probe(&self, path: &Path) -> Result<MediaInfo> {
         autoreleasepool(|_| Ok(Asset::open(path)?.media_info(0)))
     }
