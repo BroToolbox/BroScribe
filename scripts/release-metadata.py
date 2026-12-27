@@ -758,6 +758,18 @@ def check_draft_assets(tag: str, files: list[Path], envelope: bool, *, version: 
     return names
 
 
+def check_expected_identity(record: dict, expected_commit: str | None, expected_build: int | None,
+                            expected_cargo_lock_sha256: str | None) -> None:
+    if expected_commit is not None:
+        commit = record.get("git", {}).get("commit")
+        if commit != expected_commit:
+            raise MetadataError(f"release provenance is for commit {commit}, expected {expected_commit}")
+    if expected_build is not None and record["build"] != expected_build:
+        raise MetadataError(f"release provenance is for build {record['build']}, expected {expected_build}")
+    if expected_cargo_lock_sha256 is not None and record.get("cargo_lock_sha256") != expected_cargo_lock_sha256:
+        raise MetadataError("release provenance disagrees with the checked-out Cargo.lock SHA-256")
+
+
 def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int = 90, *,
                       allow_legacy_layout: bool = False, release_notes: str | None = None,
                       release_notes_i18n: dict[str, dict] | None = None,
@@ -862,12 +874,7 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
     identity = lambda record: (record["build"], record["git"]["commit"], record["cargo_lock_sha256"])
     if any(identity(record) != identity(first) for record in records[1:]):
         raise MetadataError("verified packages are from different builds, commits or lockfiles")
-    if expected_commit is not None and first["git"]["commit"] != expected_commit:
-        raise MetadataError(f"verified packages are for commit {first['git']['commit']}, expected {expected_commit}")
-    if expected_build is not None and first["build"] != expected_build:
-        raise MetadataError(f"verified packages are for build {first['build']}, expected {expected_build}")
-    if expected_cargo_lock_sha256 is not None and first["cargo_lock_sha256"] != expected_cargo_lock_sha256:
-        raise MetadataError("verified packages disagree with the checked-out Cargo.lock SHA-256")
+    check_expected_identity(first, expected_commit, expected_build, expected_cargo_lock_sha256)
     return manifest_document(first, artifacts, channel, expires_days, now,
                              release_notes=release_notes, release_notes_i18n=release_notes_i18n)
 
@@ -886,6 +893,9 @@ def write_manifest(args) -> None:
         if notes is None:
             notes = english_notes
     expected_lock = sha256_file(args.expected_cargo_lock) if getattr(args, "expected_cargo_lock", None) else None
+    expected_commit = getattr(args, "expected_commit", None)
+    expected_build = getattr(args, "expected_build", None)
+    expected_version = getattr(args, "expected_version", None)
     if args.packages is not None:
         if args.tag is None or args.provenance is not None or args.url is not None or args.channel not in ("stable", "nightly"):
             raise MetadataError("--packages requires --tag and the stable or nightly channel")
@@ -893,11 +903,11 @@ def write_manifest(args) -> None:
             args.packages, args.tag, now, args.expires_days,
             release_notes=notes,
             release_notes_i18n=notes_i18n,
-            expected_commit=getattr(args, "expected_commit", None),
-            expected_build=getattr(args, "expected_build", None),
+            expected_commit=expected_commit,
+            expected_build=expected_build,
             expected_cargo_lock_sha256=expected_lock,
             channel=args.channel,
-            expected_version=getattr(args, "expected_version", None),
+            expected_version=expected_version,
         )
     else:
         if args.provenance is None or args.url is None or args.tag is not None:
@@ -905,6 +915,9 @@ def write_manifest(args) -> None:
         record = json.loads(args.provenance.read_text(encoding="utf-8"))
         manifest = release_manifest(args.artifact, record, args.url, args.channel, args.expires_days, now,
                                     release_notes=notes, release_notes_i18n=notes_i18n)
+        if expected_version is not None and record["version"] != expected_version:
+            raise MetadataError(f"release provenance is for version {record['version']}, expected {expected_version}")
+        check_expected_identity(record, expected_commit, expected_build, expected_lock)
     args.out.write_bytes(json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode())
 
 

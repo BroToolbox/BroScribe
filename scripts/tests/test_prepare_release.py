@@ -50,8 +50,7 @@ def _git(repo: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
-def _init_synthetic_repo(root: Path, version: str = "0.4.0", unreleased: str = "") -> None:
-    _git(root, "init", "-b", "main")
+def _write_workspace(root: Path, version: str = "0.4.0", unreleased: str = "") -> None:
     (root / "crates" / "broscribe-core").mkdir(parents=True)
     (root / "crates" / "broscribe-app").mkdir(parents=True)
     (root / "docs").mkdir(parents=True)
@@ -102,12 +101,72 @@ def _init_synthetic_repo(root: Path, version: str = "0.4.0", unreleased: str = "
         f"[{version}]: https://github.com/BroToolbox/BroScribe/releases/tag/v{version}\n",
         encoding="utf-8",
     )
+
+
+def _init_synthetic_repo(root: Path, version: str = "0.4.0", unreleased: str = "") -> None:
+    _git(root, "init", "-b", "main")
+    _write_workspace(root, version, unreleased)
     _git(root, "add", ".")
     _git(root, "commit", "-m", f"release: prepare BroScribe {version}")
     _git(root, "tag", "-a", f"v{version}", "-m", f"BroScribe {version}")
 
 
 class PrepareReleaseTests(unittest.TestCase):
+    def test_forced_release_does_not_report_included_commits_as_filtered(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(prepare, "run_git") as git:
+            repo = Path(tmp)
+            _write_workspace(repo)
+            git.return_value.stdout = "v0.4.0\n"
+            internal = prepare.CommitInfo("a" * 40, "docs: update guide", "", ("docs/guide.md",))
+            with patch.object(prepare, "list_commits_since", return_value=[internal]):
+                plan = prepare.build_release_plan(repo, bump="patch")
+            self.assertIn("update guide", plan.section_markdown)
+            self.assertEqual(plan.skipped, ())
+            self.assertNotIn("Filtered internal commits", prepare.format_pr_body(plan))
+
+    def test_required_parent_distinguishes_a_root_commit_from_missing_history(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(prepare, "run_git") as git:
+            repo = Path(tmp)
+            _write_workspace(repo)
+            notes_dir = repo / "release-notes" / "0.4.0"
+            notes_dir.mkdir(parents=True)
+            for locale in prepare.RELEASE_NOTE_LOCALES:
+                (notes_dir / f"{locale}.md").write_text("- Initial release.\n", encoding="utf-8")
+            missing = subprocess.CompletedProcess([], 128, stdout="")
+            for parent in ("", "parent " + "a" * 40 + "\n"):
+                with self.subTest(parent=parent):
+                    commit = subprocess.CompletedProcess([], 0, stdout=f"tree {'b' * 40}\n{parent}\ninitial")
+                    git.side_effect = [missing, commit, missing]
+                    if parent:
+                        with self.assertRaisesRegex(ValueError, "parent"):
+                            prepare.check_tag_readiness(repo, tag_names=[], require_bump_from_parent=True)
+                    else:
+                        status = prepare.check_tag_readiness(repo, tag_names=[], require_bump_from_parent=True)
+                        self.assertTrue(status["should_tag"])
+
+    def test_failed_release_write_restores_files_and_removes_new_notes(self):
+        for blocked in ("Cargo.lock", "pt-BR.md"):
+            with self.subTest(blocked=blocked), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                _write_workspace(repo)
+                with patch.object(prepare, "run_git") as git:
+                    git.return_value.stdout = ""
+                    plan = prepare.build_release_plan(repo, bump="patch")
+                original = {p: p.read_bytes() for p in repo.iterdir() if p.is_file()}
+                original_open = Path.open
+
+                def fail_write(path, mode="r", *args, **kwargs):
+                    if path.name == blocked and mode.startswith(("w", "x")):
+                        raise PermissionError(blocked)
+                    return original_open(path, mode, *args, **kwargs)
+
+                with patch.object(Path, "open", fail_write), patch.object(prepare.subprocess, "run") as cargo:
+                    with self.assertRaisesRegex(PermissionError, blocked):
+                        prepare.apply_release_plan(repo, plan, verify_cargo=True)
+                    cargo.assert_not_called()
+                self.assertEqual({p: p.read_bytes() for p in original}, original)
+                self.assertFalse((repo / "release-notes").exists())
+
     def test_auto_plan_filters_internal_commits_and_keeps_shipping_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

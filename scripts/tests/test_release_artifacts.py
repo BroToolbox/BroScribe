@@ -216,6 +216,16 @@ class ProvenanceTests(unittest.TestCase):
                                         "--require-complete-licences"])
         self.assertEqual(code, 0, err)
 
+    def test_zip_provenance_requires_objects(self):
+        artifact = self.artifact(make_bundle(self.root))
+        provenance = artifact.with_suffix(".provenance.json")
+        for record in ([], {"artifact": None}, {"artifact": []}):
+            with self.subTest(record=record):
+                provenance.write_text(json.dumps(record))
+                code, err = quiet(verify.main, [str(artifact), "--provenance", str(provenance)])
+                self.assertEqual(code, 2)
+                self.assertIn("not a JSON object", err)
+
     def test_refuses_rejected_dirty_incomplete_or_non_increasing_builds(self):
         app = make_bundle(self.root)
         artifact = self.artifact(app)

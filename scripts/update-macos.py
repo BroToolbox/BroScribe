@@ -305,7 +305,7 @@ class Health:
                 raise malformed("a check is not an object")
             name, ok, state, needed = check.get("check"), check.get("ok"), check.get("state"), check.get("required")
             if not isinstance(name, str) or not name or not isinstance(ok, bool) or not isinstance(needed, bool) \
-                    or state not in DOCTOR_STATES or ok != (state == "ok"):
+                    or not isinstance(state, str) or state not in DOCTOR_STATES or ok != (state == "ok"):
                 raise malformed(f"check {name!r} lacks a consistent check/ok/state/required")
             if needed:
                 required[name] += 1
@@ -707,8 +707,10 @@ class Updater:
             swapped = True
             new.path = installed.path
             app.release()
-            startup.release()
             if admission:
+                # Only a replacement agent needs to start before doctor. Offline,
+                # the startup lock protects the swap through any rollback.
+                startup.release()
                 self.start_agent(installed.path)
                 self.prove(new, admission.fence, {admission.pid}, observed)
             after = self.doctor(installed.path)

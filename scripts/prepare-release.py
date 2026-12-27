@@ -16,6 +16,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import glob
@@ -686,6 +687,7 @@ def build_release_plan(
         ]
         if fallback_items:
             included = fallback_items
+            skipped.clear()
         else:
             existing_sections = {"Changed": ["- Maintenance release."]}
 
@@ -929,8 +931,15 @@ def format_pr_body(plan: ReleasePlan) -> str:
 def read_parent_workspace_version(repo: Path) -> Version | None:
     """Return HEAD~1's [workspace.package].version if HEAD~1 exists and has Cargo.toml."""
     res = run_git(repo, ["show", "HEAD~1:Cargo.toml"], check=False)
-    if res.returncode != 0 or not res.stdout.strip():
-        return None
+    if res.returncode != 0:
+        # A shallow boundary hides HEAD~1, but the raw commit still names its parent.
+        headers = run_git(repo, ["cat-file", "commit", "HEAD"]).stdout.partition("\n\n")[0]
+        if not any(line.startswith("parent ") for line in headers.splitlines()):
+            return None
+        tree = run_git(repo, ["ls-tree", "--name-only", "HEAD~1", "--", "Cargo.toml"], check=False)
+        if tree.returncode == 0 and not tree.stdout:
+            return None  # The first commit adding Cargo.toml.
+        raise ValueError("Cannot verify the parent Cargo.toml version. Fetch HEAD and its parent before checking.")
     data = tomllib.loads(res.stdout)
     raw = data.get("workspace", {}).get("package", {}).get("version")
     return Version.parse(raw) if isinstance(raw, str) else None
@@ -1069,20 +1078,17 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
     changelog_path = repo / "CHANGELOG.md"
     notes_root = repo / "release-notes"
     notes_dir = notes_root / str(plan.next_version)
-    notes_root_existed = notes_root.exists()
-    notes_dir_existed = notes_dir.exists()
-
-    old_cargo_toml = cargo_toml_path.read_text(encoding="utf-8")
-    old_cargo_lock = cargo_lock_path.read_text(encoding="utf-8")
-    old_changelog = changelog_path.read_text(encoding="utf-8")
+    old_cargo_toml = cargo_toml_path.read_bytes()
+    old_cargo_lock = cargo_lock_path.read_bytes()
+    old_changelog = changelog_path.read_bytes()
 
     new_cargo_toml = update_cargo_toml_text(
-        old_cargo_toml,
+        old_cargo_toml.decode("utf-8"),
         plan.current_version,
         plan.next_version,
     )
     new_cargo_lock = update_cargo_lock_text(
-        old_cargo_lock,
+        old_cargo_lock.decode("utf-8"),
         workspace_crates,
         plan.current_version,
         plan.next_version,
@@ -1117,39 +1123,34 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
             continue
         notes_to_write[path] = content
 
-    cargo_toml_path.write_text(new_cargo_toml, encoding="utf-8")
-    cargo_lock_path.write_text(new_cargo_lock, encoding="utf-8")
-    changelog_path.write_text(plan.updated_changelog, encoding="utf-8")
-    if notes_to_write:
-        notes_dir.mkdir(parents=True, exist_ok=True)
-        for path, content in notes_to_write.items():
-            path.write_text(content, encoding="utf-8")
+    with ExitStack() as rollback:
+        for path, original, content in (
+            (cargo_toml_path, old_cargo_toml, new_cargo_toml),
+            (cargo_lock_path, old_cargo_lock, new_cargo_lock),
+            (changelog_path, old_changelog, plan.updated_changelog),
+        ):
+            # Opening for writing truncates the file, even if the write later fails.
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                rollback.callback(path.write_bytes, original)
+                stream.write(content)
+        if notes_to_write:
+            for directory in (notes_root, notes_dir):
+                if not directory.exists():
+                    directory.mkdir()
+                    rollback.callback(directory.rmdir)
+            for path, content in notes_to_write.items():
+                with path.open("x", encoding="utf-8") as stream:
+                    rollback.callback(path.unlink, missing_ok=True)
+                    stream.write(content)
 
-    if verify_cargo:
-        try:
+        if verify_cargo:
             subprocess.run(
                 ["cargo", "metadata", "--locked", "--format-version", "1"],
                 cwd=repo,
                 check=True,
                 stdout=subprocess.DEVNULL,
             )
-        except Exception:
-            cargo_toml_path.write_text(old_cargo_toml, encoding="utf-8")
-            cargo_lock_path.write_text(old_cargo_lock, encoding="utf-8")
-            changelog_path.write_text(old_changelog, encoding="utf-8")
-            for path in notes_to_write:
-                path.unlink(missing_ok=True)
-            if not notes_dir_existed and notes_dir.is_dir():
-                try:
-                    notes_dir.rmdir()
-                except OSError:
-                    pass
-            if not notes_root_existed and notes_root.is_dir():
-                try:
-                    notes_root.rmdir()
-                except OSError:
-                    pass
-            raise
+        rollback.pop_all()
 
 
 def open_local_pr(repo: Path, plan: ReleasePlan, *, base: str = "main", force: bool = False) -> str:
@@ -1615,7 +1616,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument(
         "--verify-cargo",
         action="store_true",
-        help="Run `cargo metadata --locked --no-deps` after editing Cargo.toml and Cargo.lock.",
+        help="Run `cargo metadata --locked --format-version 1` for the full dependency graph (may download crates).",
     )
     p_apply.add_argument("--open-pr", action="store_true", help="Create branch, commit, push, and open PR via gh.")
     p_apply.add_argument("--base", default="main", help="Base branch for --open-pr (default: main).")

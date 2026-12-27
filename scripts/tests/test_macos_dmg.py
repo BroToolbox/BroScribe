@@ -256,6 +256,16 @@ class DiskImageVerifierTests(DiskImageFixture):
         # Native checks of the mounted app happen before it is detached.
         self.assertEqual(tools.calls[-1], ["hdiutil", "detach", DEVICE])
 
+    def test_strict_layout_rejects_an_extra_resource_even_in_identical_apps(self):
+        extra = "Contents/Resources/stray.txt"
+        (self.volume / "BroScribe.app" / extra).write_bytes(b"stray")
+        distribution_modes(self.volume / "BroScribe.app")
+        zip_app(self.app, self.zip, ((f"BroScribe.app/{extra}", b"stray"),))
+        self.assertEqual(self.run_verifier(FakeTools(self.volume))[0], 0)
+        code, err = self.run_verifier(FakeTools(self.volume), "--strict-layout")
+        self.assertEqual(code, 1)
+        self.assertIn(extra, err)
+
     def test_any_difference_from_the_zip_app_is_refused(self):
         worker = self.volume / "BroScribe.app/Contents/MacOS/broscribe-worker"
         notice = self.volume / "BroScribe.app/Contents/Resources/NOTICE"
@@ -980,7 +990,8 @@ XCRUN_STUB = ('log xcrun "$@"; case "$1 $2" in '
               '"notarytool submit") if [ -n "$FAKE_NOTARY_SLEEP" ]; then exec /bin/sleep "$FAKE_NOTARY_SLEEP"; fi; '
               'printf "{\\"id\\": \\"%s\\", \\"status\\": \\"%s\\"}" '
               '00000000-0000-0000-0000-00000000000a "$FAKE_NOTARY_STATUS" ;; '
-              '"notarytool log") for a; do :; done; '
+              '"notarytool log") if [ -n "$FAKE_LOG_SLEEP" ]; then exec /bin/sleep "$FAKE_LOG_SLEEP"; fi; '
+              'for a; do :; done; '
               'printf "{\\"status\\": \\"Invalid\\", \\"developerEmail\\": \\"x@example.invalid\\"}" > "$a" ;; '
               'esac')
 
@@ -1322,6 +1333,16 @@ class NotarizeScriptTests(unittest.TestCase):
         self.assertIn("did not finish within 2 s", result.stderr)
         self.assertIn("notarization failed (notarytool exit 124)", result.stderr)
         self.assertEqual(self.release_files(), set())
+
+    def test_stuck_rejection_log_is_stopped_and_cleanup_runs(self):
+        self.make_repo(grace=0)
+        result = self.run_script(BROSCRIBE_NOTARY_TIMEOUT="1s", FAKE_NOTARY_STATUS="Invalid",
+                                 FAKE_LOG_SLEEP="30", TMPDIR=str(self.root))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("did not finish within 1 s", result.stderr)
+        self.assertIn("could not retrieve the notarization log", result.stderr)
+        self.assertEqual(list(self.root.glob("broscribe-notarize.*")), [])
+        self.assertEqual(list(self.dist.iterdir()), [])
 
     def test_release_workflow_verifies_the_disk_image_only_for_notarized_builds(self):
         workflow = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")

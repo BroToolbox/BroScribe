@@ -250,7 +250,7 @@ def is_primary(text_file: TextFile) -> bool:
 
 def coverage(alternative: tuple[str, ...], files: list[TextFile], policy: Policy) -> tuple[bool, bool]:
     """(covered, needs the standard Apache-2.0 text) for one alternative."""
-    primary = [f for f in files if is_primary(f)]
+    primary = [f for f in files if is_primary(f) and f.text.strip()]
     needing = [x for x in alternative if x not in policy.no_notice]
     unmatched_ids = [x for x in needing if not any(matches_signature(x, f.text) for f in primary)]
     attribution_names = ("notice", "copyright", "authors")

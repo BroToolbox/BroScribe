@@ -172,6 +172,15 @@ class GenerateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("ships no licence text", messages[0])
 
+    def test_a_blank_licence_file_does_not_cover_a_linked_crate(self):
+        for text in ("", " \t\n"):
+            with self.subTest(text=text):
+                ws = Workspace(self)
+                ws.depend(ws.app, ws.crate("blank", "MIT", {"LICENSE": text}))
+                code, messages, _ = ws.generate()
+                self.assertEqual(code, 1)
+                self.assertIn("ships no licence text for MIT", messages[0])
+
     def test_reviewed_override_is_pinned_to_file_hash(self):
         ws = Workspace(self)
         ws.depend(ws.app, ws.crate("fileonly", None, {"LICENSE": MIT_TEXT}))

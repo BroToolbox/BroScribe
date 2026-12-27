@@ -120,6 +120,26 @@ class ManifestTests(unittest.TestCase):
         expires = datetime.fromisoformat(manifest["expires_at"].replace("Z", "+00:00"))
         self.assertEqual(expires - published, timedelta(days=7))
 
+    def test_artifact_manifest_checks_all_expected_provenance_fields(self):
+        record = self.record()
+        provenance = self.artifact.with_suffix(".provenance.json")
+        provenance.write_text(json.dumps(record))
+        out = self.root / "manifest.json"
+        args = ["manifest", "--artifact", str(self.artifact), "--provenance", str(provenance),
+                "--url", URL, "--out", str(out)]
+        for flag, mismatch in (("--expected-version", "0.3.0"), ("--expected-build", "13"),
+                               ("--expected-commit", "0" * 40), ("--expected-cargo-lock", str(provenance))):
+            with self.subTest(flag=flag):
+                code, err = quiet(metadata.main, [*args, flag, mismatch])
+                self.assertEqual(code, 1, err)
+                self.assertFalse(out.exists())
+        code, err = quiet(metadata.main, [*args, "--expected-version", record["version"],
+                                          "--expected-build", str(record["build"]),
+                                          "--expected-commit", record["git"]["commit"],
+                                          "--expected-cargo-lock", str(self.root / "Cargo.lock")])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.is_file())
+
     def test_parser_errors_are_reported(self):
         provenance = self.root / "broken.provenance.json"
         provenance.write_text("{not json")
