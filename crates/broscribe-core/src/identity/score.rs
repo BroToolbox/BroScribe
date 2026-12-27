@@ -596,6 +596,82 @@ pub fn merge_clusters(
     merge_clusters_with(speakers, merge, roster_floor, &MergeConstraints::default())
 }
 
+/// One entry per group, caching only its best compatible partner to the right.
+struct MergeRow {
+    norm: f64,
+    best: Option<(usize, f32)>,
+}
+
+impl MergeRow {
+    fn new(group: &Group) -> Self {
+        Self {
+            norm: group
+                .centroid
+                .as_deref()
+                .map_or(0.0, |v| norm_sq_f64(v).sqrt()),
+            best: None,
+        }
+    }
+
+    /// Only the changed row and rows that lost their winner need a full scan.
+    fn columns(&mut self, i: usize, len: usize, previous: Option<(usize, usize)>) -> Range<usize> {
+        if let Some((kept, removed)) = previous
+            && i != kept
+            && self.best.is_none_or(|(j, _)| j != kept && j != removed)
+        {
+            // Removing a group preserves order but shifts later indices left.
+            if let Some((j, _)) = &mut self.best {
+                *j -= usize::from(*j > removed);
+            }
+            // Only rows before the changed group can gain it as a partner.
+            return if i < kept { kept..kept + 1 } else { 0..0 };
+        }
+        self.best = None;
+        i + 1..len
+    }
+}
+
+fn best_merge(
+    groups: &[Group],
+    speakers: &[MergeInput],
+    not_same: &[[SpeakerId; 2]],
+    rows: &mut [MergeRow],
+    previous: Option<(usize, usize)>,
+) -> Option<(usize, usize, f32)> {
+    let mut best = None;
+    for (i, gi) in groups.iter().enumerate() {
+        let Some(ci) = gi.centroid.as_ref().filter(|_| !gi.fixed) else {
+            continue;
+        };
+        for j in rows[i].columns(i, groups.len(), previous) {
+            let gj = &groups[j];
+            let Some(cj) = gj.centroid.as_ref().filter(|_| !gj.fixed) else {
+                continue;
+            };
+            if !gi.compatible(gj, speakers, not_same) {
+                continue;
+            }
+            let sim = cosine_with_norms(ci, rows[i].norm, cj, rows[j].norm);
+            // In the original scan only a NaN on the very first pair wins.
+            if sim.is_nan() && best.is_some() {
+                continue;
+            }
+            if rows[i]
+                .best
+                .is_none_or(|(k, s)| sim > s || (sim == s && j < k))
+            {
+                rows[i].best = Some((j, sim));
+            }
+        }
+        if let Some((j, sim)) = rows[i].best
+            && best.is_none_or(|(_, _, s)| sim > s)
+        {
+            best = Some((i, j, sim));
+        }
+    }
+    best
+}
+
 /// Merges over-split clusters of one meeting (design §6.4).
 ///
 /// Agglomerative over groups, starting from `constraints.units` (formed
@@ -632,30 +708,25 @@ pub fn merge_clusters_with(
         groups.push(Group::of(speakers, vec![i], false));
     }
 
-    if let Some(threshold) = merge {
-        loop {
-            if roster_floor.is_some_and(|floor| groups.len() <= floor) {
+    let floor = roster_floor.unwrap_or(1).max(1);
+    if let Some(threshold) = merge
+        && groups.len() > floor
+    {
+        let mut rows: Vec<_> = groups.iter().map(MergeRow::new).collect();
+        let mut previous = None;
+        // A NaN makes the result depend on the first *eligible* pair, so
+        // keep the full scan for non-finite centroids.
+        let mut cacheable = rows.iter().all(|row| row.norm.is_finite());
+        while groups.len() > floor {
+            let Some((i, j, sim)) = best_merge(
+                &groups,
+                speakers,
+                &constraints.not_same,
+                &mut rows,
+                previous,
+            ) else {
                 break;
-            }
-            let mut best: Option<(usize, usize, f32)> = None;
-            for (i, gi) in groups.iter().enumerate() {
-                let Some(ci) = gi.centroid.as_ref().filter(|_| !gi.fixed) else {
-                    continue;
-                };
-                for (j, gj) in groups.iter().enumerate().skip(i + 1) {
-                    let Some(cj) = gj.centroid.as_ref().filter(|_| !gj.fixed) else {
-                        continue;
-                    };
-                    if !gi.compatible(gj, speakers, &constraints.not_same) {
-                        continue;
-                    }
-                    let sim = cosine(ci, cj);
-                    if best.is_none_or(|(_, _, b)| sim > b) {
-                        best = Some((i, j, sim));
-                    }
-                }
-            }
-            let Some((i, j, sim)) = best else { break };
+            };
             if sim.is_nan() || sim < threshold {
                 break;
             }
@@ -669,6 +740,10 @@ pub fn merge_clusters_with(
                 .into_iter()
                 .flatten()
                 .reduce(f32::min);
+            rows.remove(j);
+            rows[i] = MergeRow::new(target);
+            cacheable &= rows[i].norm.is_finite();
+            previous = cacheable.then_some((i, j));
         }
     }
 
@@ -1128,6 +1203,59 @@ mod tests {
             confirmed_person: confirmed.map(pid),
             rejected: Vec::new(),
         }
+    }
+
+    #[test]
+    fn merge_prefers_an_earlier_new_partner_on_an_exact_tie() {
+        // S1 initially prefers S4. S2 and S3 merge first and their mean
+        // ties S4, so the original left-to-right scan now picks S2.
+        let speakers = [
+            input(1, vec![1.0, 0.0, 1.0], 1.0, None),
+            input(2, vec![4.0, 1.0, 0.0], 1.0, None),
+            input(3, vec![4.0, -1.0, 0.0], 1.0, None),
+            input(4, vec![0.0, 0.0, 1.0], 1.0, None),
+        ];
+        let threshold = cosine(&speakers[0].centroid, &speakers[3].centroid);
+        let groups = merge_clusters(&speakers, Some(threshold), Some(2));
+        assert_eq!(groups[0].merged, [sid(2), sid(3)]);
+        assert_eq!(groups[0].score.map(f32::to_bits), Some(threshold.to_bits()));
+        assert_eq!(groups[1].kept, sid(4));
+    }
+
+    #[test]
+    fn merge_rechecks_both_partners_when_a_separation_reaches_the_winner() {
+        let mut speakers = [
+            input(1, vec![1.0, 0.0], 1.0, None),
+            input(2, vec![1.0, 0.1], 1.0, None),
+            input(3, vec![1.0, 0.15], 1.0, None),
+            input(4, vec![1.0, -0.5], 1.0, None),
+        ];
+        let constraints = MergeConstraints {
+            not_same: vec![[sid(1), sid(3)]],
+            ..Default::default()
+        };
+        // S1's best partner S2 can either absorb S3 or be absorbed by it.
+        for _ in 0..2 {
+            let groups = merge_clusters_with(&speakers, Some(0.8), None, &constraints);
+            assert_eq!(groups[0].merged, [sid(4)]);
+            assert_eq!(groups[1].merged, [sid(3)]);
+            speakers.swap(1, 2);
+        }
+    }
+
+    #[test]
+    fn merge_only_stops_on_a_nan_in_the_first_eligible_pair() {
+        let mut speakers = [
+            input(1, vec![0.0, 1.0], 1.0, None),
+            input(2, vec![1.0, 0.0], 1.0, None),
+            input(3, vec![f32::NAN, 0.0], 1.0, None),
+            input(4, vec![1.0, 0.0], 1.0, None),
+        ];
+        // The first pair in S2's row is NaN, but S1 already supplied a score.
+        let groups = merge_clusters(&speakers, Some(0.8), None);
+        assert_eq!(groups[1].merged, [sid(4)]);
+        speakers.swap(1, 2);
+        assert_eq!(merge_clusters(&speakers, Some(0.8), None).len(), 4);
     }
 
     #[test]
