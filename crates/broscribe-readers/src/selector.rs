@@ -212,8 +212,8 @@ impl Selector {
                 break;
             }
             if chars[i] == '>' {
-                if steps.is_empty() {
-                    return Err(invalid(source, "starts with '>'"));
+                if steps.is_empty() || pending == Combinator::Child {
+                    return Err(invalid(source, "missing step before '>'"));
                 }
                 pending = Combinator::Child;
                 i += 1;
@@ -402,6 +402,19 @@ impl Selector {
         let mut path = Vec::new();
         self.visit(root, &mut path, &mut |_| std::ops::ControlFlow::Break(()))
             .is_break()
+    }
+
+    /// Keep the application ancestor for selectors anchored at the root,
+    /// skipping only the top-level windows tracked separately by the rule.
+    pub(crate) fn any_outside_windows(&self, root: &AxNode) -> bool {
+        let mut path = vec![root];
+        self.matches_path(&path)
+            || root.children.iter().any(|child| {
+                child.role != "AXWindow"
+                    && self
+                        .visit(child, &mut path, &mut |_| std::ops::ControlFlow::Break(()))
+                        .is_break()
+            })
     }
 
     /// The roles this selector names (`*` steps name none).
@@ -608,6 +621,8 @@ mod tests {
             "",
             "> AXGroup",
             "AXGroup >",
+            "AXWindow >> AXButton",
+            "AXWindow > > AXButton",
             "AXGroup[foo=\"x\"]",
             "AXGroup[title=x]",
             "AXGroup[title=\"x\"",

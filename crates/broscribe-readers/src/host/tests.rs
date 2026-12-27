@@ -1021,7 +1021,13 @@ fn enhanced_ui_lease_and_visual_fallback_lifecycle() {
         children: vec![text("Bruno Costa")],
         ..node("AXGroup")
     };
-    meet_reader.set_tree(PID, tabs(vec![tab("doc-1", CALL, vec![tile])]));
+    meet_reader.set_tree(
+        PID,
+        tabs(vec![
+            tab("doc-1", CALL, vec![tile]),
+            tab("doc-2", "https://other.example.com", vec![]),
+        ]),
+    );
     let visual = Arc::new(FakeVisualTileReader {
         permitted: true,
         ..Default::default()
@@ -1067,14 +1073,34 @@ fn enhanced_ui_lease_and_visual_fallback_lifecycle() {
         .throttled
         .store(false, std::sync::atomic::Ordering::Relaxed);
 
-    // Turning visual fallback off stops further visual queries immediately.
+    let snapshot = |h: &ReaderHealth| {
+        (
+            h.scoped_documents,
+            h.skipped_documents,
+            h.visual_fallback_active,
+        )
+    };
+    assert_eq!(snapshot(&b_throttled.health), (1, 1, true));
+
+    // Both failure paths must discard the previous snapshot's diagnostics.
     let queries_before = visual.calls.lock().unwrap().len();
     host.set_visual_fallback_enabled(false);
-    let b2 = batch(host.poll(SESSION, 5.5).unwrap());
-    assert!(!b2.health.visual_fallback_active);
+    let job = host.begin_poll(SESSION, 5.5).unwrap().unwrap();
+    let transient = host.finish_poll(job, Err(broscribe_platform::ax_transient("busy")));
+    assert_eq!(snapshot(&batch(Some(transient)).health), (0, 0, false));
+    let b2 = batch(host.poll(SESSION, 7.5).unwrap());
+    assert_eq!(snapshot(&b2.health), (1, 1, false));
     assert_eq!(visual.calls.lock().unwrap().len(), queries_before);
 
-    host.stop(SESSION);
+    host.set_visual_fallback_enabled(true);
+    let b3 = batch(host.poll(SESSION, 9.5).unwrap());
+    assert_eq!(snapshot(&b3.health), (1, 1, true));
+    let job = host.begin_poll(SESSION, 11.5).unwrap().unwrap();
+    let Polled::Failed { batch, .. } = host.finish_poll(job, Err(Error::NotFound("gone".into())))
+    else {
+        panic!("terminal failure should stop the reader");
+    };
+    assert_eq!(snapshot(&batch.health), (0, 0, false));
     assert!(
         visual.cleared_pids.lock().unwrap().contains(&Some(PID)),
         "stopping a session must clear its visual OCR cache"

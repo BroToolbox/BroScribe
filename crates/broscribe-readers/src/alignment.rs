@@ -297,6 +297,7 @@ pub fn apply_naming(speaker: &mut Speaker, person: &Person, naming: &CaptionNami
     speaker.person_id = Some(person.id.clone());
     speaker.assignment = Assignment::Auto;
     speaker.auto_source = Some(broscribe_core::schema::AutoNameSource::Captions);
+    speaker.score = None;
     speaker.suggestion = None;
     true
 }
@@ -716,13 +717,18 @@ mod tests {
         s.rejected_person_ids.clear();
         s.assignment = Assignment::Confirmed;
         assert!(!apply_naming(&mut s, &p, &n));
-        s.assignment = Assignment::None;
+        s.assignment = Assignment::Auto;
+        s.auto_source = Some(broscribe_core::schema::AutoNameSource::Voice);
+        s.person_id = Some(PersonId::parse("p-fedcba").unwrap());
+        s.score = Some(0.92);
         s.centroid = Some(broscribe_core::schema::Centroid::new(
             "synthetic",
             &[1.0, 0.0],
             1,
         ));
         assert!(apply_naming(&mut s, &p, &n));
+        assert_eq!(s.person_id.as_ref(), Some(&p.id));
+        assert_eq!(s.score, None);
         let mut embeddings = RangeEmbeddings::new("synthetic");
         embeddings.insert("system", n.ranges[0], vec![1.0, 0.0]);
         let meeting = MeetingId::parse("m-abcdef").unwrap();

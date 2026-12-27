@@ -281,7 +281,7 @@ pub struct ExtractedTile {
 #[derive(Clone, Debug, Default)]
 pub struct Extracted {
     /// Normalized names and e-mails, in tree order, without repeats.
-    roster: Vec<(String, Option<String>)>,
+    roster: Vec<RosterMember>,
     /// The roster is whole (an untruncated snapshot).
     whole: bool,
     captions: Vec<RawCaption>,
@@ -463,9 +463,13 @@ impl ReaderRule {
         }
         if rule.end_on_window_closed
             && !reading.active.is_empty()
-            && reading.active_windows.is_empty()
+            && (reading.active_windows.is_empty()
+                || rule
+                    .active
+                    .iter()
+                    .any(|s| s.any_outside_windows(&tree.root)))
         {
-            // In call, but not inside any top-level window.
+            // Even one loose control makes a window-only end unreliable.
             reading.active_windows.push(None);
         }
         reading
@@ -473,8 +477,8 @@ impl ReaderRule {
 
     /// The roster, captions and active speaker `tree` shows (pure).
     pub fn extract(&self, tree: &AxTree) -> Extracted {
-        let mut roster = Vec::new();
-        let mut seen_roster = std::collections::HashSet::new();
+        let mut roster: Vec<RosterMember> = Vec::new();
+        let mut seen_roster = HashMap::new();
         for item in self.roster.items.select(&tree.root) {
             if let Some(name) = self.roster.name.read(item) {
                 let entry = (
@@ -484,9 +488,17 @@ impl ReaderRule {
                         .as_ref()
                         .and_then(|field| field.read(item)),
                 );
-                if seen_roster.insert(entry.clone()) {
-                    roster.push(entry);
-                }
+                // Reordering a comma-form name can move a trailing self tag.
+                let is_self = has_self_tag(&name) || (entry.0 != name && has_self_tag(&entry.0));
+                let index = *seen_roster.entry(entry.clone()).or_insert_with(|| {
+                    roster.push(RosterMember {
+                        name: entry.0,
+                        email: entry.1,
+                        is_self: false,
+                    });
+                    roster.len() - 1
+                });
+                roster[index].is_self |= is_self;
             }
         }
         let captions = self
@@ -833,18 +845,19 @@ impl RuleEngine {
                 .entry(IntervalBuilder::participant_key(&s.display_name))
                 .or_insert(i);
         }
-        // Include roster entries that did not appear as tiles (presence).
-        for (name, _) in &extracted.roster {
-            let key = IntervalBuilder::participant_key(name);
-            if let std::collections::hash_map::Entry::Vacant(slot) = sample_index.entry(key) {
-                let is_self = has_self_tag(name) || self.folded_self.contains(&folded_name(name));
-                slot.insert(samples.len());
+        // Include roster-only participants and carry self evidence onto tiles.
+        let mut members = extracted.roster;
+        for member in &mut members {
+            member.is_self |= self.folded_self.contains(&folded_name(&member.name));
+            let key = IntervalBuilder::participant_key(&member.name);
+            let index = *sample_index.entry(key).or_insert_with(|| {
                 samples.push(SampleParticipant {
-                    display_name: name.clone(),
-                    is_self,
+                    display_name: member.name.clone(),
                     ..Default::default()
                 });
-            }
+                samples.len() - 1
+            });
+            samples[index].is_self |= member.is_self;
         }
         // Merge active-speaker banner (e.g. Zoom "Talking: Ana, Marco").
         if let Some(active_name) = &extracted.active {
@@ -881,15 +894,6 @@ impl RuleEngine {
             }
         }
 
-        let members: Vec<RosterMember> = extracted
-            .roster
-            .into_iter()
-            .map(|(name, email)| RosterMember {
-                is_self: has_self_tag(&name) || self.folded_self.contains(&folded_name(&name)),
-                name,
-                email,
-            })
-            .collect();
         // A truncated tree must not erase participants that fell beyond the cap.
         if extracted.whole && self.roster.as_ref() != Some(&members) {
             events.push(ReaderEvent::Roster(RosterEvent {
@@ -935,6 +939,12 @@ impl RuleEngine {
                     .into_iter()
                     .map(ReaderEvent::SpeakerActivity),
             );
+        } else if samples
+            .iter()
+            .any(|p| !p.is_self && !p.display_name.is_empty())
+        {
+            // Roster alone can reveal selector drift without opening intervals.
+            self.intervals.observe_remote_roster(observed_s);
         }
         events
     }
@@ -1402,6 +1412,11 @@ mod tests {
         let mut loose = app(vec![window(Some("win-main"), Vec::new())]);
         loose.root.children.push(hangup());
         assert_eq!(teams.read_call(&loose).active_windows, [None]);
+        loose.root.children[0].children.push(hangup());
+        assert_eq!(
+            teams.read_call(&loose).active_windows,
+            [Some("win-main".into()), None]
+        );
         // Nothing in call: windows are listed, nothing is active.
         let quiet = teams.read_call(&app(vec![window(Some("win-main"), Vec::new())]));
         assert!(quiet.active.is_empty() && quiet.active_windows.is_empty());
@@ -1540,6 +1555,54 @@ mod tests {
         );
         // Applying the same extraction again changes nothing.
         assert!(engine.apply(again, 3.0).is_empty());
+    }
+
+    fn zoom_roster(name: &str) -> AxNode {
+        node(
+            "AXOutline",
+            "participants",
+            "",
+            vec![node(
+                "AXRow",
+                "",
+                "",
+                vec![node("AXStaticText", "", name, vec![])],
+            )],
+        )
+    }
+
+    #[test]
+    fn roster_self_tag_survives_name_reordering_and_presence_credit() {
+        let mut engine = RuleEngine::new(rule("zoom"));
+        let tree = tree(
+            vec![
+                zoom_roster("Example, Alex (You)"),
+                node("AXStaticText", "", "Talking: Sam", vec![]),
+            ],
+            false,
+        );
+        let first = engine.read(&tree, 0.0);
+        assert!(first.iter().any(|e| matches!(e, ReaderEvent::Roster(r)
+            if r.members.len() == 1 && r.members[0].is_self)));
+        let next = engine.read(&tree, 2.0);
+        assert!(
+            next.iter()
+                .any(|e| matches!(e, ReaderEvent::SpeakerActivity(a)
+            if a.signal == crate::ActivitySignal::Present && a.is_self))
+        );
+    }
+
+    #[test]
+    fn roster_alone_can_warn_about_silent_selectors_without_emitting_activity() {
+        let mut engine = RuleEngine::new(rule("zoom"));
+        let local = tree(vec![zoom_roster("Example, Alex (You)")], false);
+        assert_eq!(engine.read(&local, 0.0).len(), 1);
+        let remote = tree(vec![zoom_roster("Sam Example")], false);
+        assert_eq!(engine.read(&remote, 10.0).len(), 1);
+        assert!(engine.read(&remote, 189.0).is_empty());
+        assert!(!engine.silent_selector_warning());
+        assert!(engine.read(&remote, 190.0).is_empty());
+        assert!(engine.silent_selector_warning());
     }
 
     #[test]

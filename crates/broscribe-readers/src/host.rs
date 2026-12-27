@@ -700,6 +700,11 @@ impl ReaderHost {
             events: Vec::new(),
             health: run.health.clone(),
         };
+        if tree.is_err() {
+            run.health.scoped_documents = 0;
+            run.health.skipped_documents = 0;
+            run.health.visual_fallback_active = false;
+        }
         let tree = match tree {
             Ok(tree) => tree,
             Err(error) if is_ax_transient(&error) => {

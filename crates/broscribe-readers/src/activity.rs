@@ -174,6 +174,15 @@ impl IntervalBuilder {
         self.silent_warning
     }
 
+    pub(crate) fn observe_remote_roster(&mut self, observed_s: f64) {
+        if observed_s.is_finite() && observed_s >= 0.0 && !self.saw_remote_activity {
+            let first = *self.first_remote_roster_s.get_or_insert(observed_s);
+            if observed_s - first >= SILENT_SELECTOR_WARN_S {
+                self.silent_warning = true;
+            }
+        }
+    }
+
     /// Whether any interval is currently open in the builder.
     pub fn has_open(&self) -> bool {
         !self.open.is_empty()
@@ -307,11 +316,8 @@ impl IntervalBuilder {
         } else {
             Vec::new()
         };
-        if has_remote_present && !self.saw_remote_activity {
-            let first = *self.first_remote_roster_s.get_or_insert(observed_s);
-            if observed_s - first >= SILENT_SELECTOR_WARN_S {
-                self.silent_warning = true;
-            }
+        if has_remote_present {
+            self.observe_remote_roster(observed_s);
         }
 
         let mut seen_signals: HashSet<(ActivitySignal, String)> = HashSet::new();
@@ -350,6 +356,7 @@ impl IntervalBuilder {
                 last_seen_s: observed_s,
                 last_emitted_end_s: None,
             });
+            let learned_self = is_self && !interval.is_self;
             interval.is_self |= is_self;
             let previous_methods = interval.methods.len();
             interval.methods.extend(methods);
@@ -358,11 +365,12 @@ impl IntervalBuilder {
             let due = match interval.last_emitted_end_s {
                 None => credited,
                 // Stop and pause may drop the reader without a closing sample.
-                // Publish extra provenance for time already on disk immediately,
-                // without moving the next checkpoint or extending the interval.
+                // Publish new self evidence immediately, along with any new
+                // methods for time already on disk.
                 Some(prev) => {
                     credited
-                        && ((end_s - prev) >= checkpoint
+                        && (learned_self
+                            || (end_s - prev) >= checkpoint
                             || (end_s <= prev && interval.methods.len() > previous_methods))
                 }
             };
@@ -1399,6 +1407,25 @@ mod tests {
             start_s,
             end_s,
         }
+    }
+
+    #[test]
+    fn self_evidence_updates_a_published_interval_before_the_next_checkpoint() {
+        let mut builder = IntervalBuilder::default();
+        let mut participant = SampleParticipant {
+            display_name: "Alex Example".into(),
+            speaking: true,
+            ..Default::default()
+        };
+        let first = builder.observe(0.0, true, std::slice::from_ref(&participant));
+        participant.is_self = true;
+        let update = builder.observe(1.0, true, std::slice::from_ref(&participant));
+        assert_eq!(update.len(), 1);
+        assert!(update[0].is_self);
+        assert_eq!(update[0].signal, ActivitySignal::Speaking);
+        assert_eq!(update[0].end_s, first[0].end_s);
+        assert!(builder.observe(1.5, true, &[participant]).is_empty());
+        assert!(builder.close_all().is_empty());
     }
 
     #[test]
