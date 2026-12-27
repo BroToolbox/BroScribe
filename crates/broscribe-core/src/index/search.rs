@@ -899,6 +899,11 @@ impl Sql {
                       AND (SELECT max(id) FROM utterances WHERE meeting_id = ?{n})"
             ));
         } else if let Some((first, last)) = index.transcript_bounds(q, text)? {
+            if first > last {
+                // An inverted rowid range alone can still run the FTS intersection.
+                self.push(" AND 0");
+                return Ok(());
+            }
             let lo = self.bind(first);
             let hi = self.bind(last);
             self.push(&format!(
@@ -1618,18 +1623,25 @@ impl Index {
         {
             return Ok(None);
         }
-        // Avoid scanning up to 64K index entries to save a few hundred
-        // joins. Skip this check for prefixes: expanding one twice is costly.
-        if !q.prefix
-            && !self
+        // Avoid scanning up to 64K index entries for a rare match. Reuse
+        // an empty intersection instead of computing it twice. Only skip
+        // the probe when typing actually expands a prefix.
+        if !(q.prefix && q.text.as_deref().is_some_and(open_word)) {
+            let matches: i64 = self
                 .conn
                 .prepare_cached(
-                    "SELECT 1 FROM utterances_fts WHERE utterances_fts MATCH ?1 LIMIT 1 OFFSET 4096",
+                    "SELECT count(*) FROM (
+                         SELECT 1 FROM utterances_fts WHERE utterances_fts MATCH ?1 LIMIT 4097
+                     )",
                 )
-                .and_then(|mut s| s.exists([text]))
-                .map_err(db)?
-        {
-            return Ok(None);
+                .and_then(|mut s| s.query_row([text], |r| r.get(0)))
+                .map_err(db)?;
+            if matches == 0 {
+                return Ok(Some((1, 0)));
+            }
+            if matches <= 4096 {
+                return Ok(None);
+            }
         }
         // Scan only the covering utterances_meeting index. Discard partial
         // bounds for long transcripts. An empty scope gets an empty range.
