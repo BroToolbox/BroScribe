@@ -2119,7 +2119,7 @@ pub struct RecordingPanel {
     dock_order: (Option<String>, Vec<dock::DockSlot>),
     /// Registered people for the dock, and the people revision they were
     /// read at (or are being read at).
-    dock_known: Rc<Vec<dock::KnownPerson>>,
+    dock_known: Rc<dock::KnownPeople>,
     dock_known_generation: u64,
     dock_known_revision: Option<u64>,
     dock_view_cache: Option<(dock_view::DockViewKey, Rc<dock_view::DockView>)>,
@@ -13852,6 +13852,9 @@ mod tests {
                 !observed_confirmed(member, &view.confirmed),
                 "old email must not match new observed address yet"
             );
+            let dock = view.dock_view(cx).unwrap();
+            assert!(dock.chips[0].person.person_id.is_none());
+            assert!(Rc::ptr_eq(&dock, &view.dock_view(cx).unwrap()));
         });
 
         // Edit Ana's name and email in People while the recording keeps the same participant IDs.
@@ -13893,9 +13896,18 @@ mod tests {
             );
             assert!(
                 view.dock_known
-                    .iter()
-                    .any(|p| p.id == ana && p.name == "Ana Renamed"),
+                    .get(&ana)
+                    .is_some_and(|p| p.name == "Ana Renamed"),
                 "visible active recording dock must also refresh known people"
+            );
+            let dock = view.dock_view(cx).unwrap();
+            assert_eq!(
+                dock.chips[0].person.person_id.as_deref(),
+                Some(ana.as_str())
+            );
+            assert_eq!(
+                dock.chips[0].person.email.as_deref(),
+                Some("ana.renamed@example.com")
             );
         });
     }

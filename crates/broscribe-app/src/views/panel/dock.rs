@@ -20,7 +20,7 @@
 //!   only per-turn actions stay Name, Confirm and Clear (design.md, *Live
 //!   speaker identity*).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use broscribe_core::names::folded_name;
 use broscribe_ipc::live::{
@@ -67,7 +67,7 @@ impl ChipSource {
 pub struct KnownPerson {
     pub id: String,
     pub name: String,
-    /// `name` as names are compared, folded once: every live line compares it.
+    /// `name` as names are compared, folded once per people revision.
     pub folded: String,
     pub emails: Vec<String>,
     pub is_self: bool,
@@ -75,6 +75,63 @@ pub struct KnownPerson {
     pub has_voice: bool,
     /// Their colour (1 to the number of person hues).
     pub hue: u8,
+}
+
+/// One immutable people revision. Keep the rows in library order for change
+/// detection and the first e-mail match. The two sorted indexes only store
+/// row numbers, so neither IDs nor folded names need a second copy.
+#[derive(Debug, Default)]
+pub struct KnownPeople {
+    people: Vec<KnownPerson>,
+    by_id: Vec<usize>,
+    by_name: Vec<usize>,
+    by_email: HashMap<String, usize>,
+}
+
+impl KnownPeople {
+    pub fn new(people: Vec<KnownPerson>) -> Self {
+        let mut by_id: Vec<_> = (0..people.len()).collect();
+        let mut by_name = by_id.clone();
+        by_id.sort_by_key(|&i| &people[i].id);
+        // An unmatched address can only fall back to a person without
+        // addresses. Put those first so checking uniqueness takes two rows
+        // even when a whole group shares the same name.
+        by_name.sort_unstable_by_key(|&i| (&people[i].folded, !people[i].emails.is_empty()));
+        let mut by_email = HashMap::with_capacity(people.iter().map(|p| p.emails.len()).sum());
+        for (i, person) in people.iter().enumerate() {
+            for email in &person.emails {
+                by_email.entry(email.to_ascii_lowercase()).or_insert(i);
+            }
+        }
+        Self {
+            people,
+            by_id,
+            by_name,
+            by_email,
+        }
+    }
+
+    pub fn all(&self) -> &[KnownPerson] {
+        &self.people
+    }
+
+    pub fn get(&self, id: &str) -> Option<&KnownPerson> {
+        let first = self
+            .by_id
+            .partition_point(|&i| self.people[i].id.as_str() < id);
+        let person = &self.people[*self.by_id.get(first)?];
+        (person.id == id).then_some(person)
+    }
+
+    fn named(&self, folded: &str) -> impl Iterator<Item = &KnownPerson> {
+        let first = self
+            .by_name
+            .partition_point(|&i| self.people[i].folded.as_str() < folded);
+        self.by_name[first..]
+            .iter()
+            .map(|&i| &self.people[i])
+            .take_while(move |p| p.folded == folded)
+    }
 }
 
 /// What the dock is built from.
@@ -85,7 +142,7 @@ pub struct DockInputs<'a> {
     /// Confirmed participants: (person ID, name).
     pub confirmed: &'a [(String, String)],
     pub turns: &'a [LiveTurn],
-    pub known: &'a [KnownPerson],
+    pub known: Option<&'a KnownPeople>,
 }
 
 /// One person of the call.
@@ -161,19 +218,20 @@ fn same_name(a: &str, b: &str) -> bool {
 /// The registered person a roster entry stands for: the same e-mail, else
 /// the only person with that (folded) name, unless both have e-mails and
 /// they differ (a namesake).
-fn resolve<'a>(member: &RosterMember, known: &'a [KnownPerson]) -> Option<&'a KnownPerson> {
+fn resolve<'a>(member: &RosterMember, known: &'a KnownPeople) -> Option<&'a KnownPerson> {
     let email = member.email.as_deref().filter(|e| !e.is_empty());
     if let Some(email) = email
-        && let Some(person) = known
-            .iter()
-            .find(|p| p.emails.iter().any(|e| e.eq_ignore_ascii_case(email)))
+        && let Some(&i) = known.by_email.get(&email.to_ascii_lowercase())
     {
-        return Some(person);
+        return Some(&known.people[i]);
     }
     let name = folded_name(&member.name);
-    let mut named = known.iter().filter(|p| {
-        !name.is_empty() && p.folded == name && (email.is_none() || p.emails.is_empty())
-    });
+    if name.is_empty() {
+        return None;
+    }
+    let mut named = known
+        .named(&name)
+        .take_while(|p| email.is_none() || p.emails.is_empty());
     match (named.next(), named.next()) {
         (Some(person), None) => Some(person),
         _ => None,
@@ -189,13 +247,12 @@ struct Candidate {
     hue: Option<u8>,
 }
 
-fn merge(people: &mut Vec<DockPerson>, known: &[KnownPerson], c: Candidate) {
+fn merge(people: &mut Vec<DockPerson>, known: &KnownPeople, c: Candidate) {
     // A namesake listed under an address the registered person doesn't have
     // is someone else, whichever of the two was listed first.
     let namesake = |id: &Option<String>, email: &Option<String>| {
-        known.iter().any(|k| {
-            Some(&k.id) == id.as_ref()
-                && !k.emails.is_empty()
+        id.as_deref().and_then(|id| known.get(id)).is_some_and(|k| {
+            !k.emails.is_empty()
                 && email
                     .as_deref()
                     .is_some_and(|e| !k.emails.iter().any(|a| a.eq_ignore_ascii_case(e)))
@@ -260,8 +317,8 @@ fn by_time(turns: &[LiveTurn]) -> Vec<&LiveTurn> {
 
 /// Everyone in the call, in source order, merged and without yourself.
 pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
-    let known = |id: &str| inputs.known.iter().find(|p| p.id == id);
-    let is_self = |id: &str| known(id).is_some_and(|p| p.is_self);
+    let empty = KnownPeople::default();
+    let known = inputs.known.unwrap_or(&empty);
     let mut out = Vec::new();
     let roster = inputs
         .observed
@@ -269,7 +326,7 @@ pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
         .map(|m| (m, ChipSource::Call))
         .chain(inputs.expected.iter().map(|m| (m, ChipSource::Calendar)));
     for (member, source) in roster {
-        let person = resolve(member, inputs.known);
+        let person = resolve(member, known);
         // An e-mail nobody registered can't be named from a chip.
         let email_only = person.is_none() && member.name.contains('@');
         if member.is_self
@@ -281,7 +338,7 @@ pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
         }
         merge(
             &mut out,
-            inputs.known,
+            known,
             Candidate {
                 name: person.map_or_else(|| member.name.trim().to_owned(), |p| p.name.clone()),
                 person_id: person.map(|p| p.id.clone()),
@@ -293,19 +350,20 @@ pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
         );
     }
     for (id, name) in inputs.confirmed {
-        if is_self(id) {
+        let registered = known.get(id);
+        if registered.is_some_and(|p| p.is_self) {
             continue;
         }
         merge(
             &mut out,
-            inputs.known,
+            known,
             Candidate {
                 name: name.clone(),
                 person_id: Some(id.clone()),
                 email: None,
                 source: ChipSource::Attended,
-                has_voice: known(id).is_some_and(|p| p.has_voice),
-                hue: known(id).map(|p| p.hue),
+                has_voice: registered.is_some_and(|p| p.has_voice),
+                hue: registered.map(|p| p.hue),
             },
         );
     }
@@ -326,20 +384,21 @@ pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
                 .map(|s| (&s.person, ChipSource::KnownVoice))
         }));
     for (person, source) in live {
-        if is_self(&person.person_id) {
+        let registered = known.get(&person.person_id);
+        if registered.is_some_and(|p| p.is_self) {
             continue;
         }
         merge(
             &mut out,
-            inputs.known,
+            known,
             Candidate {
                 name: person.name.clone(),
                 person_id: Some(person.person_id.clone()),
                 email: None,
                 source,
                 has_voice: source == ChipSource::KnownVoice
-                    || known(&person.person_id).is_some_and(|p| p.has_voice),
-                hue: known(&person.person_id).map(|p| p.hue),
+                    || registered.is_some_and(|p| p.has_voice),
+                hue: registered.map(|p| p.hue),
             },
         );
     }
@@ -351,17 +410,11 @@ pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
             *name_counts.entry(folded.as_str()).or_insert(0) += 1;
         }
     }
-    let known_names: HashSet<&str> = inputs
-        .known
-        .iter()
-        .map(|k| k.folded.as_str())
-        .filter(|name| !name.is_empty())
-        .collect();
     for (person, folded) in out.iter_mut().zip(&folded_out) {
         person.ambiguous = person.person_id.is_none()
             && !folded.is_empty()
             && (name_counts.get(folded.as_str()).copied().unwrap_or(0) > 1
-                || known_names.contains(folded.as_str()));
+                || known.named(folded).next().is_some());
     }
     out
 }
@@ -774,14 +827,14 @@ mod tests {
             member("iris vale", Some("iris@example.test")),
             member("Noor Haddad", Some("noor@example.test")),
         ];
-        let known = [
+        let known = KnownPeople::new(vec![
             known("p-iris", "Iris Vale", "iris@example.test", false),
             known("p-ben", "Ben Okafor", "ben@example.test", true),
             KnownPerson {
                 is_self: true,
                 ..known("p-me", "Owner", "me@example.test", true)
             },
-        ];
+        ]);
         let confirmed = [("p-me".to_owned(), "Owner".to_owned())];
         let turns = [
             named(
@@ -803,7 +856,7 @@ mod tests {
             expected: &expected,
             confirmed: &confirmed,
             turns: &turns,
-            known: &known,
+            known: Some(&known),
         });
         assert_eq!(
             names(&people),
@@ -821,15 +874,55 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_address_matches_the_first_person_even_on_a_secondary_email() {
+        let mut first = known("p-z", "Owner", "primary@example.test", true);
+        first.emails.push("Shared@example.test".into());
+        first.is_self = true;
+        let directory = KnownPeople::new(vec![
+            first,
+            known("p-a", "Guest", "shared@example.test", false),
+        ]);
+        let shared = member("Guest", Some("SHARED@example.test"));
+        assert_eq!(resolve(&shared, &directory).unwrap().id, "p-z");
+        assert!(
+            people(DockInputs {
+                expected: &[shared],
+                known: Some(&directory),
+                ..Default::default()
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn unmatched_email_requires_one_namesake_without_any_address() {
+        let unlisted = |id| KnownPerson {
+            emails: vec![],
+            ..known(id, "Tomás Reyes", "", false)
+        };
+        let mut rows = vec![
+            known("p-a", "Tomas Reyes", "a@example.test", false),
+            known("p-c", "Other", "other@example.test", false),
+            unlisted("p-b"),
+        ];
+        let directory = KnownPeople::new(rows.clone());
+        let guest = member("TOMAS REYES", Some("new@example.test"));
+        assert_eq!(resolve(&guest, &directory).unwrap().id, "p-b");
+        assert!(resolve(&member("TOMAS REYES", Some("")), &directory).is_none());
+        rows.push(unlisted("p-d"));
+        assert!(resolve(&guest, &KnownPeople::new(rows)).is_none());
+    }
+
+    #[test]
     fn an_ambiguous_name_stays_unresolved() {
-        let known = [
+        let known = KnownPeople::new(vec![
             known("p-1", "Sam Lee", "a@example.test", false),
             known("p-2", "Sam Lee", "b@example.test", false),
-        ];
+        ]);
         let observed = [member("Sam Lee", None)];
         let people = people(DockInputs {
             observed: &observed,
-            known: &known,
+            known: Some(&known),
             ..Default::default()
         });
         assert_eq!(people[0].person_id, None);
@@ -905,12 +998,17 @@ mod tests {
         );
         assert_eq!(before[0].person_id, None);
         // The people list arrives: Noor is registered under that e-mail.
-        let known = [known("p-noor", "Noor Haddad", "noor@example.test", false)];
+        let known = KnownPeople::new(vec![known(
+            "p-noor",
+            "Noor Haddad",
+            "noor@example.test",
+            false,
+        )]);
         let after = stable_order(
             &mut order,
             people(DockInputs {
                 expected: &expected,
-                known: &known,
+                known: Some(&known),
                 ..Default::default()
             }),
         );
@@ -939,10 +1037,10 @@ mod tests {
                 SuggestionSource::Session,
             ),
         ];
-        let known = [
+        let known = KnownPeople::new(vec![
             known("p-iris", "Iris Vale", "i@example.test", false),
             known("p-ben", "Ben Okafor", "b@example.test", true),
-        ];
+        ]);
         let observed = [
             member("Iris Vale", None),
             member("Noor Haddad", None),
@@ -951,7 +1049,7 @@ mod tests {
         let people = people(DockInputs {
             observed: &observed,
             turns: &turns,
-            known: &known,
+            known: Some(&known),
             ..Default::default()
         });
         // No target: plain counts.
@@ -1068,12 +1166,17 @@ mod tests {
     #[test]
     fn an_unregistered_email_only_invitee_is_not_listed() {
         let expected = [member("noor@example.test", Some("noor@example.test"))];
-        let known = [known("p-ben", "Ben Okafor", "ben@example.test", false)];
+        let known = KnownPeople::new(vec![known(
+            "p-ben",
+            "Ben Okafor",
+            "ben@example.test",
+            false,
+        )]);
         let registered = [member("ben@example.test", Some("ben@example.test"))];
         let people = people(DockInputs {
             expected: &expected,
             observed: &registered,
-            known: &known,
+            known: Some(&known),
             ..Default::default()
         });
         assert_eq!(names(&people), ["Ben Okafor"]);
@@ -1082,10 +1185,10 @@ mod tests {
 
     #[test]
     fn namesakes_stay_apart_with_their_own_keys() {
-        let known = [
+        let known = KnownPeople::new(vec![
             known("p-1", "Sam Lee", "a@example.test", false),
             known("p-2", "Sam Lee", "b@example.test", false),
-        ];
+        ]);
         let observed = [
             member("Sam Lee", Some("a@example.test")),
             member("Sam Lee", Some("b@example.test")),
@@ -1094,7 +1197,7 @@ mod tests {
         ];
         let people = people(DockInputs {
             observed: &observed,
-            known: &known,
+            known: Some(&known),
             ..Default::default()
         });
         assert_eq!(
@@ -1116,11 +1219,11 @@ mod tests {
     fn an_unlisted_registered_namesake_makes_a_name_ambiguous() {
         // Only the invitee with e-mail b is in the call; the name alone
         // would name the registered Sam (a).
-        let known = [known("p-1", "Sam Lee", "a@example.test", false)];
+        let known = KnownPeople::new(vec![known("p-1", "Sam Lee", "a@example.test", false)]);
         let observed = [member("Sam Lee", Some("b@example.test"))];
         let people = people(DockInputs {
             observed: &observed,
-            known: &known,
+            known: Some(&known),
             ..Default::default()
         });
         assert_eq!(people[0].person_id, None);
@@ -1139,7 +1242,7 @@ mod tests {
     fn a_registered_namesakes_voice_is_not_the_guests_chip() {
         // The guest Sam (b) is in the call; the library suggests the
         // registered Sam (a) on a turn.
-        let known = [known("p-1", "Sam Lee", "a@example.test", true)];
+        let known = KnownPeople::new(vec![known("p-1", "Sam Lee", "a@example.test", true)]);
         let observed = [member("Sam Lee", Some("b@example.test"))];
         let turns = [suggested(
             turn("t", 1.0, Track::System),
@@ -1149,7 +1252,7 @@ mod tests {
         let people = people(DockInputs {
             observed: &observed,
             turns: &turns,
-            known: &known,
+            known: Some(&known),
             ..Default::default()
         });
         assert_eq!(people.len(), 2);
@@ -1216,14 +1319,14 @@ mod tests {
 
     #[test]
     fn a_namesake_with_another_e_mail_is_not_the_registered_one() {
-        let known = [known("p-1", "Sam Lee", "a@example.test", false)];
+        let known = KnownPeople::new(vec![known("p-1", "Sam Lee", "a@example.test", false)]);
         let observed = [
             member("Sam Lee", Some("a@example.test")),
             member("Sam Lee", Some("b@example.test")),
         ];
         let people = people(DockInputs {
             observed: &observed,
-            known: &known,
+            known: Some(&known),
             ..Default::default()
         });
         assert_eq!(people.len(), 2);
@@ -1234,13 +1337,13 @@ mod tests {
 
     #[test]
     fn a_guests_e_mail_never_goes_to_a_namesake_listed_first() {
-        let known = [known("p-1", "Sam Lee", "a@example.test", false)];
+        let known = KnownPeople::new(vec![known("p-1", "Sam Lee", "a@example.test", false)]);
         let observed = [member("Sam Lee", None)];
         let listed = |email: &str| {
             people(DockInputs {
                 observed: &observed,
                 expected: &[member("Sam Lee", Some(email))],
-                known: &known,
+                known: Some(&known),
                 ..Default::default()
             })
         };
@@ -1371,7 +1474,8 @@ mod tests {
 
     #[test]
     fn ambiguity_handles_accents_namesakes_known_contacts_and_empty_names() {
-        let known_list = [known("p-ana", "Ana Silva", "ana@known.test", false)];
+        let known_list =
+            KnownPeople::new(vec![known("p-ana", "Ana Silva", "ana@known.test", false)]);
         let observed = [
             // Accent/case namesakes with distinct emails stay separate and ambiguous.
             member("Tomás Reyes", Some("tomas1@example.test")),
@@ -1388,7 +1492,7 @@ mod tests {
         ];
         let got = people(DockInputs {
             observed: &observed,
-            known: &known_list,
+            known: Some(&known_list),
             ..Default::default()
         });
         let by_email = |email: &str| {
@@ -1415,7 +1519,7 @@ mod tests {
             .collect();
         let resolved = people(DockInputs {
             observed: &large,
-            known: &known_list,
+            known: Some(&known_list),
             ..Default::default()
         });
         assert_eq!(resolved.len(), 100);
