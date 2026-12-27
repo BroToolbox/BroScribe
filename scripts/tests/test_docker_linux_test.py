@@ -120,6 +120,12 @@ class DockerLinuxTestScriptTests(unittest.TestCase):
             f'  for step in ${{BROSCRIBE_SHIPPING_STEPS:-check}}; do cargo "$step" --locked {shipping}; done\n', inner
         )
         self.assertIn('if true; then scripts/check-shipping-features.sh "aarch64-unknown-linux-gnu"; fi\n', inner)
+        # Keep fontconfig link dir mtimes recursively stable across ephemeral containers,
+        # clean up background setup processes on failure, and skip unused rustfmt downloads.
+        self.assertIn("find \"$dir\" -newermt '@1577836800' -exec touch -h -d '@1577836800' {} +", inner)
+        self.assertIn("find -L \"$dir\" -newermt '@1577836800' -exec touch -d '@1577836800' {} + 2>/dev/null || true", inner)
+        self.assertIn('RUSTUP_TOOLCHAIN="1.100.0" RUSTUP_AUTO_INSTALL=0', inner)
+        self.assertIn("trap cleanup_bg EXIT", inner)
 
     def test_package_selector_is_shell_quoted_and_keeps_container_expansion(self):
         calls, inner = self._run_with_stubs("-p", "broscribe-[^a]pp")

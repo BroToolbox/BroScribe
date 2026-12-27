@@ -97,7 +97,34 @@ export DEBIAN_FRONTEND=noninteractive
 printf 'force-unsafe-io\n' >/etc/dpkg/dpkg.cfg.d/broscribe-unsafe-io
 printf '%s\n' 'path-exclude=/usr/share/doc/*' 'path-exclude=/usr/share/man/*' \
   'path-exclude=/usr/share/locale/*' >/etc/dpkg/dpkg.cfg.d/broscribe-no-docs
-printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\n' >/etc/apt/apt.conf.d/80-broscribe-retries
+printf '%s\n' \
+  'Acquire::Retries "3";' \
+  'Acquire::http::Timeout "30";' \
+  'Acquire::Languages "none";' \
+  'Acquire::IndexTargets::deb::DEP-11::DefaultEnabled "false";' \
+  'Acquire::IndexTargets::deb::CNF::DefaultEnabled "false";' \
+  >/etc/apt/apt.conf.d/80-broscribe-retries
+# Overlap independent downloads with apt-get when the base image already carries
+# CA certificates and fetch prerequisites (e.g. rust:trixie on arm64).
+clippy_pid=""
+fetch_pid=""
+cleanup_bg() {
+  for pid in "\$clippy_pid" "\$fetch_pid"; do
+    if [[ -n "\$pid" ]]; then
+      kill -TERM -- "-\$pid" 2>/dev/null || kill -TERM "\$pid" 2>/dev/null || true
+      wait "\$pid" 2>/dev/null || true
+    fi
+  done
+}
+trap cleanup_bg EXIT
+if [[ -f /etc/ssl/certs/ca-certificates.crt ]]; then
+  (exec setsid rustup component add clippy --toolchain "$IMAGE_TOOLCHAIN") &
+  clippy_pid=\$!
+  if command -v curl >/dev/null 2>&1 && command -v bzip2 >/dev/null 2>&1; then
+    (cd /src && exec setsid third_party/sherpa-onnx/fetch.sh --target "$ARCHIVE_TARGET") &
+    fetch_pid=\$!
+  fi
+fi
 echo "installing the native build packages"
 for attempt in 1 2 3; do
   if apt-get -o APT::Update::Error-Mode=any update -qq && (
@@ -114,9 +141,32 @@ for attempt in 1 2 3; do
   sleep \$((attempt * 5))
 done
 echo "native build packages installed"
+# yeslogic-fontconfig-sys emits cargo:rerun-if-changed for fontconfig's pkg-config
+# link directory (e.g. /usr/lib/<arch>-linux-gnu). Cargo inspects rerun-if-changed
+# directories recursively, so normalize nested entries touched by apt to a fixed
+# mtime (consistent with FIXED_VENDOR_MTIME in scripts/ci-cache.py) to keep
+# fontconfig and GPUI fresh across ephemeral containers.
+fontconfig_libdir="\$(pkg-config --variable=libdir fontconfig 2>/dev/null || true)"
+for dir in /usr/lib/*-linux-gnu \${fontconfig_libdir:+"\$fontconfig_libdir"}; do
+  if [[ -d "\$dir" ]]; then
+    find "\$dir" -newermt '@1577836800' -exec touch -h -d '@1577836800' {} +
+    find -L "\$dir" -newermt '@1577836800' -exec touch -d '@1577836800' {} + 2>/dev/null || true
+  fi
+done
 cd /src
-rustup component add clippy --toolchain "$IMAGE_TOOLCHAIN"
-third_party/sherpa-onnx/fetch.sh --target "$ARCHIVE_TARGET"
+if [[ -z "\$clippy_pid" ]]; then
+  (exec setsid rustup component add clippy --toolchain "$IMAGE_TOOLCHAIN") &
+  clippy_pid=\$!
+fi
+if [[ -z "\$fetch_pid" ]]; then
+  (exec setsid third_party/sherpa-onnx/fetch.sh --target "$ARCHIVE_TARGET") &
+  fetch_pid=\$!
+fi
+wait "\$clippy_pid" || { rc=\$?; clippy_pid=""; exit "\$rc"; }
+clippy_pid=""
+wait "\$fetch_pid" || { rc=\$?; fetch_pid=""; exit "\$rc"; }
+fetch_pid=""
+trap - EXIT
 # Drop root before Cargo runs so chmod-based failure tests are enforced.
 # Take the checkout owner's UID so tests that keep fixtures beside their
 # crate can write there (CI checkouts belong to the runner user); a
@@ -131,8 +181,11 @@ find /target /usr/local/cargo/registry /usr/local/cargo/git ! -uid "\$src_uid" -
 export SHERPA_ONNX_LIB_DIR=/src/third_party/sherpa-onnx/lib-$ARCHIVE_TARGET
 export CARGO_TARGET_DIR=/target
 export CARGO_TARGET_${TRIPLE_UPPER}_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
+# Select the image's toolchain explicitly (matching scripts/linux-desktop/build.sh)
+# so rust-toolchain.toml does not trigger an unused rustfmt download on every run.
 exec setpriv --reuid=broscribe --regid=broscribe --init-groups \
   env HOME=/home/broscribe USER=broscribe LOGNAME=broscribe \
+  RUSTUP_TOOLCHAIN="$IMAGE_TOOLCHAIN" RUSTUP_AUTO_INSTALL=0 \
   bash -euo pipefail -s <<'USER_EOF'
 cd /src
 cargo --version
