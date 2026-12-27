@@ -1,7 +1,7 @@
 //! Cached agenda data and durable recording preferences, independent of provider I/O.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -247,22 +247,34 @@ fn before_google_split(uid: &str) -> Option<String> {
 impl CalendarCache {
     /// The series of every copy. An event repeats when its provider says so or another
     /// occurrence has the same series ID.
-    fn series(&self) -> CalendarSeries {
+    fn series(&self, policy_ids: &[Option<String>]) -> CalendarSeries {
         let mut series = CalendarSeries::default();
         let mut first = BTreeMap::new();
-        for event in &self.events {
-            let (Some(whole), id) = (event.series_policy_id(), event.recording_policy_id()) else {
+        for (event, id) in self.events.iter().zip(policy_ids) {
+            let Some(whole) = event.series_policy_id() else {
                 continue;
             };
-            let earlier = first.entry(whole.clone()).or_insert_with(|| id.clone());
+            let earlier = first.entry(whole.clone()).or_insert(id);
             if event.series_id.is_some() || *earlier != id {
                 series.repeating.insert(whole.clone());
             }
             if let Some(id) = id {
-                series.of.entry(id).or_default().insert(whole);
+                series.of.entry(id.clone()).or_default().insert(whole);
             }
         }
         series
+    }
+
+    // Include even untitled and rescheduled copies. The indices stay in cache order
+    // until join_sources has checked every group and removes the dropped rows.
+    fn occurrence_indices(policy_ids: &[Option<String>]) -> HashMap<&str, Vec<usize>> {
+        let mut indices: HashMap<_, Vec<usize>> = HashMap::with_capacity(policy_ids.len());
+        for (ix, id) in policy_ids.iter().enumerate() {
+            if let Some(id) = id.as_deref() {
+                indices.entry(id).or_default().push(ix);
+            }
+        }
+        indices
     }
 
     /// Lists a meeting read both from the system calendar and from a provider once, with the
@@ -274,7 +286,12 @@ impl CalendarCache {
     ///
     /// Also returns the series, by event ID. A listed meeting has those of all its copies.
     pub fn join_sources(&mut self) -> (Vec<Vec<String>>, CalendarSeries) {
-        let mut series = self.series();
+        let policy_ids: Vec<_> = self
+            .events
+            .iter()
+            .map(CalendarEvent::recording_policy_id)
+            .collect();
+        let mut series = self.series(&policy_ids);
         // A copy cached by an older version can lack an app that its link names.
         for event in self.events.iter_mut().filter(|event| event.app.is_none()) {
             event.app = super::meeting_app(&event.join_links);
@@ -291,6 +308,7 @@ impl CalendarCache {
                 groups.entry(key).or_default().push(ix);
             }
         }
+        let mut occurrences = None;
         let (mut meetings, mut dropped) = (Vec::new(), BTreeSet::new());
         for group in groups.into_values() {
             let events = &self.events;
@@ -303,29 +321,34 @@ impl CalendarCache {
             let (Some(listed), Some(&first)) = (listed, copies.first()) else {
                 continue;
             };
-            // Without an ID nothing shows that another event is a copy of this one.
-            let (key, id) = (
-                events[first].identity_key(),
-                events[first].recording_policy_id(),
-            );
-            let occurrence = (0..events.len()).filter(|&ix| {
-                ix == first
-                    || (id.is_some()
-                        && events[ix].identity_key() == key
-                        && events[ix].recording_policy_id() == id)
-            });
+            let complete = if let Some(id) = policy_ids[first].as_deref() {
+                let indices =
+                    occurrences.get_or_insert_with(|| Self::occurrence_indices(&policy_ids));
+                let key = events[first].identity_key();
+                indices[id]
+                    .iter()
+                    .copied()
+                    .filter(|&ix| events[ix].identity_key() == key)
+                    .eq(copies)
+            } else {
+                // Without an ID nothing shows that another event is a copy of this one.
+                copies.len() == 1
+            };
             let clear = |a: &usize| group.iter().all(|b| !events[*a].contradicts(&events[*b]));
-            if !occurrence.eq(copies) || !group.iter().all(clear) {
+            if !complete || !group.iter().all(clear) {
                 continue;
             }
             let mut event = events[listed].clone();
-            let Some(id) = event.recording_policy_id() else {
+            let Some(id) = &policy_ids[listed] else {
                 continue;
             };
-            let mut ids = vec![id];
-            for copy in group.iter().map(|ix| &events[*ix]) {
-                if let Some(id) = copy.recording_policy_id().filter(|id| !ids.contains(id)) {
-                    ids.push(id);
+            let mut ids = vec![id.clone()];
+            for &ix in &group {
+                let copy = &events[ix];
+                if let Some(id) = &policy_ids[ix]
+                    && !ids.contains(id)
+                {
+                    ids.push(id.clone());
                 }
                 // Also of a copy without an ID, which nothing finds any more.
                 if let Some(whole) = copy.series_policy_id() {
@@ -997,25 +1020,90 @@ mod tests {
         assert_eq!(join(None, &["https://example.invalid/j/1"]), None);
     }
 
+    fn source_event(integration: &str, id: &str, links: &[&str]) -> CalendarEvent {
+        let links: Vec<_> = links.iter().map(|link| link.to_string()).collect();
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "integration": integration,
+            "title": "Synthetic standup",
+            "start": "2026-11-30T13:00:00Z",
+            "end": "2026-11-30T13:30:00Z",
+            "app": crate::calendar::meeting_app(&links),
+            "join_links": links,
+            "ical_uid": (integration != "system-calendar").then_some(id),
+            "occurrence_id": "2026-11-30T13:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_untitled_copy_blocks_only_its_original_occurrence() {
+        let local = source_event("system-calendar", "shared", &[]);
+        let google = source_event("google", "shared", &[]);
+        let mut next = [local.clone(), google.clone()];
+        for event in &mut next {
+            event.start += TimeDelta::days(1);
+            event.end += TimeDelta::days(1);
+            event.occurrence_id = Some(event.start.to_rfc3339());
+        }
+        let id = |event: &CalendarEvent| event.recording_policy_id().unwrap();
+        let today_ids = [id(&local), id(&google)];
+        let next_ids = next.each_ref().map(id);
+        // Calendar order differs from group order. A copy outside either title
+        // group still names today's occurrence, even with a different UTC offset.
+        let mut cache = CalendarCache {
+            events: vec![
+                next[0].clone(),
+                google.clone(),
+                local.clone(),
+                next[1].clone(),
+            ],
+        };
+        let mut hidden = source_event("microsoft-graph", "shared", &[]);
+        hidden.title = None;
+        hidden.occurrence_id = Some("2026-11-30T14:00:00+01:00".into());
+        let mut ambiguous = cache.clone();
+        ambiguous.events.push(hidden.clone());
+        assert_eq!(ambiguous.join_sources().0, std::slice::from_ref(&next_ids));
+        assert_eq!(
+            ambiguous.events,
+            [next[0].clone(), google, local.clone(), hidden]
+        );
+
+        let (groups, series) = cache.join_sources();
+        assert_eq!(groups, [today_ids, next_ids]);
+        assert_eq!(cache.events, [next[0].clone(), local]);
+        for event in &cache.events {
+            let (ids, repeats) = series.ids(event);
+            assert_eq!(ids.len(), 2);
+            assert!(repeats);
+        }
+    }
+
+    #[test]
+    fn an_idless_provider_still_contributes_its_series_to_the_first_linked_local() {
+        let plain = source_event("system-calendar", "plain", &[]);
+        let first = source_event("system-calendar", "first", &["https://zoom.us/j/1"]);
+        let last = source_event("system-calendar", "last", &["https://zoom.us/j/1"]);
+        let mut provider = source_event("microsoft-graph", "copy", &[]);
+        provider.occurrence_id = None;
+        provider.series_id = Some("master".into());
+        let master = provider.series_policy_id().unwrap();
+        let ids = [&first, &plain, &last].map(|event| event.recording_policy_id().unwrap());
+        let mut cache = CalendarCache {
+            events: vec![plain, provider, first.clone(), last],
+        };
+        let (groups, series) = cache.join_sources();
+        assert_eq!(groups, [ids]);
+        assert_eq!(cache.events, std::slice::from_ref(&first));
+        let (whole, repeats) = series.ids(&first);
+        assert!(whole.contains(&master) && repeats);
+    }
+
     #[test]
     fn a_system_event_joins_only_the_one_provider_event_it_can_be() {
-        let event = |integration: &str, id: &str, links: &[&str]| -> CalendarEvent {
-            let links: Vec<_> = links.iter().map(|link| link.to_string()).collect();
-            serde_json::from_value(serde_json::json!({
-                "id": id,
-                "integration": integration,
-                "title": "Synthetic standup",
-                "start": "2026-11-30T13:00:00Z",
-                "end": "2026-11-30T13:30:00Z",
-                "app": crate::calendar::meeting_app(&links),
-                "join_links": links,
-                "ical_uid": (integration != "system-calendar").then_some(id),
-                "occurrence_id": "2026-11-30T13:00:00Z",
-            }))
-            .unwrap()
-        };
-        let mac = |links: &[&str]| event("system-calendar", "local", links);
-        let google = |links: &[&str]| event("google", "uid", links);
+        let mac = |links: &[&str]| source_event("system-calendar", "local", links);
+        let google = |links: &[&str]| source_event("google", "uid", links);
         let join = |events: &[&CalendarEvent]| {
             let events = events.iter().copied().cloned().collect();
             let mut cache = CalendarCache { events };
@@ -1089,9 +1177,9 @@ mod tests {
         }
         separate(&[&blank[0], &blank[1]]);
         // Never two events of one source, nor two providers' events.
-        let second = event("system-calendar", "second", &[zoom]);
+        let second = source_event("system-calendar", "second", &[zoom]);
         separate(&[&mac(&[zoom]), &second]);
-        let microsoft = |uid: &str, link: &str| event("microsoft-graph", uid, &[link]);
+        let microsoft = |uid: &str, link: &str| source_event("microsoft-graph", uid, &[link]);
         separate(&[&google(&[zoom]), &microsoft("other", zoom)]);
         // With a provider's event they are one meeting, listed under the one with a link.
         for (plain, linked, provider) in [
@@ -1103,7 +1191,7 @@ mod tests {
             assert_eq!((events.len(), events[0].join_links.len()), (1, 1));
             assert_eq!(ids, [every]);
         }
-        let other = event("system-calendar", "second", &[]);
+        let other = source_event("system-calendar", "second", &[]);
         let (events, ids) = join(&[&mac(&[]), &other, &google(&[zoom])]);
         assert_eq!(events[0].app.as_deref(), Some("zoom"));
         assert_eq!(ids, [[id(&mac(&[])), id(&other), id(&google(&[]))]]);
@@ -1118,7 +1206,7 @@ mod tests {
         separate(&[&mac(&[]), &google(&[zoom]), &microsoft("other", teams)]);
         // So do its two copies when they name two apps, or two of the Mac's meetings
         // that could both own the provider's event, in either order.
-        let linked = |link| event("system-calendar", "linked", &[link]);
+        let linked = |link| source_event("system-calendar", "linked", &[link]);
         for [a, b, c] in [
             [mac(&[]), google(&[zoom]), microsoft("uid", teams)],
             [google(&[]), mac(&[zoom]), linked(teams)],
