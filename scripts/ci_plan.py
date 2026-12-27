@@ -12,7 +12,8 @@ MAC = "macOS arm64 (clippy, tests)"
 WINDOWS = "Windows x86-64 MSVC (clippy and tests)"
 WINDOWS_RELEASE = "Windows x86-64 MSVC (release build)"
 COMMON = {
-    "Lock age, script tests and formatting",
+    "Plan and lock age",
+    "Script tests and formatting",
     "Linux arm64 container (no Metal, build, tests)",
     "Linux x64 container (no Metal, build, tests)",
     "BroScribe CI",

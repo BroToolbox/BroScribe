@@ -490,7 +490,10 @@ jobs:
           command -v shellcheck >/dev/null || { echo "shellcheck is required" >&2; exit 1; }
           shellcheck -x -P SCRIPTDIR scripts/*.sh packaging/linux/*.sh third_party/sherpa-onnx/*.sh
 
-      - name: Shipping-script tests, lock-file checks and formatting
+      - name: Lock-file publish age, yanked versions, checksums and sources
+        run: python3 scripts/check-publish-age.py Cargo.lock
+
+      - name: Shipping-script tests and formatting
         run: scripts/ci-preflight.sh
 
   build:
