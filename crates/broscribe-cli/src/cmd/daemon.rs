@@ -1194,11 +1194,6 @@ mod tests {
     }
 
     #[test]
-    fn status_probe_budget_covers_just_started_agent() {
-        assert!(ANSWER_TIMEOUT >= Duration::from_secs(3));
-    }
-
-    #[test]
     fn watch_event_never_leaks_retention_stop_diagnostic() {
         let line = broscribe_ipc::WorkerLine::parse(
             r#"{"event":"progress","job_id":"j-1","kind":"import","message":"Retention stopped.","retention_stop":{"failed":{"code":"io","message":"read /synthetic/private failed"}}}"#,

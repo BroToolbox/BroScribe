@@ -4023,14 +4023,24 @@ mod tests {
         assert!(dismissed_at(&lib, &s, 1));
     }
 
-    #[gpui::test]
-    fn single_undo_dismiss_survives_library_busy_until_expiry_or_stale(cx: &mut TestAppContext) {
+    // Exercise the real writer lock without waiting for the normal retry budget.
+    pub(super) fn open_busy_review(
+        cx: &mut TestAppContext,
+        prepare: impl FnOnce(&Library, &Synthetic),
+    ) -> (
+        WindowHandle<ReviewView>,
+        Entity<AppState>,
+        Library,
+        Synthetic,
+        tempfile::TempDir,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| cx.bind_keys(crate::ui::keymap::key_bindings(cx)));
         let library = Library::open(dir.path().join("lib"))
             .unwrap()
             .with_lock_wait(std::time::Duration::ZERO);
         let s = fixtures::seed(&library);
+        prepare(&library, &s);
         let lib = library.clone();
         let app = cx.new(|cx| {
             AppState::new(
@@ -4053,6 +4063,12 @@ mod tests {
             |window, cx| ReviewView::new(app, window, cx)
         });
         cx.run_until_parked();
+        (window, app, lib, s, dir)
+    }
+
+    #[gpui::test]
+    fn single_undo_dismiss_survives_library_busy_until_expiry_or_stale(cx: &mut TestAppContext) {
+        let (window, _app, lib, s, _dir) = open_busy_review(cx, |_, _| {});
 
         window
             .update(cx, |view, _, cx| view.dismiss_selected(cx))

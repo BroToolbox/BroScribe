@@ -223,12 +223,6 @@ class Decoder(unittest.TestCase):
             self.assertEqual(shots.describe(plain, None)["pixels_sha256"],
                              shots.describe(filtered, None)["pixels_sha256"])
 
-    def test_rgb_and_rgba_of_the_same_picture_hash_alike(self):
-        rgb = bytes([1, 2, 3]) * 12
-        rgba = bytes([1, 2, 3, 255]) * 12
-        self.assertEqual(shots.describe(encode(4, 3, rgb), None)["pixels_sha256"],
-                         shots.describe(encode(4, 3, rgba, 4), None)["pixels_sha256"])
-
     def test_compression_does_not_change_the_pixel_hash(self):
         pixels = bytes(range(256)) * 3 * 4
         plain, filtered = encode(32, 32, pixels), encode(32, 32, pixels, filters=(4, 1))

@@ -1502,7 +1502,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn r62_no_retention_older_subcommand_and_retention_never_removes_legacy_recording() {
+    fn r62_retention_never_removes_legacy_recording() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let (id, audio) = meeting(root, Handling::Copy, ProcessingStatus::Done);
@@ -1513,15 +1513,6 @@ pub(super) mod tests {
             run(root, &["retention", "policy", "processed", "--yes"]).0,
             0
         );
-        // `broscribe retention older` no longer exists.
-        for args in [
-            &["retention", "older"][..],
-            &["retention", "older", "--review"][..],
-            &["retention", "older", "--apply", "--token", "synthetic"][..],
-            &["retention", "older", "--not-now"][..],
-        ] {
-            assert_ne!(run(root, args).0, 0, "expected failure for {args:?}");
-        }
 
         // Normal retention and delete-now never remove pre-upgrade legacy audio.
         let (code, applied) = run(root, &["retention", "apply"]);

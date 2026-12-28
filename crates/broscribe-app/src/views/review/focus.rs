@@ -2380,12 +2380,12 @@ mod tests {
         fn identify_undo_restores_checked_meetings_after_a_writer_lock_failure(
             cx: &mut TestAppContext,
         ) {
-            use super::super::super::tests::open_review_with;
+            use super::super::super::tests::open_busy_review;
             use broscribe_core::queue::{ENRICH_KIND, Queue};
             use broscribe_core::schema::{GroupOrigin, Source, SpeakerGroup};
             let extra: [MeetingId; 3] = std::array::from_fn(|_| MeetingId::random());
             let earlier = broscribe_core::schema::now() - chrono::Duration::days(1);
-            let (window, app, lib, fixture, _dir) = open_review_with(cx, |lib, fixture| {
+            let (window, app, lib, fixture, _dir) = open_busy_review(cx, |lib, fixture| {
                 let mut first = lib.load_meeting(&fixture.meeting).unwrap();
                 fixtures::set_voice(&mut first, 1, &[1., 0.]);
                 first.speakers[0].talk_s = 45.;

@@ -1131,7 +1131,10 @@ async fn record_live_disabled_identity_keeps_track_only_preview() {
 #[tokio::test]
 async fn record_live_speakers_loading_is_reported_until_ready() {
     let settings = quick_settings();
-    let period_ms: u64 = 20;
+    // A loaded runner can take over 100 ms to wake from a 20 ms sleep.
+    // Keep progress frequent relative to the watchdog without accumulating
+    // dozens of scheduling delays before the worker can announce Ready.
+    let period_ms: u64 = 100;
     let limit_ms = (settings.progress_timeout_s * 1000.0).ceil() as u64;
     let poll_ms = fast_supervise().config_poll.as_millis() as u64;
     let target_ms = (limit_ms * 7 / 4).max(limit_ms + 2 * poll_ms);
@@ -1143,7 +1146,7 @@ async fn record_live_speakers_loading_is_reported_until_ready() {
         embedder: "e".into(),
         elapsed_ms: 1,
     });
-    // Loading lines every 20 ms well past `progress_timeout_s + 2 * poll`:
+    // Loading lines every 100 ms well past `progress_timeout_s + 2 * poll`:
     // signs of life, so the watchdog does not kill the worker.
     let fixture = TimingWorker::new();
     let worker = fixture.command(&[

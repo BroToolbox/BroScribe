@@ -274,7 +274,8 @@ mod tests {
     /// The id of the focused element, as assistive technology gets it.
     fn focused(visual: &mut VisualTestContext) -> String {
         visual.update(|window, cx| {
-            draw_and_read(window, cx);
+            window.activate_a11y_for_tests();
+            window.draw(cx).clear(cx);
             let tree: serde_json::Value =
                 serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
             let focus = tree["gpui_focus"].as_str().unwrap_or_default();
@@ -479,19 +480,24 @@ mod tests {
         let cli = dir.path().join("synthetic-cli");
         let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         let mut missing = Vec::new();
-        for option in search_options(Locale::EnUs).iter() {
-            let (page, heading) = search_result(&option.value).unwrap();
+        let results: Vec<_> = search_options(Locale::EnUs)
+            .iter()
+            .map(|option| search_result(&option.value).unwrap())
+            .collect();
+        for page in SettingsPage::ALL {
             view.update_in(visual, |view, window, cx| view.set_page(page, window, cx));
             for state in ["opened", "read"] {
                 visual.update(|window, cx| {
-                    let id = heading_of((page, heading));
                     let tree = draw_and_read(window, cx);
-                    if tree
-                        .all(id)
-                        .first()
-                        .is_none_or(|node| tree.nodes[*node].role != "Heading")
-                    {
-                        missing.push((id, state));
+                    for &result in results.iter().filter(|(target, _)| *target == page) {
+                        let id = heading_of(result);
+                        if tree
+                            .all(id)
+                            .first()
+                            .is_none_or(|node| tree.nodes[*node].role != "Heading")
+                        {
+                            missing.push((id, state));
+                        }
                     }
                 });
                 visual.run_until_parked();

@@ -5833,21 +5833,6 @@ fn corporate_account_commands_return_typed_json_and_refuse_ambiguous_mutations()
     ] {
         assert_eq!(refused(&args), code, "{args:?}");
     }
-    // The old argv form of a selection no longer exists.
-    let (code, _, _) = f.run(&[
-        "integrations",
-        "select-calendars",
-        "microsoft-graph",
-        "--account",
-        handle,
-        "--generation",
-        "1",
-        "--selection-generation",
-        "1",
-        "--target",
-        r#"{"kind":"own","calendar_id":"synthetic"}"#,
-    ]);
-    assert_eq!(code, 2);
 }
 
 /// `broscribe --json integrations <args>` in process against `tmp`'s

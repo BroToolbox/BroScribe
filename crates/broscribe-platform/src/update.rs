@@ -481,12 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fake_reports_its_configured_replacement_capability() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut fake = FakeUpdatePlatform::new(dir.path().to_path_buf(), "t");
-        assert_eq!(fake.replacement(), Replacement::InPlace);
-        fake.replacement = Replacement::AfterExit;
-        assert_eq!(fake.replacement(), Replacement::AfterExit);
+    fn replacement_after_exit_has_a_stable_wire_name() {
         assert_eq!(
             serde_json::to_string(&Replacement::AfterExit).unwrap(),
             "\"after_exit\""

@@ -2544,6 +2544,7 @@ fn helper_clip(value: Value, cache_dir: &Path) -> Result<Clip, SetupCause> {
 /// (`MacDeviceInfo::request_permission`); the app waits longer, so a slow
 /// answer is not reported as an error.
 const PERMISSION_WAIT: Duration = Duration::from_secs(130);
+const _: () = assert!(PERMISSION_WAIT.as_secs() > 120);
 /// A permission status read prompts nobody and answers at once.
 const PERMISSION_STATUS_WAIT: Duration = Duration::from_secs(5);
 
@@ -8778,12 +8779,6 @@ mod tests {
             .unwrap();
         assert!(!closed.get());
         assert!(!args_log(dir.path()).contains("set-key"));
-    }
-
-    #[test]
-    fn permission_wait_outlasts_helper_prompt() {
-        // The helper waits up to 120 s for the user's answer.
-        const { assert!(PERMISSION_WAIT.as_secs() > 120) };
     }
 
     /// The Voice step refuses, before anything runs, a typed name the

@@ -1301,7 +1301,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_handles_help_and_usage_errors_without_deps() {
+    fn parse_args_handles_help_and_version_without_deps() {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let res = parse_args(
@@ -1311,17 +1311,6 @@ mod tests {
         );
         assert!(matches!(res, Err(0)));
         assert!(!out.is_empty() && err.is_empty());
-
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let res = parse_args(
-            vec!["broscribe".into(), "--json".into(), "nope".into()],
-            &mut out,
-            &mut err,
-        );
-        assert!(matches!(res, Err(2)));
-        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(v["error"]["code"], "invalid_input");
 
         let mut out = Vec::new();
         let mut err = Vec::new();

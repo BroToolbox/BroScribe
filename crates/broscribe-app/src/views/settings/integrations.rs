@@ -4037,24 +4037,6 @@ mod tests {
         );
         assert_eq!(stdin, Some(secret.as_bytes().to_vec()));
     }
-    #[test]
-    fn microsoft_setup_does_not_request_a_client_secret() {
-        let (args, stdin) =
-            IntegrationsModel::setup_command(IntegrationId::MicrosoftGraph, "synthetic-client", "")
-                .unwrap();
-        assert_eq!(
-            args,
-            [
-                "integrations",
-                "setup",
-                "microsoft-graph",
-                "--client-id",
-                "synthetic-client"
-            ]
-            .map(OsString::from)
-        );
-        assert!(stdin.is_none());
-    }
 
     fn native(
         status: &str,

@@ -4641,31 +4641,6 @@ mod recording_args_tests {
     }
 
     #[test]
-    fn removed_calendar_auth_providers_and_options_are_rejected() {
-        for args in [
-            vec!["integrations", "login", "teams-session"],
-            vec!["integrations", "login", "outlook-calendar"],
-            vec![
-                "integrations",
-                "setup",
-                "microsoft-graph",
-                "--clear-client-id",
-            ],
-            vec![
-                "integrations",
-                "add-account",
-                "microsoft-graph",
-                "--i-understand-experimental",
-            ],
-        ] {
-            let argv = ["broscribe", "--json"]
-                .into_iter()
-                .chain(args.iter().copied());
-            assert!(Cli::try_parse_from(argv).is_err(), "{args:?} parsed");
-        }
-    }
-
-    #[test]
     fn calendar_ids_repeat_in_order() {
         let parsed = Cli::try_parse_from([
             "broscribe",

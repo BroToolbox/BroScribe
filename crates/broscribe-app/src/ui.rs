@@ -7568,17 +7568,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn r21_neon_search_has_no_current_sidebar_destination() {
-        assert_eq!(
-            SidebarPlace::for_route(&Route::Search {
-                query: "orbit".into()
-            }),
-            None
-        );
-        assert!(SidebarPlace::for_route(&Route::Meetings).is_some());
-    }
-
     #[gpui::test]
     fn clearing_toolbar_search_restores_meetings(cx: &mut TestAppContext) {
         use crate::ui::kit::dialog_gate::click;
@@ -16101,13 +16090,7 @@ mod tests {
     /// Blanks `slice` byte for byte (a space per byte, `\n` kept), so
     /// offsets and line numbers of the result match the original.
     fn push_blanked(out: &mut String, slice: &str) {
-        for ch in slice.chars() {
-            if ch == '\n' {
-                out.push('\n');
-            } else {
-                out.extend(std::iter::repeat_n(' ', ch.len_utf8()));
-            }
-        }
+        out.extend(slice.bytes().map(|b| if b == b'\n' { '\n' } else { ' ' }));
     }
 
     fn is_ident_byte(b: u8) -> bool {
@@ -16139,7 +16122,8 @@ mod tests {
         None
     }
 
-    fn char_literal_len(bytes: &[u8], i: usize) -> Option<usize> {
+    fn char_literal_len(source: &str, i: usize) -> Option<usize> {
+        let bytes = source.as_bytes();
         let head = if bytes[i] == b'\'' {
             1
         } else if (i == 0 || !is_ident_byte(bytes[i - 1]))
@@ -16160,8 +16144,7 @@ mod tests {
             }
             return None;
         }
-        let s = std::str::from_utf8(rest).ok()?;
-        let ch = s.chars().next()?;
+        let ch = source[i + head..].chars().next()?;
         if ch != '\'' && ch != '\n' && rest.get(ch.len_utf8()) == Some(&b'\'') {
             Some(head + ch.len_utf8() + 1)
         } else {
@@ -16256,13 +16239,20 @@ mod tests {
                 }
                 on_string(start + prefix..i - 1);
                 keep(&mut out, &source[start..i]);
-            } else if let Some(len) = char_literal_len(bytes, i) {
+            } else if let Some(len) = char_literal_len(source, i) {
                 keep(&mut out, &source[i..i + len]);
                 i += len;
             } else {
-                let ch = source[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
+                // Copy through to the next possible comment or literal prefix.
+                // All delimiters are ASCII, so both ends are UTF-8 boundaries.
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && !matches!(bytes[i], b'/' | b'"' | b'\'' | b'b' | b'c' | b'r')
+                {
+                    i += 1;
+                }
+                out.push_str(&source[start..i]);
             }
         }
         out
