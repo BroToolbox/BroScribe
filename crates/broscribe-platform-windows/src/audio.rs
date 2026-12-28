@@ -188,7 +188,16 @@ impl MicCapture for WinMicCapture {
             }))
         })
     }
-    fn start(&self, device: Option<&str>, mut sink: MicSink) -> Result<Box<dyn CaptureSession>> {
+    fn start(&self, device: Option<&str>, sink: MicSink) -> Result<Box<dyn CaptureSession>> {
+        self.start_with_meter(device, sink, None)
+    }
+
+    fn start_with_meter(
+        &self,
+        device: Option<&str>,
+        mut sink: MicSink,
+        meter: Option<broscribe_platform::InputMeter>,
+    ) -> Result<Box<dyn CaptureSession>> {
         let selected = device.map(str::to_owned);
         start_worker("broscribe-wasapi-mic", move |state, ready| {
             let _com = crate::Com::new()?;
@@ -213,7 +222,7 @@ impl MicCapture for WinMicCapture {
             let clock = HostClock::new()?;
             macro_rules! stream {
                 ($t:ty) => {
-                    mic_stream::<$t>(&device, &config, ring.clone(), state.clone())?
+                    mic_stream::<$t>(&device, &config, ring.clone(), state.clone(), meter, clock)?
                 };
             }
             let stream = match supported.sample_format() {
@@ -296,6 +305,8 @@ fn mic_stream<T>(
     config: &cpal::StreamConfig,
     ring: Arc<TimedRing>,
     state: Arc<State>,
+    meter: Option<broscribe_platform::InputMeter>,
+    clock: HostClock,
 ) -> Result<cpal::Stream>
 where
     T: cpal::SizedSample,
@@ -303,12 +314,22 @@ where
 {
     let channels = usize::from(config.channels);
     let rate = config.sample_rate;
+    let mut meter = meter
+        .map(|m| m.prepare(config.channels, rate))
+        .transpose()?;
     device
         .build_input_stream(
             *config,
             move |data: &[T], info: &cpal::InputCallbackInfo| {
                 let time =
                     (info.timestamp().capture.as_nanos() / 100).min(u128::from(u64::MAX)) as u64;
+                if let Some(meter) = &mut meter {
+                    meter.observe(
+                        data,
+                        clock.instant(time),
+                        <f32 as cpal::FromSample<T>>::from_sample_,
+                    );
+                }
                 ring.push(data.len() / channels, time, rate, |frame| {
                     data[frame * channels..(frame + 1) * channels]
                         .iter()

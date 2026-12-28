@@ -243,6 +243,25 @@ pub enum SystemCalendarAction {
     Disconnect,
 }
 
+/// Optional per-input peaks in a microphone check reply. Missing in older
+/// agents. Reject the entire list on a bad entry to keep channel numbers stable.
+pub fn sample_channel_peaks(reply: &Value) -> Vec<f32> {
+    let Some(peaks) = reply["channel_peaks_dbfs"].as_array() else {
+        return Vec::new();
+    };
+    if peaks.len() > usize::from(u16::MAX) {
+        return Vec::new();
+    }
+    peaks
+        .iter()
+        .map(|value| {
+            let db = value.as_f64()? as f32;
+            db.is_finite().then_some(db)
+        })
+        .collect::<Option<_>>()
+        .unwrap_or_default()
+}
+
 /// A request's method and parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
@@ -2575,6 +2594,15 @@ mod extension_tests {
             );
         }
         assert!(!Call::RecordStatus.is_install_admission());
+    }
+
+    #[test]
+    fn sample_channel_peaks_never_renumber_inputs() {
+        use serde_json::json;
+
+        for reply in [json!({}), json!({"channel_peaks_dbfs": [-6, null, -8]})] {
+            assert!(sample_channel_peaks(&reply).is_empty());
+        }
     }
 
     #[test]

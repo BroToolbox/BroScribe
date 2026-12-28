@@ -3,7 +3,8 @@
 //! The app uses `MicCapture` for voice enrollment and setup. The agent detects
 //! meetings with `MicUsageMonitor` and records mic and system audio separately.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::Result;
@@ -136,6 +137,104 @@ pub fn levels(samples: &[f32]) -> (f32, f32) {
 /// real-time audio thread).
 pub type MicSink = Box<dyn FnMut(MicChunk) + Send>;
 
+/// Peak levels for one microphone test, before mixing or resampling.
+/// Clones share a single stream. No audio samples are retained.
+#[derive(Clone)]
+pub struct InputMeter {
+    peaks: Arc<OnceLock<Vec<AtomicU32>>>,
+    epoch: Option<Instant>,
+    limit: Duration,
+}
+
+impl InputMeter {
+    /// The agent places timed chunks on a timeline starting at `epoch`.
+    /// In-process checks take the first `limit` worth of frames instead.
+    pub fn new(limit: Duration, epoch: Option<Instant>) -> Self {
+        Self {
+            peaks: Arc::default(),
+            epoch,
+            limit,
+        }
+    }
+
+    /// Bind one writer to the actual stream before starting its audio callback.
+    pub fn prepare(&self, channels: u16, rate: u32) -> Result<InputPeaks> {
+        if channels == 0 || rate == 0 {
+            return Err(crate::Error::InvalidInput("empty microphone format".into()));
+        }
+        self.peaks
+            .set(
+                (0..channels)
+                    .map(|_| AtomicU32::new(f32::NAN.to_bits()))
+                    .collect(),
+            )
+            .map_err(|_| crate::Error::Internal("microphone meter already in use".into()))?;
+        Ok(InputPeaks {
+            meter: self.clone(),
+            maxima: vec![0.0; usize::from(channels)],
+            remaining: (self.limit.as_secs_f64() * f64::from(rate)) as usize,
+            rate,
+        })
+    }
+
+    /// No complete frame means no reading. Digital silence has a real floor.
+    pub fn peaks_dbfs(&self) -> Vec<f32> {
+        let Some(peaks) = self.peaks.get() else {
+            return Vec::new();
+        };
+        peaks
+            .iter()
+            .map(|peak| {
+                let amplitude = f32::from_bits(peak.load(Ordering::Acquire));
+                amplitude
+                    .is_finite()
+                    .then(|| 20.0 * amplitude.max(1e-9).log10())
+            })
+            .collect::<Option<_>>()
+            .unwrap_or_default()
+    }
+}
+
+/// Single callback writer. No allocation, locks or logarithms on the audio thread.
+pub struct InputPeaks {
+    meter: InputMeter,
+    maxima: Vec<f32>,
+    remaining: usize,
+    rate: u32,
+}
+
+impl InputPeaks {
+    pub fn observe<T: Copy>(&mut self, data: &[T], at: Option<Instant>, sample: impl Fn(T) -> f32) {
+        let channels = self.maxima.len();
+        let frames = data.len() / channels;
+        let (start, end) = if let (Some(epoch), Some(at)) = (self.meter.epoch, at) {
+            let offset = |time: Instant| {
+                (time.saturating_duration_since(at).as_secs_f64() * f64::from(self.rate)).round()
+                    as usize
+            };
+            (offset(epoch), offset(epoch + self.meter.limit).min(frames))
+        } else {
+            let take = self.remaining.min(frames);
+            self.remaining -= take;
+            (0, take)
+        };
+        if start >= end {
+            return;
+        }
+        for frame in data[start * channels..end * channels].chunks_exact(channels) {
+            for (max, &raw) in self.maxima.iter_mut().zip(frame) {
+                let value = sample(raw);
+                if value.is_finite() {
+                    *max = max.max(value.abs());
+                }
+            }
+        }
+        for (peak, max) in self.meter.peaks.get().unwrap().iter().zip(&self.maxima) {
+            peak.store(max.to_bits(), Ordering::Release);
+        }
+    }
+}
+
 /// Microphone capture.
 pub trait MicCapture: Send + Sync {
     /// Input devices; may be empty.
@@ -147,6 +246,17 @@ pub trait MicCapture: Send + Sync {
     /// channel sender inside it disconnects; [`CaptureSession::failure`] then
     /// says why.
     fn start(&self, device: Option<&str>, sink: MicSink) -> Result<Box<dyn CaptureSession>>;
+
+    /// As `start`, with optional per-input peaks for the setup check. Sources
+    /// that only supply mono chunks leave the meter empty.
+    fn start_with_meter(
+        &self,
+        device: Option<&str>,
+        sink: MicSink,
+        _meter: Option<InputMeter>,
+    ) -> Result<Box<dyn CaptureSession>> {
+        self.start(device, sink)
+    }
 }
 
 /// A running capture. Dropping it without `stop` also stops capture.
@@ -194,6 +304,66 @@ pub trait MicUsageMonitor: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_meter_keeps_channel_order_before_phase_cancellation() {
+        let meter = InputMeter::new(Duration::from_secs(2), None);
+        assert!(meter.peaks_dbfs().is_empty());
+        let mut writer = meter.prepare(2, 48_000).unwrap();
+        assert!(meter.peaks_dbfs().is_empty());
+        writer.observe(&[0.5, -0.5], None, |s| s);
+        let stereo = meter.peaks_dbfs();
+        assert_eq!(stereo.len(), 2);
+        assert!(stereo.iter().all(|db| (db + 6.02).abs() < 0.01));
+        // A later block only raises the second peak. A partial frame is ignored.
+        writer.observe(&[f32::NAN, 1.0, 1.0], None, |s| s);
+        assert_eq!(meter.peaks_dbfs(), [stereo[0], 0.0]);
+        assert!(meter.prepare(1, 48_000).is_err());
+    }
+
+    #[test]
+    fn input_meter_excludes_samples_outside_the_check() {
+        let epoch = Instant::now();
+        for start in [None, Some(epoch)] {
+            let meter = InputMeter::new(Duration::from_millis(2), start);
+            let mut writer = meter.prepare(2, 1_000).unwrap();
+            if let Some(at) = start {
+                writer.observe(
+                    &[1., 1., 0., 0.],
+                    Some(at - Duration::from_millis(1)),
+                    |s| s,
+                );
+            } else {
+                writer.observe(&[0., 0.], None, |s| s);
+            }
+            writer.observe(
+                &[0., 0.5, 1., 1.],
+                start.map(|t| t + Duration::from_millis(1)),
+                |s| s,
+            );
+            let levels = meter.peaks_dbfs();
+            assert!(levels[0] < -170. && (levels[1] + 6.02).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn input_meter_tracks_the_second_input_of_eight() {
+        let meter = InputMeter::new(Duration::from_secs(2), None);
+        assert!(meter.prepare(0, 16_000).is_err());
+        let mut writer = meter.prepare(8, 16_000).unwrap();
+        let mut frames = [0i16; 16];
+        frames[9] = i16::MIN;
+        writer.observe(&frames, None, |s| f32::from(s) / 32768.0);
+        let peaks = meter.peaks_dbfs();
+        assert_eq!(peaks.len(), 8);
+        for (i, db) in peaks.iter().enumerate() {
+            if i == 1 {
+                assert_eq!(*db, 0.0)
+            } else {
+                assert!(*db < -170.0)
+            }
+        }
+    }
 
     #[test]
     fn levels_of_known_signals() {

@@ -322,6 +322,7 @@ struct Captured {
     /// `None`: the default input.
     device_id: Option<String>,
     device_name: Option<String>,
+    channel_peaks_dbfs: Vec<f32>,
     /// Recorded by BroScribe Agent under its own microphone grant.
     by_agent: bool,
 }
@@ -444,7 +445,15 @@ fn capture(ctx: &Ctx<'_>, device: Option<&str>, seconds: f64, purpose: &str) -> 
         config.audio.pinned_mic.as_deref(),
     )
     .map(|d| d.id);
-    capture_here(ctx, device.map(str::to_owned).or(pinned), seconds, &cancel)
+    let meter = (purpose == "audio_check")
+        .then(|| broscribe_platform::InputMeter::new(Duration::from_secs_f64(seconds), None));
+    capture_here(
+        ctx,
+        device.map(str::to_owned).or(pinned),
+        seconds,
+        &cancel,
+        meter,
+    )
 }
 
 /// `capture_sample` on the running agent; a cancel stops and discards it
@@ -514,6 +523,7 @@ fn capture_by_agent(
         samples,
         device_id: value["device_id"].as_str().map(str::to_owned),
         device_name: value["device_name"].as_str().map(str::to_owned),
+        channel_peaks_dbfs: broscribe_ipc::protocol::sample_channel_peaks(&value),
         by_agent: true,
     })
 }
@@ -525,6 +535,7 @@ fn capture_here(
     device: Option<String>,
     seconds: f64,
     cancel: &CancelToken,
+    meter: Option<broscribe_platform::InputMeter>,
 ) -> Result<Captured> {
     let mic = ctx.deps.mic.as_ref();
     let devices = mic.devices()?;
@@ -534,11 +545,12 @@ fn capture_here(
     }
     .map(|d| d.name.clone());
     let (tx, rx) = mpsc::channel::<MicChunk>();
-    let session = mic.start(
+    let session = mic.start_with_meter(
         device.as_deref(),
         Box::new(move |chunk| {
             let _ = tx.send(chunk);
         }),
+        meter.clone(),
     )?;
     let device_name = session.device_name().or(listed);
     let rate = session.sample_rate();
@@ -575,6 +587,7 @@ fn capture_here(
         samples: resample(&raw, rate, TARGET_RATE),
         device_id: device,
         device_name,
+        channel_peaks_dbfs: meter.map(|m| m.peaks_dbfs()).unwrap_or_default(),
         by_agent: false,
     })
 }
@@ -1806,12 +1819,23 @@ pub(super) fn mic_test(ctx: &mut Ctx<'_>) -> Result<()> {
     };
     let samples = captured.as_ref().map_or(&[][..], |c| c.samples.as_slice());
     let (status, peak) = broscribe_platform::mic_check(samples);
+    let peaks = captured
+        .as_ref()
+        .filter(|c| !c.samples.is_empty())
+        .map_or(&[][..], |c| c.channel_peaks_dbfs.as_slice());
     ctx.emit(
         json!({"status": status, "peak_dbfs": peak, "seconds": 2,
+            "channel_peaks_dbfs": peaks,
             "device_id": captured.as_ref().and_then(|c| c.device_id.as_deref()),
             "device_name": captured.as_ref().and_then(|c| c.device_name.as_deref()),
         }),
-        |out| writeln!(out, "Microphone check: {}.", status.replace('_', " ")),
+        |out| {
+            writeln!(out, "Microphone check: {}.", status.replace('_', " "))?;
+            for (i, db) in peaks.iter().enumerate() {
+                writeln!(out, "  Channel {} peak: {db:.1} dBFS", i + 1)?;
+            }
+            Ok(())
+        },
     )
 }
 
@@ -1838,6 +1862,7 @@ mod tests {
             samples: Vec::new(),
             device_id: id.map(str::to_owned),
             device_name: Some(name.into()),
+            channel_peaks_dbfs: Vec::new(),
             by_agent: false,
         };
         let first = capture(None, "Built-in");

@@ -111,6 +111,15 @@ impl MicCapture for MacMicCapture {
     }
 
     fn start(&self, device: Option<&str>, sink: MicSink) -> Result<Box<dyn CaptureSession>> {
+        self.start_with_meter(device, sink, None)
+    }
+
+    fn start_with_meter(
+        &self,
+        device: Option<&str>,
+        sink: MicSink,
+        meter: Option<broscribe_platform::InputMeter>,
+    ) -> Result<Box<dyn CaptureSession>> {
         let host = cpal::default_host();
         let follows_default = device.is_none();
         let device = Self::find_device(&host, device)?;
@@ -123,7 +132,6 @@ impl MicCapture for MacMicCapture {
             .default_input_config()
             .map_err(|e| audio_err("reading the input configuration", e))?;
         let sample_rate = config.sample_rate();
-        let channels = usize::from(config.channels()).max(1);
         let ring = Arc::new(TimedRing::new(sample_rate as usize * RING_SECONDS));
         // Initialize the shared mach-to-Instant mapping outside the callback.
         let _ = crate::tap::host_instant(crate::tap::current_host_ticks());
@@ -136,13 +144,13 @@ impl MicCapture for MacMicCapture {
         let stream_config = config.config();
         let stream = match config.sample_format() {
             SampleFormat::F32 => {
-                build::<f32>(&device, stream_config, channels, ring.clone(), on_error)
+                build::<f32>(&device, stream_config, ring.clone(), meter, on_error)
             }
             SampleFormat::I16 => {
-                build::<i16>(&device, stream_config, channels, ring.clone(), on_error)
+                build::<i16>(&device, stream_config, ring.clone(), meter, on_error)
             }
             SampleFormat::U16 => {
-                build::<u16>(&device, stream_config, channels, ring.clone(), on_error)
+                build::<u16>(&device, stream_config, ring.clone(), meter, on_error)
             }
             other => {
                 return Err(Error::Unsupported(format!(
@@ -176,14 +184,18 @@ impl MicCapture for MacMicCapture {
 fn build<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    channels: usize,
     ring: Arc<TimedRing>,
+    meter: Option<broscribe_platform::InputMeter>,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
+    let mut meter = meter
+        .map(|m| m.prepare(config.channels, config.sample_rate))
+        .transpose()?;
+    let channels = usize::from(config.channels).max(1);
     let scale = 1.0 / channels as f32;
     device
         .build_input_stream::<T, _, _>(
@@ -197,6 +209,14 @@ where
                     .capture
                     .as_nanos()
                     .min(u128::from(u64::MAX)) as u64;
+                if let Some(meter) = &mut meter {
+                    let ticks = unsafe { objc2_core_audio::AudioConvertNanosToHostTime(host_ns) };
+                    meter.observe(
+                        data,
+                        crate::tap::checked_host_instant(ticks),
+                        f32::from_sample_,
+                    );
+                }
                 ring.push(frames, host_ns, |i| {
                     let frame = &data[i * channels..(i + 1) * channels];
                     frame.iter().map(|&s| f32::from_sample_(s)).sum::<f32>() * scale
@@ -234,7 +254,7 @@ fn spawn_worker(
                 while let Some(host_ns) = ring.pop(&mut samples) {
                     let ticks = unsafe { objc2_core_audio::AudioConvertNanosToHostTime(host_ns) };
                     let mut chunk = MicChunk::new(std::mem::take(&mut samples), sample_rate);
-                    chunk.host_time = Some(crate::tap::host_instant(ticks));
+                    chunk.host_time = crate::tap::checked_host_instant(ticks);
                     sink(chunk);
                 }
                 let dropped = ring.dropped();
