@@ -14,7 +14,8 @@ use std::time::Duration;
 use broscribe_platform::capture::XrunThrottle;
 use broscribe_platform::devices::collect_devices;
 use broscribe_platform::{
-    AudioDevice, CaptureSession, Error, MicCapture, MicChunk, MicSink, Result,
+    AudioDevice, CaptureSession, Error, InputChannel, MicCapture, MicChunk, MicInput, MicOptions,
+    MicSink, Result,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
@@ -111,14 +112,14 @@ impl MicCapture for MacMicCapture {
     }
 
     fn start(&self, device: Option<&str>, sink: MicSink) -> Result<Box<dyn CaptureSession>> {
-        self.start_with_meter(device, sink, None)
+        self.start_with_options(device, sink, MicOptions::default())
     }
 
-    fn start_with_meter(
+    fn start_with_options(
         &self,
         device: Option<&str>,
         sink: MicSink,
-        meter: Option<broscribe_platform::InputMeter>,
+        options: MicOptions,
     ) -> Result<Box<dyn CaptureSession>> {
         let host = cpal::default_host();
         let follows_default = device.is_none();
@@ -132,6 +133,9 @@ impl MicCapture for MacMicCapture {
             .default_input_config()
             .map_err(|e| audio_err("reading the input configuration", e))?;
         let sample_rate = config.sample_rate();
+        let stream_config = config.config();
+        let input = options.prepare(device_id.as_deref(), stream_config.channels, sample_rate)?;
+        let channel = input.channel;
         let ring = Arc::new(TimedRing::new(sample_rate as usize * RING_SECONDS));
         // Initialize the shared mach-to-Instant mapping outside the callback.
         let _ = crate::tap::host_instant(crate::tap::current_host_ticks());
@@ -141,16 +145,15 @@ impl MicCapture for MacMicCapture {
             let failure = failure.clone();
             move |e: cpal::Error| failure.record_stream_error(&e)
         };
-        let stream_config = config.config();
         let stream = match config.sample_format() {
             SampleFormat::F32 => {
-                build::<f32>(&device, stream_config, ring.clone(), meter, on_error)
+                build::<f32>(&device, stream_config, ring.clone(), input, on_error)
             }
             SampleFormat::I16 => {
-                build::<i16>(&device, stream_config, ring.clone(), meter, on_error)
+                build::<i16>(&device, stream_config, ring.clone(), input, on_error)
             }
             SampleFormat::U16 => {
-                build::<u16>(&device, stream_config, ring.clone(), meter, on_error)
+                build::<u16>(&device, stream_config, ring.clone(), input, on_error)
             }
             other => {
                 return Err(Error::Unsupported(format!(
@@ -169,6 +172,7 @@ impl MicCapture for MacMicCapture {
             .as_ref()
             .and_then(|_| RouteObserver::start());
         Ok(Box::new(MacCaptureSession {
+            channel,
             stream: Some(stream),
             worker: Some(worker),
             stop,
@@ -185,16 +189,14 @@ fn build<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     ring: Arc<TimedRing>,
-    meter: Option<broscribe_platform::InputMeter>,
+    input: MicInput,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
-    let mut meter = meter
-        .map(|m| m.prepare(config.channels, config.sample_rate))
-        .transpose()?;
+    let MicInput { channel, mut meter } = input;
     let channels = usize::from(config.channels).max(1);
     let scale = 1.0 / channels as f32;
     device
@@ -219,7 +221,7 @@ where
                 }
                 ring.push(frames, host_ns, |i| {
                     let frame = &data[i * channels..(i + 1) * channels];
-                    frame.iter().map(|&s| f32::from_sample_(s)).sum::<f32>() * scale
+                    channel.mono(frame, f32::from_sample_, |sum| sum * scale)
                 });
             },
             on_error,
@@ -425,6 +427,7 @@ impl RouteObserver {
 }
 
 struct MacCaptureSession {
+    channel: InputChannel,
     stream: Option<cpal::Stream>,
     worker: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
@@ -460,6 +463,10 @@ impl MacCaptureSession {
 }
 
 impl CaptureSession for MacCaptureSession {
+    fn input_channel(&self) -> InputChannel {
+        self.channel
+    }
+
     fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -643,6 +650,7 @@ mod tests {
             // A pinned device: no default-device comparison in these tests.
             device_id: None,
             route_observer: None,
+            channel: InputChannel::Average,
             device_name: "synthetic".into(),
         })
     }
@@ -740,6 +748,7 @@ mod tests {
             sample_rate: 16_000,
             device_id: None,
             route_observer: None,
+            channel: InputChannel::Average,
             device_name: "synthetic".into(),
         };
         assert!(capture.finish().is_err());

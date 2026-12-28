@@ -2,8 +2,8 @@ use crate::timed::{HostClock, TimedRing};
 use broscribe_platform::capture::XrunThrottle;
 use broscribe_platform::devices::collect_devices;
 use broscribe_platform::{
-    AudioDevice, CaptureSession, Error, MicCapture, MicChunk, MicSink, MicUsageMonitor, MicUser,
-    Result, SystemAudioCapture,
+    AudioDevice, CaptureSession, Error, InputChannel, MicCapture, MicChunk, MicInput, MicOptions,
+    MicSink, MicUsageMonitor, MicUser, Result, SystemAudioCapture,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::{
@@ -60,6 +60,7 @@ impl State {
     }
 }
 struct Session {
+    channel: InputChannel,
     state: Arc<State>,
     thread: Option<JoinHandle<()>>,
     rate: u32,
@@ -79,6 +80,10 @@ impl Session {
     }
 }
 impl CaptureSession for Session {
+    fn input_channel(&self) -> InputChannel {
+        self.channel
+    }
+
     fn sample_rate(&self) -> u32 {
         self.rate
     }
@@ -101,9 +106,11 @@ impl Drop for Session {
         let _ = self.finish();
     }
 }
+type Startup = (u32, String, InputChannel);
+
 fn start_worker(
     name: &str,
-    run: impl FnOnce(Arc<State>, mpsc::SyncSender<Result<(u32, String)>>) -> Result<()> + Send + 'static,
+    run: impl FnOnce(Arc<State>, mpsc::SyncSender<Result<Startup>>) -> Result<()> + Send + 'static,
 ) -> Result<Box<dyn CaptureSession>> {
     let state = State::new();
     let worker_state = state.clone();
@@ -128,7 +135,8 @@ fn start_worker(
             }
         })?;
     match rx.recv() {
-        Ok(Ok((rate, name))) => Ok(Box::new(Session {
+        Ok(Ok((rate, name, channel))) => Ok(Box::new(Session {
+            channel,
             state,
             thread: Some(thread),
             rate,
@@ -189,21 +197,21 @@ impl MicCapture for WinMicCapture {
         })
     }
     fn start(&self, device: Option<&str>, sink: MicSink) -> Result<Box<dyn CaptureSession>> {
-        self.start_with_meter(device, sink, None)
+        self.start_with_options(device, sink, MicOptions::default())
     }
 
-    fn start_with_meter(
+    fn start_with_options(
         &self,
         device: Option<&str>,
         mut sink: MicSink,
-        meter: Option<broscribe_platform::InputMeter>,
+        options: MicOptions,
     ) -> Result<Box<dyn CaptureSession>> {
         let selected = device.map(str::to_owned);
         start_worker("broscribe-wasapi-mic", move |state, ready| {
             let _com = crate::Com::new()?;
             let host = cpal::default_host();
             let follows_default = selected.is_none();
-            let device = if let Some(id) = selected {
+            let device = if let Some(id) = selected.as_deref() {
                 host.input_devices()
                     .map_err(|e| crate::error("listing microphones", e))?
                     .find(|d| d.id().is_ok_and(|v| v.to_string() == id))
@@ -212,17 +220,30 @@ impl MicCapture for WinMicCapture {
             }
             .ok_or_else(|| Error::NotFound("microphone".into()))?;
             let default_id = follows_default.then(|| device.id().ok()).flatten();
+            // WASAPI can resolve a different default between id() and activation.
+            // Bind the endpoint before using its preference, or mix the default.
+            let (device, opened) = if let Some(id) = &default_id
+                && !options.channels.is_empty()
+                && options.channels.contains_key(&id.to_string())
+                && let Some(endpoint) = host.device_by_id(id)
+            {
+                (endpoint, Some(id.to_string()))
+            } else {
+                (device, selected)
+            };
             let mut last_check = std::time::Instant::now();
             let supported = device
                 .default_input_config()
                 .map_err(|e| microphone_error("default microphone format", e))?;
             let config: cpal::StreamConfig = supported.into();
             let rate = config.sample_rate;
+            let input = options.prepare(opened.as_deref(), config.channels, rate)?;
+            let channel = input.channel;
             let ring = Arc::new(TimedRing::new());
             let clock = HostClock::new()?;
             macro_rules! stream {
                 ($t:ty) => {
-                    mic_stream::<$t>(&device, &config, ring.clone(), state.clone(), meter, clock)?
+                    mic_stream::<$t>(&device, &config, ring.clone(), state.clone(), input, clock)?
                 };
             }
             let stream = match supported.sample_format() {
@@ -248,7 +269,7 @@ impl MicCapture for WinMicCapture {
                 .play()
                 .map_err(|e| crate::error("starting microphone", e))?;
             ready
-                .send(Ok((rate, device_name(&device))))
+                .send(Ok((rate, device_name(&device), channel)))
                 .map_err(|e| crate::error("capture startup", e))?;
             let mut input_changed = false;
             let mut xrun_log = XrunThrottle::default();
@@ -305,7 +326,7 @@ fn mic_stream<T>(
     config: &cpal::StreamConfig,
     ring: Arc<TimedRing>,
     state: Arc<State>,
-    meter: Option<broscribe_platform::InputMeter>,
+    input: MicInput,
     clock: HostClock,
 ) -> Result<cpal::Stream>
 where
@@ -314,9 +335,7 @@ where
 {
     let channels = usize::from(config.channels);
     let rate = config.sample_rate;
-    let mut meter = meter
-        .map(|m| m.prepare(config.channels, rate))
-        .transpose()?;
+    let MicInput { channel, mut meter } = input;
     device
         .build_input_stream(
             *config,
@@ -331,11 +350,11 @@ where
                     );
                 }
                 ring.push(data.len() / channels, time, rate, |frame| {
-                    data[frame * channels..(frame + 1) * channels]
-                        .iter()
-                        .map(|v| v.to_sample::<f32>())
-                        .sum::<f32>()
-                        / channels as f32
+                    channel.mono(
+                        &data[frame * channels..(frame + 1) * channels],
+                        <f32 as cpal::FromSample<T>>::from_sample_,
+                        |sum| sum / channels as f32,
+                    )
                 });
             },
             move |e: cpal::Error| state.record_stream_error(&e),
@@ -417,6 +436,7 @@ impl SystemAudioCapture for WinSystemAudioCapture {
                 .send(Ok((
                     rate,
                     "WASAPI system output (helper tree excluded)".into(),
+                    InputChannel::Average,
                 )))
                 .map_err(|e| crate::error("loopback startup", e))?;
             let mut drain = || -> Result<()> {

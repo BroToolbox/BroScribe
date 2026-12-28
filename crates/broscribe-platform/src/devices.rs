@@ -116,16 +116,32 @@ pub trait DeviceInfo: Send + Sync {
 /// every PipeWire node without a name `unknown`, so nothing measured on one
 /// device may be saved or reused under them.
 pub fn is_known_pair(input: &str, output: &str) -> bool {
-    ![input, output].into_iter().any(|id| {
-        matches!(
-            id,
-            "pipewire:input_default"
-                | "pipewire:output_default"
-                | "pipewire:sink_default"
-                | "pipewire:unknown"
-                | "alsa:default"
-        )
-    })
+    !is_device_alias(input) && !is_device_alias(output)
+}
+
+fn is_device_alias(id: &str) -> bool {
+    matches!(
+        id,
+        "pipewire:input_default"
+            | "pipewire:output_default"
+            | "pipewire:sink_default"
+            | "pipewire:unknown"
+            | "alsa:default"
+    )
+}
+
+/// ALSA plugins can follow the default and numeric card indices can be
+/// reassigned on reconnect. Only use hardware PCMs with a named card.
+pub fn supports_input_channel(id: &str) -> bool {
+    if let Some(pcm) = id.strip_prefix("alsa:") {
+        let Some(("hw" | "plughw", params)) = pcm.split_once(":CARD=") else {
+            return false;
+        };
+        let card = params.split(',').next().unwrap_or_default();
+        return card.bytes().any(|b| b.is_ascii_alphabetic());
+    }
+    let name = id.split_once(':').map_or(id, |(_, name)| name);
+    !name.trim().is_empty() && !is_device_alias(id)
 }
 
 /// Whether a device list shows `id`. PipeWire's stand-ins for the default

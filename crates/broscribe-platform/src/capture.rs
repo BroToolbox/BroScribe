@@ -3,6 +3,8 @@
 //! The app uses `MicCapture` for voice enrollment and setup. The agent detects
 //! meetings with `MicUsageMonitor` and records mic and system audio separately.
 
+use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -235,6 +237,74 @@ impl InputPeaks {
     }
 }
 
+/// One-based input preferences by device ID. An absent preference means average.
+#[derive(Default)]
+pub struct MicOptions {
+    pub channels: BTreeMap<String, NonZeroU16>,
+    pub meter: Option<InputMeter>,
+}
+
+/// The choice made at stream open. A missing channel falls back to the
+/// average for this stream only. The caller can report why to the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputChannel {
+    #[default]
+    Average,
+    Selected(NonZeroU16),
+    Unavailable {
+        requested: NonZeroU16,
+        available: u16,
+    },
+}
+
+/// Resolved outside the real-time callback, using the opened stream's format.
+pub struct MicInput {
+    pub channel: InputChannel,
+    pub meter: Option<InputPeaks>,
+}
+
+impl MicOptions {
+    pub fn prepare(self, device: Option<&str>, channels: u16, rate: u32) -> Result<MicInput> {
+        if channels == 0 || rate == 0 {
+            return Err(crate::Error::InvalidInput("empty microphone format".into()));
+        }
+        let requested = device
+            .filter(|id| crate::devices::supports_input_channel(id))
+            .and_then(|id| self.channels.get(id).copied());
+        let channel = match requested {
+            None => InputChannel::Average,
+            Some(requested) if requested.get() > channels => InputChannel::Unavailable {
+                requested,
+                available: channels,
+            },
+            Some(n) => InputChannel::Selected(n),
+        };
+        Ok(MicInput {
+            channel,
+            meter: self.meter.map(|m| m.prepare(channels, rate)).transpose()?,
+        })
+    }
+}
+
+impl InputChannel {
+    /// Convert one complete interleaved frame. Each backend retains its
+    /// existing averaging arithmetic when no individual input is selected.
+    #[inline]
+    pub fn mono<T: Copy>(
+        self,
+        frame: &[T],
+        sample: impl Fn(T) -> f32,
+        average: impl FnOnce(f32) -> f32,
+    ) -> f32 {
+        if let Self::Selected(n) = self
+            && let Some(&value) = frame.get(usize::from(n.get() - 1))
+        {
+            return sample(value);
+        }
+        average(frame.iter().copied().map(sample).sum())
+    }
+}
+
 /// Microphone capture.
 pub trait MicCapture: Send + Sync {
     /// Input devices; may be empty.
@@ -253,7 +323,24 @@ pub trait MicCapture: Send + Sync {
         &self,
         device: Option<&str>,
         sink: MicSink,
-        _meter: Option<InputMeter>,
+        meter: Option<InputMeter>,
+    ) -> Result<Box<dyn CaptureSession>> {
+        self.start_with_options(
+            device,
+            sink,
+            MicOptions {
+                meter,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Resolve preferences again on every open, including after device loss.
+    fn start_with_options(
+        &self,
+        device: Option<&str>,
+        sink: MicSink,
+        _options: MicOptions,
     ) -> Result<Box<dyn CaptureSession>> {
         self.start(device, sink)
     }
@@ -261,6 +348,11 @@ pub trait MicCapture: Send + Sync {
 
 /// A running capture. Dropping it without `stop` also stops capture.
 pub trait CaptureSession: Send {
+    /// The actual input selection. Only meaningful for microphone streams.
+    fn input_channel(&self) -> InputChannel {
+        InputChannel::Average
+    }
+
     /// The device capture rate (Hz) of every chunk.
     fn sample_rate(&self) -> u32;
     /// The capturing device's name, when the implementation knows it
@@ -304,6 +396,76 @@ pub trait MicUsageMonitor: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_channel_requires_a_known_device_and_valid_format() {
+        let open = |id: Option<&str>, width, rate| {
+            MicOptions {
+                channels: BTreeMap::from([(id.unwrap_or_default().into(), NonZeroU16::MIN)]),
+                meter: None,
+            }
+            .prepare(id, width, rate)
+        };
+        for id in [
+            None,
+            Some(""),
+            Some("pipewire:"),
+            Some("pipewire:input_default"),
+            Some("pipewire:unknown"),
+            Some("alsa:default"),
+            Some("alsa:pulse"),
+            Some("alsa:pipewire"),
+            Some("alsa:hw:CARD=0,DEV=0"),
+            Some("alsa:plughw:CARD=12,DEV=1"),
+        ] {
+            assert_eq!(
+                open(id, 2, 48_000).unwrap().channel,
+                InputChannel::Average,
+                "{id:?}"
+            );
+        }
+        assert!(open(Some("usb"), 0, 48_000).is_err());
+        assert!(open(Some("usb"), 1, 0).is_err());
+        let mono = open(Some("alsa:hw:CARD=Studio,DEV=0"), 1, 48_000)
+            .unwrap()
+            .channel;
+        assert_eq!(mono, InputChannel::Selected(NonZeroU16::MIN));
+        assert_eq!(
+            mono.mono(&[i16::MIN], |s| f32::from(s) / 32768., |_| unreachable!()),
+            -1.
+        );
+    }
+
+    #[test]
+    fn input_channel_rechecks_the_opened_device_and_width_on_reconnect() {
+        let eight = NonZeroU16::new(8).unwrap();
+        let open = |id, width| {
+            MicOptions {
+                channels: BTreeMap::from([("desk".into(), eight)]),
+                meter: None,
+            }
+            .prepare(Some(id), width, 48_000)
+            .unwrap()
+            .channel
+        };
+        let frame = [0i16, 0, 0, 0, 0, 0, 0, 28672];
+        let sample = |s: i16| f32::from(s) / 32768.;
+        let selected = open("desk", 8);
+        assert_eq!(selected.mono(&frame, sample, |sum| sum / 8.), 0.875);
+        assert_eq!(open("other", 8), InputChannel::Average);
+        let fallback = open("desk", 2);
+        assert_eq!(
+            fallback,
+            InputChannel::Unavailable {
+                requested: eight,
+                available: 2
+            }
+        );
+        assert_eq!(
+            fallback.mono(&[16384, -8192], sample, |sum| sum / 2.),
+            0.125
+        );
+    }
 
     #[test]
     fn input_meter_keeps_channel_order_before_phase_cancellation() {
