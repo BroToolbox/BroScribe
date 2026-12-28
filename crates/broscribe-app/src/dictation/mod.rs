@@ -766,7 +766,7 @@ impl DictationController {
         // Without one, nothing is pasted or typed anywhere.
         let target = match origin {
             Origin::Test => None,
-            Origin::Shortcut(_) => match self.platform.output.capture_target() {
+            Origin::Shortcut(_) => match self.platform.output.capture_target_at(triggered) {
                 Ok(target) => Some(target),
                 Err(error) => {
                     tracing::debug!(code = error.code(), "finding the app in front");

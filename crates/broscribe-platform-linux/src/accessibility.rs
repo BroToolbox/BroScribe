@@ -8,6 +8,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use crate::dictation_policy::Field;
 use atspi::proxy::accessible::{AccessibleProxy, ObjectRefExt};
 use atspi::proxy::collection::CollectionProxy;
 use atspi::proxy::component::ComponentProxy;
@@ -147,7 +148,11 @@ async fn connect(method_timeout: Duration) -> Result<zbus::Connection> {
         .await
         .map_err(|e| dbus_error("connecting AT-SPI bus", e))
 }
-async fn app_for_pid(connection: &zbus::Connection, pid: u32) -> Result<ObjectRefOwned> {
+async fn apps_for_pid(
+    connection: &zbus::Connection,
+    pid: u32,
+    all: bool,
+) -> Result<Vec<ObjectRefOwned>> {
     let root = AccessibleProxy::builder(connection)
         .destination("org.a11y.atspi.Registry")
         .map_err(|e| crate::platform_error("locating AT-SPI registry", e))?
@@ -169,25 +174,45 @@ async fn app_for_pid(connection: &zbus::Connection, pid: u32) -> Result<ObjectRe
         .get_children()
         .await
         .map_err(|e| dbus_error("listing accessible applications", e))?;
-    find_app_by_pid(apps, pid, async |name| {
+    if all && root.child_count().await.ok() != i32::try_from(apps.len()).ok() {
+        return Err(ax_transient("incomplete AT-SPI application list"));
+    }
+    find_apps_by_pid(apps, pid, all, async |name| {
         dbus.call("GetConnectionUnixProcessID", &(name,)).await
     })
     .await
 }
 
-async fn find_app_by_pid(
+async fn find_apps_by_pid(
     apps: Vec<ObjectRefOwned>,
     pid: u32,
+    all: bool,
     lookup: impl AsyncFn(&str) -> zbus::Result<u32>,
-) -> Result<ObjectRefOwned> {
+) -> Result<Vec<ObjectRefOwned>> {
     let mut timeout = None;
+    let mut matched = Vec::new();
+    if all && (apps.len() > 1024 || apps.iter().any(|app| app.is_null())) {
+        return Err(ax_transient("incomplete AT-SPI application list"));
+    }
     for app in apps.into_iter().take(1024) {
         let Some(name) = app.name_as_str() else {
             continue;
         };
         match lookup(name).await {
-            Ok(found) if found == pid => return Ok(app),
+            Ok(found) if found == pid => {
+                if !all {
+                    return Ok(vec![app]);
+                }
+                if !matched.contains(&app) {
+                    matched.push(app);
+                }
+            }
             Err(error) if transient_dbus(&error) => timeout = Some(error),
+            Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner" => {}
+            Err(_) if all => {
+                return Err(ax_transient("could not verify AT-SPI application process"));
+            }
             _ => {}
         }
     }
@@ -195,8 +220,12 @@ async fn find_app_by_pid(
     if let Some(error) = timeout {
         return Err(dbus_error("resolving AT-SPI application process", error));
     }
-    Err(Error::NotFound(format!("AT-SPI application for pid {pid}")))
+    if matched.is_empty() {
+        return Err(Error::NotFound(format!("AT-SPI application for pid {pid}")));
+    }
+    Ok(matched)
 }
+
 struct Budget {
     left: usize,
     max_depth: usize,
@@ -629,7 +658,9 @@ impl LinuxAppUiReader {
         let whole = limits.budget + limits.element_timeout * 3;
         futures::executor::block_on(bounded_request(whole, async {
             let connection = connect(limits.element_timeout).await?;
-            let app = app_for_pid(&connection, scope.pid()).await?;
+            let app = apps_for_pid(&connection, scope.pid(), false)
+                .await?
+                .remove(0);
             let mut budget = Budget {
                 left: limits.max_nodes,
                 max_depth: limits.max_depth,
@@ -659,7 +690,7 @@ type ChangeStream = futures::stream::LocalBoxStream<'static, Vec<AxChange>>;
 /// this client's subscriptions.
 async fn subscribe(pid: u32) -> Result<ChangeStream> {
     let connection = connect(METHOD_TIMEOUT).await?;
-    let app = app_for_pid(&connection, pid).await?;
+    let app = apps_for_pid(&connection, pid, false).await?.remove(0);
     let name = app
         .name_as_str()
         .ok_or_else(|| Error::NotFound("AT-SPI application bus name".into()))?
@@ -867,19 +898,64 @@ impl AppUiReader for LinuxAppUiReader {
     }
 }
 
-/// Dictation only needs the focused role. Never request field contents.
-pub(crate) fn focused_password(pid: u32) -> Result<bool> {
+/// Dictation only needs the identity and state of the focused editor.
+pub(crate) async fn focused_field(
+    pid: u32,
+    release: Option<oneshot::Receiver<()>>,
+) -> Result<Field> {
     const BUDGET: Duration = Duration::from_millis(220);
-    const MAX_NODES: usize = 512;
-    futures::executor::block_on(bounded_request(BUDGET, async {
+    let started = Instant::now();
+    let probe = async {
         let bus = connect(BUDGET).await?;
-        let root = app_for_pid(&bus, pid).await?;
-        let application = root
-            .as_accessible_proxy(&bus)
+        let roots = apps_for_pid(&bus, pid, true).await?;
+        Ok(field_in_app(&bus, &roots, release)
             .await
-            .map_err(|e| crate::platform_error("opening AT-SPI application", e))?;
+            .unwrap_or(Field::Protected))
+    };
+    match bounded_request(BUDGET, probe).await {
+        // The reply and timer can both be ready after a delayed poll.
+        _ if started.elapsed() >= BUDGET => Ok(Field::Protected),
+        Err(e) if broscribe_platform::is_ax_transient(&e) => Ok(Field::Protected),
+        result => result,
+    }
+}
+
+async fn field_in_app(
+    bus: &zbus::Connection,
+    roots: &[ObjectRefOwned],
+    release: Option<oneshot::Receiver<()>>,
+) -> atspi::Result<Field> {
+    // Preserve the first observation. Only a grab that hid focus entirely
+    // (e.g. GTK) warrants a retry, inside the original time and node limits.
+    let mut left = 512;
+    let first = probe_field(bus, roots, &mut left).await?;
+    if matches!(first, Field::Unfocused)
+        && let Some(release) = release
+    {
+        if release.await.is_ok() {
+            let retry = probe_field(bus, roots, &mut left).await?;
+            if !matches!(retry, Field::Unfocused) {
+                return Ok(retry);
+            }
+        }
+        return Ok(Field::Protected);
+    }
+    Ok(first)
+}
+
+async fn probe_field(
+    bus: &zbus::Connection,
+    roots: &[ObjectRefOwned],
+    left: &mut usize,
+) -> atspi::Result<Field> {
+    // A Qt process can register a second, empty GTK application. Count
+    // focused controls across all its roots and recheck after the last one.
+    let mut candidate = None;
+    let mut writable = true;
+    for root in roots {
+        let application = root.as_accessible_proxy(bus).await?;
         let matches = async {
-            let collection = CollectionProxy::builder(&bus)
+            let collection = CollectionProxy::builder(bus)
                 .destination(application.inner().destination().clone())?
                 .path(application.inner().path().clone())?
                 .cache_properties(zbus::proxy::CacheProperties::No)
@@ -888,61 +964,91 @@ pub(crate) fn focused_password(pid: u32) -> Result<bool> {
             let rule = ObjectMatchRule::builder()
                 .states([State::Focused], MatchType::All)
                 .build();
+            // Distinguish a Qt focus proxy pair from a capped list.
             collection
-                .get_matches(rule, SortOrder::Canonical, 1, true)
+                .get_matches(rule, SortOrder::Canonical, 3, true)
                 .await
+        }
+        .await;
+        let (mut pending, walk) = match matches {
+            // A capped or stale list can omit a focused password.
+            Ok(nodes) if nodes.len() >= 3 => return Ok(Field::Protected),
+            Ok(nodes) if !nodes.is_empty() => (VecDeque::from(nodes), false),
+            Err(e) if transient_dbus(&e) => return Ok(Field::Protected),
+            _ => (VecDeque::from([root.clone()]), true),
         };
-        if let Ok(matches) = matches.await
-            && let Some(node) = matches.first()
-            && let Ok(object) = node.as_accessible_proxy(&bus).await
-            && let Ok(state) = object.get_state().await
-            && state.contains(State::Focused)
-        {
-            return password_role(&object).await;
-        }
-        let mut pending = VecDeque::from([(root.clone(), true)]);
         let mut visited = HashSet::new();
-        while let Some((node, is_root)) = pending.pop_front() {
-            let Some(name) = node.name_as_str() else {
-                continue;
-            };
-            if !visited.insert((name.to_owned(), node.path().to_string())) {
-                continue;
+        while let Some(node) = pending.pop_front() {
+            if *left == 0 || node.is_null() || !visited.insert(node.clone()) {
+                return Ok(Field::Protected);
             }
-            let Ok(object) = node.as_accessible_proxy(&bus).await else {
-                continue;
-            };
-            let Ok(state) = object.get_state().await else {
-                continue;
-            };
+            *left -= 1;
+            let object = node.as_accessible_proxy(bus).await?;
+            let state = object.get_state().await?;
             if state.contains(State::Focused) {
-                return password_role(&object).await;
+                let role = object.get_role().await?;
+                if protected(role, state) {
+                    return Ok(Field::Protected);
+                }
+                // Only the peer whose PID was resolved at the application root
+                // can vouch for the editor. Embedded peers still protect passwords.
+                // Qt may report both a container and its focus proxy. Finish
+                // looking for passwords but never send keys on ambiguous focus.
+                writable &= candidate.is_none()
+                    && node.name_as_str() == root.name_as_str()
+                    && editable(role, state);
+                candidate.get_or_insert_with(|| node.clone());
+            } else if !walk {
+                return Ok(Field::Protected);
             }
-            if !is_root && !(state.contains(State::Showing) && state.contains(State::Visible)) {
+            if !walk || (&node != root && !state.contains(State::Showing | State::Visible)) {
                 continue;
             }
-            if let Ok(children) = object.get_children().await {
-                pending.extend(
-                    children
-                        .into_iter()
-                        .take(MAX_NODES.saturating_sub(visited.len() + pending.len()))
-                        .map(|node| (node, false)),
-                );
+            let (count, children) =
+                futures::try_join!(object.child_count(), object.get_children())?;
+            if usize::try_from(count) != Ok(children.len())
+                || children.len() > *left - pending.len()
+            {
+                return Ok(Field::Protected);
             }
+            pending.extend(children);
         }
-        Err(Error::NotFound("focused AT-SPI object".into()))
-    }))
+    }
+    let Some(node) = candidate else {
+        return Ok(Field::Unfocused);
+    };
+    // The fallback walk may have visited hundreds of nodes since finding
+    // this candidate. Recheck it rather than trusting an earlier focus bit.
+    let object = node.as_accessible_proxy(bus).await?;
+    let state = object.get_state().await?;
+    let role = object.get_role().await?;
+    if !state.contains(State::Focused) || protected(role, state) {
+        return Ok(Field::Protected);
+    }
+    if !writable || !editable(role, state) {
+        return Ok(Field::Other);
+    }
+    let Some(peer) = node.name_as_str() else {
+        return Ok(Field::Other);
+    };
+    Ok(Field::Editor {
+        bus: bus.server_guid().to_string(),
+        peer: peer.to_owned(),
+        path: node.path().to_string(),
+    })
 }
 
-async fn password_role(object: &AccessibleProxy<'_>) -> Result<bool> {
-    match object
-        .get_role()
-        .await
-        .map_err(|e| dbus_error("reading focused AT-SPI role", e))?
-    {
-        Role::Invalid | Role::Unknown => Err(Error::NotFound("focused AT-SPI role".into())),
-        role => Ok(role == Role::PasswordText),
-    }
+fn protected(role: Role, state: atspi::StateSet) -> bool {
+    // A stale object cannot reliably tell us whether it holds a password.
+    matches!(role, Role::PasswordText | Role::Invalid | Role::Unknown)
+        || state.intersects(State::Defunct | State::Stale | State::Invalid)
+}
+
+fn editable(role: Role, state: atspi::StateSet) -> bool {
+    use State::*;
+    matches!(role, Role::Entry | Role::Text)
+        && state.contains(Focused | Editable | Enabled | Sensitive | Showing | Visible)
+        && !state.contains(ReadOnly)
 }
 
 #[cfg(test)]
@@ -1132,6 +1238,8 @@ mod tests {
         text: Option<&'static str>,
         url: Option<&'static str>,
         children: Vec<usize>,
+        states: atspi::StateSet,
+        collection: bool,
     }
 
     fn fake(role: Role, name: &'static str, children: Vec<usize>) -> Fake {
@@ -1141,6 +1249,8 @@ mod tests {
             text: None,
             url: None,
             children,
+            states: atspi::StateSet::empty(),
+            collection: false,
         }
     }
 
@@ -1174,14 +1284,30 @@ mod tests {
         Slow,
     }
 
-    /// Walks `objects`, served by a synthetic app over a socket pair, and
-    /// returns the snapshot with every method the app was asked for.
-    fn walk_fake(
+    fn reference(index: usize) -> ObjectRefOwned {
+        atspi::ObjectRef::new_owned(
+            zbus::names::UniqueName::try_from(":1.42").unwrap(),
+            zbus::zvariant::ObjectPath::try_from(format!("/{index}")).unwrap(),
+        )
+    }
+
+    fn fake_app<T>(
         objects: Vec<Fake>,
         lists: Lists,
-        policy: AxScopePolicy,
-        (nodes, ms): (usize, u64),
-    ) -> (AxTree, Vec<String>) {
+        read: impl AsyncFnOnce(&zbus::Connection) -> T,
+    ) -> (T, Vec<String>) {
+        // Collection.xml uses signed integers for MatchType on the wire.
+        type Rule = (
+            Vec<i32>,
+            i32,
+            HashMap<String, String>,
+            i32,
+            Vec<i32>,
+            i32,
+            Vec<String>,
+            i32,
+            bool,
+        );
         const GUID: &str = "0123456789abcdef0123456789abcdef";
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let end = |stream| {
@@ -1189,12 +1315,6 @@ mod tests {
             zbus::connection::Builder::authenticated_socket(socket, GUID)
                 .unwrap()
                 .method_timeout(Duration::from_secs(5))
-        };
-        let reference = |index: usize| {
-            atspi::ObjectRef::new_owned(
-                zbus::names::UniqueName::try_from(":1.42").unwrap(),
-                zbus::zvariant::ObjectPath::try_from(format!("/{index}")).unwrap(),
-            )
         };
         let asked = RefCell::new(Vec::new());
         // Listening before the reader connects: no call can be missed.
@@ -1249,7 +1369,13 @@ mod tests {
                         app.reply(&header, &HashMap::<&str, &str>::from_iter(url))
                             .await
                     }
-                    "GetState" => app.reply(&header, &atspi::StateSet::empty()).await,
+                    "GetState" => app.reply(&header, &object.states).await,
+                    "GetMatches" if object.collection => {
+                        let (_, _, count, _): (Rule, u32, i32, bool) =
+                            call.body().deserialize().unwrap();
+                        app.reply(&header, &children.take(count as usize).collect::<Vec<_>>())
+                            .await
+                    }
                     "CharacterCount" => answer!(object.text.unwrap().len() as i32),
                     "GetText" => app.reply(&header, &object.text.unwrap()).await,
                     "GetChildren" if !matches!(lists, Lists::Not | Lists::Slow) => {
@@ -1267,6 +1393,26 @@ mod tests {
                 .unwrap();
             }
         };
+        let read = async {
+            let bus = end(ours).build().await.unwrap();
+            read(&bus).await
+        };
+        let both = futures::future::select(Box::pin(read), Box::pin(app));
+        let root = match futures::executor::block_on(both) {
+            futures::future::Either::Left((root, _)) => root,
+            futures::future::Either::Right(_) => panic!("the synthetic app ended first"),
+        };
+        (root, asked.into_inner())
+    }
+
+    /// Walks `objects`, served by a synthetic app over a socket pair, and
+    /// returns the snapshot with every method the app was asked for.
+    fn walk_fake(
+        objects: Vec<Fake>,
+        lists: Lists,
+        policy: AxScopePolicy,
+        (nodes, ms): (usize, u64),
+    ) -> (AxTree, Vec<String>) {
         let mut budget = Budget {
             left: nodes,
             max_depth: 10,
@@ -1275,19 +1421,79 @@ mod tests {
             visited: HashSet::new(),
         };
         let scope = AxScope::new(1, policy);
-        let read = async {
-            let bus = end(ours).build().await.unwrap();
-            walk(&bus, &scope, reference(0), 0, None, &mut budget)
+        let (root, asked) = fake_app(objects, lists, async |bus| {
+            walk(bus, &scope, reference(0), 0, None, &mut budget)
                 .await
                 .unwrap()
-        };
-        let both = futures::future::select(Box::pin(read), Box::pin(app));
-        let root = match futures::executor::block_on(both) {
-            futures::future::Either::Left((root, _)) => root,
-            futures::future::Either::Right(_) => panic!("the synthetic app ended first"),
-        };
+        });
         let incomplete = budget.incomplete;
-        (AxTree { root, incomplete }, asked.into_inner())
+        (AxTree { root, incomplete }, asked)
+    }
+
+    #[test]
+    fn dictation_requires_one_writable_editor_and_never_asks_for_text() {
+        let focused = [
+            State::Focused,
+            State::Editable,
+            State::Enabled,
+            State::Showing,
+            State::Visible,
+            State::Sensitive,
+        ];
+        for collection in [true, false] {
+            let check = |roles: &[Role], extra: Option<State>, lists| {
+                let mut app = fake(Role::Application, "App", (1..=roles.len()).collect());
+                app.collection = collection;
+                let mut objects = vec![app];
+                objects.extend(roles.iter().map(|role| {
+                    let mut editor = fake(*role, "Editor", vec![]);
+                    editor.states = focused.into_iter().chain(extra).collect();
+                    editor
+                }));
+                let (field, calls) = fake_app(objects, lists, async |bus| {
+                    field_in_app(bus, &[reference(0)], None).await.unwrap()
+                });
+                assert!(calls.iter().all(|call| matches!(
+                    call.split_once(' ').unwrap().0,
+                    "GetMatches" | "GetState" | "GetRole" | "GetChildren" | "ChildCount"
+                )));
+                assert_eq!(times(&calls, "GetChildren") == 0, collection);
+                field
+            };
+            let entry = &[Role::Entry];
+            assert!(
+                matches!(check(entry, None, Lists::Whole), Field::Editor { peer, path, .. }
+                if peer == ":1.42" && path == "/1")
+            );
+            assert!(matches!(
+                check(entry, Some(State::ReadOnly), Lists::Whole),
+                Field::Other
+            ));
+            for state in [State::Defunct, State::Stale, State::Invalid] {
+                assert!(matches!(
+                    check(entry, Some(state), Lists::Whole),
+                    Field::Protected
+                ));
+            }
+            assert!(matches!(
+                check(&[Role::PasswordText], None, Lists::Whole),
+                Field::Protected
+            ));
+            let pair = check(&[Role::ComboBox, Role::Entry], None, Lists::Whole);
+            assert!(matches!(pair, Field::Other));
+            if collection {
+                let capped = [Role::Entry, Role::Text, Role::Text, Role::PasswordText];
+                assert!(matches!(
+                    check(&capped, None, Lists::Whole),
+                    Field::Protected
+                ));
+            } else {
+                assert!(matches!(
+                    check(&[Role::PasswordText, Role::Entry], None, Lists::Short),
+                    Field::Protected
+                ));
+            }
+        }
     }
 
     fn times(asked: &[String], member: &str) -> usize {
@@ -1463,10 +1669,11 @@ mod tests {
                 zbus::zvariant::ObjectPath::try_from("/app").unwrap(),
             )
         };
-        let find = |names: &[&'static str]| {
-            futures::executor::block_on(find_app_by_pid(
+        let find = |names: &[&'static str], all| {
+            futures::executor::block_on(find_apps_by_pid(
                 names.iter().copied().map(app).collect(),
                 42,
+                all,
                 async |name| match name {
                     ":1.1" => Err(zbus::Error::InputOutput(Arc::new(
                         std::io::ErrorKind::TimedOut.into(),
@@ -1477,10 +1684,15 @@ mod tests {
             ))
         };
         assert!(broscribe_platform::is_ax_transient(
-            &find(&[":1.1", ":1.2"]).unwrap_err()
+            &find(&[":1.1", ":1.2"], false).unwrap_err()
         ));
-        assert!(matches!(find(&[":1.2"]), Err(Error::NotFound(_))));
-        assert_eq!(find(&[":1.1", ":1.3"]).unwrap().name_as_str(), Some(":1.3"));
+        assert!(matches!(find(&[":1.2"], false), Err(Error::NotFound(_))));
+        assert_eq!(
+            find(&[":1.1", ":1.3"], false).unwrap()[0].name_as_str(),
+            Some(":1.3")
+        );
+        assert_eq!(find(&[":1.3", ":1.3"], true).unwrap().len(), 1);
+        assert_eq!(find(&[":1.3", ":1.4"], true).unwrap().len(), 2);
     }
 
     #[test]

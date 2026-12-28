@@ -353,6 +353,10 @@ impl DeliveryOptions {
 
 pub trait DictationOutput: Send + Sync {
     fn capture_target(&self) -> Result<TargetApp>;
+    /// The shortcut time lets a platform discard a superseded grab.
+    fn capture_target_at(&self, _triggered: std::time::Instant) -> Result<TargetApp> {
+        self.capture_target()
+    }
     fn is_secure_input(&self) -> Result<bool>;
     /// Delivers the text or reports why paste was skipped. For a secure input
     /// field the caller keeps its saved text and the platform leaves input and
