@@ -332,7 +332,11 @@ jobs:
       - name: Verify shipping binaries exclude dev-only features
         run: scripts/check-shipping-features.sh aarch64-apple-darwin
 
+      # Cargo serializes builds in this target directory. Once the harnesses
+      # start, the lower-priority shipping check can use spare CPU time.
       - name: Tests
+        id: workspace-tests
+        background: true
         run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --no-fail-fast
 
       # The tests link broscribe-app (its integration test needs the binary) with
@@ -340,7 +344,10 @@ jobs:
       # ship with. Linking those needs a second code generation: on pull requests
       # only the Linux arm64 job does it, here only pushes to main and manual runs.
       - name: Check the shipping packages with their own features
-        run: scripts/build-target.sh aarch64-apple-darwin check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
+        run: nice -n 10 scripts/build-target.sh aarch64-apple-darwin check --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
+
+      - name: Wait for workspace tests
+        wait: [workspace-tests]
 
       - name: Link broscribe-app executable (not on pull requests)
         if: github.event_name != 'pull_request'
