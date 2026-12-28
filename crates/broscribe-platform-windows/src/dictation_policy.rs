@@ -1,4 +1,7 @@
-use broscribe_platform::{CopyReason, DeliveryOutcome, HotkeyBinding, HotkeyKey};
+use broscribe_platform::{
+    CopyReason, DeliveryOptions, DeliveryOutcome, Error, FocusedControl, HotkeyBinding, HotkeyKey,
+    Result, TargetApp,
+};
 
 pub const RIGHT_CTRL: u32 = 0xa3;
 pub const ESCAPE: u32 = 0x1b;
@@ -6,23 +9,83 @@ pub const EXCLUDE_MONITOR: &str = "ExcludeClipboardContentFromMonitorProcessing"
 pub const EXCLUDE_HISTORY: &str = "CanIncludeInClipboardHistory";
 pub const EXCLUDE_CLOUD: &str = "CanUploadToCloudClipboard";
 
-pub fn delivery_state<T: Eq>(
-    pinned: Option<T>,
-    focused: Option<T>,
-    password: Option<bool>,
-    reason: Option<CopyReason>,
-    elevated: bool,
-) -> DeliveryOutcome {
-    if password == Some(true) {
-        return DeliveryOutcome::SavedOnlySecureField;
+/// Keyboard focus may be a child HWND or shared by several virtual UIA editors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Focus {
+    pub pid: u32,
+    pub window: u64,
+    pub keyboard: Option<u64>,
+}
+
+pub enum Field {
+    Protected,
+    Other,
+    Editor(Vec<i32>),
+}
+
+impl Focus {
+    pub fn target(self, field: Field) -> TargetApp {
+        let secure_input = matches!(field, Field::Protected);
+        let control = match (self.keyboard, field) {
+            (Some(hwnd), Field::Editor(id)) => Some(FocusedControl::new((hwnd, id))),
+            _ => None,
+        };
+        TargetApp {
+            pid: self.pid,
+            window_id: Some(self.window),
+            control,
+            bundle_id: None,
+            app_name: String::new(),
+            secure_input,
+        }
     }
-    if (focused.is_none() || focused != pinned) && reason != Some(CopyReason::CopyOnlyMode) {
-        return DeliveryOutcome::Copied(CopyReason::TargetChanged);
+}
+
+/// A change while UIA was running can only downgrade a delivery. Recheck
+/// protection at the new destination before allowing even a manual copy.
+pub fn delivery_state(
+    opts: &DeliveryOptions,
+    mut reason: Option<CopyReason>,
+    mut foreground: impl FnMut() -> Option<Focus>,
+    mut inspect: impl FnMut(u32, bool) -> Field,
+    elevated: impl Fn(u32) -> bool,
+) -> Result<(Option<Focus>, DeliveryOutcome)> {
+    let mut focus = foreground();
+    for _ in 0..3 {
+        let current = focus.map(|f| {
+            let original = opts
+                .expected_target
+                .as_ref()
+                .filter(|t| t.pid == f.pid && t.window_id == Some(f.window));
+            if opts.paste && reason.is_none() && original.is_some() && elevated(f.pid) {
+                reason = Some(CopyReason::ElevatedTarget);
+            }
+            let need_editor = opts.paste
+                && reason.is_none()
+                && f.keyboard.is_some()
+                && original.is_some_and(|t| t.control.is_some());
+            f.target(inspect(f.pid, need_editor))
+        });
+        let state = match opts.check_focus(current.as_ref(), reason) {
+            Ok(()) => DeliveryOutcome::Pasted,
+            Err(DeliveryOutcome::SavedOnlySecureField) => {
+                return Ok((focus, DeliveryOutcome::SavedOnlySecureField));
+            }
+            Err(_) if opts.paste && current.is_none() && opts.expected_target.is_some() => {
+                DeliveryOutcome::Copied(CopyReason::TargetChanged)
+            }
+            Err(outcome) => outcome,
+        };
+        let next = foreground();
+        if focus == next {
+            return Ok((focus, state));
+        }
+        reason = Some(CopyReason::TargetChanged);
+        focus = next;
     }
-    reason
-        .or_else(|| elevated.then_some(CopyReason::ElevatedTarget))
-        .or_else(|| password.is_none().then_some(CopyReason::PasteUnavailable))
-        .map_or(DeliveryOutcome::Pasted, DeliveryOutcome::Copied)
+    Err(Error::Unsupported(
+        "Windows foreground kept changing during dictation delivery".into(),
+    ))
 }
 
 pub enum PrivacyMarker {
@@ -145,36 +208,102 @@ mod tests {
     use super::*;
     use broscribe_platform::parse_hotkey;
 
+    const FOCUS: Focus = Focus {
+        pid: 42,
+        window: 11,
+        keyboard: Some(12),
+    };
+
+    fn paste_options() -> DeliveryOptions {
+        DeliveryOptions {
+            paste: true,
+            expected_target: Some(FOCUS.target(Field::Editor(vec![42, 900]))),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn another_editor_in_the_same_window_cannot_receive_a_key() {
+        let opts = paste_options();
+        let check = |focus, editor, elevated| {
+            delivery_state(
+                &opts,
+                None,
+                || focus,
+                |_, needed| match editor {
+                    Some(id) if needed => Field::Editor(vec![42, id]),
+                    _ => Field::Other,
+                },
+                |_| elevated,
+            )
+            .unwrap()
+            .1
+        };
+        let same = Some(FOCUS);
+        let other_child = Some(Focus {
+            keyboard: Some(13),
+            ..FOCUS
+        });
+        let unknown_child = Some(Focus {
+            keyboard: None,
+            ..FOCUS
+        });
+        // A successful paste must not authorize Return into a different editor.
+        assert_eq!(check(same, Some(900), false), DeliveryOutcome::Pasted);
+        let changed = DeliveryOutcome::Copied(CopyReason::TargetChanged);
+        assert_eq!(check(same, Some(901), false), changed);
+        assert_eq!(check(other_child, Some(900), false), changed);
+        assert_eq!(check(None, None, false), changed);
+        assert_eq!(
+            check(same, Some(900), true),
+            DeliveryOutcome::Copied(CopyReason::ElevatedTarget)
+        );
+        let unknown = DeliveryOutcome::Copied(CopyReason::PasteUnavailable);
+        assert_eq!(check(unknown_child, Some(900), false), unknown);
+        assert_eq!(check(same, None, false), unknown);
+    }
+
     #[test]
     fn same_process_switch_to_password_suppresses_copy() {
-        for reason in [
-            None,
-            Some(CopyReason::CopyOnlyMode),
-            Some(CopyReason::TargetChanged),
-        ] {
-            assert_eq!(
-                delivery_state(Some((1, 42)), Some((2, 42)), Some(true), reason, false),
-                DeliveryOutcome::SavedOnlySecureField
-            );
+        let other = Focus {
+            window: 22,
+            ..FOCUS
+        };
+        for paste in [true, false] {
+            for protected in [true, false] {
+                let opts = DeliveryOptions {
+                    paste,
+                    ..paste_options()
+                };
+                let mut samples = [FOCUS, other, other].into_iter();
+                let mut calls = 0;
+                let (_, outcome) = delivery_state(
+                    &opts,
+                    None,
+                    || samples.next(),
+                    |_, needed| {
+                        calls += 1;
+                        assert_eq!(needed, paste && calls == 1);
+                        if calls == 2 && protected {
+                            Field::Protected
+                        } else {
+                            Field::Other
+                        }
+                    },
+                    |_| false,
+                )
+                .unwrap();
+                assert_eq!(calls, 2);
+                let expected = if protected {
+                    DeliveryOutcome::SavedOnlySecureField
+                } else if paste {
+                    DeliveryOutcome::Copied(CopyReason::TargetChanged)
+                } else {
+                    DeliveryOutcome::Copied(CopyReason::CopyOnlyMode)
+                };
+                assert_eq!(outcome, expected);
+            }
         }
-        assert_eq!(
-            delivery_state(Some((1, 42)), Some((2, 42)), Some(false), None, false),
-            DeliveryOutcome::Copied(CopyReason::TargetChanged)
-        );
-        assert_eq!(
-            delivery_state(Some((1, 42)), None, None, None, false),
-            DeliveryOutcome::Copied(CopyReason::TargetChanged)
-        );
-        assert_eq!(
-            delivery_state(
-                None::<u64>,
-                None,
-                None,
-                Some(CopyReason::CopyOnlyMode),
-                false
-            ),
-            DeliveryOutcome::Copied(CopyReason::CopyOnlyMode)
-        );
     }
 
     #[test]

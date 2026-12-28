@@ -224,27 +224,40 @@ fn parse_window_token(token: &str) -> Option<(usize, u32)> {
 
 /// The UI Automation runtime id of `element`, unique while it exists.
 fn runtime_id(element: &IUIAutomationElement) -> Option<String> {
+    let parts = runtime_id_parts(element, usize::MAX)?;
+    let ids = parts.iter().map(i32::to_string).collect::<Vec<_>>();
+    Some(format!("uia-doc-{}", ids.join(".")))
+}
+
+/// Return only native identity. No accessible name, value or selection.
+pub(crate) fn runtime_id_parts(element: &IUIAutomationElement, limit: usize) -> Option<Vec<i32>> {
     let array = unsafe { element.GetRuntimeId() }.ok()?;
     if array.is_null() {
         return None;
     }
     let array: *const SAFEARRAY = array;
     let ids = (|| {
-        let lower = unsafe { SafeArrayGetLBound(array, 1) }?;
-        let upper = unsafe { SafeArrayGetUBound(array, 1) }?;
-        let mut ids = Vec::new();
-        for index in lower..=upper {
-            let mut id = 0i32;
-            unsafe { SafeArrayGetElement(array, &index, (&mut id as *mut i32).cast()) }?;
-            ids.push(id.to_string());
+        // SafeArrayGetElement copies one entire element into the i32 below.
+        if unsafe { (*array).cDims != 1 || (*array).cbElements as usize != size_of::<i32>() } {
+            return None;
         }
-        windows::core::Result::Ok(ids)
+        let lower = unsafe { SafeArrayGetLBound(array, 1) }.ok()?;
+        let upper = unsafe { SafeArrayGetUBound(array, 1) }.ok()?;
+        let range = lower..=upper;
+        if range.is_empty() || range.size_hint().1? > limit {
+            return None;
+        }
+        range
+            .map(|index| {
+                let mut id = 0i32;
+                unsafe { SafeArrayGetElement(array, &index, (&mut id as *mut i32).cast()) }.ok()?;
+                Some(id)
+            })
+            .collect()
     })();
     // SAFETY: GetRuntimeId hands over the array; it is destroyed once.
     let _ = unsafe { SafeArrayDestroy(array) };
-    ids.ok()
-        .filter(|ids| !ids.is_empty())
-        .map(|ids| format!("uia-doc-{}", ids.join(".")))
+    ids
 }
 
 /// What [`Walk::node`] reads of every element, fetched with the element in one
