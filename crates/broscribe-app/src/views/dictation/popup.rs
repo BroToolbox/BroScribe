@@ -14,7 +14,7 @@ use broscribe_platform::overlay::{
 };
 use gpui::component::button::{ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::input::{InputEvent, InputState};
-use gpui::component::{IconName, IconNamed as _, Sizable as _};
+use gpui::component::{ActiveTheme as _, IconName, IconNamed as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, FontStyle,
@@ -93,7 +93,7 @@ pub(crate) fn open(controller: Entity<DictationController>, cx: &mut App) -> Opt
     let placement = placement(look.position);
     let notch = placement == DictationOverlayPlacement::Notch
         && overlay.notch_geometry_at_pointer().is_some();
-    let size = content_size(None, look.mode, false);
+    let size = content_size(None, look.mode, false, cx);
     let mut popup = None;
     let panel = open_panel(overlay.as_ref(), placement, size, cx, |window, cx| {
         let view = cx.new(|cx| DictationPopup::new(controller, notch, window, cx));
@@ -175,23 +175,29 @@ impl Look {
     }
 }
 
+// The native panel must reserve the same space as the bar at every reading size.
+const BAR_REMS: f32 = 2.75;
+
 /// The content size for a state, below any notch clearance. Sizes snap.
 pub(crate) fn content_size(
     session: Option<&Session>,
     mode: DictationPopupMode,
     has_text: bool,
+    cx: &App,
 ) -> Size<Pixels> {
+    let bar = cx.theme().font_size.max(px(16.)) * BAR_REMS;
+    let compact = size(px(360.), bar);
     let Some(session) = session else {
-        return size(px(360.), px(44.));
+        return compact;
     };
     if session.languages_open {
-        return size(px(360.), px(356.));
+        return size(px(360.), px(312.) + bar);
     }
     match session.phase {
-        Phase::Done(Done::Pasted | Done::Saved) => size(px(220.), px(44.)),
-        Phase::Done(_) | Phase::Failed(_) => size(px(360.), px(44.)),
-        _ if mode == DictationPopupMode::WithText && has_text => size(px(400.), px(112.)),
-        _ => size(px(360.), px(44.)),
+        Phase::Done(Done::Saved) => size(px(220.), bar),
+        Phase::Done(_) | Phase::Failed(_) => compact,
+        _ if mode == DictationPopupMode::WithText && has_text => size(px(400.), px(68.) + bar),
+        _ => compact,
     }
 }
 
@@ -378,7 +384,7 @@ impl DictationPopup {
             controller,
             notch,
             search,
-            applied: content_size(None, DictationPopupMode::WithText, false),
+            applied: content_size(None, DictationPopupMode::WithText, false, cx),
             applied_position,
             focus: cx.focus_handle(),
             list_open: false,
@@ -419,7 +425,7 @@ impl DictationPopup {
             };
             let look = Look::of(controller, cx);
             (
-                content_size(Some(session), look.mode, Self::has_text(session)),
+                content_size(Some(session), look.mode, Self::has_text(session), cx),
                 session.languages_open,
                 look.position,
             )
@@ -995,7 +1001,7 @@ impl Render for DictationPopup {
             .id("dictation-popup-bar")
             .spoken(Role::Status, label)
             .flex_none()
-            .h(rems(2.75))
+            .h(rems(BAR_REMS))
             .px(kit::SPACE_3)
             .flex()
             .items_center()

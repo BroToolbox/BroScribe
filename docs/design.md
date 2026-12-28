@@ -1368,11 +1368,24 @@ only if retained by the session, with the saved-only reason
 `shortcut_interrupted` when no earlier failure took priority. This does
 not interrupt Try it. `Completed` is the delivery commit point:
 from it Escape is disarmed, Cancel does nothing, the connection closing is
-ignored and the result settles once (one stop chime). The finished text is
-delivered with `DictationOutput::deliver`: paste with the clipboard kept and
-Return only after a paste when so configured. The original app must still be
-in front. On macOS, Windows and X11, the original editor and window must also match. If no
-target was captured or the target is BroScribe itself, the app only copies.
+ignored and the result settles once (one stop chime). After
+`DictationOutput::deliver` sends the paste shortcut, the macOS popup, Dictation
+tab and Dictation settings say “Paste requested”. The stored `pasted` outcome
+keeps its existing JSON spelling. The destination may still ignore the
+shortcut. BroScribe does not retry or read the field to confirm insertion.
+
+With clipboard preservation enabled, macOS and Windows allow about 180 ms
+before restoring an unchanged clipboard. A slow destination can paste the
+previous clipboard instead. Optional Return could then submit the wrong text.
+In a private macOS trial a simulated clipboard manager read the text
+before the destination. That signal cannot confirm insertion, determine when
+to restore or authorize Return. X11 waits for a text request from the
+destination process (§3.2).
+
+Before paste and again before optional Return, the original app must still be
+in front. On macOS, Windows and X11, the original editor and window must
+also match. If no target was captured or the target is BroScribe itself,
+the app only copies.
 Copy only never presses Return. Try it (the Dictation tab and Settings › Dictation) saves to Recents
 with `target_app = "BroScribe"` and delivers nowhere; Esc on the surface that
 started it cancels it even with every shortcut off. A failure that kept text
