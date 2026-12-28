@@ -151,26 +151,32 @@ def encode(width, height, pixels, channels=3, filters=(0,), extra=(), idat=None)
 
     `extra` chunks go between IHDR and IDAT; `idat` replaces the compressed
     image data."""
+    header = struct.pack(">IIBBBBB", width, height, 8, 6 if channels == 4 else 2, 0, 0, 0)
+    if idat is None:
+        idat = zlib.compress(scanlines(width, height, pixels, channels, filters))
+    return (shots.PNG_SIGNATURE + chunk(b"IHDR", header) + b"".join(extra)
+            + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+
+
+def scanlines(width, height, pixels, channels, filters):
     stride = width * channels
     previous = bytes(stride)
     raw = bytearray()
-    if filters == (0,):
-        raw = b"".join(b"\0" + pixels[y * stride:(y + 1) * stride] for y in range(height))
-        height = 0
     for y in range(height):
         row = pixels[y * stride:(y + 1) * stride]
         kind = filters[y % len(filters)]
-        out = bytearray()
+        raw.append(kind)
+        if kind == 0:
+            raw.extend(row)
+            previous = row
+            continue
         for i, value in enumerate(row):
             left = row[i - channels] if i >= channels else 0
             corner = previous[i - channels] if i >= channels else 0
             predictor = (0, left, previous[i], (left + previous[i]) >> 1, paeth(left, previous[i], corner))[kind]
-            out.append((value - predictor) & 0xFF)
-        raw += bytes([kind]) + out
+            raw.append((value - predictor) & 0xFF)
         previous = row
-    header = struct.pack(">IIBBBBB", width, len(pixels) // stride, 8, 6 if channels == 4 else 2, 0, 0, 0)
-    return (shots.PNG_SIGNATURE + chunk(b"IHDR", header) + b"".join(extra)
-            + chunk(b"IDAT", zlib.compress(bytes(raw)) if idat is None else idat) + chunk(b"IEND", b""))
+    return raw
 
 
 def solid(value: int, width=shots.WIDTH, height=shots.HEIGHT) -> bytes:
@@ -248,8 +254,6 @@ class Decoder(unittest.TestCase):
             "16-bit": with_header(16, 2),
             "palette": with_header(8, 3),
             "interlaced": with_header(8, 2, 1),
-            "short image data": encode(2, 2, bytes(12))[:33] + chunk(b"IDAT", zlib.compress(b"\0" * 5))
-            + chunk(b"IEND", b""),
             "non-empty IEND": good[:-12] + chunk(b"IEND", b"x"),
         }
         for label, data in cases.items():
@@ -257,25 +261,20 @@ class Decoder(unittest.TestCase):
                 shots.describe(data, None)
 
     def test_only_the_chunks_the_capture_writes_are_accepted(self):
+        # A tRNS colour key in RGB would otherwise hash as opaque.
         for kind in (b"tEXt", b"tIME", b"iTXt", b"zTXt", b"eXIf", b"tRNS", b"gAMA", b"sRGB", b"PLTE",
                      b"pHYs", b"cHRM", b"bKGD", b"zzZz"):
-            with self.subTest(kind), self.assertRaisesRegex(shots.Invalid, "unexpected"):
+            with self.subTest(kind), self.assertRaisesRegex(shots.Invalid, f"unexpected.*{kind.decode()}"):
                 shots.describe(encode(2, 2, bytes(12), extra=(chunk(kind, b"\0\0\0\0\0\0"),)), None)
         good = encode(2, 2, bytes(12))
         with self.assertRaisesRegex(shots.Invalid, "IHDR"):
             shots.describe(good[:33] + good[8:33] + good[33:], None)  # a second IHDR
 
-    def test_transparency_is_refused(self):
-        # RGB with a tRNS colour key would hash as opaque; it must not pass.
-        rgb_key = encode(2, 2, bytes(12), extra=(chunk(b"tRNS", b"\0\0\0\0\0\0"),))
-        with self.assertRaisesRegex(shots.Invalid, "tRNS"):
-            shots.describe(rgb_key, None)
-
     def test_size_is_checked_before_inflating(self):
         # A wrong-size header with image data that would not even inflate:
         # the size error comes first, so a decompression bomb is never opened.
-        for width, height in ((shots.WIDTH + 1, shots.HEIGHT), (8192, 8192), (1, 1)):
-            data = encode(width, height, bytes(width * 3), idat=b"not zlib at all")
+        for width, height in ((shots.WIDTH + 1, shots.HEIGHT), (shots.WIDTH, shots.HEIGHT + 1), (8192, 8192)):
+            data = encode(width, height, b"", idat=b"not zlib at all")
             with self.subTest((width, height)), self.assertRaisesRegex(shots.Invalid, "not 1280x800"):
                 shots.describe(data)
 
@@ -287,6 +286,7 @@ class Decoder(unittest.TestCase):
             "missing checksum": (stream[:-4], "does not end"),
             "trailing bytes": (stream + b"\0\0", "does not end"),
             "second stream": (stream + zlib.compress(b"x"), "does not end"),
+            "short image data": (zlib.compress(raw[:-1]), "wrong size"),
             "too much data": (zlib.compress(raw + b"\0"), "wrong size"),
         }
         for label, (idat, message) in cases.items():
