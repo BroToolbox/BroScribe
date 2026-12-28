@@ -1,5 +1,5 @@
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,7 @@ use broscribe_platform::{
     HotkeyKey, HotkeyKind, HotkeyPermissions, HotkeyRegistrationIssue, HotkeyRegistrationReport,
     HotkeySubscription, Result,
 };
+use futures::channel::oneshot;
 use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::errors::ReplyError;
 use x11rb::protocol::record::{self, ConnectionExt as _};
@@ -17,7 +18,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::desktop::{has_x11_display, is_wayland};
 use crate::dictation_policy::{
-    CONTROL_R, ESCAPE, RecordGesture, RecordKey, keysym, lock_variations, modifier_mask,
+    CONTROL_R, ESCAPE, RecordGesture, RecordKey, key_down, keysym, lock_variations, modifier_mask,
 };
 
 use super::poll;
@@ -25,6 +26,22 @@ use super::poll;
 use super::x11::{self, Keyboard, error};
 
 pub struct LinuxGlobalHotkeyMonitor;
+
+// The UI queues hotkeys. Never attach a later gesture's passive grab
+// to an earlier dictation, even when both were queued before capture.
+static TRIGGER: Mutex<(Option<Instant>, Option<oneshot::Receiver<()>>)> = Mutex::new((None, None));
+
+fn trigger(release: Option<oneshot::Receiver<()>>) {
+    *TRIGGER.lock().unwrap_or_else(|e| e.into_inner()) = (Some(Instant::now()), release);
+}
+
+pub(super) fn take_toggle_release(at: Instant) -> Result<Option<oneshot::Receiver<()>>> {
+    let mut trigger = TRIGGER.lock().unwrap_or_else(|e| e.into_inner());
+    if trigger.0.is_some_and(|latest| latest > at) {
+        return Err(super::unsupported("X11 dictation shortcut was superseded"));
+    }
+    Ok(trigger.1.take())
+}
 
 enum Command {
     Bind(
@@ -362,6 +379,7 @@ impl X11 {
 
 impl Drop for X11 {
     fn drop(&mut self) {
+        trigger(None);
         self.hold.take();
         for grab in self.grabs.iter().chain(self.cancel.iter()) {
             self.ungrab(grab);
@@ -388,11 +406,14 @@ fn run_x11(
         return;
     }
     let mut release = None;
+    let mut toggle: Option<(u8, oneshot::Sender<()>)> = None;
     loop {
         poll::drain(read);
         loop {
             match commands.try_recv() {
                 Ok(Command::Bind(bindings, reply)) => {
+                    toggle.take();
+                    trigger(None);
                     reply.send(Ok(x.bind(bindings, &callback, &wake))).ok();
                 }
                 Ok(Command::Cancel(active, reply)) => {
@@ -409,7 +430,18 @@ fn run_x11(
         }
         loop {
             match x.conn.poll_for_event() {
-                Ok(Some(Event::KeyRelease(event))) => release = Some((event.detail, event.time)),
+                Ok(Some(Event::KeyRelease(event))) => {
+                    release = Some((event.detail, event.time));
+                    // Auto-repeat synthesizes a release while the key is down.
+                    if let Some((_, tx)) = toggle.take_if(|(key, _)| {
+                        *key == event.detail
+                            && x.keyboard
+                                .pressed(&x.conn)
+                                .is_ok_and(|map| !key_down(&map, *key))
+                    }) {
+                        let _ = tx.send(());
+                    }
+                }
                 Ok(Some(Event::KeyPress(event))) => {
                     let repeat = release.take() == Some((event.detail, event.time));
                     let mask = u16::from(event.state) & 0xff & !x.locks;
@@ -420,6 +452,11 @@ fn run_x11(
                             .chain(x.cancel.iter())
                             .find(|grab| grab.code == event.detail && grab.mask == mask)
                     {
+                        if grab.action != HotkeyAction::Cancel {
+                            let (tx, rx) = oneshot::channel();
+                            toggle = Some((event.detail, tx));
+                            trigger(Some(rx));
+                        }
                         callback(grab.action);
                     }
                 }
@@ -549,7 +586,12 @@ impl RecordHold {
             match self.events.try_recv() {
                 Ok(keys) => {
                     for key in keys {
-                        self.gesture.key(key, |action| (self.callback)(action));
+                        self.gesture.key(key, |action| {
+                            if action == HotkeyAction::HoldDown {
+                                trigger(None);
+                            }
+                            (self.callback)(action)
+                        });
                         // A repeat press may arrive in a separate RECORD reply.
                         self.release_at = self
                             .gesture

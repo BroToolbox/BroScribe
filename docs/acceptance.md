@@ -15,7 +15,7 @@ observed on a real system stays open here and *verify* in the design document.
 
 ## Dictation delivery on the next release
 
-- [ ] On macOS and Windows, start in a synthetic editor. Switch fields or tabs
+- [ ] On macOS, Windows and X11, start in a synthetic editor. Switch fields or tabs
   before paste and again between paste and Return. Check that neither key
   reaches another editor. Include apps that reuse one control across tabs.
   Record how often an unchanged writable editor needs manual paste per app.
@@ -23,6 +23,22 @@ observed on a real system stays open here and *verify* in the design document.
   a hosted window, disabled and read-only fields, and a password field.
   A detected password must prevent copying too. Check that a newer
   clipboard owner keeps its contents.
+- [ ] On X11, try RightCtrl and the toggle separately in GTK, Qt and
+  Chromium. Change fields while holding the toggle. The first observed
+  editor must remain the target. Release a modifier first and try auto-repeat.
+  With focus hidden, only physical release should allow a retry. Measure
+  startup and focus recovery on a large page. Delay UI processing and
+  change fields before the first observation. Check the shared 220 ms limit.
+  Try a password in an embedded web editor, too. A timeout, stale control,
+  incomplete list or detected password must prevent copying. Toggle from
+  BroScribe itself and verify manual copy without waiting for focus recovery.
+  A complete walk with two unprotected controls sharing focus allows only
+  manual paste. Test a Qt Quick field with the GTK theme. A synchronous
+  request for formats must get a reply while the new owner withholds text.
+  With Klipper history enabled, check for one entry after a manual copy
+  and none for private paste. A clipboard manager must not trigger Return.
+- [ ] With AT-SPI or XRes unavailable, a read-only field or an editor owned
+  by another user, check that X11 offers manual paste for unprotected input.
 
 ## Release 0.1.0 (published 2026-11-28)
 

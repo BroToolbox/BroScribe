@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use broscribe_platform::dictation::native::HoldGesture;
 use broscribe_platform::{
-    CopyReason, DeliveryOutcome, HotkeyAction, HotkeyBinding, HotkeyKey, HotkeyKind,
-    HotkeyModifiers,
+    CopyReason, DeliveryOptions, DeliveryOutcome, Error, FocusedControl, HotkeyAction,
+    HotkeyBinding, HotkeyKey, HotkeyKind, HotkeyModifiers, Result, TargetApp,
 };
 
 pub const CONTROL_R: u32 = 0xffe4;
@@ -12,20 +12,83 @@ pub const ESCAPE: u32 = 0xff1b;
 pub const RETURN: u32 = 0xff0d;
 pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 
+/// Keep keyboard focus even when the window manager lags behind. The
+/// focused process can still expose a password field in a different window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Focus {
+    pub keyboard: u32,
+    pub pid: Option<u32>,
+    pub window: Option<u32>,
+}
+
+pub enum Field {
+    Editor {
+        bus: String,
+        peer: String,
+        path: String,
+    },
+    Protected,
+    Unfocused,
+    Other,
+}
+
+impl Focus {
+    pub fn target(self, inspect: impl FnOnce(u32) -> Field) -> Option<TargetApp> {
+        let pid = self.pid?;
+        let field = inspect(pid);
+        let secure_input = matches!(field, Field::Protected);
+        let control = match field {
+            Field::Editor { bus, peer, path }
+                if self.window.is_some() && pid != std::process::id() =>
+            {
+                Some(FocusedControl::new((self.keyboard, bus, peer, path)))
+            }
+            _ => None,
+        };
+        Some(TargetApp {
+            pid,
+            window_id: self.window.map(u64::from),
+            control,
+            bundle_id: None,
+            app_name: String::new(),
+            secure_input,
+        })
+    }
+}
+
+/// A switch during AT-SPI inspection disqualifies this delivery even if
+/// the original focus returns. Still check the new field for a password.
 pub fn delivery_state(
-    same_window: bool,
-    password: Option<bool>,
-    reason: Option<CopyReason>,
-) -> DeliveryOutcome {
-    if password == Some(true) {
-        return DeliveryOutcome::SavedOnlySecureField;
+    opts: &DeliveryOptions,
+    mut reason: Option<CopyReason>,
+    mut observe: impl FnMut() -> Result<Focus>,
+    mut inspect: impl FnMut(u32) -> Field,
+) -> Result<(Focus, DeliveryOutcome)> {
+    let mut focus = observe()?;
+    for _ in 0..3 {
+        let current = focus.target(&mut inspect);
+        // Preserve a more specific focus change if posting a key failed.
+        let changed = reason.filter(|r| *r == CopyReason::TargetChanged);
+        let outcome = match opts.check_focus(current.as_ref(), changed) {
+            Ok(()) => reason.map_or(DeliveryOutcome::Pasted, DeliveryOutcome::Copied),
+            Err(DeliveryOutcome::SavedOnlySecureField) => {
+                return Ok((focus, DeliveryOutcome::SavedOnlySecureField));
+            }
+            Err(_) if opts.paste && current.is_none() && opts.expected_target.is_some() => {
+                DeliveryOutcome::Copied(CopyReason::TargetChanged)
+            }
+            Err(outcome) => outcome,
+        };
+        let next = observe()?;
+        if focus == next {
+            return Ok((focus, outcome));
+        }
+        focus = next;
+        reason = Some(CopyReason::TargetChanged);
     }
-    if !same_window && reason != Some(CopyReason::CopyOnlyMode) {
-        return DeliveryOutcome::Copied(CopyReason::TargetChanged);
-    }
-    reason
-        .or_else(|| password.is_none().then_some(CopyReason::PasteUnavailable))
-        .map_or(DeliveryOutcome::Pasted, DeliveryOutcome::Copied)
+    Err(Error::Unsupported(
+        "X11 focus kept changing during dictation delivery".into(),
+    ))
 }
 
 const ENTER: Duration = Duration::from_millis(40);
@@ -284,24 +347,100 @@ mod tests {
     use super::*;
     use broscribe_platform::parse_hotkey;
 
-    #[test]
-    fn same_process_switch_to_password_suppresses_copy() {
-        let pinned = (1, 42);
-        let focused = (2, 42);
-        for reason in [
-            None,
-            Some(CopyReason::TargetChanged),
-            Some(CopyReason::CopyOnlyMode),
-        ] {
-            assert_eq!(
-                delivery_state(pinned == focused, Some(true), reason),
-                DeliveryOutcome::SavedOnlySecureField
-            );
+    const ORIGINAL: Focus = Focus {
+        keyboard: 52,
+        pid: Some(u32::MAX),
+        window: Some(41),
+    };
+
+    fn editor(path: &str) -> Field {
+        Field::Editor {
+            bus: "bus".into(),
+            peer: ":1.42".into(),
+            path: path.into(),
         }
+    }
+
+    #[test]
+    fn changed_x11_or_at_spi_focus_disqualifies_automatic_delivery() {
+        let opts = DeliveryOptions {
+            expected_target: ORIGINAL.target(|_| editor("/one")),
+            paste: true,
+            press_enter: true,
+            ..Default::default()
+        };
+        let check = |focus, path, reason| {
+            delivery_state(&opts, reason, || Ok(focus), |_| editor(path))
+                .unwrap()
+                .1
+        };
+        let changed = DeliveryOutcome::Copied(CopyReason::TargetChanged);
+        assert_eq!(check(ORIGINAL, "/one", None), DeliveryOutcome::Pasted);
+        assert_eq!(check(ORIGINAL, "/two", None), changed);
+        let child = Focus {
+            keyboard: 53,
+            ..ORIGINAL
+        };
+        assert_eq!(check(child, "/one", None), changed);
+        let gone = Focus {
+            keyboard: 0,
+            pid: None,
+            window: None,
+        };
+        assert_eq!(check(gone, "/one", None), changed);
         assert_eq!(
-            delivery_state(pinned == focused, Some(false), None),
-            DeliveryOutcome::Copied(CopyReason::TargetChanged)
+            check(ORIGINAL, "/two", Some(CopyReason::PasteUnavailable)),
+            changed
         );
+        let missing = DeliveryOptions {
+            expected_target: ORIGINAL.target(|_| Field::Other),
+            ..opts
+        };
+        assert_eq!(
+            delivery_state(&missing, None, || Ok(ORIGINAL), |_| editor("/one"))
+                .unwrap()
+                .1,
+            DeliveryOutcome::Copied(CopyReason::PasteUnavailable)
+        );
+    }
+
+    #[test]
+    fn a_switch_during_inspection_can_only_downgrade_and_rechecks_passwords() {
+        let other = Focus {
+            window: Some(43),
+            ..ORIGINAL
+        };
+        for paste in [true, false] {
+            let opts = DeliveryOptions {
+                expected_target: ORIGINAL.target(|_| editor("/one")),
+                paste,
+                ..Default::default()
+            };
+            let mut observed = [ORIGINAL, other, ORIGINAL, ORIGINAL].into_iter();
+            let result = delivery_state(
+                &opts,
+                None,
+                || Ok(observed.next().unwrap()),
+                |_| editor("/one"),
+            );
+            assert_eq!(
+                result.unwrap().1,
+                DeliveryOutcome::Copied(if paste {
+                    CopyReason::TargetChanged
+                } else {
+                    CopyReason::CopyOnlyMode
+                })
+            );
+            let mut observed = [ORIGINAL, other].into_iter();
+            let mut fields = [editor("/one"), Field::Protected].into_iter();
+            let result = delivery_state(
+                &opts,
+                None,
+                || Ok(observed.next().unwrap()),
+                |_| fields.next().unwrap(),
+            );
+            assert_eq!(result.unwrap().1, DeliveryOutcome::SavedOnlySecureField);
+        }
     }
 
     #[test]
