@@ -24,10 +24,10 @@ use broscribe_core::follow_up::{CalendarInviteDraft, EmailDraft, TaskDraft};
 use crate::{
     AnnouncementPriority, Announcer, AppPaths, AppUiReader, AudioDevice, AudioPlayer, Autostart,
     AxChange, AxChangeCallback, AxLimits, AxNode, AxObservation, AxTree, BrowserLauncher,
-    CaptureSession, ChangeCallback, Error, LibraryWatcher, MediaDecoder, MediaInfo, MenuItemSpec,
-    MicCapture, MicChunk, MicSink, MicUsageMonitor, MicUser, Notifier, PcmSink, PlayerState,
-    ProcessProbe, Result, SecretStore, StatusClickSender, StatusItem, SystemAudioCapture,
-    SystemInfo, WatchHandle, WindowInfo, WindowInspector,
+    CaptureSession, ChangeCallback, Error, InputChannel, LibraryWatcher, MediaDecoder, MediaInfo,
+    MenuItemSpec, MicCapture, MicChunk, MicOptions, MicSink, MicUsageMonitor, MicUser, Notifier,
+    PcmSink, PlayerState, ProcessProbe, Result, SecretStore, StatusClickSender, StatusItem,
+    SystemAudioCapture, SystemInfo, WatchHandle, WindowInfo, WindowInspector,
 };
 
 use broscribe_core::lock;
@@ -288,6 +288,7 @@ impl SystemAudioCapture for FakeCapture {
     fn start(&self, mut sink: MicSink) -> Result<Box<dyn CaptureSession>> {
         sink(MicChunk::new(self.samples.clone(), self.sample_rate));
         Ok(Box::new(FakeCaptureSession {
+            channel: InputChannel::Average,
             sample_rate: self.sample_rate,
             failure: None,
             sink: Some(sink),
@@ -303,6 +304,8 @@ impl SystemAudioCapture for FakeCapture {
 pub struct FakeMicCapture {
     pub devices: Vec<AudioDevice>,
     pub sample_rate: u32,
+    /// Actual stream gains, independent of the advertised channel count.
+    pub channel_gains: Vec<f32>,
     pub frequency_hz: f32,
     pub amplitude: f32,
     pub chunk_len: usize,
@@ -327,6 +330,7 @@ impl FakeMicCapture {
                 sample_rates: vec![sample_rate],
             }],
             sample_rate,
+            channel_gains: vec![1.0],
             frequency_hz: 440.0,
             amplitude: 0.5,
             chunk_len: (sample_rate / 10).max(1) as usize,
@@ -344,14 +348,14 @@ impl MicCapture for FakeMicCapture {
     }
 
     fn start(&self, device: Option<&str>, sink: MicSink) -> Result<Box<dyn CaptureSession>> {
-        self.start_with_meter(device, sink, None)
+        self.start_with_options(device, sink, MicOptions::default())
     }
 
-    fn start_with_meter(
+    fn start_with_options(
         &self,
         device: Option<&str>,
         mut sink: MicSink,
-        meter: Option<crate::InputMeter>,
+        options: MicOptions,
     ) -> Result<Box<dyn CaptureSession>> {
         if let Some(id) = device
             && !self.devices.iter().any(|d| d.id == id)
@@ -362,15 +366,39 @@ impl MicCapture for FakeMicCapture {
             return Err(Error::NotFound("no audio input device".into()));
         }
         lock(&self.started).push(device.map(str::to_owned));
-        let mut meter = meter.map(|m| m.prepare(1, self.sample_rate)).transpose()?;
+        let opened = device.or_else(|| {
+            self.devices
+                .iter()
+                .find(|d| d.is_default)
+                .map(|d| d.id.as_str())
+        });
+        let channels = u16::try_from(self.channel_gains.len())
+            .map_err(|_| Error::InvalidInput("too many fake input channels".into()))?;
+        let input = options.prepare(opened, channels, self.sample_rate)?;
+        let mut meter = input.meter;
+        let channel = input.channel;
         let step = TAU * self.frequency_hz / self.sample_rate as f32;
         let mut n = 0usize;
         for _ in 0..self.chunks {
-            let samples: Vec<f32> = (0..self.chunk_len)
+            let mut samples: Vec<f32> = (0..self.chunk_len)
                 .map(|i| self.amplitude * (step * (n + i) as f32).sin())
                 .collect();
             n += self.chunk_len;
-            if let Some(meter) = &mut meter {
+            if self.channel_gains != [1.0] {
+                let interleaved: Vec<_> = samples
+                    .iter()
+                    .flat_map(|x| self.channel_gains.iter().map(move |gain| x * gain))
+                    .collect();
+                if let Some(meter) = &mut meter {
+                    meter.observe(&interleaved, None, |s| s);
+                }
+                for (out, frame) in samples
+                    .iter_mut()
+                    .zip(interleaved.chunks_exact(usize::from(channels)))
+                {
+                    *out = channel.mono(frame, |s| s, |sum| sum / f32::from(channels));
+                }
+            } else if let Some(meter) = &mut meter {
                 meter.observe(&samples, None, |s| s);
             }
             sink(MicChunk::new(samples, self.sample_rate));
@@ -382,6 +410,7 @@ impl MicCapture for FakeMicCapture {
             Some(sink)
         };
         Ok(Box::new(FakeCaptureSession {
+            channel,
             sample_rate: self.sample_rate,
             failure: self.failure.clone(),
             sink,
@@ -391,6 +420,7 @@ impl MicCapture for FakeMicCapture {
 }
 
 struct FakeCaptureSession {
+    channel: InputChannel,
     sample_rate: u32,
     failure: Option<String>,
     sink: Option<MicSink>,
@@ -398,6 +428,10 @@ struct FakeCaptureSession {
 }
 
 impl CaptureSession for FakeCaptureSession {
+    fn input_channel(&self) -> InputChannel {
+        self.channel
+    }
+
     fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -2935,6 +2969,41 @@ mod tests {
         assert_eq!(mic.stopped.load(Ordering::SeqCst), 1);
         assert!(mic.start(Some("missing"), Box::new(|_| {})).is_err());
         assert_eq!(*lock(&mic.started), vec![Some("fake-mic".to_owned())]);
+    }
+
+    #[test]
+    fn fake_mic_selects_before_cancellation_and_meters_all_inputs() {
+        let mut mic = FakeMicCapture::new(16_000);
+        mic.chunks = 1;
+        // The list still says mono. The actual stereo stream is out of phase.
+        mic.channel_gains = vec![1., -1.];
+        let second = std::num::NonZeroU16::new(2).unwrap();
+        for selected in [false, true] {
+            let meter = crate::InputMeter::new(Duration::from_secs(2), None);
+            let mut options = MicOptions {
+                meter: Some(meter.clone()),
+                ..Default::default()
+            };
+            if selected {
+                options.channels.insert(mic.devices[0].id.clone(), second);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let session = mic
+                .start_with_options(None, Box::new(move |c| tx.send(c).unwrap()), options)
+                .unwrap();
+            let chunk = rx.try_recv().unwrap();
+            if selected {
+                assert_eq!(session.input_channel(), InputChannel::Selected(second));
+                assert!(chunk.samples_mono_f32[1] < 0.);
+                assert!((chunk.level_peak - 0.5).abs() < 0.01);
+            } else {
+                assert_eq!(session.input_channel(), InputChannel::Average);
+                assert_eq!(chunk.level_peak, 0.);
+            }
+            let peaks = meter.peaks_dbfs();
+            assert_eq!(peaks.len(), 2);
+            assert!(peaks.iter().all(|v| (v + 6.02).abs() < 0.01));
+        }
     }
 
     #[test]

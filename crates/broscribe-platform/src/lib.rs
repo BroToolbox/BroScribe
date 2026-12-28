@@ -47,8 +47,8 @@ pub use calendar::{
 #[cfg(any(test, feature = "test-support"))]
 pub use calendar::{FakeCalendarAuthority, FakeSystemCalendar};
 pub use capture::{
-    AudioDevice, CaptureSession, InputMeter, MicCapture, MicChunk, MicSink, MicUsageMonitor,
-    MicUser, SystemAudioCapture,
+    AudioDevice, CaptureSession, InputChannel, InputMeter, MicCapture, MicChunk, MicInput,
+    MicOptions, MicSink, MicUsageMonitor, MicUser, SystemAudioCapture,
 };
 pub use devices::{DeviceDetails, DeviceInfo, DeviceTransport};
 pub use dictation::*;

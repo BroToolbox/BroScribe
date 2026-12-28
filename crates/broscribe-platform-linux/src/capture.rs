@@ -26,8 +26,9 @@ use crate::pipewire_error::{
 };
 use broscribe_platform::devices::{collect_devices, default_device_id, lists_device};
 use broscribe_platform::{
-    AudioDevice, CaptureSession, DeviceDetails, DeviceInfo, DeviceTransport, Error, MicCapture,
-    MicSink, MicUsageMonitor, MicUser, Result, SystemAudioCapture,
+    AudioDevice, CaptureSession, DeviceDetails, DeviceInfo, DeviceTransport, Error, InputChannel,
+    MicCapture, MicInput, MicOptions, MicSink, MicUsageMonitor, MicUser, Result,
+    SystemAudioCapture,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use pipewire as pw;
@@ -46,6 +47,7 @@ fn fail(failure: &Failure, message: impl Into<String>) {
 }
 
 struct Session {
+    channel: InputChannel,
     rate: u32,
     name: String,
     stop: Arc<AtomicBool>,
@@ -68,6 +70,10 @@ impl Drop for Session {
     }
 }
 impl CaptureSession for Session {
+    fn input_channel(&self) -> InputChannel {
+        self.channel
+    }
+
     fn sample_rate(&self) -> u32 {
         self.rate
     }
@@ -169,14 +175,14 @@ impl MicCapture for LinuxMicCapture {
         })
     }
     fn start(&self, device: Option<&str>, sink: MicSink) -> Result<Box<dyn CaptureSession>> {
-        self.start_with_meter(device, sink, None)
+        self.start_with_options(device, sink, MicOptions::default())
     }
 
-    fn start_with_meter(
+    fn start_with_options(
         &self,
         device: Option<&str>,
         mut sink: MicSink,
-        meter: Option<broscribe_platform::InputMeter>,
+        options: MicOptions,
     ) -> Result<Box<dyn CaptureSession>> {
         let device_id = device.map(str::to_owned);
         let stop = Arc::new(AtomicBool::new(false));
@@ -185,7 +191,7 @@ impl MicCapture for LinuxMicCapture {
         let thread_failure = failure.clone();
         let (ready, started) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new().name("broscribe-mic-delivery".into()).spawn(move || {
-            let meter_clock = meter.as_ref().map(|_| Arc::new(OnceLock::new()));
+            let meter_clock = options.meter.as_ref().map(|_| Arc::new(OnceLock::new()));
             let setup = (|| -> Result<_> {
                 let parsed_id = device_id
                     .as_deref()
@@ -208,24 +214,30 @@ impl MicCapture for LinuxMicCapture {
                         .ok_or_else(|| Error::NotFound("default microphone".into()))?,
                 };
                 let format = device.default_input_config().map_err(|e| crate::platform_error("reading microphone format", e))?;
-                let rate = format.sample_rate(); let channels = format.channels() as usize;
-                if channels == 0 || rate == 0 { return Err(Error::InvalidInput("microphone reported an empty format".into())); }
+                let rate = format.sample_rate();
+                let opened = device.id().ok().map(|id| id.to_string());
+                let input = options.prepare(opened.as_deref(), format.channels(), rate)?;
+                let channel = input.channel;
                 let ring = Arc::new(TimedRing::new((rate as usize).saturating_mul(2)));
                 let failed = Arc::new(AtomicBool::new(false));
-                let meter = meter.zip(meter_clock.clone());
+                macro_rules! stream {
+                    ($t:ty) => {
+                        mic_stream::<$t>(&device, format.config(), ring.clone(), failed.clone(), input, meter_clock.clone())
+                    };
+                }
                 let stream = match format.sample_format() {
-                    cpal::SampleFormat::F32 => mic_stream::<f32>(&device, format.config(), ring.clone(), failed.clone(), meter),
-                    cpal::SampleFormat::F64 => mic_stream::<f64>(&device, format.config(), ring.clone(), failed.clone(), meter),
-                    cpal::SampleFormat::I8 => mic_stream::<i8>(&device, format.config(), ring.clone(), failed.clone(), meter),
-                    cpal::SampleFormat::I16 => mic_stream::<i16>(&device, format.config(), ring.clone(), failed.clone(), meter),
-                    cpal::SampleFormat::I24 => mic_stream::<cpal::I24>(&device, format.config(), ring.clone(), failed.clone(), meter),
-                    cpal::SampleFormat::I32 => mic_stream::<i32>(&device, format.config(), ring.clone(), failed.clone(), meter),
-                    cpal::SampleFormat::I64 => mic_stream::<i64>(&device, format.config(), ring.clone(), failed.clone(), meter),
-                    cpal::SampleFormat::U8 => mic_stream::<u8>(&device, format.config(), ring.clone(), failed.clone(), meter),
-                    cpal::SampleFormat::U16 => mic_stream::<u16>(&device, format.config(), ring.clone(), failed.clone(), meter),
-                    cpal::SampleFormat::U24 => mic_stream::<cpal::U24>(&device, format.config(), ring.clone(), failed.clone(), meter),
-                    cpal::SampleFormat::U32 => mic_stream::<u32>(&device, format.config(), ring.clone(), failed.clone(), meter),
-                    cpal::SampleFormat::U64 => mic_stream::<u64>(&device, format.config(), ring.clone(), failed.clone(), meter),
+                    cpal::SampleFormat::F32 => stream!(f32),
+                    cpal::SampleFormat::F64 => stream!(f64),
+                    cpal::SampleFormat::I8 => stream!(i8),
+                    cpal::SampleFormat::I16 => stream!(i16),
+                    cpal::SampleFormat::I24 => stream!(cpal::I24),
+                    cpal::SampleFormat::I32 => stream!(i32),
+                    cpal::SampleFormat::I64 => stream!(i64),
+                    cpal::SampleFormat::U8 => stream!(u8),
+                    cpal::SampleFormat::U16 => stream!(u16),
+                    cpal::SampleFormat::U24 => stream!(cpal::U24),
+                    cpal::SampleFormat::U32 => stream!(u32),
+                    cpal::SampleFormat::U64 => stream!(u64),
                     other => return Err(Error::Unsupported(format!("CPAL microphone sample format {other}"))),
                 }?;
                 // Calibrate before the first callback. The short check uses the
@@ -234,10 +246,10 @@ impl MicCapture for LinuxMicCapture {
                     let _ = clock.set(ClockAnchor::new(stream.now().as_nanos() as i128, Instant::now()));
                 }
                 stream.play().map_err(|e| crate::platform_error("starting microphone", e))?;
-                Ok((stream, ring, failed, rate, device.to_string()))
+                Ok((stream, ring, failed, rate, device.to_string(), channel))
             })();
-            let (stream, ring, failed, rate, name) = match setup { Ok(s) => s, Err(e) => { let _ = ready.send(Err(e)); return; } };
-            if ready.send(Ok((rate, name))).is_err() { return; }
+            let (stream, ring, failed, rate, name, channel) = match setup { Ok(s) => s, Err(e) => { let _ = ready.send(Err(e)); return; } };
+            if ready.send(Ok((rate, name, channel))).is_err() { return; }
             // CPAL stamps each block with its capture instant on the stream's
             // own clock; pairing that clock with `Instant` on every pass maps
             // the stamps onto the recorder's timeline. Delivery time (worker
@@ -266,7 +278,8 @@ impl MicCapture for LinuxMicCapture {
             }
         })?;
         match started.recv() {
-            Ok(Ok((rate, name))) => Ok(Box::new(Session {
+            Ok(Ok((rate, name, channel))) => Ok(Box::new(Session {
+                channel,
                 rate,
                 name,
                 stop,
@@ -289,19 +302,16 @@ fn mic_stream<T>(
     config: cpal::StreamConfig,
     ring: Arc<TimedRing>,
     failed: Arc<AtomicBool>,
-    meter: Option<(broscribe_platform::InputMeter, Arc<OnceLock<ClockAnchor>>)>,
+    input: MicInput,
+    clock: Option<Arc<OnceLock<ClockAnchor>>>,
 ) -> Result<cpal::Stream>
 where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
 {
     let channels = config.channels as usize;
-    let mut meter = meter
-        .map(|(m, clock)| {
-            m.prepare(config.channels, config.sample_rate)
-                .map(|writer| (writer, clock))
-        })
-        .transpose()?;
+    let channel = input.channel;
+    let mut meter = input.meter.zip(clock);
     device
         .build_input_stream::<T, _, _>(
             config,
@@ -316,11 +326,11 @@ where
                     meter.observe(data, at, <f32 as cpal::FromSample<T>>::from_sample_);
                 }
                 ring.push(0, captured, data.len() / channels, |frame| {
-                    data[frame * channels..(frame + 1) * channels]
-                        .iter()
-                        .map(|s| <f32 as cpal::FromSample<T>>::from_sample_(*s))
-                        .sum::<f32>()
-                        / channels as f32
+                    channel.mono(
+                        &data[frame * channels..(frame + 1) * channels],
+                        <f32 as cpal::FromSample<T>>::from_sample_,
+                        |sum| sum / channels as f32,
+                    )
                 });
             },
             move |error| {
@@ -1086,6 +1096,7 @@ impl SystemAudioCapture for LinuxSystemAudioCapture {
             Ok(Ok(())) => Ok(Box::new(Session {
                 rate: RATE,
                 name: "PipeWire system output".into(),
+                channel: InputChannel::Average,
                 stop,
                 failure,
                 thread: Some(thread),
