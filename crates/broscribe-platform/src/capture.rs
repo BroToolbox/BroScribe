@@ -92,6 +92,18 @@ pub struct AudioDevice {
     pub sample_rates: Vec<u32>,
 }
 
+/// Compare two enrollment inputs. A default selector has no ID, so use the
+/// opened names when known. A renamed explicit device keeps its identity.
+pub fn same_microphone(
+    (id, name): (Option<&str>, Option<&str>),
+    (other_id, other_name): (Option<&str>, Option<&str>),
+) -> bool {
+    match (id, other_id, name, other_name) {
+        (Some(a), Some(b), _, _) | (_, _, Some(a), Some(b)) => a == b,
+        _ => id == other_id,
+    }
+}
+
 /// A block of captured audio, downmixed to mono at the device rate, with its levels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MicChunk {
@@ -246,7 +258,8 @@ pub struct MicOptions {
 
 /// The choice made at stream open. A missing channel falls back to the
 /// average for this stream only. The caller can report why to the user.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InputChannel {
     #[default]
     Average,
@@ -264,6 +277,18 @@ pub struct MicInput {
 }
 
 impl MicOptions {
+    /// Take a snapshot before opening the stream. The backend resolves the
+    /// device ID, which can differ from a pin or an earlier device listing.
+    pub fn configured(
+        audio: &broscribe_core::config::AudioConfig,
+        meter: Option<InputMeter>,
+    ) -> Self {
+        Self {
+            channels: audio.mic_channels.clone(),
+            meter,
+        }
+    }
+
     pub fn prepare(self, device: Option<&str>, channels: u16, rate: u32) -> Result<MicInput> {
         if channels == 0 || rate == 0 {
             return Err(crate::Error::InvalidInput("empty microphone format".into()));
@@ -287,6 +312,14 @@ impl MicOptions {
 }
 
 impl InputChannel {
+    /// A missing input produces the same mix as choosing the average.
+    pub fn selected(self) -> Option<NonZeroU16> {
+        match self {
+            Self::Selected(n) => Some(n),
+            Self::Average | Self::Unavailable { .. } => None,
+        }
+    }
+
     /// Convert one complete interleaved frame. Each backend retains its
     /// existing averaging arithmetic when no individual input is selected.
     #[inline]
@@ -317,24 +350,8 @@ pub trait MicCapture: Send + Sync {
     /// says why.
     fn start(&self, device: Option<&str>, sink: MicSink) -> Result<Box<dyn CaptureSession>>;
 
-    /// As `start`, with optional per-input peaks for the setup check. Sources
-    /// that only supply mono chunks leave the meter empty.
-    fn start_with_meter(
-        &self,
-        device: Option<&str>,
-        sink: MicSink,
-        meter: Option<InputMeter>,
-    ) -> Result<Box<dyn CaptureSession>> {
-        self.start_with_options(
-            device,
-            sink,
-            MicOptions {
-                meter,
-                ..Default::default()
-            },
-        )
-    }
-
+    /// As `start`, with optional channel selection and setup peaks.
+    /// Sources that only supply mono chunks leave the meter empty.
     /// Resolve preferences again on every open, including after device loss.
     fn start_with_options(
         &self,

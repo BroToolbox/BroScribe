@@ -179,6 +179,7 @@ fn a_shortcut_dictation_captures_the_target_first_and_pastes_with_the_settings(
             input: Some(broscribe_ipc::dictation::DictationInput {
                 first_signal_age_ms: Some(0),
                 mic_fallback: false,
+                channel_fallback: false,
             }),
         }),
         cx,
@@ -725,6 +726,7 @@ fn mic_readiness_is_bound_to_the_open_session_and_stops_at_release(cx: &mut Test
             level: 0.9,
             input: Some(broscribe_ipc::dictation::DictationInput {
                 mic_fallback: true,
+                channel_fallback: false,
                 first_signal_age_ms: age,
             }),
         })

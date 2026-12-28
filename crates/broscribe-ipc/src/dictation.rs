@@ -48,6 +48,9 @@ pub struct DictationInput {
     pub first_signal_age_ms: Option<u64>,
     /// The pinned input was unavailable, so the system default was opened.
     pub mic_fallback: bool,
+    /// The saved input channel was missing on the opened microphone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub channel_fallback: bool,
 }
 
 impl DictationInput {

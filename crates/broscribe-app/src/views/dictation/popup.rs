@@ -788,6 +788,14 @@ pub(crate) fn failure_key(failure: Failure) -> Key {
 }
 
 pub(crate) fn input_key(session: &Session) -> Key {
+    if session.channel_fallback {
+        return match (session.first_signal_ms.is_some(), session.mic_fallback) {
+            (false, false) => Key::DictationPopupPreparingMix,
+            (false, true) => Key::DictationPopupPreparingDefaultMix,
+            (true, false) => Key::DictationPopupReadyMix,
+            (true, true) => Key::DictationPopupReadyDefaultMix,
+        };
+    }
     match (session.phase, session.mic_fallback) {
         (Phase::Arming, true) => Key::DictationPopupPreparingDefault,
         (Phase::Arming, false) => Key::DictationPopupArming,

@@ -283,6 +283,9 @@ pub struct AudioConfig {
     /// pin`); the system default input otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned_mic: Option<String>,
+    /// One-based microphone channel per stable device ID. Missing means average.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mic_channels: BTreeMap<String, std::num::NonZeroU16>,
 }
 
 /// `[mcp]`: whether `broscribe mcp` serves agents, and which tools it lists.

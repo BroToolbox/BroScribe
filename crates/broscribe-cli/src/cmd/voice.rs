@@ -323,16 +323,18 @@ struct Captured {
     device_id: Option<String>,
     device_name: Option<String>,
     channel_peaks_dbfs: Vec<f32>,
+    input_channel: broscribe_platform::InputChannel,
     /// Recorded by BroScribe Agent under its own microphone grant.
     by_agent: bool,
 }
 
 impl Captured {
     fn microphone_changed(&self, other: &Self) -> bool {
-        // The default selector is None even when the OS changes inputs.
-        self.device_id != other.device_id
-            || (self.device_id.is_none()
-                && matches!((&self.device_name, &other.device_name), (Some(a), Some(b)) if a != b))
+        fn mic(c: &Captured) -> (Option<&str>, Option<&str>) {
+            (c.device_id.as_deref(), c.device_name.as_deref())
+        }
+        self.input_channel.selected() != other.input_channel.selected()
+            || !broscribe_platform::capture::same_microphone(mic(self), mic(other))
     }
 }
 
@@ -407,7 +409,37 @@ fn cancelled() -> Error {
 /// grant (`capture_sample`); an installed agent that is stopped is asked to
 /// start instead; without an installed agent this process records. Ctrl-C
 /// cancels it and keeps nothing.
-fn capture(ctx: &Ctx<'_>, device: Option<&str>, seconds: f64, purpose: &str) -> Result<Captured> {
+fn capture(
+    ctx: &mut Ctx<'_>,
+    device: Option<&str>,
+    seconds: f64,
+    purpose: &str,
+) -> Result<Captured> {
+    let captured = capture_sample(ctx, device, seconds, purpose)?;
+    if ctx.json {
+        return Ok(captured);
+    }
+    match captured.input_channel {
+        broscribe_platform::InputChannel::Unavailable {
+            requested,
+            available,
+        } => {
+            ctx.note(format!("Microphone channel {requested} unavailable ({available} available). Using the average."));
+        }
+        broscribe_platform::InputChannel::Selected(channel) => {
+            ctx.note(format!("Using microphone channel {channel}."));
+        }
+        broscribe_platform::InputChannel::Average => {}
+    }
+    Ok(captured)
+}
+
+fn capture_sample(
+    ctx: &Ctx<'_>,
+    device: Option<&str>,
+    seconds: f64,
+    purpose: &str,
+) -> Result<Captured> {
     let cancel = ctx
         .request_cancel
         .clone()
@@ -452,7 +484,7 @@ fn capture(ctx: &Ctx<'_>, device: Option<&str>, seconds: f64, purpose: &str) -> 
         device.map(str::to_owned).or(pinned),
         seconds,
         &cancel,
-        meter,
+        broscribe_platform::MicOptions::configured(&config.audio, meter),
     )
 }
 
@@ -523,6 +555,7 @@ fn capture_by_agent(
         samples,
         device_id: value["device_id"].as_str().map(str::to_owned),
         device_name: value["device_name"].as_str().map(str::to_owned),
+        input_channel: serde_json::from_value(value["input_channel"].clone()).unwrap_or_default(),
         channel_peaks_dbfs: broscribe_ipc::protocol::sample_channel_peaks(&value),
         by_agent: true,
     })
@@ -535,7 +568,7 @@ fn capture_here(
     device: Option<String>,
     seconds: f64,
     cancel: &CancelToken,
-    meter: Option<broscribe_platform::InputMeter>,
+    options: broscribe_platform::MicOptions,
 ) -> Result<Captured> {
     let mic = ctx.deps.mic.as_ref();
     let devices = mic.devices()?;
@@ -545,13 +578,15 @@ fn capture_here(
     }
     .map(|d| d.name.clone());
     let (tx, rx) = mpsc::channel::<MicChunk>();
-    let session = mic.start_with_meter(
+    let meter = options.meter.clone();
+    let session = mic.start_with_options(
         device.as_deref(),
         Box::new(move |chunk| {
             let _ = tx.send(chunk);
         }),
-        meter.clone(),
+        options,
     )?;
+    let input_channel = session.input_channel();
     let device_name = session.device_name().or(listed);
     let rate = session.sample_rate();
     let target = (seconds * f64::from(rate)) as usize;
@@ -587,6 +622,7 @@ fn capture_here(
         samples: resample(&raw, rate, TARGET_RATE),
         device_id: device,
         device_name,
+        input_channel,
         channel_peaks_dbfs: meter.map(|m| m.peaks_dbfs()).unwrap_or_default(),
         by_agent: false,
     })
@@ -770,15 +806,26 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
         // Both recordings describe one microphone, or the phrase confirms
         // nothing about the reading.
         if first.microphone_changed(&second) {
-            return Err(Error::InvalidInput(
-                "the microphone changed between the two recordings; nothing was saved, run it \
-                 again with one microphone"
-                    .into(),
-            ));
+            let reason = match second.input_channel {
+                broscribe_platform::InputChannel::Unavailable {
+                    requested,
+                    available,
+                } => {
+                    format!(
+                        "the confirmation channel {requested} was unavailable ({available} available). The input changed between recordings"
+                    )
+                }
+                _ => "the microphone or channel changed between recordings".into(),
+            };
+            return Err(Error::InvalidInput(format!(
+                "{reason}. Nothing was saved. Retry with the same microphone and channel."
+            )));
         }
         let microphone = json!({
             "device_id": first.device_id,
             "device_name": first.device_name,
+            "input_channel": first.input_channel,
+            "confirmation_input_channel": second.input_channel,
             "recorded_by": if first.by_agent { "agent" } else { "cli" },
         });
         let device = first.device_name.or(first.device_id);
@@ -1615,6 +1662,7 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
     let copied = input
         .map(|f| private.copy_input(f, "try-input"))
         .transpose()?;
+    let mut input_channel = None;
     let (path, title) = match copied {
         Some(p) => {
             let title = input
@@ -1631,6 +1679,7 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
                 "Say a few sentences ({seconds:.0} s, recording now)…"
             ));
             let captured = capture(ctx, a.device.as_deref(), seconds, "try_it")?;
+            input_channel = Some(captured.input_channel);
             let p = private.path().join("setup-test.wav");
             fsutil::write_atomic(&p, &wav_16k_bytes(&captured.samples)?)?;
             (p, Some("Setup test recording".to_owned()))
@@ -1750,7 +1799,7 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
             Ok(())
         })?;
     }
-    let value = json!({
+    let mut value = json!({
         "transcript": transcript,
         "recognised_me": me_result == TryMe::Named,
         "me": me_result,
@@ -1758,6 +1807,9 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
         "segments": segments.len(),
         "meeting_id": meeting_id,
     });
+    if let Some(channel) = input_channel {
+        value["input_channel"] = json!(channel);
+    }
     ctx.emit(value, |out| {
         if transcript.is_empty() {
             writeln!(out, "No speech recognised.")?;
@@ -1825,6 +1877,7 @@ pub(super) fn mic_test(ctx: &mut Ctx<'_>) -> Result<()> {
         .map_or(&[][..], |c| c.channel_peaks_dbfs.as_slice());
     ctx.emit(
         json!({"status": status, "peak_dbfs": peak, "seconds": 2,
+            "input_channel": captured.as_ref().map(|c| c.input_channel),
             "channel_peaks_dbfs": peaks,
             "device_id": captured.as_ref().and_then(|c| c.device_id.as_deref()),
             "device_name": captured.as_ref().and_then(|c| c.device_name.as_deref()),
@@ -1862,12 +1915,14 @@ mod tests {
             samples: Vec::new(),
             device_id: id.map(str::to_owned),
             device_name: Some(name.into()),
+            input_channel: Default::default(),
             channel_peaks_dbfs: Vec::new(),
             by_agent: false,
         };
         let first = capture(None, "Built-in");
         assert!(first.microphone_changed(&capture(None, "Headset")));
         assert!(!first.microphone_changed(&capture(None, "Built-in")));
+        assert!(!first.microphone_changed(&capture(Some("one"), "Built-in")));
         let pinned = capture(Some("one"), "Headset");
         assert!(pinned.microphone_changed(&capture(Some("two"), "Headset")));
         assert!(!pinned.microphone_changed(&capture(Some("one"), "Renamed")));

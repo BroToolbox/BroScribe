@@ -557,6 +557,7 @@ fn popup_says_each_state_and_keeps_the_notch_black_in_both_themes(cx: &mut TestA
             input: Some(broscribe_ipc::dictation::DictationInput {
                 first_signal_age_ms: Some(0),
                 mic_fallback: true,
+                channel_fallback: false,
             }),
         }),
         vcx,
@@ -833,11 +834,12 @@ fn the_tab_says_what_a_dictation_is_doing_and_esc_cancels_a_test(cx: &mut TestAp
             input: Some(broscribe_ipc::dictation::DictationInput {
                 first_signal_age_ms: Some(0),
                 mic_fallback: false,
+                channel_fallback: true,
             }),
         }),
         vcx,
     );
-    assert!(text(vcx, "dictation-live-state").starts_with("Speak now · First signal"));
+    assert!(text(vcx, "dictation-live-state").starts_with("Speak now · mix only · First signal"));
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
     assert_eq!(fakes.link.session().1, [LinkCommand::Cancel]);

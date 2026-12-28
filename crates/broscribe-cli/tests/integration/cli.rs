@@ -12858,6 +12858,38 @@ fn parity_people_search_and_sample_projection_keep_embeddings_private() {
 }
 
 #[test]
+fn microphone_check_measures_the_selected_channel_and_reports_fallback() {
+    let mut f = Fixture::new();
+    let mut mic = FakeMicCapture::new(16_000);
+    mic.channel_gains = vec![1., -1.];
+    mic.failure = Some("end of test".into());
+    f.deps.mic = Box::new(mic);
+    let check = |channel: u16| {
+        Config::update(&f.data_dir(), |c| {
+            c.audio
+                .mic_channels
+                .insert("fake-mic".into(), channel.try_into().unwrap());
+            Ok(())
+        })
+        .unwrap();
+        f.json(&["setup", "mic-test"])
+    };
+    let selected = check(2);
+    assert_eq!(selected["input_channel"]["selected"], 2);
+    assert!((selected["peak_dbfs"].as_f64().unwrap() + 6.02).abs() < 0.01);
+    let fallback = check(3);
+    assert_eq!(
+        fallback["input_channel"],
+        serde_json::json!({"unavailable":{"requested":3, "available":2}})
+    );
+    assert_eq!(fallback["status"], "silence");
+    assert_eq!(
+        selected["channel_peaks_dbfs"],
+        fallback["channel_peaks_dbfs"]
+    );
+}
+
+#[test]
 fn microphone_check_drops_peaks_when_resampling_leaves_no_audio() {
     let mut f = Fixture::new();
     let mut mic = FakeMicCapture::new(48_000);

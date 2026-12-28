@@ -115,6 +115,7 @@ struct Active {
 
 #[derive(Default)]
 struct Audio {
+    channel_fallback: bool,
     source_rate: Option<u32>,
     source_remaining: usize,
     first_signal: Option<Instant>,
@@ -165,6 +166,7 @@ impl Audio {
                 .first_signal
                 .map(|first| time.saturating_duration_since(first).as_millis() as u64),
             mic_fallback,
+            channel_fallback: self.channel_fallback,
         }
     }
 
@@ -388,12 +390,13 @@ impl Manager {
         );
         let capture = self
             .mic
-            .start(
+            .start_with_options(
                 mic.as_ref().map(|device| device.id.as_str()),
                 Box::new(move |chunk| {
                     let arrived = Instant::now();
                     lock(&sink_audio).receive(chunk, arrived, limit);
                 }),
+                broscribe_platform::MicOptions::configured(&config.audio, None),
             )
             .map_err(|error| {
                 self.issue(error.to_string());
@@ -409,6 +412,10 @@ impl Manager {
                 "The dictation microphone returned invalid audio or changed its sample rate.",
             ));
         }
+        lock(&audio).channel_fallback = matches!(
+            capture.input_channel(),
+            broscribe_platform::InputChannel::Unavailable { .. }
+        );
         let start = Instant::now();
         let mut active = Active {
             id: id.clone(),
@@ -1933,6 +1940,40 @@ mod tests {
         fixture.manager.disconnect(OWNER);
         lock(&fixture.manager.state).checked_config = None;
         assert!(fixture.manager.tick() > Duration::from_secs(30));
+    }
+
+    #[test]
+    fn dictation_uses_the_opened_channel_and_reports_an_unavailable_one() {
+        for (requested, fallback) in [(2u16, false), (3, true)] {
+            let mut fixture = Fixture::new(false, CAPTURE_LIMIT);
+            let mut mic = FakeMicCapture::new(16_000);
+            mic.channel_gains = vec![1., -1.];
+            fixture.manager.mic = Arc::new(mic);
+            Config::update(fixture.data.path(), |config| {
+                config
+                    .audio
+                    .mic_channels
+                    .insert("fake-mic".into(), requested.try_into().unwrap());
+                Ok(())
+            })
+            .unwrap();
+            let (_, mut events) = fixture.start();
+            fixture
+                .manager
+                .send_audio(Instant::now() + LEVEL_INTERVAL)
+                .unwrap();
+            let DictationEvent::Level {
+                input: Some(input), ..
+            } = events.try_recv().unwrap()
+            else {
+                panic!("expected microphone evidence");
+            };
+            // Only the average of these two channels is silent.
+            assert_eq!(input.first_signal_age_ms.is_none(), fallback);
+            assert_eq!(input.channel_fallback, fallback);
+            assert!(!input.mic_fallback);
+            fixture.manager.disconnect(OWNER);
+        }
     }
 
     #[test]

@@ -10,6 +10,32 @@ mod recommended;
 mod step;
 mod voice;
 
+fn channel_line(channel: InputChannel, cx: &App) -> Option<AnyElement> {
+    use kit::StatusKind;
+    let (kind, text) = match channel {
+        InputChannel::Average => return None,
+        InputChannel::Selected(n) => (
+            StatusKind::Info,
+            i18n::fmt(Key::SetupMicChannelUsed, &[("number", &n.to_string())], cx),
+        ),
+        InputChannel::Unavailable {
+            requested,
+            available,
+        } => (
+            StatusKind::Attention,
+            i18n::fmt(
+                Key::SetupMicChannelUnavailable,
+                &[
+                    ("number", &requested.to_string()),
+                    ("count", &available.to_string()),
+                ],
+                cx,
+            ),
+        ),
+    };
+    Some(kit::status_line("setup-channel-used", kind, text, cx).into_any_element())
+}
+
 /// A presentation choice for a step's existing action.
 struct StepAction {
     id: &'static str,

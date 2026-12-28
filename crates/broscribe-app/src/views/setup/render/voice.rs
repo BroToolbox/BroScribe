@@ -230,12 +230,19 @@ impl SetupAssistant {
         }
     }
 
+    fn opening_microphone(&self, cx: &App) -> Option<&'static str> {
+        self.capture
+            .as_ref()
+            .filter(|c| !c.running)
+            .map(|_| i18n::t(Key::SetupVoiceMicOpen, cx))
+    }
+
     pub(super) fn voice_step_action(&self, cx: &App) -> Option<StepAction> {
         let action = match self.voice_stage() {
             VoiceStage::Recording(_) => StepAction {
                 id: "voice-stop",
                 label: i18n::t(Key::SetupVoiceDoneReading, cx),
-                disabled: None,
+                disabled: self.opening_microphone(cx),
                 run: Self::stop_capture,
             },
             VoiceStage::Phrase
@@ -302,7 +309,7 @@ impl SetupAssistant {
             Some(StepAction {
                 id: "try-stop",
                 label: i18n::t(Key::ReviewStop, cx),
-                disabled: None,
+                disabled: self.opening_microphone(cx),
                 run: Self::stop_capture,
             })
         } else if self.try_state != TryState::Running && !self.try_has_result() {
@@ -528,11 +535,38 @@ impl SetupAssistant {
         el = el
             .child(buttons.id("voice-reading-actions"))
             .children(meter)
+            .when(
+                !matches!(stage, VoiceStage::Start)
+                    || self.reading_feedback.is_some()
+                    || self.voice_has_result(),
+                |el| el.children(channel_line(self.passage_input.channel, cx)),
+            )
             .children(
                 self.capture_error
                     .as_ref()
                     .map(|e| error_line("voice-capture-error", e.text_in(i18n::locale(cx)), cx)),
             );
+        if let Some((number, count)) = self.confirmation_mix
+            && (self.capture_error == Some(Outcome::Invalid(Key::SetupMicInputChanged))
+                || self.confirmation_clip.is_some()
+                || self.voice_job.is_some()
+                || self.voice_has_result()
+                || matches!(self.voice_outcome, Some(VoiceOutcome::Unconfirmed(_))))
+        {
+            el = el.child(kit::status_line(
+                "voice-confirmation-mix",
+                kit::StatusKind::Attention,
+                i18n::fmt(
+                    Key::SetupConfirmationMix,
+                    &[
+                        ("number", &number.to_string()),
+                        ("count", &count.to_string()),
+                    ],
+                    cx,
+                ),
+                cx,
+            ));
+        }
         if let Some(feedback) = &self.reading_feedback
             && matches!(stage, VoiceStage::Start | VoiceStage::Phrase)
         {
@@ -780,11 +814,16 @@ impl SetupAssistant {
         } else if self.try_has_result() && !running {
             el = el.child(self.try_start_action(cx).button(false, cx));
         }
-        el = el.children(
-            self.capture_error
-                .as_ref()
-                .map(|e| error_line("try-capture-error", e.text_in(i18n::locale(cx)), cx)),
-        );
+        el = el
+            .when(
+                !matches!(self.try_state, TryState::Idle | TryState::Cancelled),
+                |el| el.children(channel_line(self.try_channel, cx)),
+            )
+            .children(
+                self.capture_error
+                    .as_ref()
+                    .map(|e| error_line("try-capture-error", e.text_in(i18n::locale(cx)), cx)),
+            );
         match &self.try_state {
             TryState::Idle => {}
             TryState::Running => {

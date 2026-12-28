@@ -363,17 +363,18 @@ pub(crate) fn capture(
         broscribe_platform::InputMeter::new(Duration::from_secs_f64(seconds), Some(epoch))
     });
     let session = mic
-        .start_with_meter(
+        .start_with_options(
             device.as_deref(),
             Box::new(move |chunk| {
                 if send.try_send(chunk).is_err() {
                     dropped.store(true, Ordering::Release);
                 }
             }),
-            meter.clone(),
+            broscribe_platform::MicOptions::configured(&config.audio, meter.clone()),
         )
         .map_err(|e| IpcError::new("io", format!("microphone capture: {e}")))?;
     let device_name = session.device_name();
+    let input_channel = session.input_channel();
     let mut chunks = Vec::new();
     let mut count = 0usize;
     let limit = (seconds * 384_000.0) as usize + 384_000;
@@ -427,6 +428,7 @@ pub(crate) fn capture(
     // or the default input (`null`).
     published["device_id"] = device.into();
     published["device_name"] = device_name.into();
+    published["input_channel"] = json!(input_channel);
     if let Some(meter) = meter {
         published["channel_peaks_dbfs"] = json!(meter.peaks_dbfs());
     }
@@ -788,15 +790,27 @@ pub(crate) mod tests {
     fn only_a_microphone_check_reports_input_peaks() {
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path());
+        let mut mic = broscribe_platform::fakes::FakeMicCapture::new(16_000);
+        mic.channel_gains = vec![1., 0.];
         d.set_setup_devices(
             Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
-            Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16_000)),
+            Arc::new(mic),
         );
+        broscribe_core::config::Config::update(&d.shared.cfg.data_dir, |config| {
+            config
+                .audio
+                .mic_channels
+                .insert("fake-mic".into(), 2.try_into().unwrap());
+            Ok(())
+        })
+        .unwrap();
         let check = capture(&d.shared, "check", 0.1, "audio_check").unwrap();
         let peaks = check["channel_peaks_dbfs"].as_array().unwrap();
-        assert_eq!(peaks.len(), 1);
+        assert_eq!(check["input_channel"]["selected"], 2);
+        assert_eq!(peaks.len(), 2);
         assert!((peaks[0].as_f64().unwrap() + 6.02).abs() < 0.01);
         let sample = capture(&d.shared, "sample", 0.1, "enrollment").unwrap();
+        assert_eq!(sample["input_channel"]["selected"], 2);
         assert!(sample.get("channel_peaks_dbfs").is_none());
     }
 
