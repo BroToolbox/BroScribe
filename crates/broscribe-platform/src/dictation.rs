@@ -287,7 +287,7 @@ pub struct TargetApp {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct DeliveryOptions {
     pub paste: bool,
-    /// Restore the previous clipboard contents after a successful paste.
+    /// Try to restore the previous clipboard after sending the paste shortcut.
     pub keep_clipboard: bool,
     /// Append a space to pasted text when it has no trailing whitespace.
     pub trailing_space: bool,
@@ -307,6 +307,7 @@ pub enum CopyReason {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryOutcome {
+    /// Returned by `deliver` once the shortcut was sent. Insertion is unconfirmed.
     Pasted,
     Copied(CopyReason),
     SavedOnlySecureField,
@@ -314,7 +315,7 @@ pub enum DeliveryOutcome {
 
 impl DeliveryOptions {
     /// Check a fresh observation against the target pinned at shortcut time.
-    /// Invoke again before Return. A successful paste cannot authorize a later key.
+    /// Invoke again before Return. Sending paste cannot authorize a later key.
     pub fn check_focus(
         &self,
         current: Option<&TargetApp>,

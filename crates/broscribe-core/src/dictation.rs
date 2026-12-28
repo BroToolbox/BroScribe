@@ -92,9 +92,14 @@ impl fmt::Display for DictationId {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DictationDeliveryRecord {
+    /// The paste shortcut was sent. The destination may still reject it.
     Pasted,
-    Copied { reason: Option<String> },
-    SavedOnly { reason: Option<String> },
+    Copied {
+        reason: Option<String>,
+    },
+    SavedOnly {
+        reason: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
