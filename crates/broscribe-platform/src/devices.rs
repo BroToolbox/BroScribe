@@ -4,6 +4,49 @@ use crate::Result;
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::fakes::FakeDeviceInfo;
 
+/// What an echo check actually heard, independent of the requested pin.
+#[derive(Clone, Debug, Default)]
+pub struct CheckedInput {
+    pub uid: Option<String>,
+    pub channel: crate::InputChannel,
+}
+
+impl CheckedInput {
+    pub fn from_session(session: &dyn crate::CaptureSession) -> Self {
+        Self {
+            uid: session.input_uid().map(str::to_owned),
+            channel: session.input_channel(),
+        }
+    }
+
+    pub fn add_to(&self, report: &mut serde_json::Value) {
+        report["input_uid"] = serde_json::json!(self.uid);
+        report["input_channel"] = serde_json::json!(self.channel);
+    }
+
+    /// Older helpers supplied neither field and always mixed the input.
+    /// A partial or invalid route must never be treated as that legacy mix.
+    pub fn read(report: &serde_json::Value, legacy_uid: Option<&str>) -> Option<Self> {
+        match (report.get("input_uid"), report.get("input_channel")) {
+            (None, None) => Some(Self {
+                uid: legacy_uid.map(str::to_owned),
+                ..Self::default()
+            }),
+            (Some(uid), Some(channel)) => Some(Self {
+                uid: serde_json::from_value(uid.clone()).ok()?,
+                channel: serde_json::from_value(channel.clone()).ok()?,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn changed(&self, input_uid: &str) -> bool {
+        // An unlisted PipeWire source can have a real metadata name while
+        // both device listings show the same default alias. Never save it.
+        !is_device_alias(input_uid) && self.uid.as_deref().is_some_and(|id| id != input_uid)
+    }
+}
+
 /// How a device is connected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeviceTransport {
@@ -119,30 +162,8 @@ pub fn is_known_pair(input: &str, output: &str) -> bool {
     !is_device_alias(input) && !is_device_alias(output)
 }
 
-fn is_device_alias(id: &str) -> bool {
-    matches!(
-        id,
-        "pipewire:input_default"
-            | "pipewire:output_default"
-            | "pipewire:sink_default"
-            | "pipewire:unknown"
-            | "alsa:default"
-    )
-}
-
-/// ALSA plugins can follow the default and numeric card indices can be
-/// reassigned on reconnect. Only use hardware PCMs with a named card.
-pub fn supports_input_channel(id: &str) -> bool {
-    if let Some(pcm) = id.strip_prefix("alsa:") {
-        let Some(("hw" | "plughw", params)) = pcm.split_once(":CARD=") else {
-            return false;
-        };
-        let card = params.split(',').next().unwrap_or_default();
-        return card.bytes().any(|b| b.is_ascii_alphabetic());
-    }
-    let name = id.split_once(':').map_or(id, |(_, name)| name);
-    !name.trim().is_empty() && !is_device_alias(id)
-}
+use broscribe_core::audio::is_device_alias;
+pub use broscribe_core::audio::supports_input_channel;
 
 /// Whether a device list shows `id`. PipeWire's stand-ins for the default
 /// devices are left out once the real ones are known, since a pin on one means
@@ -159,7 +180,9 @@ pub fn recording_pair(
     mic: Option<&str>,
 ) -> (Option<DeviceDetails>, Option<DeviceDetails>) {
     let input = devices.iter().find(|d| match mic {
-        Some(id) => d.id == id && d.input_channels > 0,
+        // Core Audio exposes raw hardware UIDs. The capture adapter
+        // lists and pins those same inputs with CPAL's host prefix.
+        Some(id) => d.id == id.strip_prefix("coreaudio:").unwrap_or(id) && d.input_channels > 0,
         None => d.is_default_input,
     });
     let output = devices.iter().find(|d| d.is_default_output);

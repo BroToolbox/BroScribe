@@ -113,9 +113,9 @@ fn config(root: &std::path::Path) -> SessionConfig {
         setup: Some("headphones".into()),
         tags: Vec::new(),
         title_detected: false,
-        echo_handling: None,
+        audio_check: None,
         in_person_setup: None,
-        mic_device: None,
+        audio: Default::default(),
     }
 }
 

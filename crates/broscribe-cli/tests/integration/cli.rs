@@ -12910,7 +12910,9 @@ fn parity_setup_checks_show_pin_saved_audio_and_voice_readings() {
     let cfg = Config::update(&f.data_dir(), |c| {
         c.audio.pinned_mic = Some("disconnected-synthetic-device".into());
         c.set_audio_check(broscribe_core::config::AudioCheckChoice {
+            saved_order: 0,
             input_uid: "synthetic-input".into(),
+            input_channel: None,
             output_uid: "synthetic-output".into(),
             output_data_source: Some("Synthetic headphones".into()),
             echo_handling: "none".into(),

@@ -636,16 +636,25 @@ impl SettingsView {
                 cx,
             )));
         }
+        let config = self.state.read(cx).config();
+        let latest = last_audio_check(config);
         let audio = match &self.audio_check_names {
-            Some((mic, output)) => i18n::fmt_in(
-                locale,
-                Key::SettingsRecordingAudioCheckMeasured,
-                &[("mic", mic), ("output", output)],
-            ),
-            None if last_audio_check(self.state.read(cx).config()).is_some() => {
+            Some((mic, output))
+                if latest.is_some() && self.requested_audio_check.as_ref() == latest =>
+            {
+                i18n::fmt_in(
+                    locale,
+                    Key::SettingsRecordingAudioCheckMeasured,
+                    &[("mic", mic), ("output", output)],
+                )
+            }
+            _ if latest.is_some() => {
                 i18n::t_in(locale, Key::SettingsRecordingAudioCheckMeasuredUnnamed).to_owned()
             }
-            None => i18n::t_in(locale, Key::SettingsRecordingAudioCheckNotRun).to_owned(),
+            _ if !config.all_audio_checks().is_empty() => {
+                i18n::t_in(locale, Key::SettingsRecordingAudioCheckNoMatch).to_owned()
+            }
+            _ => i18n::t_in(locale, Key::SettingsRecordingAudioCheckNotRun).to_owned(),
         };
         card = card.child(settings_card_row(row_count > 0, cx).child(kit::field_row(
             "recording-audio-check",

@@ -536,7 +536,12 @@ pub enum Call {
     #[serde(rename = "calendar.policy.clear")]
     CalendarPolicyClear { event_id: String },
     #[serde(rename = "audio_check")]
-    AudioCheck { seconds: f64 },
+    AudioCheck {
+        seconds: f64,
+        /// Older clients save every measurement as an average.
+        #[serde(default)]
+        channel_aware: bool,
+    },
     /// A bounded helper-owned setup capture; result is a private WAV path.
     #[serde(rename = "capture_sample")]
     CaptureSample {
@@ -611,6 +616,13 @@ pub enum Call {
 }
 
 impl Call {
+    pub fn audio_check(seconds: f64) -> Self {
+        Self::AudioCheck {
+            seconds,
+            channel_aware: true,
+        }
+    }
+
     /// Saves the user's choice for an event, or for its whole `series`. `None` removes it.
     pub fn calendar_choice(
         event_id: String,
@@ -2306,7 +2318,7 @@ mod extension_tests {
             Call::KickQueue,
             Call::DetectStatus,
             Call::DetectReload,
-            Call::AudioCheck { seconds: 3.0 },
+            Call::audio_check(3.0),
             Call::IntegrationsReload,
         ] {
             let request = Request::new(call);

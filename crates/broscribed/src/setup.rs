@@ -21,7 +21,7 @@ pub(crate) fn capture_mic(mic: &dyn MicCapture, config: &Config) -> Option<Strin
 pub(crate) struct Resolved {
     pub setup: String,
     /// The audio check's echo handling for the current device pair.
-    pub echo_handling: Option<String>,
+    pub audio_check: Option<broscribe_core::config::AudioCheckChoice>,
     /// The rules' answer without a remote meeting, for the final job to use
     /// when the session shows no remote meeting (design §5). Only for an
     /// auto-detected setup whose remote context is unconfirmed.
@@ -63,18 +63,19 @@ pub(crate) fn resolve(
             (None, None)
         }
     };
-    let echo_handling = match (&input, &output) {
+    let audio_check = match (&input, &output) {
         (Some(input), Some(output)) if is_known_pair(&input.id, &output.id) => config
             .audio_check_for(&input.id, &output.id, output.output_data_source.as_deref())
-            .and_then(
-                |handling| match serde_json::from_value::<EchoHandling>(handling.into()) {
-                    Ok(_) => Some(handling.to_owned()),
+            .and_then(|check| {
+                let handling = check.echo_handling.as_str();
+                match serde_json::from_value::<EchoHandling>(handling.into()) {
+                    Ok(_) => Some(check.clone()),
                     Err(error) => {
                         tracing::warn!(%error, handling, "ignoring an invalid saved echo handling");
                         None
                     }
-                },
-            ),
+                }
+            }),
         _ => None,
     };
     let (setup, in_person_setup) = match explicit {
@@ -89,7 +90,7 @@ pub(crate) fn resolve(
     };
     Ok(Resolved {
         setup: setup.to_string(),
-        echo_handling,
+        audio_check,
         in_person_setup,
     })
 }
@@ -258,7 +259,7 @@ mod tests {
         )
         .unwrap();
         assert_ne!(resolved.setup, "hybrid_room");
-        assert_eq!(resolved.echo_handling, None);
+        assert_eq!(resolved.audio_check, None);
     }
     #[test]
     fn record_setup_user_rules_precede_builtin() {
@@ -314,7 +315,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved.setup, "speakers_mic");
-        assert_eq!(resolved.echo_handling, None);
+        assert_eq!(resolved.audio_check, None);
         // An invalid pair override is skipped, not fatal.
         let mut config = Config::default();
         config
@@ -383,7 +384,9 @@ mod tests {
         ]);
         let mut config = Config::default();
         let choice = |source: &str, handling: &str| broscribe_core::config::AudioCheckChoice {
+            saved_order: 0,
             input_uid: "mic".into(),
+            input_channel: None,
             output_uid: "out".into(),
             output_data_source: Some(source.into()),
             echo_handling: handling.into(),
@@ -391,14 +394,17 @@ mod tests {
         config.set_audio_check(choice("Headphones", "none"));
         let resolved =
             |config: &Config| resolve(&devices, tmp.path(), config, None, true, None).unwrap();
-        assert_eq!(resolved(&config).echo_handling, None);
+        assert_eq!(resolved(&config).audio_check, None);
         config.set_audio_check(choice("Speakers", "residue_gating"));
         assert_eq!(
-            resolved(&config).echo_handling.as_deref(),
+            resolved(&config)
+                .audio_check
+                .as_ref()
+                .map(|c| c.echo_handling.as_str()),
             Some("residue_gating")
         );
         config.set_audio_check(choice("Speakers", "garbage"));
-        assert_eq!(resolved(&config).echo_handling, None);
+        assert_eq!(resolved(&config).audio_check, None);
     }
 
     /// PipeWire's stand-ins keep their names when the user moves from
@@ -413,7 +419,9 @@ mod tests {
             ]);
             let mut config = Config::default();
             config.set_audio_check(broscribe_core::config::AudioCheckChoice {
+                saved_order: 0,
                 input_uid: input.into(),
+                input_channel: None,
                 output_uid: output.into(),
                 output_data_source: None,
                 echo_handling: "none".into(),
@@ -426,7 +434,10 @@ mod tests {
                     setup: "headphones".into(),
                 });
             let resolved = resolve(&devices, tmp.path(), &config, None, true, None).unwrap();
-            (resolved.setup, resolved.echo_handling)
+            (
+                resolved.setup,
+                resolved.audio_check.map(|c| c.echo_handling),
+            )
         };
         let (mic, out) = ("pipewire:usb-mic", "pipewire:speakers");
         let unknown = ("speakers_mic".to_owned(), None);
@@ -461,14 +472,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.set_audio_check(broscribe_core::config::AudioCheckChoice {
+            saved_order: 0,
             input_uid: "mic".into(),
+            input_channel: None,
             output_uid: "headset".into(),
             output_data_source: None,
             echo_handling: "none".into(),
         });
         let devices = Changing(false.into());
         let resolved = resolve(&devices, tmp.path(), &config, None, true, None).unwrap();
-        assert_eq!(resolved.echo_handling, None);
+        assert_eq!(resolved.audio_check, None);
     }
 
     /// Classification describes the microphone capture opens: a connected
@@ -487,7 +500,9 @@ mod tests {
         ]);
         let mut config = Config::default();
         config.set_audio_check(broscribe_core::config::AudioCheckChoice {
+            saved_order: 0,
             input_uid: "usb-mic".into(),
+            input_channel: None,
             output_uid: "out".into(),
             output_data_source: Some("Speakers".into()),
             echo_handling: "residue_gating".into(),
@@ -495,7 +510,8 @@ mod tests {
         let handling = |mic: Option<&str>| {
             resolve(&devices, tmp.path(), &config, None, true, mic)
                 .unwrap()
-                .echo_handling
+                .audio_check
+                .map(|c| c.echo_handling)
         };
         assert_eq!(handling(Some("usb-mic")).as_deref(), Some("residue_gating"));
         // The default input has no saved check for this pair.

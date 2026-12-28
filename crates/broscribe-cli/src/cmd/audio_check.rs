@@ -7,7 +7,8 @@ use broscribe_dsp::{
     AudioCheckThresholds, EchoHandling, TestSignalSpec, analyze_audio_check, test_signal,
 };
 use broscribe_ipc::Call;
-use broscribe_platform::devices::{is_known_pair, recording_pair};
+use broscribe_platform::InputChannel;
+use broscribe_platform::devices::{CheckedInput, is_known_pair, recording_pair};
 use broscribe_platform::{DeviceDetails, DeviceInfo, MicCapture, MicChunk, PlayerState};
 use broscribe_platform_native::NativePlatform;
 use serde::Deserialize as _;
@@ -73,6 +74,10 @@ fn run_with(
     };
     let mut report = measure(ctx, mic.as_deref())?;
     let measured = measured_mic(&report)?;
+    let checked = CheckedInput::read(&report, before.as_ref().map(|(input, _)| input.id.as_str()))
+        .ok_or_else(|| {
+            Error::InvalidInput("the audio check returned an invalid input channel".into())
+        })?;
     report["device_id"] = measured.clone().into();
     if let Some(before) = before {
         // The choice is saved for the microphone the check measured, and
@@ -83,8 +88,9 @@ fn run_with(
             ));
         }
         let after = get_pair(measured.as_deref())?;
-        if (&after.0.id, &after.1.id, &after.1.output_data_source)
-            != (&before.0.id, &before.1.id, &before.1.output_data_source)
+        if checked.changed(&after.0.id)
+            || (&after.0.id, &after.1.id, &after.1.output_data_source)
+                != (&before.0.id, &before.1.id, &before.1.output_data_source)
         {
             return Err(Error::InvalidInput(
                 "the microphone or output changed during the check; run it again".into(),
@@ -95,22 +101,23 @@ fn run_with(
                 "the audio check returned no valid echo-handling recommendation".into(),
             )
         })?;
-        let choice = choice_to_save(&report, &after, echo_handling);
-        let saved = choice.is_some();
+        let choice = choice_to_save(&report, &after, &checked, echo_handling);
+        let eligible = choice.is_some();
         // Only the data directory's config changes: no library is opened
         // or created.
-        Config::update(ctx.data_dir(), |config| {
+        let (_, saved) = Config::update(ctx.data_dir(), |config| {
             ctx.check_request_cancelled()?;
-            if let Some(choice) = choice {
-                config.set_audio_check(choice);
-            }
+            let saved = choice.is_some_and(|choice| config.set_audio_check(choice));
             super::setup::mark(config, "audio_check");
-            Ok(())
+            Ok(saved)
         })?;
+        if eligible && !saved {
+            report["channel_mismatch"] = true.into();
+        }
         report["saved"] = saved.into();
         report["setup_completed"] = true.into();
     }
-    emit_report(ctx, report)
+    emit_report(ctx, report, checked.channel)
 }
 
 /// The microphone `mic` (`None`: the default input) and the default output.
@@ -137,9 +144,13 @@ fn device_pair(
 fn choice_to_save(
     report: &Value,
     (input, output): &(DeviceDetails, DeviceDetails),
+    checked: &CheckedInput,
     echo_handling: Option<EchoHandlingArg>,
 ) -> Option<AudioCheckChoice> {
-    if report["delay_ms"].as_f64().is_none()
+    let channel = checked.channel;
+    if checked.uid.is_none()
+        || matches!(channel, InputChannel::Unavailable { .. })
+        || report["delay_ms"].as_f64().is_none()
         || report["leakage_db"].as_f64().is_none()
         || !is_known_pair(&input.id, &output.id)
     {
@@ -150,7 +161,9 @@ fn choice_to_save(
         None => report["recommendation"].as_str()?.to_owned(),
     };
     Some(AudioCheckChoice {
+        saved_order: 0,
         input_uid: input.id.clone(),
+        input_channel: channel.selected(),
         output_uid: output.id.clone(),
         output_data_source: output.output_data_source.clone(),
         echo_handling: handling,
@@ -160,9 +173,7 @@ fn choice_to_save(
 /// The helper's check (it opens the microphone recording would), else the
 /// same check in this process on `mic`.
 fn measure(ctx: &mut Ctx<'_>, mic: Option<&str>) -> Result<Value> {
-    if let Some(value) =
-        super::daemon::optional_call(ctx.data_dir(), Call::AudioCheck { seconds: 4.0 })?
-    {
+    if let Some(value) = super::daemon::optional_call(ctx.data_dir(), Call::audio_check(4.0))? {
         return Ok(value);
     }
     measure_standalone(
@@ -195,14 +206,18 @@ fn measure_standalone(
     let (send, receive) = mpsc::sync_channel::<MicChunk>(256);
     let overflow = Arc::new(AtomicBool::new(false));
     let dropped = overflow.clone();
-    let session = ctx.deps.mic.start(
+    let mut options = broscribe_platform::MicOptions::configured(&ctx.config()?.audio, None);
+    options.identify_input = true;
+    let session = ctx.deps.mic.start_with_options(
         mic,
         Box::new(move |chunk: MicChunk| {
             if send.try_send(chunk).is_err() {
                 dropped.store(true, Ordering::Relaxed);
             }
         }),
+        options,
     )?;
+    let input = CheckedInput::from_session(session.as_ref());
     let played_at = Instant::now();
     if let Err(err) = player.play_prepared(prepared, 0.0, None) {
         let _ = session.stop();
@@ -272,10 +287,11 @@ fn measure_standalone(
         .is_some_and(|d| d.is_bluetooth_call_profile());
     let mut value = to_value(&report)?;
     value["device_id"] = mic.into();
+    input.add_to(&mut value);
     Ok(value)
 }
 
-fn emit_report(ctx: &mut Ctx<'_>, value: Value) -> Result<()> {
+fn emit_report(ctx: &mut Ctx<'_>, value: Value, channel: InputChannel) -> Result<()> {
     let delay = value["delay_ms"]
         .as_f64()
         .map(|v| format!("{v:.1} ms"))
@@ -290,14 +306,21 @@ fn emit_report(ctx: &mut Ctx<'_>, value: Value) -> Result<()> {
         .to_owned();
     let bluetooth = value["bluetooth_call_profile"].as_bool().unwrap_or(false);
     let saved = value["saved"].as_bool();
+    let mismatch = value["channel_mismatch"] == true;
     let measured = value["delay_ms"].as_f64().is_some() && value["leakage_db"].as_f64().is_some();
     let setup_completed = value["setup_completed"].as_bool() == Some(true);
-    let microphone = match value["device_id"].as_str() {
-        Some(id) => format!("pinned microphone {id}"),
-        None => "default input".to_owned(),
+    let microphone = match (value.get("input_uid"), value["device_id"].as_str()) {
+        (Some(Value::Null), _) => "not confirmed".to_owned(),
+        (_, Some(id)) => format!("pinned microphone {id}"),
+        (_, None) => "default input".to_owned(),
     };
     ctx.emit(value, |out| {
         writeln!(out, "Microphone: {microphone}")?;
+        match channel {
+            InputChannel::Average => {}
+            InputChannel::Selected(n) => writeln!(out, "Measured microphone channel {n}.")?,
+            InputChannel::Unavailable { requested, available } => writeln!(out, "Microphone channel {requested} unavailable ({available} available). Measured the average.")?,
+        }
         writeln!(out, "Delay: {delay}")?;
         writeln!(out, "Leakage: {leakage}")?;
         if measured {
@@ -315,7 +338,9 @@ fn emit_report(ctx: &mut Ctx<'_>, value: Value) -> Result<()> {
                 "Warning: Bluetooth call profile is active; output bandwidth is reduced."
             )?;
         }
-        if measured && saved == Some(false) {
+        if mismatch {
+            writeln!(out, "The measured channel does not match the microphone settings. Pin a microphone that supports channel selection or choose the average.")?;
+        } else if measured && saved == Some(false) && !matches!(channel, InputChannel::Unavailable { .. }) {
             writeln!(
                 out,
                 "The system did not say which microphone or output is in use, so the result \
@@ -368,7 +393,8 @@ mod tests {
     #[test]
     fn measured_audio_check_saves_the_pair_choice() {
         let measured = report(12.5.into(), (-30.0).into());
-        let choice = choice_to_save(&measured, &pair(), None).unwrap();
+        let checked = CheckedInput::read(&measured, Some("mic")).unwrap();
+        let choice = choice_to_save(&measured, &pair(), &checked, None).unwrap();
         assert_eq!(
             (
                 choice.input_uid.as_str(),
@@ -378,12 +404,19 @@ mod tests {
             ),
             ("mic", "out", Some("Speakers"), "none")
         );
-        let chosen = choice_to_save(&measured, &pair(), Some(EchoHandlingArg::ResidueGating));
+        let chosen = choice_to_save(
+            &measured,
+            &pair(),
+            &checked,
+            Some(EchoHandlingArg::ResidueGating),
+        );
         assert_eq!(chosen.unwrap().echo_handling, "residue_gating");
         // Devices the system does not name: the result would be reused on others.
         let mut unnamed = pair();
         unnamed.1.id = "pipewire:output_default".into();
-        assert!(choice_to_save(&measured, &unnamed, Some(EchoHandlingArg::None)).is_none());
+        assert!(
+            choice_to_save(&measured, &unnamed, &checked, Some(EchoHandlingArg::None)).is_none()
+        );
     }
 
     fn invoke(
@@ -443,13 +476,80 @@ mod tests {
     fn seed(root: &std::path::Path) -> broscribe_core::config::Config {
         let mut config = broscribe_core::config::Config::default();
         config.set_audio_check(AudioCheckChoice {
+            saved_order: 0,
             input_uid: "mic".into(),
+            input_channel: None,
             output_uid: "out".into(),
             output_data_source: Some("Speakers".into()),
             echo_handling: "full_aec".into(),
         });
         config.save(&root.join("data")).unwrap();
         config
+    }
+
+    #[test]
+    fn audio_check_completes_without_saving_an_unlisted_pipewire_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut devices = pair();
+        devices.0.id = "pipewire:input_default".into();
+        let mut value = report(12.5.into(), (-30.0).into());
+        value["input_uid"] = "pipewire:virtual-source".into();
+        value["input_channel"] = "average".into();
+        let (result, out) = invoke(dir.path(), true, None, |_| Ok(devices.clone()), Ok(value));
+        result.unwrap();
+        let emitted: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(emitted["saved"], false);
+        assert_eq!(emitted["setup_completed"], true);
+    }
+
+    #[test]
+    fn audio_check_keeps_the_mix_when_a_channel_is_measured_or_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut original = seed(dir.path());
+        original
+            .audio
+            .mic_channels
+            .insert("coreaudio:mic".into(), 2.try_into().unwrap());
+        original.save(&dir.path().join("data")).unwrap();
+        let mut value = report(12.5.into(), (-30.0).into());
+        // A legacy helper reports only the mix, with no route metadata.
+        let (result, out) = invoke(dir.path(), true, None, |_| Ok(pair()), Ok(value.clone()));
+        result.unwrap();
+        let legacy: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(legacy["saved"], false);
+        assert_eq!(legacy["channel_mismatch"], true);
+        value["input_uid"] = "mic".into();
+        value["input_channel"] = json!({"selected": 2});
+        invoke(dir.path(), true, None, |_| Ok(pair()), Ok(value.clone()))
+            .0
+            .unwrap();
+        for (uid, channel, rejected) in [
+            (json!("mic"), json!("average"), false),
+            (json!("mic"), json!({"selected": 1}), false),
+            (json!("other"), json!({"selected": 2}), true),
+            (json!("mic"), json!({"selected": 0}), true),
+            (Value::Null, json!("average"), false),
+            (
+                json!("mic"),
+                json!({"unavailable": {"requested": 2, "available": 1}}),
+                false,
+            ),
+        ] {
+            value["input_uid"] = uid;
+            value["input_channel"] = channel;
+            let (result, out) = invoke(dir.path(), true, None, |_| Ok(pair()), Ok(value.clone()));
+            assert_eq!(result.is_err(), rejected);
+            if !rejected {
+                assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["saved"], false);
+            }
+        }
+        let saved = Config::load(&dir.path().join("data")).unwrap();
+        assert_eq!(saved.audio_checks, original.audio_checks);
+        assert_eq!(saved.channel_audio_checks.len(), 1);
+        assert_eq!(
+            saved.channel_audio_checks[0].input_channel.unwrap().get(),
+            2
+        );
     }
 
     #[test]

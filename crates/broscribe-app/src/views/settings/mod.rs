@@ -1778,6 +1778,7 @@ pub struct SettingsView {
     detection_results: BTreeMap<String, (StatusKind, SettingNotice)>,
     permissions: Option<std::result::Result<Value, setup::SetupCause>>,
     permission_generation: u64,
+    requested_audio_check: Option<broscribe_core::config::AudioCheckChoice>,
     audio_check_names: Option<(String, String)>,
     notifications_permission: Option<&'static str>,
     accessibility_trusted: Option<bool>,
@@ -1964,6 +1965,15 @@ impl SettingsView {
                 {
                     this.load_enrollment(cx);
                 }
+                // Refocusing starts permission and config reads concurrently.
+                // A CLI change may arrive after the initial device lookup.
+                if this.active
+                    && this.window_page == SettingsPage::Recording
+                    && this.requested_audio_check.as_ref()
+                        != last_audio_check(state.read(cx).config())
+                {
+                    this.load_permissions(cx);
+                }
                 if text_embedding != this.models.seen_text_embedding {
                     this.models.seen_text_embedding = text_embedding.clone();
                     if this.active
@@ -2110,6 +2120,7 @@ impl SettingsView {
             detection_results: BTreeMap::new(),
             permissions: None,
             permission_generation: 0,
+            requested_audio_check: None,
             audio_check_names: None,
             notifications_permission: None,
             accessibility_trusted: None,
@@ -2971,6 +2982,10 @@ impl SettingsView {
         let generation = self.permission_generation;
         let state = self.state.read(cx);
         let measured = last_audio_check(state.config()).cloned();
+        if self.requested_audio_check != measured {
+            self.audio_check_names = None;
+            self.requested_audio_check.clone_from(&measured);
+        }
         let data = state.paths().data_dir.clone();
         let task = cx.background_executor().spawn(async move {
             let opener = NativePlatform::system_settings();
@@ -5240,8 +5255,7 @@ pub(super) fn last_audio_check(
     config: &broscribe_core::config::Config,
 ) -> Option<&broscribe_core::config::AudioCheckChoice> {
     config
-        .audio_checks
-        .iter()
+        .active_audio_checks()
         .rfind(|c| broscribe_platform::devices::is_known_pair(&c.input_uid, &c.output_uid))
 }
 

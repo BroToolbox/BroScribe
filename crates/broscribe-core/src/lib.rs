@@ -4,6 +4,7 @@
 
 pub mod activity;
 pub mod agents;
+pub mod audio;
 pub mod calendar;
 pub mod cleanup;
 pub mod config;

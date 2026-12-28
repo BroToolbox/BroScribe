@@ -167,10 +167,9 @@ impl MicCapture for MacMicCapture {
 
         let stop = Arc::new(AtomicBool::new(false));
         let worker = spawn_worker(ring, sample_rate, sink, stop.clone(), failure.clone())?;
-        let tracked_device_id = follows_default.then_some(device_id).flatten();
-        let route_observer = tracked_device_id
-            .as_ref()
-            .and_then(|_| RouteObserver::start());
+        let route_observer = (follows_default && device_id.is_some())
+            .then(RouteObserver::start)
+            .flatten();
         Ok(Box::new(MacCaptureSession {
             channel,
             stream: Some(stream),
@@ -178,7 +177,8 @@ impl MicCapture for MacMicCapture {
             stop,
             failure,
             sample_rate,
-            device_id: tracked_device_id,
+            device_id,
+            follows_default,
             route_observer,
             device_name,
         }))
@@ -434,6 +434,7 @@ struct MacCaptureSession {
     failure: Arc<StreamFailure>,
     sample_rate: u32,
     device_id: Option<String>,
+    follows_default: bool,
     route_observer: Option<RouteObserver>,
     device_name: String,
 }
@@ -463,6 +464,10 @@ impl MacCaptureSession {
 }
 
 impl CaptureSession for MacCaptureSession {
+    fn input_uid(&self) -> Option<&str> {
+        self.device_id.as_deref()?.strip_prefix("coreaudio:")
+    }
+
     fn input_channel(&self) -> InputChannel {
         self.channel
     }
@@ -479,7 +484,9 @@ impl CaptureSession for MacCaptureSession {
         if let Some(failure) = self.failure.message() {
             return Some(failure);
         }
-        if let Some(id) = &self.device_id {
+        if self.follows_default
+            && let Some(id) = &self.device_id
+        {
             // Skip Core Audio HAL IPC unless a property listener notified us,
             // the low-frequency safety interval elapsed, or listener
             // registration fell back to polling.
@@ -649,6 +656,7 @@ mod tests {
             sample_rate: 48_000,
             // A pinned device: no default-device comparison in these tests.
             device_id: None,
+            follows_default: false,
             route_observer: None,
             channel: InputChannel::Average,
             device_name: "synthetic".into(),
@@ -747,6 +755,7 @@ mod tests {
             failure,
             sample_rate: 16_000,
             device_id: None,
+            follows_default: false,
             route_observer: None,
             channel: InputChannel::Average,
             device_name: "synthetic".into(),

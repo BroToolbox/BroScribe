@@ -41,17 +41,16 @@ pub struct SessionConfig {
     pub tags: Vec<String>,
     /// `title` is a detected window title rather than one the user entered.
     pub title_detected: bool,
-    /// Echo handling chosen by the audio check for this device pair, as the
-    /// snake_case name of `broscribe_dsp::EchoHandling`; the setup default when absent.
-    pub echo_handling: Option<String>,
+    /// Candidate calibration for the pair at admission. Capture verifies
+    /// the opened microphone and channel before applying it.
+    pub audio_check: Option<broscribe_core::config::AudioCheckChoice>,
     /// The rules' setup if this start turns out not to be a remote meeting.
     /// Set only for an auto-detected manual start the daemon can observe; the
     /// final job uses it when no meeting app held the mic and the system
     /// track stayed silent (design §5).
     pub in_person_setup: Option<String>,
-    /// Pinned microphone UID: used while that device is connected, the
-    /// default input otherwise.
-    pub mic_device: Option<String>,
+    /// Pin and channel preferences at admission, including for restarts.
+    pub audio: broscribe_core::config::AudioConfig,
 }
 
 /// Receives 16 kHz PCM per track for the live preview. Must never block.
@@ -147,6 +146,10 @@ pub struct TrackHealth {
     pub state: TrackState,
     /// Increases with each device state change of this track in the session.
     pub revision: u64,
+    /// The open microphone's route. Absent for the system track, a
+    /// disconnected microphone and older helpers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_channel: Option<broscribe_core::audio::InputChannel>,
     /// Frames lost before reaching the journal (full capture queue) over
     /// the whole session; the journal records the same count.
     pub dropped_frames: u64,
@@ -168,6 +171,7 @@ impl TrackHealth {
             track,
             state: TrackState::Capturing,
             revision: 0,
+            input_channel: None,
             dropped_frames: 0,
             failures: 0,
             last_error: None,

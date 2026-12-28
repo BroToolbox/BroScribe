@@ -2099,8 +2099,14 @@ impl JournalWriter {
             from_ns,
             to_ns: None,
         });
+        // The next input may start sending audio before its identity is
+        // known. Suspend the previous calibration in the same durable write.
+        let previous = (track == Track::Mic).then(|| self.manifest.meta.echo_handling.take());
         self.write_or_restore(|m| {
             m.track_pauses.pop();
+            if let Some(previous) = previous {
+                m.meta.echo_handling = previous;
+            }
         })
     }
 

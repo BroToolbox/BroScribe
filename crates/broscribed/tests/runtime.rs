@@ -32,10 +32,10 @@ impl CaptureEngine for Engine {
                 language: c.language,
                 tags: c.tags,
                 title_detected: c.title_detected,
-                echo_handling: c.echo_handling,
+                echo_handling: c.audio_check.map(|c| c.echo_handling),
                 in_person_setup: c.in_person_setup,
                 meeting_app_seen: false,
-                pinned_mic: c.mic_device,
+                pinned_mic: c.audio.pinned_mic,
             },
             5.0,
             std::process::id(),
@@ -454,18 +454,28 @@ impl broscribed::audio_check::AudioCheck for Check {
         _: f64,
         _: &Path,
         _: Option<&str>,
+        options: broscribe_platform::MicOptions,
         _: &dyn Fn() -> bool,
         _: &mut dyn FnMut(&[f32], &[f32]),
-    ) -> Result<broscribe_dsp::AudioCheckReport> {
+    ) -> Result<(
+        broscribe_dsp::AudioCheckReport,
+        broscribe_platform::devices::CheckedInput,
+    )> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(broscribe_dsp::AudioCheckReport {
-            delay_ms: Some(12.5),
-            leakage_db: Some(-30.0),
-            correlation_peak: 0.9,
-            noise_floor_dbfs: -70.0,
-            recommendation: broscribe_dsp::EchoHandling::ResidueGating,
-            bluetooth_call_profile: false,
-        })
+        Ok((
+            broscribe_dsp::AudioCheckReport {
+                delay_ms: Some(12.5),
+                leakage_db: Some(-30.0),
+                correlation_peak: 0.9,
+                noise_floor_dbfs: -70.0,
+                recommendation: broscribe_dsp::EchoHandling::ResidueGating,
+                bluetooth_call_profile: false,
+            },
+            broscribe_platform::devices::CheckedInput {
+                uid: Some("mic".into()),
+                channel: options.prepare(Some("mic"), 2, 16000)?.channel,
+            },
+        ))
     }
 }
 #[tokio::test]
@@ -474,13 +484,26 @@ async fn audio_check_is_reconciled_and_refuses_active_recording() {
     let d = daemon(tmp.path());
     let check = Arc::new(Check(Default::default()));
     d.set_audio_check(check.clone());
-    let request = Request::new(Call::AudioCheck { seconds: 3.0 });
-    assert_eq!(
-        d.handle(request.clone()).await.outcome.unwrap()["delay_ms"],
-        12.5
-    );
+    broscribe_core::config::Config::update(&tmp.path().join("data"), |c| {
+        c.audio
+            .mic_channels
+            .insert("mic".into(), 2.try_into().unwrap());
+        Ok(())
+    })
+    .unwrap();
+    let request = Request::new(Call::audio_check(3.0));
+    let report = d.handle(request.clone()).await.outcome.unwrap();
+    assert_eq!(report["delay_ms"], 12.5);
+    assert_eq!(report["input_channel"]["selected"], 2);
     assert!(d.handle(request).await.outcome.is_ok());
     assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let legacy =
+        Request::parse(r#"{"v":9,"id":"old","method":"audio_check","params":{"seconds":3}}"#)
+            .unwrap();
+    assert_eq!(
+        d.handle(legacy).await.outcome.unwrap()["input_channel"],
+        "average"
+    );
     assert!(
         d.handle(Request::new(Call::RecordStart(Default::default())))
             .await
@@ -488,14 +511,14 @@ async fn audio_check_is_reconciled_and_refuses_active_recording() {
             .is_ok()
     );
     assert_eq!(
-        d.handle(Request::new(Call::AudioCheck { seconds: 3.0 }))
+        d.handle(Request::new(Call::audio_check(3.0)))
             .await
             .outcome
             .unwrap_err()
             .code,
         "busy"
     );
-    assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 2);
     d.finish().await;
 }
 

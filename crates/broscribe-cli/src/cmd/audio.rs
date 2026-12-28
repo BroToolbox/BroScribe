@@ -43,10 +43,11 @@ pub(super) fn pin_status(ctx: &mut Ctx<'_>) -> Result<()> {
 }
 
 pub(super) fn check_status(ctx: &mut Ctx<'_>) -> Result<()> {
-    let checks = ctx.config()?.audio_checks;
+    let config = ctx.config()?;
+    let checks = config.all_audio_checks();
     // A check saved under a stand-in for "the default" is never used again.
-    let last = checks
-        .iter()
+    let last = config
+        .active_audio_checks()
         .rfind(|c| broscribe_platform::devices::is_known_pair(&c.input_uid, &c.output_uid));
     let devices = broscribe_platform_native::NativePlatform::device_info()
         .devices()
@@ -61,11 +62,15 @@ pub(super) fn check_status(ctx: &mut Ctx<'_>) -> Result<()> {
     ctx.emit(
         json!({"checks": checks, "last": last, "microphone_name": mic, "output_name": output}),
         |out| match last {
-            None => writeln!(out, "Audio check has not run."),
+            None if checks.is_empty() => writeln!(out, "Audio check has not run."),
+            None => writeln!(out, "No saved check matches the current input settings."),
             Some(c) => writeln!(
                 out,
-                "Measured with {} and {} ({})",
+                "Measured with {}{} and {} ({})",
                 mic.as_ref().unwrap_or(&c.input_uid),
+                c.input_channel
+                    .map(|n| format!(" (channel {n})"))
+                    .unwrap_or_default(),
                 output.as_ref().unwrap_or(&c.output_uid),
                 c.echo_handling
             ),

@@ -48,6 +48,7 @@ fn fail(failure: &Failure, message: impl Into<String>) {
 
 struct Session {
     channel: InputChannel,
+    input_uid: Option<String>,
     rate: u32,
     name: String,
     stop: Arc<AtomicBool>,
@@ -70,6 +71,10 @@ impl Drop for Session {
     }
 }
 impl CaptureSession for Session {
+    fn input_uid(&self) -> Option<&str> {
+        self.input_uid.as_deref()
+    }
+
     fn input_channel(&self) -> InputChannel {
         self.channel
     }
@@ -216,6 +221,11 @@ impl MicCapture for LinuxMicCapture {
                 let format = device.default_input_config().map_err(|e| crate::platform_error("reading microphone format", e))?;
                 let rate = format.sample_rate();
                 let opened = device.id().ok().map(|id| id.to_string());
+                // Keep the CPAL alias for channel selection: its stream is a mix.
+                // For calibration, verify the route even for a named target.
+                let target = opened.as_deref().filter(|_| options.identify_input)
+                    .and_then(|id| id.strip_prefix("pipewire:"));
+                let observer = target.and_then(SourceWatch::open);
                 let input = options.prepare(opened.as_deref(), format.channels(), rate)?;
                 let channel = input.channel;
                 let ring = Arc::new(TimedRing::new((rate as usize).saturating_mul(2)));
@@ -246,10 +256,15 @@ impl MicCapture for LinuxMicCapture {
                     let _ = clock.set(ClockAnchor::new(stream.now().as_nanos() as i128, Instant::now()));
                 }
                 stream.play().map_err(|e| crate::platform_error("starting microphone", e))?;
-                Ok((stream, ring, failed, rate, device.to_string(), channel))
+                let uid = if target.is_some() {
+                    observer.and_then(|watch| watch.confirm(&ring, &failed))
+                } else {
+                    opened
+                };
+                Ok((stream, ring, failed, rate, device.to_string(), channel, uid))
             })();
-            let (stream, ring, failed, rate, name, channel) = match setup { Ok(s) => s, Err(e) => { let _ = ready.send(Err(e)); return; } };
-            if ready.send(Ok((rate, name, channel))).is_err() { return; }
+            let (stream, ring, failed, rate, name, channel, opened) = match setup { Ok(s) => s, Err(e) => { let _ = ready.send(Err(e)); return; } };
+            if ready.send(Ok((rate, name, channel, opened))).is_err() { return; }
             // CPAL stamps each block with its capture instant on the stream's
             // own clock; pairing that clock with `Instant` on every pass maps
             // the stamps onto the recorder's timeline. Delivery time (worker
@@ -278,7 +293,8 @@ impl MicCapture for LinuxMicCapture {
             }
         })?;
         match started.recv() {
-            Ok(Ok((rate, name, channel))) => Ok(Box::new(Session {
+            Ok(Ok((rate, name, channel, input_uid))) => Ok(Box::new(Session {
+                input_uid,
                 channel,
                 rate,
                 name,
@@ -764,6 +780,15 @@ fn roundtrip(
     core: &pw::core::Core,
     error: &Rc<RefCell<Option<String>>>,
 ) -> Result<()> {
+    roundtrip_until(loop_, core, error, Instant::now() + Duration::from_secs(3))
+}
+
+fn roundtrip_until(
+    loop_: &pw::loop_::Loop,
+    core: &pw::core::Core,
+    error: &Rc<RefCell<Option<String>>>,
+    deadline: Instant,
+) -> Result<()> {
     let done = Rc::new(Cell::new(false));
     let finished = done.clone();
     let pending = core
@@ -777,7 +802,6 @@ fn roundtrip(
             }
         })
         .register();
-    let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         if let Some(outcome) = outcome(error, done.get()) {
             return outcome;
@@ -830,10 +854,13 @@ impl LiveGraph {
     /// Returns once the server has answered and had nothing to add, so new
     /// objects have reported their state too.
     fn settle(&self) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        self.settle_until(Instant::now() + Duration::from_secs(3))
+    }
+
+    fn settle_until(&self, deadline: Instant) -> Result<()> {
         loop {
             let revision = self.graph.revision.get();
-            let result = roundtrip(self.loop_.loop_(), &self.core, &self.error);
+            let result = roundtrip_until(self.loop_.loop_(), &self.core, &self.error, deadline);
             self.graph.reap_retired();
             result?;
             if self.graph.revision.get() == revision {
@@ -858,6 +885,98 @@ impl LiveGraph {
     }
 }
 
+/// Observe one stream opening. A stable default alone cannot identify
+/// the input because PipeWire may restore an application-specific route.
+struct SourceWatch {
+    live: LiveGraph,
+    default_revision: Option<u64>,
+    generation: u64,
+    source: u32,
+    name: String,
+}
+
+impl SourceWatch {
+    fn open(target: &str) -> Option<Self> {
+        let live = LiveGraph::open().ok()?;
+        live.settle().ok()?;
+        let (name, default_revision) = if target == "input_default" {
+            let defaults = live.graph.defaults.borrow();
+            (defaults.source.clone()?, Some(defaults.source_revision))
+        } else {
+            (target.to_owned(), None)
+        };
+        let (source, generation) = {
+            let nodes = live.graph.nodes.borrow();
+            let mut matching = nodes
+                .iter()
+                .filter(|(_, n)| n.properties.get("node.name") == Some(&name));
+            let (&source, _) = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            (source, nodes.values().map(|n| n.generation).max()?)
+        };
+        Some(Self {
+            live,
+            default_revision,
+            generation,
+            source,
+            name,
+        })
+    }
+
+    /// Keep the check well within the two-second capture ring. An uncertain
+    /// route loses only the calibration. The worker still drains the audio.
+    fn confirm(self, ring: &TimedRing, failed: &AtomicBool) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !ring.has_packets() {
+            if Instant::now() >= deadline || failed.load(Ordering::Acquire) {
+                return None;
+            }
+            self.live
+                .loop_
+                .loop_()
+                .iterate(pw::loop_::Timeout::Finite(TICK));
+        }
+        // Include client identity and links created during activation.
+        self.live.settle_until(deadline).ok()?;
+        let graph = &self.live.graph;
+        let nodes = graph.nodes.borrow();
+        let source = nodes.get(&self.source)?;
+        if source.generation > self.generation
+            || source.properties.get("node.name") != Some(&self.name)
+            || self
+                .default_revision
+                .is_some_and(|r| r != graph.defaults.borrow().source_revision)
+        {
+            return None;
+        }
+        let clients = graph.clients.borrow();
+        let streams = nodes.iter().filter_map(|(&id, node)| {
+            (node.generation > self.generation
+                && node.running == Some(true)
+                && is_mic_stream(node)
+                && stream_pid(node, &clients) == Some(std::process::id()))
+            .then_some(id)
+        });
+        if !crate::default_nodes::confirms_source(self.source, streams, &graph.links.borrow())
+            || Instant::now() >= deadline
+            || failed.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        Some(format!("pipewire:{}", self.name))
+    }
+}
+
+fn is_mic_stream(node: &Node) -> bool {
+    node.properties.get("media.class").map(String::as_str) == Some("Stream/Input/Audio")
+        && node
+            .properties
+            .get("stream.capture.sink")
+            .is_none_or(|v| v != "true")
+}
+
 /// Connects to PipeWire and hands `read` one snapshot of its graph.
 fn read_graph<T>(read: impl FnOnce(&Graph) -> T) -> Result<T> {
     let live = LiveGraph::open()?;
@@ -874,13 +993,7 @@ fn mic_users_from_graph(
 ) -> Result<Vec<MicUser>> {
     let mut users = BTreeSet::new();
     for (id, node) in nodes {
-        if node.running == Some(false)
-            || node.properties.get("media.class").map(String::as_str) != Some("Stream/Input/Audio")
-            || node
-                .properties
-                .get("stream.capture.sink")
-                .is_some_and(|v| v == "true")
-        {
+        if node.running == Some(false) || !is_mic_stream(node) {
             continue;
         }
         let microphone_link = links.values().any(|(source, target)| {
@@ -899,9 +1012,7 @@ fn mic_users_from_graph(
         if !microphone_link {
             continue;
         }
-        let pid = process_property(node, clients, "application.process.id")
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|pid| *pid != 0);
+        let pid = stream_pid(node, clients);
         // Before the state: our own recording is never the meeting app.
         if pid == Some(std::process::id()) {
             continue;
@@ -978,7 +1089,7 @@ fn is_playback_stream(node: &Node) -> bool {
         && !forwards_audio(node)
 }
 
-fn playback_pid(node: &Node, clients: &HashMap<u32, HashMap<String, String>>) -> Option<u32> {
+fn stream_pid(node: &Node, clients: &HashMap<u32, HashMap<String, String>>) -> Option<u32> {
     process_property(node, clients, "application.process.id")
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|pid| *pid != 0)
@@ -1002,7 +1113,7 @@ fn capture_targets(
         if !is_playback_stream(node) {
             continue;
         }
-        match playback_pid(node, clients) {
+        match stream_pid(node, clients) {
             Some(pid)
                 if excluded.binary_search(&pid).is_ok()
                     || own.is_own(pid, *id, node.generation) =>
@@ -1097,6 +1208,7 @@ impl SystemAudioCapture for LinuxSystemAudioCapture {
                 rate: RATE,
                 name: "PipeWire system output".into(),
                 channel: InputChannel::Average,
+                input_uid: None,
                 stop,
                 failure,
                 thread: Some(thread),
@@ -1146,7 +1258,7 @@ impl<F: Fn(u32) -> bool> OwnProcesses<F> {
                 nodes.get(&id).is_some_and(|node| {
                     node.generation == generation
                         && is_playback_stream(node)
-                        && playback_pid(node, clients) == Some(*pid)
+                        && stream_pid(node, clients) == Some(*pid)
                 })
             });
             owner.streams.clear();
