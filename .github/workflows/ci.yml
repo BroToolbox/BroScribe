@@ -329,15 +329,19 @@ jobs:
       - name: Clippy (warnings are errors)
         run: scripts/build-target.sh aarch64-apple-darwin clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Verify shipping binaries exclude dev-only features
-        run: scripts/check-shipping-features.sh aarch64-apple-darwin
-
-      # Cargo serializes builds in this target directory. Once the harnesses
-      # start, the lower-priority shipping check can use spare CPU time.
+      # Let the test build take Cargo's build lock first. While it compiles,
+      # verify the dependency graph and licences. The shipping check can then
+      # use spare CPU during the test harnesses.
       - name: Tests
         id: workspace-tests
         background: true
         run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --no-fail-fast
+
+      - name: Verify shipping binaries exclude dev-only features
+        run: scripts/check-shipping-features.sh aarch64-apple-darwin
+
+      - name: Verify the macOS third-party licence inventory
+        run: python3 scripts/third-party-notices.py --target aarch64-apple-darwin --native-lib-dir third_party/sherpa-onnx/lib-osx-arm64 --out-dir "$RUNNER_TEMP/broscribe-notices"
 
       # The tests link broscribe-app (its integration test needs the binary) with
       # test features. Type-check the shipping packages with the features they
@@ -355,9 +359,6 @@ jobs:
 
       - name: Native menu separator paint
         run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --lib native_renderer_paints_the_menu_separator -- --ignored
-
-      - name: Verify the macOS third-party licence inventory
-        run: python3 scripts/third-party-notices.py --target aarch64-apple-darwin --native-lib-dir third_party/sherpa-onnx/lib-osx-arm64 --out-dir "$RUNNER_TEMP/broscribe-notices"
 
       - name: Lock file unchanged
         run: git diff --exit-code -- Cargo.lock
