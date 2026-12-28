@@ -233,7 +233,7 @@ jobs:
     name: macOS arm64 (clippy, tests)${{ github.event_name == 'pull_request' && format(' [PR {0} tree {1}]', github.event.number, needs.plan.outputs.tree) || '' }}
     needs: plan
     if: needs.plan.outputs.plan == 'full'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 120
     permissions:
       contents: read

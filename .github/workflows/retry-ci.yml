@@ -52,8 +52,7 @@ jobs:
           require(len(failed) == 1, "Expected a single unsuccessful platform job.")
           job = failed[0]
           require(job["conclusion"] == "cancelled" and job["runner_id"] in (0, None) and job["steps"] == []
-                  and job["labels"] in (["macos-15"], ["macos-26"], ["windows-2025"]),
-                  "Not an unallocated native job.")
+                  and job["labels"] in (["macos-15"], ["windows-2025"]), "Not an unallocated native job.")
           jid = int(job["id"])
           annotations = json.loads(api(f"check-runs/{jid}/annotations"))
           require(any(a["annotation_level"] == "failure" and
