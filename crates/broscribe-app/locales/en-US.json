@@ -4811,6 +4811,10 @@
   "speech_models.search_lookup_failed": "Couldn’t check the configured search provider. Reopen this page to try again.",
   "settings.recording.mic_title": "Microphone",
   "settings.recording.mic_note": "Used for the Me track. A chosen microphone is used only while it’s connected. The Others track uses the call’s audio.",
+  "settings.recording.mic_channels": {
+    "one": "{n} channel",
+    "other": "{n} channels"
+  },
   "settings.recording.mic_default": "System default",
   "settings.recording.mic_default_named": "System default ({name})",
   "settings.recording.mic_not_connected": "{id} (not connected)",

@@ -891,7 +891,7 @@ impl SettingsView {
         let mic_options =
             mic_options_in(locale, self.mics.devices.as_deref(), config.mic.as_deref())
                 .into_iter()
-                .map(|option| OptionItem::new(option.target.unwrap_or_default(), option.label))
+                .map(MicOption::into_item)
                 .collect();
         let mic = Picker::new(
             "settings-dictation-mic",

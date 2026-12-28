@@ -218,6 +218,7 @@ mod tests {
                 id: id.into(),
                 name: format!("Synthetic {id}"),
                 is_default,
+                input_channels: None,
                 sample_rates: vec![48_000],
             })),
             Slot::Unreadable(why) => Err(Error::Internal(why.into())),

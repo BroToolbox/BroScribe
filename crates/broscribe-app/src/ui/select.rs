@@ -24,6 +24,7 @@ pub(crate) struct OptionItem {
     pub disabled: bool,
     search_terms: Vec<String>,
     detail: Option<SharedString>,
+    inline_detail: bool,
     starred: bool,
     a11y_description: Option<SharedString>,
     searchable: bool,
@@ -37,6 +38,7 @@ impl OptionItem {
             disabled: false,
             search_terms: Vec::new(),
             detail: None,
+            inline_detail: false,
             starred: false,
             a11y_description: None,
             searchable: true,
@@ -51,6 +53,13 @@ impl OptionItem {
     pub(crate) fn detail(mut self, detail: Option<String>) -> Self {
         self.detail = detail.map(Into::into);
         self
+    }
+
+    /// Keep a short detail visible beside long titles without changing the
+    /// height of just some rows in a uniform list.
+    pub(crate) fn inline_detail(mut self, detail: Option<String>) -> Self {
+        self.inline_detail = true;
+        self.detail(detail)
     }
 
     pub(crate) fn starred(mut self, starred: bool) -> Self {
@@ -317,6 +326,7 @@ impl SearchableListDelegate for Options {
             OptionRow {
                 label: item.label.clone(),
                 detail: item.detail.clone(),
+                inline_detail: item.inline_detail,
                 checked,
                 place: (ix.row, self.shown_len()),
                 list: self.label.clone(),
@@ -332,6 +342,7 @@ impl SearchableListDelegate for Options {
 pub(crate) struct OptionRow {
     pub label: SharedString,
     pub detail: Option<SharedString>,
+    pub inline_detail: bool,
     pub checked: bool,
     /// Its place from 0, and how many rows the list has.
     pub place: (usize, usize),
@@ -343,7 +354,7 @@ pub(crate) struct OptionRow {
 
 /// One row of a toolkit dropdown list (Select, Combobox), drawn by the
 /// kit: its text on one line (the toolkit gives every row the height of
-/// one it measured) with its detail below, and a check on the chosen one.
+/// one it measured) with its detail below or beside it, and a check on the chosen one.
 /// It also writes what the toolkit's row leaves out (round 15, K6): the
 /// row is named for its option, with the detail as its description, and
 /// placed from 0 (the toolkit counted from 1, so a screen reader heard the
@@ -356,6 +367,7 @@ pub(crate) fn option_row(row: OptionRow, cx: &App) -> gpui::AnyElement {
     let OptionRow {
         label,
         detail,
+        inline_detail,
         checked,
         place: (index, count),
         list,
@@ -368,6 +380,11 @@ pub(crate) fn option_row(row: OptionRow, cx: &App) -> gpui::AnyElement {
         (Some(d), None) => Some(d.clone()),
         (None, Some(a)) => Some(a.clone()),
         (None, None) => None,
+    };
+    let (beside, below) = if inline_detail {
+        (detail, None)
+    } else {
+        (None, detail)
     };
     div()
         .debug_selector(move || format!("option-row-box-{index}"))
@@ -394,7 +411,7 @@ pub(crate) fn option_row(row: OptionRow, cx: &App) -> gpui::AnyElement {
                         })
                         .child(div().flex_1().min_w_0().truncate().child(label)),
                 )
-                .children(detail.map(|detail| {
+                .children(below.map(|detail| {
                     div()
                         .min_w_0()
                         .truncate()
@@ -403,6 +420,15 @@ pub(crate) fn option_row(row: OptionRow, cx: &App) -> gpui::AnyElement {
                         .child(detail)
                 })),
         )
+        .children(beside.map(|text| {
+            div()
+                .flex_shrink_0()
+                .max_w(gpui::relative(0.5))
+                .truncate()
+                .text_role(TextRole::Caption)
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        }))
         .child(
             Icon::new(IconName::Check)
                 .xsmall()

@@ -4604,6 +4604,10 @@
   "speech_models.search_lookup_failed": "Não foi possível verificar o provedor de busca configurado. Reabra esta página para tentar novamente.",
   "settings.recording.mic_title": "Microfone",
   "settings.recording.mic_note": "Usado na faixa Eu. Um microfone escolhido só é usado enquanto estiver conectado. A faixa Outros usa o áudio da chamada.",
+  "settings.recording.mic_channels": {
+    "one": "{n} canal",
+    "other": "{n} canais"
+  },
   "settings.recording.mic_default": "Padrão do sistema",
   "settings.recording.mic_default_named": "Padrão do sistema ({name})",
   "settings.recording.mic_not_connected": "{id} (não conectado)",

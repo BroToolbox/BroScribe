@@ -10407,6 +10407,7 @@ mod tests {
                     id: (*id).to_owned(),
                     name: (*id).to_owned(),
                     is_default: *id == default,
+                    input_channels: None,
                     sample_rates: vec![16_000],
                 })
                 .collect()

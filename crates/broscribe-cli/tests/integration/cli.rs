@@ -1722,10 +1722,38 @@ fn naming_reports_the_recheck_and_identity_status_follows_it() {
 
 #[test]
 fn audio_devices_lists_the_microphone() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    let mut mic = fake_mic();
+    for (id, channels) in [("interface", 8), ("unknown", 0)] {
+        mic.devices.push(broscribe_platform::AudioDevice {
+            id: id.into(),
+            name: id.into(),
+            is_default: false,
+            input_channels: std::num::NonZeroU16::new(channels),
+            sample_rates: vec![],
+        });
+    }
+    f.deps.mic = Box::new(mic);
     let v = f.json(&["audio", "devices"]);
     assert_eq!(v["devices"][0]["id"], "fake-mic");
     assert_eq!(v["devices"][0]["is_default"], true);
+    assert_eq!(v["devices"][0]["input_channels"], 1);
+    assert_eq!(v["devices"][1]["input_channels"], 8);
+    assert_eq!(
+        v["devices"][2].get("input_channels"),
+        Some(&serde_json::Value::Null)
+    );
+
+    let (code, out, err) = f.run(&["audio", "devices"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "* Fake microphone  (fake-mic)  1 input channel",
+            "  interface  (interface)  8 input channels",
+            "  unknown  (unknown)",
+        ]
+    );
 }
 
 #[test]

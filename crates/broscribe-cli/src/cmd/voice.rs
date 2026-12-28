@@ -599,6 +599,7 @@ pub(super) fn audio_devices(ctx: &mut Ctx<'_>) -> Result<()> {
                 "id": d.id,
                 "name": d.name,
                 "is_default": d.is_default,
+                "input_channels": d.input_channels,
                 "sample_rates": d.sample_rates,
             })
         })
@@ -609,7 +610,12 @@ pub(super) fn audio_devices(ctx: &mut Ctx<'_>) -> Result<()> {
         }
         for d in &devices {
             let mark = if d.is_default { "*" } else { " " };
-            writeln!(out, "{mark} {}  ({})", d.name, d.id)?;
+            write!(out, "{mark} {}  ({})", d.name, d.id)?;
+            if let Some(n) = d.input_channels {
+                let unit = if n.get() == 1 { "channel" } else { "channels" };
+                write!(out, "  {n} input {unit}")?;
+            }
+            writeln!(out)?;
         }
         Ok(())
     })

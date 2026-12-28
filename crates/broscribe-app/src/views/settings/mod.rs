@@ -1518,6 +1518,7 @@ fn license_dialog(accept: Key, cx: &App) -> kit::ConfirmSpec {
 pub(super) struct InputDevice {
     pub(super) id: String,
     pub(super) name: String,
+    pub(super) input_channels: Option<std::num::NonZeroU16>,
     pub(super) is_default: bool,
 }
 
@@ -1527,8 +1528,16 @@ struct MicOption {
     /// The device `audio pin` pins; `None` is the system default.
     target: Option<String>,
     label: String,
+    detail: Option<String>,
     #[cfg(test)]
     selected: bool,
+}
+
+impl MicOption {
+    fn into_item(self) -> crate::ui::select::OptionItem {
+        crate::ui::select::OptionItem::new(self.target.unwrap_or_default(), self.label)
+            .inline_detail(self.detail)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5119,6 +5128,10 @@ pub(super) fn parse_input_devices(v: &Value) -> Vec<InputDevice> {
                     Some(InputDevice {
                         id,
                         name,
+                        input_channels: d["input_channels"]
+                            .as_u64()
+                            .and_then(|n| u16::try_from(n).ok())
+                            .and_then(std::num::NonZeroU16::new),
                         is_default: d["is_default"].as_bool().unwrap_or(false),
                     })
                 })
@@ -5244,6 +5257,7 @@ fn mic_options_in(
     use crate::i18n::{self, Key};
     let mut options = vec![MicOption {
         target: None,
+        detail: None,
         label: devices
             .and_then(|devices| devices.iter().find(|device| device.is_default))
             .map_or_else(
@@ -5265,6 +5279,7 @@ fn mic_options_in(
         options.push(MicOption {
             target: Some(d.id.clone()),
             label: d.name.clone(),
+            detail: crate::ui::format::mic_channels_in(locale, d.input_channels),
             #[cfg(test)]
             selected: pinned == Some(d.id.as_str()),
         });
@@ -5274,6 +5289,7 @@ fn mic_options_in(
     {
         options.push(MicOption {
             target: Some(id.to_owned()),
+            detail: None,
             label: if devices.is_some() {
                 i18n::fmt_in(locale, Key::SettingsRecordingMicNotConnected, &[("id", id)])
             } else {
@@ -5520,11 +5536,27 @@ mod tests {
     }
 
     #[test]
+    fn input_devices_keep_unknown_formats_selectable() {
+        for n in serde_json::json!([null, 0, -1, 65536, "2", 1.5])
+            .as_array()
+            .unwrap()
+        {
+            let devices = parse_input_devices(&serde_json::json!({"devices":[
+                {"id":"mic","name":"Mic","input_channels":n}
+            ]}));
+            let options = mic_options(Some(&devices), Some("mic"));
+            assert_eq!(options[1].label, "Mic");
+            assert!(options[1].detail.is_none());
+            assert!(options[1].selected);
+        }
+    }
+
+    #[test]
     fn input_devices_parsing_and_options() {
         let v = serde_json::json!({"devices":[
             {"id":"synthetic-builtin","name":"Synthetic Built-in Mic","is_default":true,
-             "sample_rates":[48000]},
-            {"id":"synthetic-usb","name":"  "},
+             "input_channels":2,"sample_rates":[48000]},
+            {"id":"synthetic-usb","name":"  ","input_channels":1},
             {"name":"no id"}
         ]});
         let devices = parse_input_devices(&v);
@@ -5534,11 +5566,13 @@ mod tests {
                 InputDevice {
                     id: "synthetic-builtin".into(),
                     name: "Synthetic Built-in Mic".into(),
+                    input_channels: std::num::NonZeroU16::new(2),
                     is_default: true,
                 },
                 InputDevice {
                     id: "synthetic-usb".into(),
                     name: "synthetic-usb".into(),
+                    input_channels: Some(std::num::NonZeroU16::MIN),
                     is_default: false,
                 },
             ]
@@ -5563,6 +5597,17 @@ mod tests {
         );
         assert_eq!(options[0].target, None);
         assert_eq!(options[2].target.as_deref(), Some("synthetic-usb"));
+        use crate::i18n::Locale;
+        for (locale, mono, stereo) in [
+            (Locale::EnUs, "1 channel", "2 channels"),
+            (Locale::PtBr, "1 canal", "2 canais"),
+            (Locale::FrFr, "1 canal", "2 canaux"),
+        ] {
+            let choices = mic_options_in(locale, Some(&devices), Some("synthetic-builtin"));
+            assert!(choices[0].detail.is_none());
+            assert_eq!(choices[1].detail.as_deref(), Some(stereo));
+            assert_eq!(choices[2].detail.as_deref(), Some(mono));
+        }
         // A connected pinned device is selected in place.
         let options = mic_options(Some(&devices), Some("synthetic-usb"));
         assert_eq!(options.len(), 3);
