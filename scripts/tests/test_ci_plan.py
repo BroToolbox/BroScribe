@@ -92,7 +92,7 @@ class RecoveryTests(unittest.TestCase):
                "head_sha": SHA, "pull_requests": [{"number": 7}]}
         pr = {"state": "open", "head": {"sha": SHA}, "base": {"ref": "main"}}
         job = {"name": ci.MAC, "id": 22, "conclusion": "cancelled", "steps": [],
-               "labels": ["macos-15"], "runner_id": 0}
+               "labels": ["macos-26"], "runner_id": 0}
         annotation = {"annotation_level": "failure",
                       "message": "The job was not acquired by Runner of type hosted even after multiple attempts"}
 
@@ -121,12 +121,13 @@ class RecoveryTests(unittest.TestCase):
                     self.assertEqual(0, stop.code)
             return sent
 
-        for runner_id in (0, None):
-            with patch.dict(job, runner_id=runner_id):
+        for label, runner_id in (("macos-26", 0), ("macos-15", None), ("windows-2025", 0)):
+            with patch.dict(job, labels=[label], runner_id=runner_id):
                 self.assertEqual([(f"repos/{SLUG}/actions/jobs/22/rerun", ["--method", "POST"])], posts())
         # A Windows test failure alongside an unallocated Mac needs a fix before retrying.
         self.assertEqual([], posts({"name": ci.WINDOWS, "conclusion": "failure"}))
-        for obj, change in [(job, {"runner_id": 1}), (job, {"steps": [{}]}), (job, {"conclusion": "failure"}),
+        for obj, change in [(job, {"runner_id": 1}), (job, {"steps": [{}]}),
+                            (job, {"labels": ["ubuntu-24.04"]}), (job, {"conclusion": "failure"}),
                             (annotation, {"message": "cancelled"}), (run, {"run_attempt": 2}),
                             (pr, {"head": {"sha": BASE}}), (pr, {"state": "closed"})]:
             with patch.dict(obj, **change):
