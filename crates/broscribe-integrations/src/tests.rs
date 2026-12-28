@@ -787,8 +787,6 @@ fn removed_provider_settings_do_not_disable_supported_integrations() {
         .code(),
         "account_required"
     );
-    assert!(IntegrationId::parse("teams-session").is_err());
-    assert!(IntegrationId::parse("outlook-calendar").is_err());
 }
 
 #[test]

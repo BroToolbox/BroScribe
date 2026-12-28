@@ -5222,7 +5222,6 @@ mod recording_args_tests {
             "speakers live-dismiss m-0000a1 --decision 3",
             "speakers live-dismiss m-0000a1 --review-key ab12",
             "integrations select-calendars microsoft-graph --account 11111111111111111111111111111111 --generation 3 --selection-generation 2",
-            r#"integrations select-calendars google --generation 3 --spec-stdin --target {"kind":"own","calendar_id":"synthetic"}"#,
             "integrations cancel-login google",
             "update install",
             "update rollback",

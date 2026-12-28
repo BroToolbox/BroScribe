@@ -174,7 +174,9 @@ def encode(width, height, pixels, channels=3, filters=(0,), extra=(), idat=None)
 
 
 def solid(value: int, width=shots.WIDTH, height=shots.HEIGHT) -> bytes:
-    return encode(width, height, bytes([value, value // 2, 255 - value]) * (width * height))
+    # Avoid expanding a million RGB pixels on each artifact validation.
+    # Decoder tests cover both RGB and RGBA with every filter.
+    return encode(width, height, bytes([value, value // 2, 255 - value, 255]) * (width * height), 4)
 
 
 COMMIT = "a" * 40

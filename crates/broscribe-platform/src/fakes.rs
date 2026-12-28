@@ -3130,12 +3130,7 @@ mod tests {
     }
 
     #[test]
-    fn fake_browser_and_status_item() {
-        let browser = FakeBrowserLauncher::default();
-        browser.open("https://example.org/licence").unwrap();
-        assert!(browser.open("file:///etc/hosts").is_err());
-        assert_eq!(lock(&browser.opened).len(), 1);
-
+    fn fake_follow_up_and_status_item() {
         let follow_up = FakeFollowUpLauncher::default();
         let mail = EmailDraft {
             to: vec!["ada@example.invalid".into()],

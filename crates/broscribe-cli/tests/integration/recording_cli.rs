@@ -194,10 +194,8 @@ fn daemon_status_reports_absence() {
 
 #[test]
 fn daemon_status_waits_for_a_just_started_agent_s_first_answer() {
-    // `daemon start` reports status right after the OS started the agent,
-    // which may take a while to answer its first request. The unit test in
-    // `cmd::daemon` pins `ANSWER_TIMEOUT >= 3 s`; here we exercise a reply
-    // delayed past the historical 1 s probe timeout without stalling 3 s.
+    // A just-started agent can answer after the historical one-second probe
+    // timeout. Exercise that delay without waiting out the full answer budget.
     let tmp = temp_home();
     let deps = fixture(tmp.path());
     let pid = std::process::id().wrapping_add(1);
