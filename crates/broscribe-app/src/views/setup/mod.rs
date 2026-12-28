@@ -2617,6 +2617,8 @@ const ECHO_HANDLINGS: [(&str, Key, Key); 3] = [
 /// Step 5: what the helper measured, and on which devices.
 #[derive(Clone, Debug, PartialEq)]
 struct AudioCheckResult {
+    channel: InputChannel,
+    input_identified: bool,
     delay_ms: Option<f64>,
     leakage_db: Option<f64>,
     recommendation: String,
@@ -2628,13 +2630,21 @@ struct AudioCheckResult {
 }
 
 impl AudioCheckResult {
+    fn matches_input(&self, config: &Config) -> bool {
+        config
+            .audio
+            .can_calibrate(&self.input.id, self.channel.selected())
+    }
+
     /// Why Continue saves nothing: the echo path was not measured, so the
     /// recommendation is a default and not a finding, or the system did not
     /// name the devices, so the finding could be reused on others.
     fn unsaved(&self) -> Option<Key> {
-        if self.delay_ms.is_none() || self.leakage_db.is_none() {
+        if matches!(self.channel, InputChannel::Unavailable { .. }) {
+            Some(Key::SetupStepsChannelUnavailable)
+        } else if self.delay_ms.is_none() || self.leakage_db.is_none() {
             Some(Key::SetupStepsUnmeasured)
-        } else if !is_known_pair(&self.input.id, &self.output.id) {
+        } else if !self.input_identified || !is_known_pair(&self.input.id, &self.output.id) {
             Some(Key::SetupStepsUnknownDevices)
         } else {
             None
@@ -2660,16 +2670,17 @@ fn run_audio_check(
     let before = list()?;
     pair(&before, None)?;
     let value = request(
-        Call::AudioCheck {
-            seconds: AUDIO_CHECK_SECONDS,
-        },
+        Call::audio_check(AUDIO_CHECK_SECONDS),
         Duration::from_secs_f64(AUDIO_CHECK_SECONDS) + Duration::from_secs(20),
     )?;
     // The pinned microphone while it is connected, else the default input.
     let mic = value["device_id"].as_str();
     let (input, output) = pair(&before, mic)?;
     let (after_input, after_output) = pair(&list()?, mic)?;
-    if after_input.id != input.id
+    let checked = broscribe_platform::devices::CheckedInput::read(&value, Some(&input.id))
+        .ok_or(SetupCause::Label(Key::FeedbackAgentDeviceChanged))?;
+    if checked.changed(&input.id)
+        || after_input.id != input.id
         || after_output.id != output.id
         || after_output.output_data_source != output.output_data_source
     {
@@ -2681,6 +2692,8 @@ fn run_audio_check(
         .ok_or(SetupCause::Label(Key::FeedbackAgentEchoMissing))?
         .to_owned();
     Ok(AudioCheckResult {
+        channel: checked.channel,
+        input_identified: checked.uid.is_some(),
         delay_ms: value["delay_ms"].as_f64(),
         leakage_db: value["leakage_db"].as_f64(),
         recommendation,
@@ -2730,7 +2743,9 @@ fn audio_check_choice(
     handling: &str,
 ) -> broscribe_core::config::AudioCheckChoice {
     broscribe_core::config::AudioCheckChoice {
+        saved_order: 0,
         input_uid: result.input.id.clone(),
+        input_channel: result.channel.selected(),
         output_uid: result.output.id.clone(),
         output_data_source: result.output.output_data_source.clone(),
         echo_handling: handling.to_owned(),
@@ -4319,16 +4334,18 @@ impl SetupAssistant {
             self.skip(cx);
             return;
         };
-        let choice = audio_check_to_save(result, self.echo_choice.as_deref());
+        let choice = audio_check_to_save(result, self.echo_choice.as_deref())
+            .filter(|_| result.matches_input(self.state.read(cx).config()));
         self.busy = true;
         self.progress_error = None;
-        let task = update_config(
+        let task = super::settings::try_update_config_cause(
             &self.state,
             move |config| {
-                if let Some(choice) = choice {
-                    config.set_audio_check(choice);
+                if choice.is_some_and(|choice| !config.set_audio_check(choice)) {
+                    return Ok(false);
                 }
                 mark_setup_completed(config, Step::AudioCheck.id());
+                Ok(true)
             },
             cx,
         );
@@ -4338,8 +4355,13 @@ impl SetupAssistant {
             this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok(()) if this.step == Step::AudioCheck => this.skip(cx),
-                    Ok(()) => cx.notify(),
+                    Ok(true) if this.step == Step::AudioCheck => this.skip(cx),
+                    Ok(true) => cx.notify(),
+                    Ok(false) => {
+                        this.audio_check =
+                            Some(Err(SetupCause::Label(Key::FeedbackAgentDeviceChanged)));
+                        cx.notify();
+                    }
                     Err(e) => {
                         this.progress_error = Some(Outcome::ProgressFailed(e));
                         cx.notify();
@@ -9095,6 +9117,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn audio_check_rechecks_the_channel_under_the_config_lock(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, window) =
+            acoustic_window(cx, dir.path(), acoustic_report(Some(12.5), Some(-30.0)));
+        let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        // Another process changed the preference after the assistant measured the mix.
+        Config::update(&data, |c| {
+            c.audio
+                .mic_channels
+                .insert("mic".into(), 2.try_into().unwrap());
+            Ok(())
+        })
+        .unwrap();
+        window
+            .update(cx, |this, _, cx| this.continue_step(cx))
+            .unwrap();
+        cx.run_until_parked();
+        let config = Config::load(&data).unwrap();
+        assert_eq!(config.audio_checks[0].echo_handling, "full_aec");
+        assert!(!Step::AudioCheck.completed(&config));
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(
+                    this.audio_check,
+                    Some(Err(SetupCause::Label(Key::FeedbackAgentDeviceChanged)))
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn measured_check_continue_saves_choice_and_progress(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, window) =
@@ -9382,12 +9435,7 @@ mod tests {
         })
         .unwrap();
         let (call, timeout) = asked.unwrap();
-        assert_eq!(
-            call,
-            Call::AudioCheck {
-                seconds: AUDIO_CHECK_SECONDS
-            }
-        );
+        assert_eq!(call, Call::audio_check(AUDIO_CHECK_SECONDS));
         assert!(timeout > Duration::from_secs_f64(AUDIO_CHECK_SECONDS));
         assert_eq!(result.recommendation, "residue_gating");
         assert_eq!(result.delay_ms, Some(12.5));
@@ -9401,13 +9449,33 @@ mod tests {
         let mut config = Config::default();
         config.set_audio_check(audio_check_choice(&result, "full_aec"));
         assert_eq!(
-            config.audio_check_for("mic", "out", Some("Speakers")),
+            config
+                .audio_check_for("mic", "out", Some("Speakers"))
+                .map(|c| c.echo_handling.as_str()),
             Some("full_aec")
         );
         assert_eq!(
             config.audio_check_for("mic", "out", Some("Headphones")),
             None
         );
+        let mut routed = report.clone();
+        routed["device_id"] = "coreaudio:mic".into();
+        routed["input_uid"] = "mic".into();
+        routed["input_channel"] = serde_json::json!({"selected": 2});
+        let selected = run_audio_check(&devices, |_, _| Ok(routed.clone())).unwrap();
+        assert_eq!(
+            audio_check_to_save(&selected, None)
+                .unwrap()
+                .input_channel
+                .unwrap()
+                .get(),
+            2
+        );
+        routed["input_channel"] =
+            serde_json::json!({"unavailable": {"requested": 2, "available": 1}});
+        let mixed = run_audio_check(&devices, |_, _| Ok(routed)).unwrap();
+        assert_eq!(mixed.unsaved(), Some(Key::SetupStepsChannelUnavailable));
+        assert!(audio_check_to_save(&mixed, Some("none")).is_none());
         // The agent measured a pinned microphone: the default one keeps its own.
         let mut pinned = FakeDeviceInfo::device("usb-mic", DeviceTransport::Usb, true, false);
         pinned.is_default_input = false;
@@ -9420,7 +9488,9 @@ mod tests {
         };
         config.set_audio_check(audio_check_to_save(&measured(&speakers), Some("none")).unwrap());
         for (mic, handling) in [("usb-mic", "none"), ("mic", "full_aec")] {
-            let saved = config.audio_check_for(mic, "out", Some("Speakers"));
+            let saved = config
+                .audio_check_for(mic, "out", Some("Speakers"))
+                .map(|c| c.echo_handling.as_str());
             assert_eq!(saved, Some(handling), "{mic}");
         }
         // Devices the system does not name: measured, but not saved.

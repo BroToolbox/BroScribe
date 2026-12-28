@@ -252,23 +252,14 @@ impl InputPeaks {
 /// One-based input preferences by device ID. An absent preference means average.
 #[derive(Default)]
 pub struct MicOptions {
+    /// Resolve the actual device for echo calibration, including the default
+    /// and any per-application routing. Keep extra probes off other paths.
+    pub identify_input: bool,
     pub channels: BTreeMap<String, NonZeroU16>,
     pub meter: Option<InputMeter>,
 }
 
-/// The choice made at stream open. A missing channel falls back to the
-/// average for this stream only. The caller can report why to the user.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InputChannel {
-    #[default]
-    Average,
-    Selected(NonZeroU16),
-    Unavailable {
-        requested: NonZeroU16,
-        available: u16,
-    },
-}
+pub use broscribe_core::audio::InputChannel;
 
 /// Resolved outside the real-time callback, using the opened stream's format.
 pub struct MicInput {
@@ -284,6 +275,7 @@ impl MicOptions {
         meter: Option<InputMeter>,
     ) -> Self {
         Self {
+            identify_input: false,
             channels: audio.mic_channels.clone(),
             meter,
         }
@@ -308,33 +300,6 @@ impl MicOptions {
             channel,
             meter: self.meter.map(|m| m.prepare(channels, rate)).transpose()?,
         })
-    }
-}
-
-impl InputChannel {
-    /// A missing input produces the same mix as choosing the average.
-    pub fn selected(self) -> Option<NonZeroU16> {
-        match self {
-            Self::Selected(n) => Some(n),
-            Self::Average | Self::Unavailable { .. } => None,
-        }
-    }
-
-    /// Convert one complete interleaved frame. Each backend retains its
-    /// existing averaging arithmetic when no individual input is selected.
-    #[inline]
-    pub fn mono<T: Copy>(
-        self,
-        frame: &[T],
-        sample: impl Fn(T) -> f32,
-        average: impl FnOnce(f32) -> f32,
-    ) -> f32 {
-        if let Self::Selected(n) = self
-            && let Some(&value) = frame.get(usize::from(n.get() - 1))
-        {
-            return sample(value);
-        }
-        average(frame.iter().copied().map(sample).sum())
     }
 }
 
@@ -365,6 +330,12 @@ pub trait MicCapture: Send + Sync {
 
 /// A running capture. Dropping it without `stop` also stops capture.
 pub trait CaptureSession: Send {
+    /// UID of the opened input in DeviceDetails, when known. Unlike the
+    /// requested device, this also identifies a resolved system default.
+    fn input_uid(&self) -> Option<&str> {
+        None
+    }
+
     /// The actual input selection. Only meaningful for microphone streams.
     fn input_channel(&self) -> InputChannel {
         InputChannel::Average
@@ -419,7 +390,7 @@ mod tests {
         let open = |id: Option<&str>, width, rate| {
             MicOptions {
                 channels: BTreeMap::from([(id.unwrap_or_default().into(), NonZeroU16::MIN)]),
-                meter: None,
+                ..Default::default()
             }
             .prepare(id, width, rate)
         };
@@ -459,7 +430,7 @@ mod tests {
         let open = |id, width| {
             MicOptions {
                 channels: BTreeMap::from([("desk".into(), eight)]),
-                meter: None,
+                ..Default::default()
             }
             .prepare(Some(id), width, 48_000)
             .unwrap()

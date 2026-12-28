@@ -61,6 +61,7 @@ impl State {
 }
 struct Session {
     channel: InputChannel,
+    input_uid: Option<String>,
     state: Arc<State>,
     thread: Option<JoinHandle<()>>,
     rate: u32,
@@ -80,6 +81,10 @@ impl Session {
     }
 }
 impl CaptureSession for Session {
+    fn input_uid(&self) -> Option<&str> {
+        self.input_uid.as_deref()
+    }
+
     fn input_channel(&self) -> InputChannel {
         self.channel
     }
@@ -106,7 +111,7 @@ impl Drop for Session {
         let _ = self.finish();
     }
 }
-type Startup = (u32, String, InputChannel);
+type Startup = (u32, String, InputChannel, Option<String>);
 
 fn start_worker(
     name: &str,
@@ -135,7 +140,8 @@ fn start_worker(
             }
         })?;
     match rx.recv() {
-        Ok(Ok((rate, name, channel))) => Ok(Box::new(Session {
+        Ok(Ok((rate, name, channel, input_uid))) => Ok(Box::new(Session {
+            input_uid,
             channel,
             state,
             thread: Some(thread),
@@ -223,8 +229,9 @@ impl MicCapture for WinMicCapture {
             // WASAPI can resolve a different default between id() and activation.
             // Bind the endpoint before using its preference, or mix the default.
             let (device, opened) = if let Some(id) = &default_id
-                && !options.channels.is_empty()
-                && options.channels.contains_key(&id.to_string())
+                && (options.identify_input
+                    || (!options.channels.is_empty()
+                        && options.channels.contains_key(&id.to_string())))
                 && let Some(endpoint) = host.device_by_id(id)
             {
                 (endpoint, Some(id.to_string()))
@@ -269,7 +276,7 @@ impl MicCapture for WinMicCapture {
                 .play()
                 .map_err(|e| crate::error("starting microphone", e))?;
             ready
-                .send(Ok((rate, device_name(&device), channel)))
+                .send(Ok((rate, device_name(&device), channel, opened)))
                 .map_err(|e| crate::error("capture startup", e))?;
             let mut input_changed = false;
             let mut xrun_log = XrunThrottle::default();
@@ -437,6 +444,7 @@ impl SystemAudioCapture for WinSystemAudioCapture {
                     rate,
                     "WASAPI system output (helper tree excluded)".into(),
                     InputChannel::Average,
+                    None,
                 )))
                 .map_err(|e| crate::error("loopback startup", e))?;
             let mut drain = || -> Result<()> {

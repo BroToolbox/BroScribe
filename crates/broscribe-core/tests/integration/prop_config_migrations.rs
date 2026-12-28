@@ -247,11 +247,17 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
                 output_uid: "out-1".into(),
                 setup: "headset".into(),
             }];
-            cfg.audio_checks = vec![AudioCheckChoice {
+            cfg.channel_audio_checks = vec![AudioCheckChoice {
+                saved_order: 0,
                 input_uid: "mic-1".into(),
+                input_channel: 2.try_into().ok(),
                 output_uid: "out-1".into(),
                 output_data_source: Some("headphones".into()),
                 echo_handling: "none".into(),
+            }];
+            cfg.audio_checks = vec![AudioCheckChoice {
+                input_channel: None,
+                ..cfg.channel_audio_checks[0].clone()
             }];
             cfg.audio = AudioConfig {
                 pinned_mic: Some("mic-1".into()),

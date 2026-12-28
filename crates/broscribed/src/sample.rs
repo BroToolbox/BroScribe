@@ -904,9 +904,13 @@ pub(crate) mod tests {
             seconds: f64,
             _: &Path,
             _: Option<&str>,
+            _: broscribe_platform::MicOptions,
             _: &dyn Fn() -> bool,
             levels: &mut dyn FnMut(&[f32], &[f32]),
-        ) -> broscribe_core::Result<broscribe_dsp::AudioCheckReport> {
+        ) -> broscribe_core::Result<(
+            broscribe_dsp::AudioCheckReport,
+            broscribe_platform::devices::CheckedInput,
+        )> {
             let started = Instant::now();
             let mut n = 0u16;
             while started.elapsed().as_secs_f64() < seconds {
@@ -915,14 +919,17 @@ pub(crate) mod tests {
                 levels(&[0.01 * f32::from(1 + n % 7); 160], &[]);
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Ok(broscribe_dsp::AudioCheckReport {
-                delay_ms: Some(12.5),
-                leakage_db: Some(-30.0),
-                correlation_peak: 0.9,
-                noise_floor_dbfs: -70.0,
-                recommendation: broscribe_dsp::EchoHandling::ResidueGating,
-                bluetooth_call_profile: false,
-            })
+            Ok((
+                broscribe_dsp::AudioCheckReport {
+                    delay_ms: Some(12.5),
+                    leakage_db: Some(-30.0),
+                    correlation_peak: 0.9,
+                    noise_floor_dbfs: -70.0,
+                    recommendation: broscribe_dsp::EchoHandling::ResidueGating,
+                    bluetooth_call_profile: false,
+                },
+                Default::default(),
+            ))
         }
     }
 
@@ -933,7 +940,7 @@ pub(crate) mod tests {
         d.set_audio_check(Arc::new(MeteredCheck));
         let sub = d.subscribe();
         let started = Instant::now();
-        let result = crate::audio_check::run(&d.shared, 0.6).unwrap();
+        let result = crate::audio_check::run(&d.shared, 0.6, true).unwrap();
         let elapsed = started.elapsed();
         assert_eq!(result["setup"], "speakers_mic");
         let levels = levels_of(&sub);

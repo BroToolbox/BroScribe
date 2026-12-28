@@ -124,12 +124,14 @@ impl SetupAssistant {
                         )
                     },
                 );
-                el = el.child(kit::status_line(
-                    "audio-check-result",
-                    kit::StatusKind::Done,
-                    headline,
-                    cx,
-                ));
+                el = el
+                    .child(kit::status_line(
+                        "audio-check-result",
+                        kit::StatusKind::Done,
+                        headline,
+                        cx,
+                    ))
+                    .children(channel_line(result.channel, cx));
                 if result.bluetooth_call_profile {
                     el = el.child(crate::ui::kit::status_line(
                         "audio-check-bluetooth",
@@ -138,7 +140,11 @@ impl SetupAssistant {
                         cx,
                     ));
                 }
-                if let Some(reason) = result.unsaved() {
+                let unsaved = result.unsaved().or_else(|| {
+                    (!result.matches_input(self.state.read(cx).config()))
+                        .then_some(Key::SetupStepsChannelUnavailable)
+                });
+                if let Some(reason) = unsaved {
                     el = el.child(crate::ui::kit::status_line(
                         "audio-check-unmeasured",
                         crate::ui::kit::StatusKind::Attention,
@@ -170,11 +176,16 @@ impl SetupAssistant {
                         },
                     ))
                     .when(self.measurements_open, |el| {
+                        let input = if result.input_identified {
+                            result.input.name.as_str()
+                        } else {
+                            i18n::t(Key::SetupStepsInputUnverified, cx)
+                        };
                         el.child(muted(
                             "audio-check-devices",
                             i18n::fmt(
                                 Key::SetupStepsDevices,
-                                &[("input", &result.input.name), ("output", &output)],
+                                &[("input", input), ("output", &output)],
                                 cx,
                             ),
                             cx,

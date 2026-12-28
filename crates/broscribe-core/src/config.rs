@@ -143,10 +143,13 @@ pub struct Config {
     /// Preserve provider-specific and future keys on unrelated config saves.
     #[serde(skip_serializing_if = "toml::Table::is_empty")]
     pub integration: toml::Table,
-    /// Echo handling chosen by the audio check (design §4.1 step 5), per
-    /// device pair; the daemon applies it to recordings on the same pair.
+    /// Echo handling chosen by the audio check (design §4.1 step 5),
+    /// per microphone and output route, measured on the average.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub audio_checks: Vec<AudioCheckChoice>,
+    /// Older helpers treat every entry in audio_checks as an average.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub channel_audio_checks: Vec<AudioCheckChoice>,
     /// Capture devices (`[audio]`).
     #[serde(skip_serializing_if = "is_default")]
     pub audio: AudioConfig,
@@ -286,6 +289,31 @@ pub struct AudioConfig {
     /// One-based microphone channel per stable device ID. Missing means average.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub mic_channels: BTreeMap<String, std::num::NonZeroU16>,
+}
+
+impl AudioConfig {
+    fn preferred_channel(&self, uid: &str) -> Option<std::num::NonZeroU16> {
+        // Core Audio reports raw UIDs for setup. CPAL prefixes picker IDs.
+        self.mic_channels
+            .get(uid)
+            .or_else(|| self.mic_channels.get(&format!("coreaudio:{uid}")))
+            .copied()
+    }
+
+    fn recording_channel(&self, uid: &str) -> Option<std::num::NonZeroU16> {
+        // PipeWire's default stream is a mix, even if the device list names
+        // the node it follows. Only a pin opens that node directly.
+        if !crate::audio::supports_input_channel(uid)
+            || (uid.starts_with("pipewire:") && self.pinned_mic.as_deref() != Some(uid))
+        {
+            return None;
+        }
+        self.preferred_channel(uid)
+    }
+
+    pub fn can_calibrate(&self, uid: &str, measured: Option<std::num::NonZeroU16>) -> bool {
+        measured == self.preferred_channel(uid) && measured == self.recording_channel(uid)
+    }
 }
 
 /// `[mcp]`: whether `broscribe mcp` serves agents, and which tools it lists.
@@ -903,9 +931,15 @@ impl UpdateSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioCheckChoice {
+    /// Preserve measurement order across the two tables.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub saved_order: u64,
     pub input_uid: String,
+    /// One-based channel measured. Older checks always measured the mix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_channel: Option<std::num::NonZeroU16>,
     pub output_uid: String,
     /// Built-in outputs keep one UID for speakers and headphones; the data
     /// source tells them apart.
@@ -916,18 +950,54 @@ pub struct AudioCheckChoice {
 }
 
 impl Config {
-    /// Records the audio check's echo handling for this device pair,
-    /// replacing an earlier choice for the same pair.
-    pub fn set_audio_check(&mut self, choice: AudioCheckChoice) {
-        self.audio_checks.retain(|c| {
-            (&c.input_uid, &c.output_uid, &c.output_data_source)
-                != (
-                    &choice.input_uid,
-                    &choice.output_uid,
-                    &choice.output_data_source,
-                )
+    pub fn all_audio_checks(&self) -> Vec<&AudioCheckChoice> {
+        let mut checks: Vec<_> = self
+            .audio_checks
+            .iter()
+            .filter(|c| c.input_channel.is_none())
+            .chain(
+                self.channel_audio_checks
+                    .iter()
+                    .filter(|c| c.input_channel.is_some()),
+            )
+            .collect();
+        checks.sort_by_key(|c| c.saved_order);
+        checks
+    }
+
+    /// Checks for the current routes, in measurement order.
+    pub fn active_audio_checks(&self) -> impl DoubleEndedIterator<Item = &AudioCheckChoice> {
+        self.all_audio_checks()
+            .into_iter()
+            .filter(|c| c.input_channel == self.audio.recording_channel(&c.input_uid))
+    }
+
+    /// Check the fresh preference under the config lock. Never let a fallback
+    /// or an old helper overwrite the mix on behalf of a selected channel.
+    pub fn set_audio_check(&mut self, mut choice: AudioCheckChoice) -> bool {
+        if !self
+            .audio
+            .can_calibrate(&choice.input_uid, choice.input_channel)
+        {
+            return false;
+        }
+        choice.saved_order = self
+            .all_audio_checks()
+            .last()
+            .map_or(1, |c| c.saved_order.saturating_add(1));
+        let checks = if choice.input_channel.is_some() {
+            &mut self.channel_audio_checks
+        } else {
+            &mut self.audio_checks
+        };
+        checks.retain(|c| {
+            c.input_uid != choice.input_uid
+                || c.input_channel != choice.input_channel
+                || c.output_uid != choice.output_uid
+                || c.output_data_source != choice.output_data_source
         });
-        self.audio_checks.push(choice);
+        checks.push(choice);
+        true
     }
 
     /// The saved echo handling for this device pair, if the audio check ran on it.
@@ -936,15 +1006,12 @@ impl Config {
         input_uid: &str,
         output_uid: &str,
         output_data_source: Option<&str>,
-    ) -> Option<&str> {
-        self.audio_checks
-            .iter()
-            .find(|c| {
-                c.input_uid == input_uid
-                    && c.output_uid == output_uid
-                    && c.output_data_source.as_deref() == output_data_source
-            })
-            .map(|c| c.echo_handling.as_str())
+    ) -> Option<&AudioCheckChoice> {
+        self.active_audio_checks().find(|c| {
+            c.input_uid == input_uid
+                && c.output_uid == output_uid
+                && c.output_data_source.as_deref() == output_data_source
+        })
     }
 }
 
@@ -3211,7 +3278,9 @@ mod tests {
         c.integration
             .insert("synthetic".into(), toml::Value::Boolean(true));
         let choice = |source: Option<&str>, handling: &str| AudioCheckChoice {
+            saved_order: 0,
             input_uid: "mic".into(),
+            input_channel: None,
             output_uid: "out".into(),
             output_data_source: source.map(str::to_owned),
             echo_handling: handling.into(),
@@ -3224,11 +3293,15 @@ mod tests {
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded, c);
         assert_eq!(
-            loaded.audio_check_for("mic", "out", Some("Speakers")),
+            loaded
+                .audio_check_for("mic", "out", Some("Speakers"))
+                .map(|c| c.echo_handling.as_str()),
             Some("full_aec")
         );
         assert_eq!(
-            loaded.audio_check_for("mic", "out", Some("Headphones")),
+            loaded
+                .audio_check_for("mic", "out", Some("Headphones"))
+                .map(|c| c.echo_handling.as_str()),
             Some("none")
         );
         assert_eq!(loaded.audio_check_for("mic", "out", None), None);
@@ -3236,6 +3309,87 @@ mod tests {
             loaded.audio_check_for("other", "out", Some("Speakers")),
             None
         );
+    }
+
+    #[test]
+    fn audio_check_keeps_legacy_mix_and_distinct_channel_measurements() {
+        let mut c = Config::default();
+        let mix: AudioCheckChoice = toml::from_str(
+            r#"
+            input_uid = "interface"
+            output_uid = "speakers"
+            echo_handling = "none"
+        "#,
+        )
+        .unwrap();
+        let second = 2.try_into().unwrap();
+        assert!(c.set_audio_check(mix.clone()));
+        c.audio.mic_channels.insert("interface".into(), second);
+        assert!(c.set_audio_check(AudioCheckChoice {
+            input_channel: Some(second),
+            echo_handling: "full_aec".into(),
+            ..mix.clone()
+        }));
+        c.audio.mic_channels.clear();
+        // Legacy readers see only the average. Both measurements survive a reload.
+        let encoded = toml::to_string(&c).unwrap();
+        let mut c: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(c.audio_checks.len(), 1);
+        assert_eq!(c.audio_checks[0].echo_handling, "none");
+        assert_eq!(
+            c.all_audio_checks().last().unwrap().input_channel,
+            Some(second)
+        );
+        let saved = |c: &Config| {
+            c.audio_check_for("interface", "speakers", None)
+                .map(|check| check.echo_handling.clone())
+        };
+        assert_eq!(saved(&c).as_deref(), Some("none"));
+        for id in ["interface", "coreaudio:interface"] {
+            c.audio.mic_channels.insert(id.into(), second);
+            assert_eq!(saved(&c).as_deref(), Some("full_aec"));
+            c.audio
+                .mic_channels
+                .insert(id.into(), 3.try_into().unwrap());
+            assert_eq!(saved(&c), None);
+            c.audio.mic_channels.clear();
+        }
+        assert_eq!(saved(&c).as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn audio_check_keeps_the_mix_on_routes_that_cannot_select_channels() {
+        let mut c = Config::default();
+        for uid in ["pipewire:usb", "alsa:hw:CARD=0"] {
+            let mix = AudioCheckChoice {
+                saved_order: 0,
+                input_uid: uid.into(),
+                input_channel: None,
+                output_uid: "out".into(),
+                output_data_source: None,
+                echo_handling: "none".into(),
+            };
+            assert!(c.set_audio_check(mix.clone()));
+            let second = 2.try_into().unwrap();
+            c.audio.mic_channels.insert(uid.into(), second);
+            assert!(!c.set_audio_check(mix.clone()));
+            let selected = AudioCheckChoice {
+                input_channel: Some(second),
+                ..mix
+            };
+            assert!(!c.set_audio_check(selected.clone()));
+            assert_eq!(
+                c.audio_check_for(uid, "out", None).unwrap().input_channel,
+                None
+            );
+            c.audio.pinned_mic = Some(uid.into());
+            let named = uid == "pipewire:usb";
+            assert_eq!(c.set_audio_check(selected), named);
+            assert_eq!(
+                c.audio_check_for(uid, "out", None).unwrap().input_channel,
+                named.then_some(second)
+            );
+        }
     }
 
     fn hotwords(config: &Config) -> Vec<String> {

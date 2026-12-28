@@ -289,6 +289,7 @@ impl SystemAudioCapture for FakeCapture {
         sink(MicChunk::new(self.samples.clone(), self.sample_rate));
         Ok(Box::new(FakeCaptureSession {
             channel: InputChannel::Average,
+            input_uid: None,
             sample_rate: self.sample_rate,
             failure: None,
             sink: Some(sink),
@@ -411,6 +412,7 @@ impl MicCapture for FakeMicCapture {
         };
         Ok(Box::new(FakeCaptureSession {
             channel,
+            input_uid: opened.map(str::to_owned),
             sample_rate: self.sample_rate,
             failure: self.failure.clone(),
             sink,
@@ -421,6 +423,7 @@ impl MicCapture for FakeMicCapture {
 
 struct FakeCaptureSession {
     channel: InputChannel,
+    input_uid: Option<String>,
     sample_rate: u32,
     failure: Option<String>,
     sink: Option<MicSink>,
@@ -428,6 +431,10 @@ struct FakeCaptureSession {
 }
 
 impl CaptureSession for FakeCaptureSession {
+    fn input_uid(&self) -> Option<&str> {
+        self.input_uid.as_deref()
+    }
+
     fn input_channel(&self) -> InputChannel {
         self.channel
     }

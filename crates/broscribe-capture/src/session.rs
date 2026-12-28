@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use broscribe_core::config::{AudioCheckChoice, AudioConfig};
 use broscribe_core::lifecycle::STALE_SESSION;
 use broscribe_core::schema::TrackPause;
 use broscribe_ipc::{
@@ -216,10 +217,10 @@ impl Recorder {
                 language: cfg.language.clone(),
                 tags: cfg.tags.clone(),
                 title_detected: cfg.title_detected,
-                echo_handling: cfg.echo_handling.clone(),
+                echo_handling: None, // Set only once the real input is known.
                 in_person_setup: cfg.in_person_setup.clone(),
                 meeting_app_seen: false,
-                pinned_mic: cfg.mic_device.clone(),
+                pinned_mic: cfg.audio.pinned_mic.clone(),
             },
             CHUNK_SECONDS,
             std::process::id(),
@@ -252,10 +253,12 @@ impl Recorder {
             devices: Devices {
                 mic: self.mic.clone(),
                 system: self.system.clone(),
-                pinned: cfg.mic_device,
+                identify_input: cfg.audio_check.is_some(),
+                config: cfg.audio,
                 audio: audio_tx,
                 dropped: Arc::new([AtomicU64::new(0), AtomicU64::new(0)]),
             },
+            audio_check: cfg.audio_check,
             audio: audio_rx,
             commands: command_rx,
             out,
@@ -530,9 +533,10 @@ type Opened = (Box<dyn CaptureSession>, DeviceInfo);
 struct Devices {
     mic: Arc<dyn MicCapture>,
     system: Arc<dyn SystemAudioCapture>,
-    /// Pinned microphone: used while connected, the default input otherwise,
-    /// so an unplugged pinned mic never stops a recording from starting.
-    pinned: Option<String>,
+    /// Pin and channel preferences at admission. A missing pin falls back
+    /// to the default input on each open.
+    config: AudioConfig,
+    identify_input: bool,
     audio: mpsc::SyncSender<Audio>,
     dropped: Arc<[AtomicU64; 2]>,
 }
@@ -542,9 +546,11 @@ impl Devices {
         let sink = sink(track, generation, &self.audio, &self.dropped);
         match track {
             Track::Mic => {
-                let listed = pinned_input(self.mic.as_ref(), self.pinned.as_deref());
+                let listed = pinned_input(self.mic.as_ref(), self.config.pinned_mic.as_deref());
                 let id = listed.as_ref().map(|d| d.id.clone());
-                let session = self.mic.start(id.as_deref(), sink)?;
+                let mut options = broscribe_platform::MicOptions::configured(&self.config, None);
+                options.identify_input = self.identify_input;
+                let session = self.mic.start_with_options(id.as_deref(), sink, options)?;
                 let name = session.device_name().or(listed.map(|d| d.name));
                 Ok((session, DeviceInfo { id, name }))
             }
@@ -699,6 +705,7 @@ fn backoff(failures: u32, first_retry: Duration) -> Duration {
 /// Both tracks' captures, supervised by the journal thread: a failed track
 /// is restarted with backoff while the other keeps recording.
 struct Tracks {
+    audio_check: Option<AudioCheckChoice>,
     runs: [TrackRun; 2],
     ops: mpsc::Sender<DeviceOp>,
     health: Arc<Mutex<Health>>,
@@ -735,6 +742,34 @@ impl Tracks {
             .map_err(|_| Error::Internal("capture device thread exited".into()))
     }
 
+    /// Audio can reach the journal before the device thread returns. A
+    /// calibration starts suspended and is suspended again on mic loss.
+    /// Once the meeting spans different routes no single check applies.
+    fn opened_mic(
+        &mut self,
+        journal: &mut JournalWriter,
+    ) -> Result<broscribe_platform::InputChannel> {
+        let t = Track::Mic.index();
+        let capture = self.runs[t].capture.as_ref().expect("opened microphone");
+        let channel = capture.input_channel();
+        if let Some(check) = &self.audio_check {
+            if capture.input_uid() == Some(&check.input_uid)
+                && channel
+                    == check
+                        .input_channel
+                        .map(broscribe_platform::InputChannel::Selected)
+                        .unwrap_or_default()
+            {
+                let mut meta = journal.manifest().meta.clone();
+                meta.echo_handling = Some(check.echo_handling.clone());
+                journal.set_meta(meta)?;
+            } else {
+                self.audio_check = None;
+            }
+        }
+        Ok(channel)
+    }
+
     /// A first start returned, before the session is admitted: the track
     /// captures, announced to nobody (it resumed nothing, and its health is
     /// already capturing). The microphone opening is what opens the system
@@ -757,6 +792,8 @@ impl Tracks {
             id.as_deref(),
         )?;
         if started.track == Track::Mic {
+            let channel = self.opened_mic(journal)?;
+            lock(&self.health).tracks[started.track.index()].input_channel = Some(channel);
             self.open(Track::System)?;
         }
         Ok(())
@@ -788,10 +825,14 @@ impl Tracks {
                 let generation = run.generation;
                 let (id, device_name) = (device.id.clone(), device.name.clone());
                 run.device = Some((generation, device));
+                let input_channel = (started.track == Track::Mic)
+                    .then(|| self.opened_mic(journal))
+                    .transpose()?;
                 journal.track_resumed(started.track, ns(anchor))?;
                 let revision = {
                     let mut health = lock(&self.health);
                     health.retry_at[t] = None;
+                    health.tracks[t].input_channel = input_channel;
                     health.track_pauses = journal.manifest().track_pauses();
                     health.set_track_state(t, TrackState::Capturing)
                 };
@@ -856,6 +897,7 @@ impl Tracks {
                 let state = &mut health.tracks[t];
                 state.failures = run.failures;
                 state.last_error = Some(reason.clone());
+                state.input_channel = None;
                 health.retry_at[t] = run.retry_at;
                 health.track_pauses = journal.manifest().track_pauses();
                 health.set_track_state(t, TrackState::Waiting)
@@ -964,6 +1006,7 @@ impl Drop for PendingJournal {
 /// Everything the journal thread needs alongside its writer.
 struct Job {
     session_id: String,
+    audio_check: Option<AudioCheckChoice>,
     devices: Devices,
     audio: mpsc::Receiver<Audio>,
     commands: mpsc::Receiver<Command>,
@@ -992,6 +1035,7 @@ impl Job {
     fn run(self, mut journal: JournalWriter, ready: mpsc::SyncSender<Result<()>>) {
         let Job {
             session_id,
+            audio_check,
             devices,
             audio: audio_rx,
             commands: command_rx,
@@ -1049,6 +1093,7 @@ impl Job {
             starting: false,
         };
         let mut tracks = Tracks {
+            audio_check,
             runs: [pending(), pending()],
             ops,
             health: health.clone(),
@@ -1807,9 +1852,12 @@ mod tests {
             setup: None,
             tags: Vec::new(),
             title_detected: false,
-            echo_handling: None,
+            audio_check: None,
             in_person_setup: None,
-            mic_device: mic_device.map(str::to_owned),
+            audio: AudioConfig {
+                pinned_mic: mic_device.map(str::to_owned),
+                ..Default::default()
+            },
         }
     }
 
@@ -2008,6 +2056,98 @@ mod tests {
         let stopped = session.stop().unwrap();
         let manifest = journal::load_manifest(&stopped.journal_dir).unwrap();
         assert_eq!(manifest.meta.tags, ["beta"]);
+    }
+
+    #[test]
+    fn meeting_channel_survives_reopen_but_calibration_requires_one_route() {
+        use broscribe_platform::{InputChannel, MicOptions};
+
+        // Same requested default, possibly a different device or format on
+        // restart. Every open emits audio before reporting the new route.
+        struct Reconnect(AtomicBool, &'static str, usize);
+        impl MicCapture for Reconnect {
+            fn devices(&self) -> Result<Vec<AudioDevice>> {
+                Ok(vec![])
+            }
+            fn start(&self, _: Option<&str>, _: MicSink) -> Result<Box<dyn CaptureSession>> {
+                panic!("recorder did not supply the channel preferences")
+            }
+            fn start_with_options(
+                &self,
+                device: Option<&str>,
+                sink: MicSink,
+                options: MicOptions,
+            ) -> Result<Box<dyn CaptureSession>> {
+                let mut mic = FakeMicCapture::new(16_000);
+                mic.channel_gains = vec![-1.0, 1.0];
+                if self.0.swap(false, Ordering::SeqCst) {
+                    mic.failure = Some("synthetic reconnect".into());
+                } else {
+                    mic.devices[0].id = self.1.into();
+                    mic.channel_gains.truncate(self.2);
+                }
+                mic.start_with_options(device, sink, options)
+            }
+        }
+
+        let second = 2.try_into().unwrap();
+        let selected = InputChannel::Selected(second);
+        let fallback = InputChannel::Unavailable {
+            requested: second,
+            available: 1,
+        };
+        for (next, width, expected, echo) in [
+            ("fake-mic", 2, selected, Some("none")),
+            ("fake-mic", 1, fallback, None),
+            ("other", 2, selected, None),
+            ("third", 2, InputChannel::Average, None),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut cfg = config(root.path(), None);
+            cfg.audio.mic_channels = [("fake-mic".into(), second), ("other".into(), second)].into();
+            cfg.audio_check = Some(AudioCheckChoice {
+                saved_order: 0,
+                input_uid: "fake-mic".into(),
+                input_channel: Some(second),
+                output_uid: "speakers".into(),
+                output_data_source: None,
+                echo_handling: "none".into(),
+            });
+            let quiet = Arc::new(Quiet::default());
+            let session = Recorder::new(
+                Arc::new(Reconnect(AtomicBool::new(true), next, width)),
+                Arc::new(FakeCapture::new(16_000, vec![0.25; 160])),
+                Arc::new(FakeSystemInfo::default()),
+                Arc::new(FakeProcessPriority::default()),
+            )
+            .with_timings(fast_timings())
+            .start(
+                cfg,
+                CaptureOutputs {
+                    live: quiet.clone(),
+                    events: quiet,
+                },
+            )
+            .unwrap();
+            wait_until("microphone reopened", || {
+                let state = &session.health().tracks[0];
+                state.revision > 0 && state.state == TrackState::Capturing
+            });
+            let health = session.health();
+            assert_eq!(health.tracks[0].input_channel, Some(expected));
+            assert_eq!(health.tracks[1].input_channel, None);
+            let dir = session.stop().unwrap().journal_dir;
+            let manifest = journal::load_manifest(&dir).unwrap();
+            assert_eq!(manifest.meta.echo_handling.as_deref(), echo);
+            let mic = journal::read_chunk(&dir, Track::Mic, &manifest.mic.chunks[0]).unwrap();
+            assert!(
+                mic.iter().any(|&s| s > 0.45),
+                "opposite inputs must not cancel"
+            );
+            let system =
+                journal::read_chunk(&dir, Track::System, &manifest.system.chunks[0]).unwrap();
+            assert_eq!(system, vec![0.25; 160]);
+        }
     }
 
     /// The journal names the microphone actually opened, and keeps the pin

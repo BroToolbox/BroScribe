@@ -2129,9 +2129,10 @@ impl Daemon {
                 self.reclassify(move |s| set_policy(s, &event_id, None, false, false))
                     .await
             }
-            Call::AudioCheck { seconds } => {
-                blocking(move || crate::audio_check::run(&s, seconds)).await
-            }
+            Call::AudioCheck {
+                seconds,
+                channel_aware,
+            } => blocking(move || crate::audio_check::run(&s, seconds, channel_aware)).await,
             Call::CaptureSample {
                 session,
                 seconds,
@@ -4994,9 +4995,9 @@ fn open_session(
                 setup: Some(resolved.setup),
                 tags: params.tags.clone(),
                 title_detected: params.title_detected,
-                echo_handling: resolved.echo_handling,
+                audio_check: resolved.audio_check,
                 in_person_setup: resolved.in_person_setup.clone(),
-                mic_device: config.audio.pinned_mic.clone(),
+                audio: config.audio,
             },
             CaptureOutputs {
                 live: live_queue.clone(),
@@ -9999,7 +10000,7 @@ pub(crate) mod tests {
         until("the stop to take the session", || !d.shared.is_recording()).await;
         // Platform capture is still stopping: every capture is refused.
         for call in [
-            Call::AudioCheck { seconds: 0.1 },
+            Call::audio_check(0.1),
             Call::CaptureSample {
                 session: broscribe_ipc::RequestId::random().to_string(),
                 seconds: 0.1,
@@ -13602,9 +13603,7 @@ pub(crate) mod tests {
             state.recording.is_none(),
             "not acknowledged before it opened"
         );
-        let audio = d
-            .handle(Request::new(Call::AudioCheck { seconds: 1.0 }))
-            .await;
+        let audio = d.handle(Request::new(Call::audio_check(1.0))).await;
         assert_eq!(audio.outcome.unwrap_err().code, IpcError::BUSY);
         cancel_start(&d.shared, "synthetic cancellation");
         open_tx.send(()).unwrap();
@@ -13957,7 +13956,7 @@ pub(crate) mod tests {
         );
         for capture in [
             Call::RecordStart(RecordStartParams::default()),
-            Call::AudioCheck { seconds: 1.0 },
+            Call::audio_check(1.0),
             Call::CaptureSample {
                 session: "sample-1".into(),
                 seconds: 1.0,

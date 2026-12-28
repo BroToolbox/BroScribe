@@ -2443,7 +2443,7 @@ mod tests {
         let (events, _receive) = async_mpsc::channel(32);
         for starting in [true, false] {
             for call in [
-                Call::AudioCheck { seconds: 1.0 },
+                Call::audio_check(1.0),
                 Call::CaptureSample {
                     session: "sample-1".into(),
                     seconds: 1.0,

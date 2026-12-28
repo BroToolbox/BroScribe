@@ -3,7 +3,7 @@ use broscribe_core::{Error, Result};
 use broscribe_dsp::{
     AudioCheckReport, AudioCheckThresholds, TestSignalSpec, analyze_audio_check, test_signal,
 };
-use broscribe_platform::{AudioPlayer, MicCapture, PlayerState};
+use broscribe_platform::{AudioPlayer, MicCapture, MicOptions, PlayerState, devices::CheckedInput};
 use std::{
     io::Write,
     path::Path,
@@ -29,9 +29,10 @@ pub trait AudioCheck: Send + Sync {
         seconds: f64,
         cache_dir: &Path,
         mic_device: Option<&str>,
+        options: MicOptions,
         stopping: &dyn Fn() -> bool,
         levels: &mut dyn FnMut(&[f32], &[f32]),
-    ) -> Result<AudioCheckReport>;
+    ) -> Result<(AudioCheckReport, CheckedInput)>;
 }
 
 pub struct DeviceAudioCheck {
@@ -49,6 +50,7 @@ impl crate::Daemon {
 pub(crate) fn run(
     shared: &crate::daemon::Shared,
     seconds: f64,
+    channel_aware: bool,
 ) -> Result<serde_json::Value, broscribe_ipc::IpcError> {
     use crate::daemon::lock;
     use broscribe_ipc::IpcError;
@@ -76,11 +78,19 @@ pub(crate) fn run(
     let mic_device = crate::setup::capture_mic(mic.as_ref(), &config);
     let check = lock(&shared.audio_check).clone();
     let mut meter = crate::sample::LevelMeter::new(shared, None, true);
-    let report = check
+    let (report, input) = check
         .run(
             seconds,
             &shared.cfg.cache_dir,
             mic_device.as_deref(),
+            MicOptions {
+                identify_input: true,
+                ..if channel_aware {
+                    MicOptions::configured(&config.audio, None)
+                } else {
+                    MicOptions::default()
+                }
+            },
             &|| shared.is_shutting_down(),
             &mut |heard, played| {
                 meter.others(played);
@@ -95,6 +105,7 @@ pub(crate) fn run(
         serde_json::to_value(report).map_err(|e| IpcError::new("internal", e.to_string()))?;
     value["setup"] = detected_setup(shared, &config, mic_device.as_deref()).into();
     value["device_id"] = mic_device.into();
+    input.add_to(&mut value);
     Ok(value)
 }
 
@@ -126,9 +137,10 @@ impl AudioCheck for DeviceAudioCheck {
         seconds: f64,
         cache_dir: &Path,
         mic_device: Option<&str>,
+        options: MicOptions,
         stopping: &dyn Fn() -> bool,
         levels: &mut dyn FnMut(&[f32], &[f32]),
-    ) -> Result<AudioCheckReport> {
+    ) -> Result<(AudioCheckReport, CheckedInput)> {
         const RATE: u32 = 16_000;
         let mut spec = TestSignalSpec::new(RATE);
         spec.lead_silence_s = seconds * 0.1;
@@ -161,15 +173,17 @@ impl AudioCheck for DeviceAudioCheck {
         let dropped = overflow.clone();
         let session = self
             .mic
-            .start(
+            .start_with_options(
                 mic_device,
                 Box::new(move |chunk| {
                     if send.try_send(chunk).is_err() {
                         dropped.store(true, Ordering::Relaxed);
                     }
                 }),
+                options,
             )
             .map_err(|e| Error::Internal(format!("microphone: {e}")))?;
+        let input = CheckedInput::from_session(session.as_ref());
         let played_at = Instant::now();
         if let Err(e) = player.play_prepared(prepared, 0.0, Some(seconds)) {
             let _ = session.stop();
@@ -239,12 +253,15 @@ impl AudioCheck for DeviceAudioCheck {
             })
             .map(|device| device.nominal_rate)
             .filter(|rate| *rate > 0);
-        Ok(analyze_audio_check(
-            &played,
-            &recorded,
-            RATE,
-            output_rate,
-            &AudioCheckThresholds::default(),
+        Ok((
+            analyze_audio_check(
+                &played,
+                &recorded,
+                RATE,
+                output_rate,
+                &AudioCheckThresholds::default(),
+            ),
+            input,
         ))
     }
 }
@@ -399,11 +416,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut heard = 0usize;
         let mut played = 0usize;
-        let report = devices
+        let (report, _) = devices
             .run(
                 seconds,
                 tmp.path(),
                 Some("usb-mic"),
+                MicOptions::default(),
                 &|| false,
                 &mut |h, p| {
                     heard += h.len();
@@ -576,8 +594,15 @@ mod tests {
             }),
         };
         let tmp = tempfile::tempdir().unwrap();
-        let report = devices
-            .run(seconds, tmp.path(), None, &|| false, &mut |_, _| {})
+        let (report, _) = devices
+            .run(
+                seconds,
+                tmp.path(),
+                None,
+                MicOptions::default(),
+                &|| false,
+                &mut |_, _| {},
+            )
             .unwrap();
         assert!(
             !mic_early.load(Ordering::SeqCst),
@@ -625,7 +650,7 @@ mod tests {
         let handle = tokio::spawn(async move {
             daemon_req
                 .handle(broscribe_ipc::Request::new(
-                    broscribe_ipc::Call::AudioCheck { seconds: 0.25 },
+                    broscribe_ipc::Call::audio_check(0.25),
                 ))
                 .await
         });

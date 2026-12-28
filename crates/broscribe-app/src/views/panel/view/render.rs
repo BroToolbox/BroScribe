@@ -1113,6 +1113,37 @@ impl RecordingPanel {
         if let Some(recording) = &recording
             && connected
         {
+            let mic = model.track_capture(recording, Track::Mic);
+            if mic.state == TrackCaptureState::Capturing
+                && let Some(broscribe_platform::InputChannel::Unavailable {
+                    requested,
+                    available,
+                }) = recording
+                    .health
+                    .tracks
+                    .iter()
+                    .find(|t| t.track == Track::Mic)
+                    .filter(|t| mic.resumed.and_then(|w| w.track_revision()) <= Some(t.revision))
+                    .and_then(|t| t.input_channel)
+            {
+                attention.push(
+                    kit::status_line_role(
+                        "capture-channel-unavailable",
+                        kit::StatusKind::Attention,
+                        Role::Alert,
+                        i18n::fmt(
+                            Key::SetupMicChannelUnavailable,
+                            &[
+                                ("number", &requested.to_string()),
+                                ("count", &available.to_string()),
+                            ],
+                            cx,
+                        ),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
             if compact {
                 attention.extend(
                     self.health_lines(recording, true, cx)
