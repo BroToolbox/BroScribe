@@ -273,9 +273,12 @@ fn start(
                     }
                     continue;
                 };
-                if evidence.mic_fallback && !noted_device {
-                    if !ctx.json {
+                if !noted_device && !ctx.json {
+                    if evidence.mic_fallback {
                         ctx.note("Selected microphone unavailable. Using the system default.");
+                    }
+                    if evidence.channel_fallback {
+                        ctx.note("Selected microphone channel unavailable. Using the average.");
                     }
                     noted_device = true;
                 }
@@ -283,9 +286,11 @@ fn start(
                     if !ctx.json {
                         ctx.note("Microphone ready. Speak now.");
                     }
-                    input = Some(
-                        serde_json::json!({"first_signal_ms": ms, "mic_fallback": evidence.mic_fallback}),
-                    );
+                    input = Some(serde_json::json!({
+                        "first_signal_ms": ms,
+                        "mic_fallback": evidence.mic_fallback,
+                        "channel_fallback": evidence.channel_fallback,
+                    }));
                 }
             }
             DictationEvent::Completed {

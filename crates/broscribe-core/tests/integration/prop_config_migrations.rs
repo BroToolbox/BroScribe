@@ -255,6 +255,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
             }];
             cfg.audio = AudioConfig {
                 pinned_mic: Some("mic-1".into()),
+                mic_channels: BTreeMap::from([("mic-1".into(), 2.try_into().unwrap())]),
             };
             cfg.mcp = McpConfig {
                 enabled: mcp_enabled,

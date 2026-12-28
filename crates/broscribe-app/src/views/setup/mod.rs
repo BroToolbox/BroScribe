@@ -87,8 +87,8 @@ use broscribe_ipc::{Call, IpcError};
 use broscribe_platform::devices::{is_known_pair, recording_pair};
 use broscribe_platform::system::NotificationAuthorization;
 use broscribe_platform::{
-    AudioDevice, CaptureSession, HostPlatform, MicCapture, MicChunk, PcmSink, SettingsPane,
-    SystemInfo, SystemSettingsOpener,
+    AudioDevice, CaptureSession, HostPlatform, InputChannel, MicCapture, MicChunk, PcmSink,
+    SettingsPane, SystemInfo, SystemSettingsOpener,
 };
 use broscribe_platform_native::NativePlatform;
 use broscribe_platform_native::ipc::{ANSWER_TIMEOUT, Client, Endpoint};
@@ -1829,8 +1829,6 @@ struct ReadingCheckJob {
     cancelled: Arc<AtomicBool>,
     /// The check's run is over.
     ended: RunEnd,
-    /// The device recording 1 was made on; held with it once ready.
-    device: Option<String>,
 }
 
 /// What `setup voice --check-recording` says about the first recording.
@@ -2458,17 +2456,24 @@ impl PcmSink for Clip {
 /// loaded independently and can still be empty or describe a previous route.
 #[derive(Default)]
 struct MicCheck {
-    pin: Option<String>,
+    audio: broscribe_core::config::AudioConfig,
+    channel: InputChannel,
     name: Option<String>,
     system_default: bool,
     peaks: Vec<f32>,
     outcome: Option<Outcome>,
 }
 
-struct HelperSample {
-    clip: Clip,
+#[derive(Default)]
+struct SampleInput {
     device: Option<String>,
     name: Option<String>,
+    channel: InputChannel,
+}
+
+struct HelperSample {
+    clip: Clip,
+    input: SampleInput,
     peaks: Vec<f32>,
 }
 
@@ -2498,12 +2503,13 @@ fn capture_helper_sample(
         let device = value["device_id"].as_str().map(str::to_owned);
         let name = value["device_name"].as_str().map(str::to_owned);
         let peaks = broscribe_ipc::protocol::sample_channel_peaks(&value);
-        helper_clip(value, cache_dir).map(|clip| HelperSample {
-            clip,
+        let channel = serde_json::from_value(value["input_channel"].clone()).unwrap_or_default();
+        let input = SampleInput {
             device,
             name,
-            peaks,
-        })
+            channel,
+        };
+        helper_clip(value, cache_dir).map(|clip| HelperSample { clip, input, peaks })
     })
 }
 
@@ -2989,8 +2995,7 @@ pub struct SetupAssistant {
     devices: Option<std::result::Result<Vec<AudioDevice>, SetupCause>>,
     /// The microphone the user chose; `None` follows the system default.
     device: Option<String>,
-    /// The device of the capture just handed to [`Self::captured`].
-    captured_device: Option<String>,
+    try_channel: InputChannel,
     mic_check: MicCheck,
     // Audio check
     audio_check: Option<Result<AudioCheckResult, SetupCause>>,
@@ -3059,7 +3064,7 @@ pub struct SetupAssistant {
     /// Recording 1, held only once its check said `ready`.
     passage_clip: Option<Clip>,
     /// The input device recording 1 was made on, recorded with the voice.
-    passage_device: Option<String>,
+    passage_input: SampleInput,
     /// The running check of recording 1 (its clip travels with the task).
     reading_check: Option<ReadingCheckJob>,
     reading_feedback: Option<ReadingFeedback>,
@@ -3071,6 +3076,8 @@ pub struct SetupAssistant {
     /// The phrase recorded while the Name/Email fields were not valid; kept
     /// with [`Self::passage_clip`] until they are fixed and submitted.
     confirmation_clip: Option<Clip>,
+    /// A fallback specific to the confirmation, distinct from recording 1.
+    confirmation_mix: Option<(u16, u16)>,
 
     // Summaries: the shared provider view, LLM providers only. Leaving the
     // step or closing drops its API-key draft and consent question.
@@ -3175,7 +3182,7 @@ impl SetupAssistant {
                     .as_ref()
                     .is_some_and(|capture| capture.purpose == CapturePurpose::MicCheck);
                 if (checking_mic || this.mic_check.outcome.is_some())
-                    && this.mic_check.pin != this.state.read(cx).config().audio.pinned_mic
+                    && this.mic_check.audio != this.state.read(cx).config().audio
                 {
                     if checking_mic {
                         this.cancel_capture(cx);
@@ -3385,7 +3392,7 @@ impl SetupAssistant {
             capture: None,
             devices: None,
             device: None,
-            captured_device: None,
+            try_channel: InputChannel::Average,
             mic_check: MicCheck::default(),
             audio_check: None,
             audio_check_meters: HelperMeters::default(),
@@ -3438,13 +3445,14 @@ impl SetupAssistant {
             passage_language: None,
             passage_generation: 0,
             passage_clip: None,
-            passage_device: None,
+            passage_input: SampleInput::default(),
             reading_check: None,
             reading_feedback: None,
             voice_job: None,
             voice_outcome: None,
             me_exists: None,
             confirmation_clip: None,
+            confirmation_mix: None,
             providers,
             meeting_apps: None,
             meeting_apps_error: None,
@@ -4606,7 +4614,7 @@ impl SetupAssistant {
     pub fn start_capture(&mut self, purpose: CapturePurpose, cx: &mut Context<Self>) {
         if purpose == CapturePurpose::MicCheck {
             self.mic_check = MicCheck {
-                pin: self.state.read(cx).config().audio.pinned_mic.clone(),
+                audio: self.state.read(cx).config().audio.clone(),
                 ..Default::default()
             };
         }
@@ -4695,22 +4703,15 @@ impl SetupAssistant {
                     this.capture = None;
                     this.capture_generation += 1;
                     match result {
-                        Ok(HelperSample {
-                            clip,
-                            device,
-                            name,
-                            peaks,
-                        }) => {
+                        Ok(HelperSample { clip, input, peaks }) => {
                             if purpose == CapturePurpose::MicCheck {
-                                this.mic_check.name = name;
                                 this.mic_check.peaks = peaks;
-                                if device != this.mic_check.pin {
+                                if input.device != this.mic_check.audio.pinned_mic {
                                     // A pin can disappear before the agent opens it.
                                     this.load_devices(cx);
                                 }
                             }
-                            this.captured_device = device;
-                            this.captured(purpose, clip, cx);
+                            this.captured(purpose, clip, input, cx);
                         }
                         Err(e) => {
                             let transport_failed = is_helper_transport_failure(&e);
@@ -4734,6 +4735,8 @@ impl SetupAssistant {
             return;
         }
         let mic = self.deps.mic.clone();
+        let options =
+            broscribe_platform::MicOptions::configured(&self.state.read(cx).config().audio, meter);
         let stop_admission = self.state.read(cx).cli().admission();
         let admission = stop_admission.clone();
         let task = self
@@ -4745,10 +4748,10 @@ impl SetupAssistant {
                     shared,
                     _admission: admission,
                 };
-                mic.start_with_meter(
+                mic.start_with_options(
                     device.as_deref(),
                     Box::new(move |chunk: MicChunk| guard.push(&chunk)),
-                    meter,
+                    options,
                 )
             });
         cx.spawn(async move |this, cx| {
@@ -4871,6 +4874,7 @@ impl SetupAssistant {
     ) {
         if purpose == CapturePurpose::MicCheck {
             self.mic_check.peaks.clear();
+            self.mic_check.channel = InputChannel::Average;
             self.mic_check.outcome = Some(outcome);
         } else {
             self.capture_error = Some(outcome);
@@ -4885,20 +4889,24 @@ impl SetupAssistant {
             self.stop_helper_capture(session, false, None, cx);
             return;
         }
-        let Some(c) = self.capture.take() else {
+        let Some(c) = self.capture.take_if(|c| c.running) else {
             return;
         };
         self.capture_generation += 1;
         let clip = c.shared.take();
         if let Some(meter) = c.input_meter {
-            self.mic_check.name = c.session.as_ref().and_then(|s| s.device_name());
             self.mic_check.peaks = meter.peaks_dbfs();
         }
+        let mut input = SampleInput {
+            device: c.device,
+            ..Default::default()
+        };
         if let Some(session) = c.session {
+            input.name = session.device_name();
+            input.channel = session.input_channel();
             stop_device(session, self.state.read(cx).cli().admission(), cx);
         }
-        self.captured_device = c.device;
-        self.captured(c.purpose, clip, cx);
+        self.captured(c.purpose, clip, input, cx);
         cx.notify();
     }
 
@@ -4913,33 +4921,83 @@ impl SetupAssistant {
         }
     }
 
-    /// A finished capture. Its device ([`Self::captured_device`]) follows
-    /// recording 1 into the enrollment; other captures do not record one.
-    fn captured(&mut self, purpose: CapturePurpose, clip: Clip, cx: &mut Context<Self>) {
-        let device = self.captured_device.take();
+    fn captured(
+        &mut self,
+        purpose: CapturePurpose,
+        clip: Clip,
+        input: SampleInput,
+        cx: &mut Context<Self>,
+    ) {
         match purpose {
             CapturePurpose::MicCheck => {
-                self.mic_check.system_default = device.is_none();
-                self.mic_check.outcome =
-                    Some(match broscribe_platform::mic_check(&clip.samples).0 {
-                        "no_audio" => {
-                            self.mic_check.peaks.clear();
-                            Outcome::NoAudio(self.system_settings.host_platform())
-                        }
-                        "silence"
-                            if self.mic_check.peaks.len() > 1
-                                && self.mic_check.peaks.iter().any(|&db| db >= -35.0) =>
-                        {
-                            Outcome::Invalid(Key::SetupMicMixSilent)
-                        }
-                        "silence" => Outcome::Invalid(Key::FeedbackAgentSilence),
-                        "quiet" => Outcome::Done(Key::SetupMicQuiet),
-                        _ => Outcome::Done(Key::SetupMicGood),
-                    });
+                let check = &mut self.mic_check;
+                check.system_default = input.device.is_none();
+                check.name = input.name;
+                check.channel = input.channel;
+                check.outcome = Some(match broscribe_platform::mic_check(&clip.samples).0 {
+                    "no_audio" => {
+                        check.peaks.clear();
+                        check.channel = InputChannel::Average;
+                        Outcome::NoAudio(self.system_settings.host_platform())
+                    }
+                    "silence" => {
+                        let selected = input.channel.selected().map_or(0, |n| usize::from(n.get()));
+                        let other_signal = check.peaks.len() > 1
+                            && check
+                                .peaks
+                                .iter()
+                                .enumerate()
+                                .any(|(i, db)| i + 1 != selected && *db >= -35.0);
+                        Outcome::Invalid(match (other_signal, selected) {
+                            (false, _) => Key::FeedbackAgentSilence,
+                            (true, 0) => Key::SetupMicMixSilent,
+                            _ => Key::SetupMicChannelSilent,
+                        })
+                    }
+                    "quiet" => Outcome::Done(Key::SetupMicQuiet),
+                    _ => Outcome::Done(Key::SetupMicGood),
+                });
             }
-            CapturePurpose::Passage => self.check_reading(clip, device, cx),
-            CapturePurpose::Confirmation => self.submit_recordings(Some(clip), cx),
-            CapturePurpose::TryIt => self.run_try(clip, cx),
+            CapturePurpose::Passage => self.check_reading(clip, input, cx),
+            CapturePurpose::Confirmation => {
+                let first = &self.passage_input;
+                if clip.samples.is_empty() || clip.sample_rate == 0 {
+                    self.capture_failed_for(
+                        purpose,
+                        Outcome::Invalid(Key::FeedbackAgentNoAudio),
+                        cx,
+                    );
+                    return;
+                }
+                self.confirmation_mix = match input.channel {
+                    InputChannel::Unavailable {
+                        requested,
+                        available,
+                    } if input.channel != first.channel => Some((requested.get(), available)),
+                    _ => None,
+                };
+                if first.channel.selected() != input.channel.selected()
+                    || !broscribe_platform::capture::same_microphone(
+                        (first.device.as_deref(), first.name.as_deref()),
+                        (input.device.as_deref(), input.name.as_deref()),
+                    )
+                {
+                    self.confirmation_clip = None;
+                    self.capture_failed_for(
+                        purpose,
+                        Outcome::Invalid(Key::SetupMicInputChanged),
+                        cx,
+                    );
+                    return;
+                }
+                self.submit_recordings(Some(clip), cx);
+            }
+            CapturePurpose::TryIt => {
+                self.run_try(clip, cx);
+                if self.try_job.is_some() {
+                    self.try_channel = input.channel;
+                }
+            }
         }
         self.consume_pending_helper_refresh(cx);
     }
@@ -5820,13 +5878,14 @@ impl SetupAssistant {
     fn discard_recordings(&mut self, cx: &mut App) {
         self.cancel_reading_check(cx);
         self.passage_clip = None;
-        self.passage_device = None;
+        self.passage_input = SampleInput::default();
         self.confirmation_clip = None;
         self.reading_feedback = None;
         self.clear_unconfirmed();
     }
 
     fn clear_unconfirmed(&mut self) {
+        self.confirmation_mix = None;
         if matches!(self.voice_outcome, Some(VoiceOutcome::Unconfirmed(_))) {
             self.voice_outcome = None;
         }
@@ -5835,7 +5894,7 @@ impl SetupAssistant {
     /// Checks recording 1 with `setup voice --check-recording` off the UI
     /// thread. The clip moves into the task and comes back with the reply;
     /// it is held only when the reply says `ready`.
-    fn check_reading(&mut self, clip: Clip, device: Option<String>, cx: &mut Context<Self>) {
+    fn check_reading(&mut self, clip: Clip, input: SampleInput, cx: &mut Context<Self>) {
         self.discard_recordings(cx);
         self.voice_outcome = None;
         if clip.samples.is_empty() || clip.sample_rate == 0 {
@@ -5856,12 +5915,12 @@ impl SetupAssistant {
         };
         let cancelled = Arc::new(AtomicBool::new(false));
         let (over, ended) = run_end();
+        self.passage_input = input;
         self.reading_check = Some(ReadingCheckJob {
             generation,
             dir: cache_dir.join(CAPTURE_DIR).join(&session),
             cancelled: cancelled.clone(),
             ended,
-            device,
         });
         // An earlier cancellation's cleanup finishes before this child starts.
         let previous = self.pending_cancel.clone();
@@ -5895,15 +5954,18 @@ impl SetupAssistant {
         result: Result<Value, SetupCause>,
         cx: &mut Context<Self>,
     ) {
-        let Some(job) = self.reading_check.take_if(|c| c.generation == generation) else {
+        if self
+            .reading_check
+            .take_if(|c| c.generation == generation)
+            .is_none()
+        {
             return;
-        };
+        }
         self.reading_feedback = Some(match result {
             Ok(v) => {
                 let check = reading_check(&v);
                 if check.ready {
                     self.passage_clip = Some(clip);
-                    self.passage_device = job.device;
                     ReadingFeedback::Ready {
                         warnings: check.warnings,
                     }
@@ -5949,6 +6011,9 @@ impl SetupAssistant {
     /// are valid again: they may have been edited while reading. Otherwise
     /// shows the field error and keeps both recordings until it is fixed.
     fn submit_recordings(&mut self, confirmation: Option<Clip>, cx: &mut Context<Self>) {
+        if confirmation.is_none() {
+            self.confirmation_mix = None;
+        }
         if self.me_refreshing {
             self.confirmation_clip = confirmation;
             return;
@@ -6011,7 +6076,7 @@ impl SetupAssistant {
             MeProfileLoad::Loading | MeProfileLoad::Unreadable
         );
         // Recording 1's own device, whatever the picker shows now.
-        let device = self.passage_device.clone();
+        let device = self.passage_input.device.clone();
         let prep = async move {
             let dir = private_dir(&cache_dir, &dir_name).map_err(SetupCause::io)?;
             let passage_path = dir.join("passage.wav");
@@ -6791,6 +6856,7 @@ impl SetupAssistant {
 
     fn start_try_recording(&mut self, cx: &mut Context<Self>) {
         self.try_state = TryState::Idle;
+        self.try_channel = InputChannel::Average;
         self.start_capture(CapturePurpose::TryIt, cx);
     }
 
@@ -7528,6 +7594,69 @@ mod tests {
     }
 
     #[gpui::test]
+    fn changed_input_rejects_only_the_confirmation(cx: &mut TestAppContext) {
+        let (_dir, setup, visual) = voice_with_reading(cx);
+        setup.update(visual, |this, cx| {
+            this.passage_input.name = Some("Acorn".into());
+            // While the profile loads, a valid confirmation is held for submission.
+            this.me_refreshing = true;
+            let second = |name: &str, channel| SampleInput {
+                name: Some(name.into()),
+                channel,
+                ..Default::default()
+            };
+            for input in [
+                second("Clover", InputChannel::Average),
+                second("Acorn", InputChannel::Selected(2.try_into().unwrap())),
+            ] {
+                this.capture_error = None;
+                this.captured(CapturePurpose::Confirmation, synthetic_reading(), input, cx);
+                assert_eq!(
+                    this.capture_error,
+                    Some(Outcome::Invalid(Key::SetupMicInputChanged))
+                );
+                assert!(this.passage_clip.is_some() && this.confirmation_clip.is_none());
+                assert!(this.voice_job.is_none());
+            }
+            // Stopping before the first block arrives cannot submit a phrase.
+            this.capture = Some(ActiveCapture::new(
+                1,
+                CapturePurpose::Confirmation,
+                None,
+                None,
+            ));
+            this.stop_capture(cx);
+            assert!(
+                this.confirmation_clip.is_none(),
+                "submitted before the microphone opened"
+            );
+            this.capture.as_mut().unwrap().running = true;
+            this.stop_capture(cx);
+            assert_eq!(
+                this.capture_error,
+                Some(Outcome::Invalid(Key::FeedbackAgentNoAudio))
+            );
+            assert!(this.passage_clip.is_some() && this.confirmation_clip.is_none());
+
+            // A missing channel already used the average. Removing that
+            // preference does not change the audio used for confirmation.
+            this.passage_input.channel = InputChannel::Unavailable {
+                requested: 3.try_into().unwrap(),
+                available: 2,
+            };
+            let mut original = second("Acorn", InputChannel::Average);
+            original.device = Some("mic-a".into());
+            this.captured(
+                CapturePurpose::Confirmation,
+                synthetic_reading(),
+                original,
+                cx,
+            );
+            assert!(this.confirmation_clip.is_some());
+        });
+    }
+
+    #[gpui::test]
     fn discard_prompt_preserves_reading_until_the_user_chooses_to_leave(cx: &mut TestAppContext) {
         let (_dir, setup, visual) = voice_with_reading(cx);
         click_setup_control(visual, "Set up later");
@@ -8078,8 +8207,7 @@ mod tests {
                 // default. Loading the list must not relabel or hide that test.
                 let pending_devices = this.recording_devices.take();
                 this.mic_check = MicCheck {
-                    pin: Some("usb".into()),
-                    name: Some("Acorn microphone".into()),
+                    audio: this.state.read(cx).config().audio.clone(),
                     peaks: vec![-42., -6.],
                     ..Default::default()
                 };
@@ -8089,6 +8217,14 @@ mod tests {
                         samples: vec![0.5],
                         sample_rate: 16_000,
                         clipped: 0,
+                    },
+                    SampleInput {
+                        name: Some("Acorn microphone".into()),
+                        channel: InputChannel::Unavailable {
+                            requested: 3.try_into().unwrap(),
+                            available: 2,
+                        },
+                        ..Default::default()
                     },
                     cx,
                 );
@@ -8100,6 +8236,7 @@ mod tests {
                 assert!(tree.read(tree.find("setup-audio-not-needed")).1.starts_with(platform));
                 tree.find("mic-check");
                 assert_eq!(tree.read(tree.find("mic-check-device")).1, "Last test · System default (Acorn microphone)");
+                assert!(tree.read(tree.find("setup-channel-used")).1.contains("Channel 3 unavailable"));
                 assert!(tree.read(tree.find("mic-check-channel-peaks")).1.contains("Channel 2 (−6 dBFS)"));
                 assert_eq!(tree.read(tree.find("setup-notifications-state")), ("Status", "No permission needed"));
                 assert_eq!(tree.read(tree.find("setup-recording-microphone")), ("Label", "Microphone: Clover microphone (chosen in Settings)"));
@@ -9664,7 +9801,7 @@ mod tests {
                 assert_eq!(this.passage_language, None);
                 this.cancel_capture(cx);
                 // A first recording being checked locks the language too.
-                this.captured(CapturePurpose::Passage, clip(), cx);
+                this.captured(CapturePurpose::Passage, clip(), Default::default(), cx);
                 assert!(this.reading_check.is_some());
                 this.choose_passage_language("pt-BR", cx);
                 assert_eq!(this.passage_language, None);
@@ -9698,7 +9835,6 @@ mod tests {
             dir: PathBuf::new(),
             cancelled: Arc::default(),
             ended: run_end().1,
-            device: None,
         });
         this.reading_checked(
             generation,
@@ -10799,7 +10935,7 @@ mod tests {
                 // refused with the field error and both recordings are kept.
                 accept_reading(this, clip(), cx);
                 set(&this.emails.clone(), "not-an-email", window, cx);
-                this.captured(CapturePurpose::Confirmation, clip(), cx);
+                this.captured(CapturePurpose::Confirmation, clip(), Default::default(), cx);
                 assert!(matches!(&this.identity_error, Some(IdentityError::Email(m)) if m.contains("email")));
                 assert!(this.voice_job.is_none());
                 assert!(this.passage_clip.is_some() && this.confirmation_clip.is_some());
@@ -10913,23 +11049,35 @@ mod tests {
                 let mut writer = meter.prepare(2, 16_000).unwrap();
                 writer.observe(&[0.5, -0.5], None, |s| s);
                 capture.shared.push(&MicChunk::new(vec![0.0; 320], 16_000));
-                this.capture = Some(capture);
+                this.capture = Some(ActiveCapture {
+                    running: true,
+                    ..capture
+                });
                 this.stop_capture(cx);
                 assert_eq!(
                     this.mic_check.outcome,
                     Some(Outcome::Invalid(Key::SetupMicMixSilent))
                 );
                 assert_eq!(this.mic_check.peaks.len(), 2);
-                // A late meter update must not turn a missing clip into digital silence.
-                this.captured(
-                    CapturePurpose::MicCheck,
-                    Clip {
-                        samples: vec![],
-                        sample_rate: 16_000,
-                        clipped: 0,
-                    },
-                    cx,
-                );
+                let check = |samples| Clip {
+                    samples,
+                    sample_rate: 16_000,
+                    clipped: 0,
+                };
+                let input = || SampleInput {
+                    channel: InputChannel::Selected(2.try_into().unwrap()),
+                    ..Default::default()
+                };
+                for (peaks, key) in [
+                    ([-6., -160.], Key::SetupMicChannelSilent),
+                    ([-160., -6.], Key::FeedbackAgentSilence),
+                ] {
+                    this.mic_check.peaks = peaks.into();
+                    this.captured(CapturePurpose::MicCheck, check(vec![0.; 320]), input(), cx);
+                    assert_eq!(this.mic_check.outcome, Some(Outcome::Invalid(key)));
+                }
+                this.captured(CapturePurpose::MicCheck, check(vec![]), input(), cx);
+                assert_eq!(this.mic_check.channel, InputChannel::Average);
                 assert!(matches!(this.mic_check.outcome, Some(Outcome::NoAudio(_))));
                 assert!(this.mic_check.peaks.is_empty());
                 this.mic_check.peaks = vec![-6., -6.];
@@ -10981,7 +11129,7 @@ mod tests {
             // The helper names the pinned device it opened, or null for the
             // system default input.
             let pinned = (index % 2 == 1).then(|| format!("synthetic-usb-{index}"));
-            let HelperSample { clip, device, name, peaks } = capture_helper_sample(
+            let HelperSample { clip, input, peaks } = capture_helper_sample(
                 purpose,
                 "synthetic".into(),
                 cache.path(),
@@ -11000,16 +11148,24 @@ mod tests {
                         "sample_rate": 16_000,
                         "device_id": pinned,
                         "device_name": "Acorn microphone",
+                        "input_channel": (purpose == CapturePurpose::MicCheck).then_some(serde_json::json!({"selected": 2})),
                         "channel_peaks_dbfs": (purpose == CapturePurpose::MicCheck).then_some([-47.5, -6.0]),
                     }))
                 },
             )
             .unwrap();
+            let SampleInput {
+                device,
+                name,
+                channel,
+            } = input;
             assert_eq!(device, pinned);
             assert_eq!(name.as_deref(), Some("Acorn microphone"));
             if purpose == CapturePurpose::MicCheck {
                 assert_eq!(peaks, [-47.5, -6.0]);
+                assert_eq!(channel, InputChannel::Selected(2.try_into().unwrap()));
             } else {
+                assert_eq!(channel, InputChannel::Average);
                 assert!(peaks.is_empty());
             }
             assert_eq!(clip.sample_rate, 16_000);
@@ -11137,7 +11293,7 @@ mod tests {
                 this.step = Step::Voice;
                 this.helper = Some(Ok(HelperRoute::Native));
                 this.passage = Some(Ok(synthetic_passage()));
-                this.captured(CapturePurpose::Passage, clip(), cx);
+                this.captured(CapturePurpose::Passage, clip(), Default::default(), cx);
                 // Checking: still recording 1, no phrase and no way past it.
                 assert_eq!(this.voice_stage(), VoiceStage::Checking);
                 assert!(!this.voice_stage().shows_phrase());
@@ -11191,7 +11347,7 @@ mod tests {
                     "ready": true, "usable_parts": 4, "required_parts": 4,
                     "checks": {"warnings": ["low_level"]}
                 }));
-                this.captured(CapturePurpose::Passage, clip(), cx);
+                this.captured(CapturePurpose::Passage, clip(), Default::default(), cx);
                 assert_eq!(this.voice_stage(), VoiceStage::Checking);
             })
             .unwrap();
@@ -11216,7 +11372,7 @@ mod tests {
                 answer(serde_json::json!({
                     "error": {"code": "synthetic", "message": "synthetic check failure"}
                 }));
-                this.captured(CapturePurpose::Passage, clip(), cx);
+                this.captured(CapturePurpose::Passage, clip(), Default::default(), cx);
                 assert!(this.passage_clip.is_none());
                 assert_eq!(this.voice_stage(), VoiceStage::Checking);
             })
@@ -11277,7 +11433,7 @@ mod tests {
             .update(cx, |this, _, cx| {
                 this.step = Step::Voice;
                 this.passage = Some(Ok(synthetic_passage()));
-                this.captured(CapturePurpose::Passage, clip(), cx);
+                this.captured(CapturePurpose::Passage, clip(), Default::default(), cx);
                 let first = this.reading_check.as_ref().unwrap().generation;
                 let first_cancelled = this.reading_check.as_ref().unwrap().cancelled.clone();
                 // Cancel while checking: a late success is ignored.
@@ -11287,9 +11443,9 @@ mod tests {
                 this.reading_checked(first, clip(), Ok(ready.clone()), cx);
                 assert!(this.passage_clip.is_none() && this.reading_feedback.is_none());
                 // A new recording replaces a check still running.
-                this.captured(CapturePurpose::Passage, clip(), cx);
+                this.captured(CapturePurpose::Passage, clip(), Default::default(), cx);
                 let second = this.reading_check.as_ref().unwrap().generation;
-                this.captured(CapturePurpose::Passage, clip(), cx);
+                this.captured(CapturePurpose::Passage, clip(), Default::default(), cx);
                 this.reading_checked(second, clip(), Ok(ready.clone()), cx);
                 assert_eq!(this.voice_stage(), VoiceStage::Checking);
                 assert!(this.passage_clip.is_none() && this.reading_feedback.is_none());
@@ -11301,7 +11457,7 @@ mod tests {
                 assert_eq!(this.voice_stage(), VoiceStage::Phrase);
                 // Leaving the step while checking: the check is dropped and
                 // the step changes only after its child is gone.
-                this.captured(CapturePurpose::Passage, clip(), cx);
+                this.captured(CapturePurpose::Passage, clip(), Default::default(), cx);
                 this.go_to(Step::Storage, cx);
                 assert!(this.reading_check.is_none() && this.passage_clip.is_none());
                 assert_eq!(this.step, Step::Voice);
@@ -11685,7 +11841,7 @@ mod tests {
             sample_rate: 16_000,
             clipped: 0,
         };
-        this.captured(CapturePurpose::Confirmation, phrase, cx);
+        this.captured(CapturePurpose::Confirmation, phrase, Default::default(), cx);
         assert_eq!(this.voice_stage(), VoiceStage::Processing);
         assert!(this.passage_clip.is_none());
     }
@@ -12344,8 +12500,15 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("Synthetic Me", window, cx));
                 // Recording 1 came from the pinned USB microphone the helper
                 // reported; the picker shows another device by now.
-                this.captured_device = Some("synthetic-usb".into());
-                this.captured(CapturePurpose::Passage, synthetic_reading(), cx);
+                this.captured(
+                    CapturePurpose::Passage,
+                    synthetic_reading(),
+                    SampleInput {
+                        device: Some("synthetic-usb".into()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
                 let generation = this.reading_check.as_ref().unwrap().generation;
                 this.reading_checked(
                     generation,
@@ -15080,7 +15243,6 @@ mod tests {
                     .update(cx, |input, cx| input.set_value("Synthetic Me", window, cx));
                 this.reading_check = Some(ReadingCheckJob {
                     generation: 99,
-                    device: None,
                     cancelled: Arc::default(),
                     ended: run_end().1,
                     dir: PathBuf::new(),

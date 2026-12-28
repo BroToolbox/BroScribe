@@ -172,6 +172,7 @@ pub struct Session {
     started: Option<DictationId>,
     pub first_signal_ms: Option<u64>,
     pub mic_fallback: bool,
+    pub channel_fallback: bool,
     finish_requested: bool,
     /// The agent sent the dictation's end; the connection closing after it
     /// says nothing more.
@@ -813,6 +814,7 @@ impl DictationController {
             started: None,
             first_signal_ms: None,
             mic_fallback: false,
+            channel_fallback: false,
             finish_requested: false,
             ipc_ended: false,
             delivering: false,
@@ -963,8 +965,10 @@ impl DictationController {
                 let step = quantize(level);
                 if session.phase == Phase::Arming {
                     if let Some(input) = input {
-                        let changed = session.mic_fallback != input.mic_fallback;
+                        let changed = session.mic_fallback != input.mic_fallback
+                            || session.channel_fallback != input.channel_fallback;
                         session.mic_fallback = input.mic_fallback;
+                        session.channel_fallback = input.channel_fallback;
                         session.first_signal_ms =
                             input.first_signal_ms(at.saturating_duration_since(session.triggered));
                         if session.first_signal_ms.is_none() {

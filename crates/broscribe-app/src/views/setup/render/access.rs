@@ -233,7 +233,7 @@ impl SetupAssistant {
                 .children(self.render_meter(cx));
         }
         if let Some(outcome) = &self.mic_check.outcome
-            && self.mic_check.pin == self.state.read(cx).config().audio.pinned_mic
+            && self.mic_check.audio == self.state.read(cx).config().audio
         {
             let tested = match (
                 self.mic_check.name.as_deref(),
@@ -254,8 +254,9 @@ impl SetupAssistant {
                     cx,
                 ));
             }
-            checklist =
-                checklist.child(outcome_line("mic-check-result", Role::Status, outcome, cx));
+            checklist = checklist
+                .children(channel_line(self.mic_check.channel, cx))
+                .child(outcome_line("mic-check-result", Role::Status, outcome, cx));
             if let Some(peaks) = mic_peaks_in(i18n::locale(cx), &self.mic_check.peaks) {
                 checklist = checklist.child(muted("mic-check-channel-peaks", peaks, cx));
             }
