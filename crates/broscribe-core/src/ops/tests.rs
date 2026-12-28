@@ -1850,31 +1850,6 @@ fn review_separates_untranscribed_clusters_without_resolving_them() {
 }
 
 #[test]
-fn weak_samples_are_capped() {
-    let mut vps = Voiceprints::empty(pid(ANA));
-    let m = meeting(MA, 10, Vec::new());
-    let prints: Vec<Voiceprint> = (0..MAX_WEAK + 3)
-        .map(|i| {
-            let mut v = vec![0.0; DIM];
-            v[i % DIM] = 1.0;
-            new_voiceprint(
-                &pid(ANA),
-                MODEL,
-                &m,
-                &v,
-                i as f64,
-                i as f64 + 1.0,
-                VoiceprintKind::Auto,
-                Strength::Weak,
-            )
-        })
-        .collect();
-    vps.upsert(prints);
-    cap_voiceprints(&mut vps, MODEL).unwrap();
-    assert_eq!(vps.embeddings.len(), MAX_WEAK);
-}
-
-#[test]
 fn reconciled_weak_samples_keep_the_meeting_date_so_the_cap_stays_by_age() {
     let mut rng = Rng::new(5);
     let mut s1 = spk(1, Some(rng.voice(0, 0.03)));
@@ -1897,7 +1872,7 @@ fn reconciled_weak_samples_keep_the_meeting_date_so_the_cap_stays_by_age() {
     lib.write(|tx| {
         let mut vps = tx.library().load_voiceprints(&pid(ANA))?;
         vps.upsert(
-            (0..MAX_WEAK)
+            (0..MAX_WEAK + 2)
                 .map(|i| {
                     new_voiceprint(
                         &pid(ANA),

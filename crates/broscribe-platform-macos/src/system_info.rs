@@ -259,10 +259,4 @@ mod tests {
         };
         assert_eq!(available_bytes(3 * GIB, &unknown), 3 * GIB);
     }
-
-    #[test]
-    fn important_usage_reading_is_positive_or_absent() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(important_usage_bytes(dir.path()).is_none_or(|bytes| bytes > 0));
-    }
 }

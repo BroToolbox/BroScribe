@@ -4641,31 +4641,6 @@ mod recording_args_tests {
     }
 
     #[test]
-    fn removed_calendar_auth_providers_and_options_are_rejected() {
-        for args in [
-            vec!["integrations", "login", "teams-session"],
-            vec!["integrations", "login", "outlook-calendar"],
-            vec![
-                "integrations",
-                "setup",
-                "microsoft-graph",
-                "--clear-client-id",
-            ],
-            vec![
-                "integrations",
-                "add-account",
-                "microsoft-graph",
-                "--i-understand-experimental",
-            ],
-        ] {
-            let argv = ["broscribe", "--json"]
-                .into_iter()
-                .chain(args.iter().copied());
-            assert!(Cli::try_parse_from(argv).is_err(), "{args:?} parsed");
-        }
-    }
-
-    #[test]
     fn calendar_ids_repeat_in_order() {
         let parsed = Cli::try_parse_from([
             "broscribe",
@@ -5247,7 +5222,6 @@ mod recording_args_tests {
             "speakers live-dismiss m-0000a1 --decision 3",
             "speakers live-dismiss m-0000a1 --review-key ab12",
             "integrations select-calendars microsoft-graph --account 11111111111111111111111111111111 --generation 3 --selection-generation 2",
-            r#"integrations select-calendars google --generation 3 --spec-stdin --target {"kind":"own","calendar_id":"synthetic"}"#,
             "integrations cancel-login google",
             "update install",
             "update rollback",

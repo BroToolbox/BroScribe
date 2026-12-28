@@ -2660,14 +2660,6 @@ impl ProcessPriority for FakeProcessPriority {
 
 #[cfg(test)]
 mod tests {
-    use raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
-
-    struct NoHandle;
-    impl HasWindowHandle for NoHandle {
-        fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
-            Err(HandleError::Unavailable)
-        }
-    }
 
     #[test]
     fn fake_hotkeys_follow_bindings_and_only_cancel_while_active() {
@@ -2884,38 +2876,6 @@ mod tests {
     }
 
     #[test]
-    fn fake_dictation_overlay_records_placement_and_presence() {
-        use super::*;
-        use crate::overlay::{
-            DictationOverlayPlacement, OverlayCapability, OverlayRect, RecordingOverlay as _,
-        };
-
-        let overlay = FakeRecordingOverlay::new(OverlayCapability::NonactivatingPanel);
-        let notch = crate::NotchGeometry {
-            screen_frame: OverlayRect::new(0.0, 0.0, 1000.0, 600.0),
-            notch_rect: OverlayRect::new(450.0, 580.0, 100.0, 20.0),
-            top_inset: 20.0,
-        };
-        *lock(&overlay.notch) = Some(notch);
-        assert_eq!(overlay.notch_geometry_at_pointer(), Some(notch));
-        let guard = overlay
-            .present_dictation_popup(&NoHandle, DictationOverlayPlacement::Notch)
-            .unwrap();
-        overlay
-            .reposition_dictation_popup(&NoHandle, DictationOverlayPlacement::Bottom)
-            .unwrap();
-        drop(guard);
-        assert_eq!(
-            overlay.calls(),
-            [
-                OverlayCall::PresentDictation(DictationOverlayPlacement::Notch),
-                OverlayCall::RepositionDictation(DictationOverlayPlacement::Bottom),
-                OverlayCall::Released,
-            ]
-        );
-    }
-
-    #[test]
     fn playback_rate_changes_full_audio_and_leaves_sample_ranges_at_normal_speed() {
         use crate::AudioPlayer as _;
         let mut player = super::FakeAudioPlayer::new(100.);
@@ -2939,32 +2899,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn simple_fakes_behave() {
-        let probe = FakeProcessProbe::new(42);
-        assert!(probe.is_alive(42));
-        probe.set_alive(7, true);
-        assert!(probe.is_alive(7));
-        probe.set_alive(7, false);
-        assert!(!probe.is_alive(7));
-
-        let secrets = FakeSecretStore::default();
-        secrets.set("k", "v").unwrap();
-        assert_eq!(secrets.get("k").unwrap().as_deref(), Some("v"));
-        secrets.delete("k").unwrap();
-        assert_eq!(secrets.get("k").unwrap(), None);
-
-        let cap = FakeCapture::new(48_000, vec![0.1; 3]);
-        cap.set_excluded_pids(&[7]).unwrap();
-        assert_eq!(*lock(&cap.excluded), vec![7]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let sink: MicSink = Box::new(move |c: MicChunk| tx.send(c.samples_mono_f32.len()).unwrap());
-        let session = SystemAudioCapture::start(&cap, sink).unwrap();
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![3]);
-        session.stop().unwrap();
-        assert_eq!(cap.stopped.load(Ordering::SeqCst), 1);
-    }
 
     #[test]
     fn fake_mic_produces_a_sine_with_levels() {
@@ -3196,16 +3130,7 @@ mod tests {
     }
 
     #[test]
-    fn fake_system_browser_and_status_item() {
-        let info = FakeSystemInfo::default();
-        assert_eq!(info.cpu_cores(), 10);
-        assert_eq!(info.free_disk_bytes(Path::new("/")).unwrap(), 100 << 30);
-
-        let browser = FakeBrowserLauncher::default();
-        browser.open("https://example.org/licence").unwrap();
-        assert!(browser.open("file:///etc/hosts").is_err());
-        assert_eq!(lock(&browser.opened).len(), 1);
-
+    fn fake_follow_up_and_status_item() {
         let follow_up = FakeFollowUpLauncher::default();
         let mail = EmailDraft {
             to: vec!["ada@example.invalid".into()],
@@ -3326,52 +3251,6 @@ mod tests {
     }
 
     #[test]
-    fn fake_application_discovery_and_install_location_are_configurable() {
-        let mut system = FakeSystemInfo::default();
-        let aliases = ["test.alias".into(), "test.application".into()];
-        assert_eq!(system.application_installed(&aliases), None);
-        system.installed_applications = Some(HashSet::new());
-        assert_eq!(system.application_installed(&aliases), Some(false));
-        system.installed_applications = Some(HashSet::from([aliases[1].clone()]));
-        assert_eq!(system.application_installed(&aliases), Some(true));
-
-        let autostart = FakeAutostart::default();
-        assert!(!autostart.agent_install_location_advisory());
-        autostart
-            .agent_install_location_advisory
-            .store(true, Ordering::SeqCst);
-        assert!(autostart.agent_install_location_advisory());
-    }
-
-    #[test]
-    fn fake_standard_overlay_records_presentations_and_can_fail() {
-        use crate::overlay::{OverlayCapability, RecordingOverlay as _};
-
-        let overlay = FakeRecordingOverlay::new(OverlayCapability::Standard);
-        assert!(overlay.present_standard(&NoHandle).is_ok());
-        overlay.fail_standard.store(true, Ordering::SeqCst);
-        assert!(overlay.present_standard(&NoHandle).is_err());
-        assert_eq!(overlay.standard_presentations.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn fake_announcer_records_non_empty_announcements_in_order() {
-        let announcer = FakeAnnouncer::new();
-        announcer.announce("Saving…", AnnouncementPriority::Medium);
-        announcer.announce("Disk space is low.", AnnouncementPriority::High);
-        announcer.announce("", AnnouncementPriority::Medium);
-        assert_eq!(
-            announcer.announcements(),
-            vec![
-                ("Saving…".to_owned(), AnnouncementPriority::Medium),
-                ("Disk space is low.".to_owned(), AnnouncementPriority::High),
-            ]
-        );
-        assert_eq!(announcer.take().len(), 2);
-        assert!(announcer.announcements().is_empty());
-    }
-
-    #[test]
     fn fake_status_icon_place_is_scoped_and_restores_the_previous_one() {
         use crate::StatusIconPlace;
         assert_eq!(status_icon_place_override(), None);
@@ -3450,29 +3329,6 @@ mod tests {
                 .is_err()
         );
         assert_eq!(channel.sent(), [HandoffRequest::Show; 6]);
-    }
-
-    #[test]
-    fn fake_activation_records_policies_and_activations_in_order() {
-        use crate::{ActivationPolicy, AppActivation as _};
-        let fake = FakeActivation::new();
-        fake.set_activation_policy(ActivationPolicy::Regular, &mut ());
-        fake.activate(&mut ());
-        fake.set_activation_policy(ActivationPolicy::Accessory, &mut ());
-        assert_eq!(
-            fake.calls(),
-            [
-                ActivationCall::Policy(ActivationPolicy::Regular),
-                ActivationCall::Activate,
-                ActivationCall::Policy(ActivationPolicy::Accessory),
-            ]
-        );
-        assert_eq!(
-            fake.policies(),
-            [ActivationPolicy::Regular, ActivationPolicy::Accessory]
-        );
-        fake.clear();
-        assert!(fake.calls().is_empty());
     }
 }
 

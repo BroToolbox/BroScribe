@@ -2622,6 +2622,8 @@ mod tests {
         me.is_self = true;
         me.aliases.push("Orbit".into());
         let mut meeting = lib.load_meeting(id).unwrap();
+        // The seed is a minute old and can fall on yesterday just after midnight.
+        meeting.started_at = start_of_day(local_day().0).unwrap();
         meeting.app = Some("teams".into());
         meeting.tags = vec!["synthetic".into()];
         meeting.processing.status = ProcessingStatus::Failed;

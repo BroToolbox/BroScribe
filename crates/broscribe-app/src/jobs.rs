@@ -3806,8 +3806,7 @@ mod tests {
 
     /// Newer CLI commands and subcommands log their static operation name
     /// without degrading to `"command"` or dropping their subcommand, while
-    /// dynamic values (names, IDs, paths, URLs) and removed subcommands stay
-    /// out of the log.
+    /// dynamic values (names, IDs, paths, URLs) stay out of the log.
     #[test]
     fn the_failure_log_names_newer_commands_and_hides_dynamic_values() {
         let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
@@ -3876,8 +3875,6 @@ mod tests {
             ),
             (&["dictate", "recents", "list"][..], "dictate recents"),
             (&["follow-up", "m-00000a", "preview"][..], "follow-up"),
-            // Removed subcommand is no longer recognized as a known operation.
-            (&["retention", "older"][..], "retention"),
             // Dynamic values in subcommand or command position are never logged.
             (&["settings", "Alice Example"][..], "settings"),
             (

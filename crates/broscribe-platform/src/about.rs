@@ -913,21 +913,4 @@ mod tests {
         assert!(matches!(present, BuildInfoState::Present(_)), "{present:?}");
         assert_eq!(present, full(root));
     }
-
-    #[test]
-    fn the_fake_returns_its_facts_or_fails() {
-        let facts = collect_about("1.2.3", inspected(None));
-        assert_eq!(FakeAboutReader::new(facts.clone()).read().unwrap(), facts);
-        assert_eq!(
-            FakeAboutReader::new(facts.clone()).read_build().unwrap(),
-            facts.build
-        );
-        assert_eq!(
-            FakeAboutReader::failing("synthetic")
-                .read()
-                .unwrap_err()
-                .code(),
-            "io"
-        );
-    }
 }

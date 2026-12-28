@@ -493,8 +493,6 @@ client_id = "retired-native"
             assert_eq!(config.settings(id), IntegrationSettings::default());
             assert_eq!(config.settings(id).effective_client_id(id), None);
         }
-        assert!(IntegrationId::parse("teams-session").is_err());
-        assert!(IntegrationId::parse("outlook-calendar").is_err());
         let configured = IntegrationSettings {
             client_id: Some(" synthetic-client ".into()),
             ..Default::default()

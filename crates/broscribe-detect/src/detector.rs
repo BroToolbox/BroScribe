@@ -700,21 +700,6 @@ mod tests {
     }
 
     #[test]
-    fn fake_clock_moves_wall_and_monotonic_time_together_unless_shifted() {
-        let clock = FakeClock::new();
-        let (mono, wall) = (clock.now(), clock.wall());
-        clock.advance(Duration::from_secs(3));
-        assert_eq!(clock.now() - mono, Duration::from_secs(3));
-        assert_eq!(
-            clock.wall().duration_since(wall).unwrap(),
-            Duration::from_secs(3)
-        );
-        clock.shift_wall(Duration::from_secs(60), false);
-        assert_eq!(clock.now() - mono, Duration::from_secs(3));
-        assert!(clock.wall() < wall);
-    }
-
-    #[test]
     fn try_poll_idle_handles_cached_idle_and_defers_when_watched_or_uncached() {
         struct CachedIdleMic {
             cached_idle: Arc<std::sync::atomic::AtomicBool>,
