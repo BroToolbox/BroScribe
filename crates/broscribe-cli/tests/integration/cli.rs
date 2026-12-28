@@ -12873,6 +12873,19 @@ fn parity_people_search_and_sample_projection_keep_embeddings_private() {
 }
 
 #[test]
+fn microphone_check_drops_peaks_when_resampling_leaves_no_audio() {
+    let mut f = Fixture::new();
+    let mut mic = FakeMicCapture::new(48_000);
+    mic.chunks = 1;
+    mic.chunk_len = 2;
+    mic.failure = Some("input disconnected".into());
+    f.deps.mic = Box::new(mic);
+    let check = f.json(&["setup", "mic-test"]);
+    assert_eq!(check["status"], "no_audio");
+    assert_eq!(check["channel_peaks_dbfs"], serde_json::json!([]));
+}
+
+#[test]
 fn parity_setup_checks_show_pin_saved_audio_and_voice_readings() {
     let f = Fixture::new();
     assert_eq!(f.json(&["audio", "pin-status"])["pinned_mic"], Value::Null);
@@ -12894,7 +12907,12 @@ fn parity_setup_checks_show_pin_saved_audio_and_voice_readings() {
         f.json(&["audio", "check-status"])["output_name"],
         "Synthetic headphones"
     );
-    assert_eq!(f.json(&["setup", "mic-test"])["seconds"], 2);
+    let check = f.json(&["setup", "mic-test"]);
+    assert_eq!(check["seconds"], 2);
+    assert!((check["channel_peaks_dbfs"][0].as_f64().unwrap() + 6.02).abs() < 0.01);
+    let (code, out, err) = f.run(&["setup", "mic-test"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Channel 1 peak: -6.0 dBFS"), "{out}");
     f.json(&["setup", "--name", "Synthetic Me", "--non-interactive"]);
     let lib = Library::open_existing(f.lib()).unwrap();
     let person = lib.self_person().unwrap().unwrap();

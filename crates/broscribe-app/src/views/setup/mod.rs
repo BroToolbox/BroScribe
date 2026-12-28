@@ -1248,6 +1248,9 @@ struct ActiveCapture {
     started: Instant,
     /// `false` until the device delivered its session.
     running: bool,
+    /// Only native microphone checks measure channel peaks here. The agent
+    /// returns them with its sample when it owns microphone access.
+    input_meter: Option<broscribe_platform::InputMeter>,
     /// The in-app device session; stopped off the UI thread.
     session: Option<Box<dyn CaptureSession>>,
     /// The in-app device recorded on (an `AudioDevice::id`; `None`: the
@@ -1275,6 +1278,8 @@ impl ActiveCapture {
             generation,
             purpose,
             shared: Arc::new(CaptureShared::new(purpose.limit())),
+            input_meter: (purpose == CapturePurpose::MicCheck && helper_session.is_none())
+                .then(|| broscribe_platform::InputMeter::new(purpose.limit(), None)),
             started: Instant::now(),
             running: false,
             session: None,
@@ -2449,6 +2454,24 @@ impl PcmSink for Clip {
     }
 }
 
+/// Keep the test tied to the input the stream opened. The device list is
+/// loaded independently and can still be empty or describe a previous route.
+#[derive(Default)]
+struct MicCheck {
+    pin: Option<String>,
+    name: Option<String>,
+    system_default: bool,
+    peaks: Vec<f32>,
+    outcome: Option<Outcome>,
+}
+
+struct HelperSample {
+    clip: Clip,
+    device: Option<String>,
+    name: Option<String>,
+    peaks: Vec<f32>,
+}
+
 /// A capture in the helper: the clip and the input device the helper
 /// opened (`device_id`: the pinned microphone, `None` for the system
 /// default input).
@@ -2457,7 +2480,7 @@ fn capture_helper_sample(
     session: String,
     cache_dir: &Path,
     request: impl FnOnce(Call, Duration) -> Result<Value, SetupCause>,
-) -> Result<(Clip, Option<String>), SetupCause> {
+) -> Result<HelperSample, SetupCause> {
     request(
         Call::CaptureSample {
             session,
@@ -2473,7 +2496,14 @@ fn capture_helper_sample(
     )
     .and_then(|value| {
         let device = value["device_id"].as_str().map(str::to_owned);
-        helper_clip(value, cache_dir).map(|clip| (clip, device))
+        let name = value["device_name"].as_str().map(str::to_owned);
+        let peaks = broscribe_ipc::protocol::sample_channel_peaks(&value);
+        helper_clip(value, cache_dir).map(|clip| HelperSample {
+            clip,
+            device,
+            name,
+            peaks,
+        })
     })
 }
 
@@ -2960,7 +2990,7 @@ pub struct SetupAssistant {
     device: Option<String>,
     /// The device of the capture just handed to [`Self::captured`].
     captured_device: Option<String>,
-    mic_check: Option<Outcome>,
+    mic_check: MicCheck,
     // Audio check
     audio_check: Option<Result<AudioCheckResult, SetupCause>>,
     /// Live meters of the running audio check.
@@ -3139,6 +3169,18 @@ impl SetupAssistant {
                 }
             }),
             cx.observe_in(&state, window, |this, _, window, cx| {
+                let checking_mic = this
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.purpose == CapturePurpose::MicCheck);
+                if (checking_mic || this.mic_check.outcome.is_some())
+                    && this.mic_check.pin != this.state.read(cx).config().audio.pinned_mic
+                {
+                    if checking_mic {
+                        this.cancel_capture(cx);
+                    }
+                    this.mic_check = MicCheck::default();
+                }
                 this.sync_passage_language_from_config(cx);
                 this.maybe_preselect_best_speech_model(cx);
                 let people_revision = this.state.read(cx).people_revision();
@@ -3343,7 +3385,7 @@ impl SetupAssistant {
             devices: None,
             device: None,
             captured_device: None,
-            mic_check: None,
+            mic_check: MicCheck::default(),
             audio_check: None,
             audio_check_meters: HelperMeters::default(),
             audio_check_clipped: false,
@@ -4561,6 +4603,12 @@ impl SetupAssistant {
     }
 
     pub fn start_capture(&mut self, purpose: CapturePurpose, cx: &mut Context<Self>) {
+        if purpose == CapturePurpose::MicCheck {
+            self.mic_check = MicCheck {
+                pin: self.state.read(cx).config().audio.pinned_mic.clone(),
+                ..Default::default()
+            };
+        }
         if matches!(self.step, Step::Voice | Step::TryIt) && !self.models_ready(purpose, cx) {
             self.sync_passage_language_from_config(cx);
             return;
@@ -4606,6 +4654,7 @@ impl SetupAssistant {
         let capture =
             ActiveCapture::new(generation, purpose, device.clone(), helper_session.clone());
         let shared = capture.shared.clone();
+        let meter = capture.input_meter.clone();
         self.capture = Some(capture);
         self.capture_error = None;
         cx.notify();
@@ -4645,7 +4694,20 @@ impl SetupAssistant {
                     this.capture = None;
                     this.capture_generation += 1;
                     match result {
-                        Ok((clip, device)) => {
+                        Ok(HelperSample {
+                            clip,
+                            device,
+                            name,
+                            peaks,
+                        }) => {
+                            if purpose == CapturePurpose::MicCheck {
+                                this.mic_check.name = name;
+                                this.mic_check.peaks = peaks;
+                                if device != this.mic_check.pin {
+                                    // A pin can disappear before the agent opens it.
+                                    this.load_devices(cx);
+                                }
+                            }
                             this.captured_device = device;
                             this.captured(purpose, clip, cx);
                         }
@@ -4682,9 +4744,10 @@ impl SetupAssistant {
                     shared,
                     _admission: admission,
                 };
-                mic.start(
+                mic.start_with_meter(
                     device.as_deref(),
                     Box::new(move |chunk: MicChunk| guard.push(&chunk)),
+                    meter,
                 )
             });
         cx.spawn(async move |this, cx| {
@@ -4806,7 +4869,8 @@ impl SetupAssistant {
         cx: &mut Context<Self>,
     ) {
         if purpose == CapturePurpose::MicCheck {
-            self.mic_check = Some(outcome);
+            self.mic_check.peaks.clear();
+            self.mic_check.outcome = Some(outcome);
         } else {
             self.capture_error = Some(outcome);
         }
@@ -4825,6 +4889,10 @@ impl SetupAssistant {
         };
         self.capture_generation += 1;
         let clip = c.shared.take();
+        if let Some(meter) = c.input_meter {
+            self.mic_check.name = c.session.as_ref().and_then(|s| s.device_name());
+            self.mic_check.peaks = meter.peaks_dbfs();
+        }
         if let Some(session) = c.session {
             stop_device(session, self.state.read(cx).cli().admission(), cx);
         }
@@ -4850,12 +4918,23 @@ impl SetupAssistant {
         let device = self.captured_device.take();
         match purpose {
             CapturePurpose::MicCheck => {
-                self.mic_check = Some(match broscribe_platform::mic_check(&clip.samples).0 {
-                    "no_audio" => Outcome::NoAudio(self.system_settings.host_platform()),
-                    "silence" => Outcome::Invalid(Key::FeedbackAgentSilence),
-                    "quiet" => Outcome::Done(Key::SetupMicQuiet),
-                    _ => Outcome::Done(Key::SetupMicGood),
-                });
+                self.mic_check.system_default = device.is_none();
+                self.mic_check.outcome =
+                    Some(match broscribe_platform::mic_check(&clip.samples).0 {
+                        "no_audio" => {
+                            self.mic_check.peaks.clear();
+                            Outcome::NoAudio(self.system_settings.host_platform())
+                        }
+                        "silence"
+                            if self.mic_check.peaks.len() > 1
+                                && self.mic_check.peaks.iter().any(|&db| db >= -35.0) =>
+                        {
+                            Outcome::Invalid(Key::SetupMicMixSilent)
+                        }
+                        "silence" => Outcome::Invalid(Key::FeedbackAgentSilence),
+                        "quiet" => Outcome::Done(Key::SetupMicQuiet),
+                        _ => Outcome::Done(Key::SetupMicGood),
+                    });
             }
             CapturePurpose::Passage => self.check_reading(clip, device, cx),
             CapturePurpose::Confirmation => self.submit_recordings(Some(clip), cx),
@@ -6926,6 +7005,35 @@ impl RecordingPermission {
     }
 }
 
+/// Keep the result short for large interfaces. The CLI shows every input.
+fn mic_peaks_in(locale: Locale, peaks: &[f32]) -> Option<String> {
+    if peaks.len() <= 1 {
+        return None;
+    }
+    let mut ranked: Vec<_> = peaks.iter().copied().enumerate().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let levels = ranked
+        .into_iter()
+        .take(8)
+        .map(|(index, db)| {
+            i18n::fmt_in(
+                locale,
+                Key::SetupMicPeak,
+                &[
+                    ("number", &(index + 1).to_string()),
+                    ("level", &(db.round() as i32).to_string().replace('-', "−")),
+                ],
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Some(i18n::fmt_in(
+        locale,
+        Key::SetupMicPeaks,
+        &[("levels", &levels)],
+    ))
+}
+
 fn active_microphone_in(
     locale: Locale,
     devices: &[super::settings::InputDevice],
@@ -7947,6 +8055,11 @@ mod tests {
             )));
             view
         });
+        let select = |pin, state: &mut AppState, cx: &mut Context<AppState>| {
+            let mut config = state.config().clone();
+            config.audio.pinned_mic = pin;
+            state.set_config(config, cx);
+        };
         for (host, platform) in [
             (HostPlatform::Windows, "Windows"),
             (HostPlatform::Linux, "Linux"),
@@ -7958,15 +8071,35 @@ mod tests {
                     opened: Default::default(),
                     notifications_permission: None,
                 });
-                let mut config = state.read(cx).config().clone();
-                config.audio.pinned_mic = Some("usb".into());
-                state.update(cx, |state, cx| state.set_config(config, cx));
+                state.update(cx, |s, cx| select(Some("usb".into()), s, cx));
                 assert!(this.recording_access_can_continue(cx));
+                // The pinned input is still listed, but the agent opened the
+                // default. Loading the list must not relabel or hide that test.
+                let pending_devices = this.recording_devices.take();
+                this.mic_check = MicCheck {
+                    pin: Some("usb".into()),
+                    name: Some("Acorn microphone".into()),
+                    peaks: vec![-42., -6.],
+                    ..Default::default()
+                };
+                this.captured(
+                    CapturePurpose::MicCheck,
+                    Clip {
+                        samples: vec![0.5],
+                        sample_rate: 16_000,
+                        clipped: 0,
+                    },
+                    cx,
+                );
+                this.recording_devices = pending_devices;
                 cx.notify();
             });
             visual.update(|window, cx| {
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
                 assert!(tree.read(tree.find("setup-audio-not-needed")).1.starts_with(platform));
+                tree.find("mic-check");
+                assert_eq!(tree.read(tree.find("mic-check-device")).1, "Last test · System default (Acorn microphone)");
+                assert!(tree.read(tree.find("mic-check-channel-peaks")).1.contains("Channel 2 (−6 dBFS)"));
                 assert_eq!(tree.read(tree.find("setup-notifications-state")), ("Status", "No permission needed"));
                 assert_eq!(tree.read(tree.find("setup-recording-microphone")), ("Label", "Microphone: Clover microphone (chosen in Settings)"));
                 assert!(tree.all("setup-open-microphone-settings").is_empty());
@@ -7974,7 +8107,26 @@ mod tests {
                 assert_eq!(active_microphone_in(Locale::EnUs, devices, Some("unplugged")),
                     "Microphone: Acorn microphone (system default). The microphone chosen in Settings is unavailable.");
             });
+            state.update(visual, |s, cx| select(None, s, cx));
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert!(tree.all("mic-check-result").is_empty());
+                assert!(tree.all("mic-check-channel-peaks").is_empty());
+            });
         }
+        // Switch away mid-test, let the old test finish, then switch back.
+        setup.update(visual, |this, _| {
+            let capture = ActiveCapture::new(1, CapturePurpose::MicCheck, None, None);
+            capture.shared.push(&MicChunk::new(vec![0.5; 320], 16_000));
+            this.capture = Some(capture);
+        });
+        state.update(visual, |s, cx| select(Some("usb".into()), s, cx));
+        setup.update(visual, |this, cx| this.stop_capture(cx));
+        state.update(visual, |s, cx| select(None, s, cx));
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("mic-check-result").is_empty());
+        });
     }
 
     #[gpui::test]
@@ -8259,6 +8411,7 @@ mod tests {
                 let mut assistant = SetupAssistant::new(state, fake_deps(), window, cx);
                 assistant.step = Step::Permissions;
                 assistant.system_settings = settings.clone();
+                assistant.helper = Some(Ok(HelperRoute::Running));
                 assistant.permissions = Some(Ok(
                     serde_json::json!({ "microphone": "denied", "system_audio": "denied" }),
                 ));
@@ -8268,6 +8421,7 @@ mod tests {
             let position =
                 visual.update(|window, cx| {
                     let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    assert!(tree.all("mic-check").is_empty());
                     assert_eq!(
                         tree.read(tree.find("setup-microphone-denied")),
                         ("Status", "Denied")
@@ -10750,6 +10904,62 @@ mod tests {
             .unwrap();
     }
 
+    #[gpui::test]
+    fn microphone_peaks_explain_a_silent_mix_and_clear_on_failure(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        cx.update(crate::ui::theme::init);
+        let window =
+            cx.add_window(|window, cx| SetupAssistant::new(state, fake_deps(), window, cx));
+        window
+            .update(cx, |this, _, cx| {
+                let capture = ActiveCapture::new(1, CapturePurpose::MicCheck, None, None);
+                let meter = capture.input_meter.as_ref().unwrap();
+                let mut writer = meter.prepare(2, 16_000).unwrap();
+                writer.observe(&[0.5, -0.5], None, |s| s);
+                capture.shared.push(&MicChunk::new(vec![0.0; 320], 16_000));
+                this.capture = Some(capture);
+                this.stop_capture(cx);
+                assert_eq!(
+                    this.mic_check.outcome,
+                    Some(Outcome::Invalid(Key::SetupMicMixSilent))
+                );
+                assert_eq!(this.mic_check.peaks.len(), 2);
+                // A late meter update must not turn a missing clip into digital silence.
+                this.captured(
+                    CapturePurpose::MicCheck,
+                    Clip {
+                        samples: vec![],
+                        sample_rate: 16_000,
+                        clipped: 0,
+                    },
+                    cx,
+                );
+                assert!(matches!(this.mic_check.outcome, Some(Outcome::NoAudio(_))));
+                assert!(this.mic_check.peaks.is_empty());
+                this.mic_check.peaks = vec![-6., -6.];
+                this.capture_failed_for(
+                    CapturePurpose::MicCheck,
+                    Outcome::Invalid(Key::FeedbackAgentMicStopped),
+                    cx,
+                );
+                assert!(this.mic_check.peaks.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn microphone_peaks_keep_the_input_numbers_when_ranked() {
+        assert!(mic_peaks_in(Locale::EnUs, &[-6.0]).is_none());
+        let peaks = [-160., -3.2, -11., -12., -13., -14., -15., -16., -6.];
+        let line = mic_peaks_in(Locale::PtBr, &peaks).unwrap();
+        assert!(
+            line.contains("Canal 2 (−3 dBFS) · Canal 9 (−6 dBFS)"),
+            "{line}"
+        );
+        assert!(!line.contains("Canal 1 ("));
+    }
+
     #[test]
     fn helper_capture_routes_purpose_and_bound_then_consumes_private_sample() {
         let cache = tempfile::tempdir().unwrap();
@@ -10776,7 +10986,7 @@ mod tests {
             // The helper names the pinned device it opened, or null for the
             // system default input.
             let pinned = (index % 2 == 1).then(|| format!("synthetic-usb-{index}"));
-            let (clip, device) = capture_helper_sample(
+            let HelperSample { clip, device, name, peaks } = capture_helper_sample(
                 purpose,
                 "synthetic".into(),
                 cache.path(),
@@ -10794,12 +11004,19 @@ mod tests {
                         "path": path,
                         "sample_rate": 16_000,
                         "device_id": pinned,
-                        "device_name": null,
+                        "device_name": "Acorn microphone",
+                        "channel_peaks_dbfs": (purpose == CapturePurpose::MicCheck).then_some([-47.5, -6.0]),
                     }))
                 },
             )
             .unwrap();
             assert_eq!(device, pinned);
+            assert_eq!(name.as_deref(), Some("Acorn microphone"));
+            if purpose == CapturePurpose::MicCheck {
+                assert_eq!(peaks, [-47.5, -6.0]);
+            } else {
+                assert!(peaks.is_empty());
+            }
             assert_eq!(clip.sample_rate, 16_000);
             assert_eq!(clip.samples.len(), 3);
             assert!((clip.samples[1] - 0.5).abs() < 0.001);

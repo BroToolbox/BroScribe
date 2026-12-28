@@ -159,19 +159,19 @@ pub(crate) fn current_host_ticks() -> u64 {
 }
 
 pub(crate) fn host_instant(host_ticks: u64) -> Instant {
+    checked_host_instant(host_ticks).expect("HAL host time outside the monotonic clock range")
+}
+
+pub(crate) fn checked_host_instant(host_ticks: u64) -> Option<Instant> {
     let (anchor_ticks, anchor) = *HOST_ANCHOR;
     // SAFETY: converts a duration expressed in the same mach time base.
     let delta = Duration::from_nanos(unsafe {
         AudioConvertHostTimeToNanos(host_ticks.abs_diff(anchor_ticks))
     });
     if host_ticks >= anchor_ticks {
-        anchor
-            .checked_add(delta)
-            .expect("HAL host time exceeds the monotonic clock range")
+        anchor.checked_add(delta)
     } else {
-        anchor
-            .checked_sub(delta)
-            .expect("HAL host time precedes the monotonic clock range")
+        anchor.checked_sub(delta)
     }
 }
 

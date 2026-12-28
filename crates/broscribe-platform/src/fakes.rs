@@ -343,7 +343,16 @@ impl MicCapture for FakeMicCapture {
         Ok(self.devices.clone())
     }
 
-    fn start(&self, device: Option<&str>, mut sink: MicSink) -> Result<Box<dyn CaptureSession>> {
+    fn start(&self, device: Option<&str>, sink: MicSink) -> Result<Box<dyn CaptureSession>> {
+        self.start_with_meter(device, sink, None)
+    }
+
+    fn start_with_meter(
+        &self,
+        device: Option<&str>,
+        mut sink: MicSink,
+        meter: Option<crate::InputMeter>,
+    ) -> Result<Box<dyn CaptureSession>> {
         if let Some(id) = device
             && !self.devices.iter().any(|d| d.id == id)
         {
@@ -353,13 +362,17 @@ impl MicCapture for FakeMicCapture {
             return Err(Error::NotFound("no audio input device".into()));
         }
         lock(&self.started).push(device.map(str::to_owned));
+        let mut meter = meter.map(|m| m.prepare(1, self.sample_rate)).transpose()?;
         let step = TAU * self.frequency_hz / self.sample_rate as f32;
         let mut n = 0usize;
         for _ in 0..self.chunks {
-            let samples = (0..self.chunk_len)
+            let samples: Vec<f32> = (0..self.chunk_len)
                 .map(|i| self.amplitude * (step * (n + i) as f32).sin())
                 .collect();
             n += self.chunk_len;
+            if let Some(meter) = &mut meter {
+                meter.observe(&samples, None, |s| s);
+            }
             sink(MicChunk::new(samples, self.sample_rate));
         }
         let sink = if self.failure.is_some() {

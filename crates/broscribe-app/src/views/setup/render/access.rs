@@ -156,9 +156,10 @@ impl SetupAssistant {
                 i18n::t(Key::SetupStepsAccessIntro, cx),
             ))
             .child(self.render_agent_access(cx));
-        let audio_unsupported = self.permission_state("microphone") == Some("unsupported")
+        let audio_unsupported = host != HostPlatform::MacOs
+            && self.permission_state("microphone") == Some("unsupported")
             && self.permission_state("system_audio") == Some("unsupported");
-        if audio_unsupported && host != HostPlatform::MacOs {
+        if audio_unsupported {
             checklist = checklist.child(text_line(
                 "setup-audio-not-needed",
                 Role::Label,
@@ -211,7 +212,8 @@ impl SetupAssistant {
             }
         }
         checklist = checklist.child(self.recording_microphone(cx));
-        if running && self.permission_state("microphone") == Some("granted") {
+        if running && (audio_unsupported || self.permission_state("microphone") == Some("granted"))
+        {
             let checking = self.capture.is_some();
             checklist = checklist
                 .child(kit::focus_target(
@@ -225,15 +227,38 @@ impl SetupAssistant {
                         })
                         .disabled(checking)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.mic_check = None;
                             this.start_capture(CapturePurpose::MicCheck, cx);
                         })),
                 ))
                 .children(self.render_meter(cx));
         }
-        if let Some(outcome) = &self.mic_check {
+        if let Some(outcome) = &self.mic_check.outcome
+            && self.mic_check.pin == self.state.read(cx).config().audio.pinned_mic
+        {
+            let tested = match (
+                self.mic_check.name.as_deref(),
+                self.mic_check.system_default,
+            ) {
+                (Some(name), true) => Some(i18n::fmt(
+                    Key::SettingsRecordingMicDefaultNamed,
+                    &[("name", name)],
+                    cx,
+                )),
+                (None, true) => Some(i18n::t(Key::SettingsRecordingMicDefault, cx).to_owned()),
+                (name, false) => name.map(str::to_owned),
+            };
+            if let Some(name) = tested {
+                checklist = checklist.child(muted(
+                    "mic-check-device",
+                    i18n::fmt(Key::SetupMicTested, &[("name", &name)], cx),
+                    cx,
+                ));
+            }
             checklist =
                 checklist.child(outcome_line("mic-check-result", Role::Status, outcome, cx));
+            if let Some(peaks) = mic_peaks_in(i18n::locale(cx), &self.mic_check.peaks) {
+                checklist = checklist.child(muted("mic-check-channel-peaks", peaks, cx));
+            }
             if !outcome.succeeded() && self.permission_state("microphone") != Some("denied") {
                 checklist = checklist.children(self.system_settings_button(
                     "setup-mic-test-settings",

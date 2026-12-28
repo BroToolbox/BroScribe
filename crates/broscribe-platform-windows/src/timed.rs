@@ -86,6 +86,7 @@ impl TimedRing {
 }
 /// CPAL's WASAPI capture timestamps and WASAPI QPCPosition both use the
 /// system QPC epoch. Calibrate once, outside the real-time callback.
+#[derive(Clone, Copy)]
 pub(crate) struct HostClock {
     instant: Instant,
     qpc_100ns: u64,

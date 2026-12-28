@@ -359,14 +359,18 @@ pub(crate) fn capture(
     let overflow = Arc::new(AtomicBool::new(false));
     let dropped = overflow.clone();
     let epoch = Instant::now();
+    let meter = (purpose == "audio_check").then(|| {
+        broscribe_platform::InputMeter::new(Duration::from_secs_f64(seconds), Some(epoch))
+    });
     let session = mic
-        .start(
+        .start_with_meter(
             device.as_deref(),
             Box::new(move |chunk| {
                 if send.try_send(chunk).is_err() {
                     dropped.store(true, Ordering::Release);
                 }
             }),
+            meter.clone(),
         )
         .map_err(|e| IpcError::new("io", format!("microphone capture: {e}")))?;
     let device_name = session.device_name();
@@ -423,6 +427,9 @@ pub(crate) fn capture(
     // or the default input (`null`).
     published["device_id"] = device.into();
     published["device_name"] = device_name.into();
+    if let Some(meter) = meter {
+        published["channel_peaks_dbfs"] = json!(meter.peaks_dbfs());
+    }
     Ok(published)
 }
 
@@ -775,6 +782,22 @@ pub(crate) mod tests {
         // Captures are admitted once startup recovery finished.
         daemon.finish_startup();
         daemon
+    }
+
+    #[test]
+    fn only_a_microphone_check_reports_input_peaks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path());
+        d.set_setup_devices(
+            Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
+            Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16_000)),
+        );
+        let check = capture(&d.shared, "check", 0.1, "audio_check").unwrap();
+        let peaks = check["channel_peaks_dbfs"].as_array().unwrap();
+        assert_eq!(peaks.len(), 1);
+        assert!((peaks[0].as_f64().unwrap() + 6.02).abs() < 0.01);
+        let sample = capture(&d.shared, "sample", 0.1, "enrollment").unwrap();
+        assert!(sample.get("channel_peaks_dbfs").is_none());
     }
 
     #[test]
