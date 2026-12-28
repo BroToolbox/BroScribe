@@ -53,7 +53,7 @@ impl MacMicCapture {
     }
 }
 
-fn sample_rates(device: &cpal::Device) -> Vec<u32> {
+fn sample_rates(device: &cpal::Device, default_rate: Option<u32>) -> Vec<u32> {
     let mut rates = Vec::new();
     if let Ok(configs) = device.supported_input_configs() {
         for range in configs {
@@ -68,9 +68,7 @@ fn sample_rates(device: &cpal::Device) -> Vec<u32> {
             rates.push(hi);
         }
     }
-    if let Ok(default) = device.default_input_config() {
-        rates.push(default.sample_rate());
-    }
+    rates.extend(default_rate);
     rates.retain(|&r| r > 0);
     rates.sort_unstable();
     rates.dedup();
@@ -80,7 +78,7 @@ fn sample_rates(device: &cpal::Device) -> Vec<u32> {
 impl MicCapture for MacMicCapture {
     /// Every input device through the shared collector: one whose identifier
     /// cannot be read is left out (logged by position), and only a listing
-    /// where no device is readable fails. Names and rates are optional facts.
+    /// where no device is readable fails. Names and formats are optional facts.
     fn devices(&self) -> Result<Vec<AudioDevice>> {
         let host = cpal::default_host();
         let default_id = host
@@ -99,9 +97,13 @@ impl MicCapture for MacMicCapture {
                 .description()
                 .map(|d| d.name().to_owned())
                 .unwrap_or_else(|_| device.to_string());
+            let format = device.default_input_config().ok();
             Ok(Some(AudioDevice {
                 is_default: default_id.as_deref() == Some(id.as_str()),
-                sample_rates: sample_rates(&device),
+                input_channels: format
+                    .as_ref()
+                    .and_then(|f| std::num::NonZeroU16::new(f.channels())),
+                sample_rates: sample_rates(&device, format.map(|f| f.sample_rate())),
                 id,
                 name,
             }))

@@ -1553,6 +1553,7 @@ impl SearchableListDelegate for ParticipantList {
             crate::ui::select::OptionRow {
                 label: item.label_in(i18n::locale(cx)),
                 detail: item.email.clone().map(Into::into),
+                inline_detail: false,
                 checked,
                 place: (ix.row, self.shown.len()),
                 list: i18n::t(Key::ImportParticipants, cx).into(),

@@ -139,6 +139,10 @@ impl SetupAssistant {
             .iter()
             .map(|device| {
                 crate::ui::select::OptionItem::new(device.id.clone(), device.name.clone())
+                    .inline_detail(crate::ui::format::mic_channels_in(
+                        i18n::locale(cx),
+                        device.input_channels,
+                    ))
             })
             .collect();
         crate::ui::kit::field(

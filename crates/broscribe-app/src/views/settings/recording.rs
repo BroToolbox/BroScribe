@@ -309,9 +309,7 @@ impl SettingsView {
         let pinned = self.state.read(cx).config().audio.pinned_mic.as_deref();
         let options = mic_options_in(locale, self.mics.devices.as_deref(), pinned)
             .into_iter()
-            .map(|option| {
-                crate::ui::select::OptionItem::new(option.target.unwrap_or_default(), option.label)
-            })
+            .map(MicOption::into_item)
             .collect();
         crate::ui::select::Picker::new(
             "settings-mic-options",

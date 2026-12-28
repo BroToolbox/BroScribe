@@ -135,7 +135,7 @@ impl MicCapture for LinuxMicCapture {
     /// Every input through the shared collector: a device whose identifier
     /// cannot be read is left out (logged by position) rather than failing the
     /// list, so a pinned microphone beside it stays selectable; only a listing
-    /// where no device is readable fails. Rates are optional facts: a device
+    /// where no device is readable fails. Formats are optional facts: a device
     /// whose formats cannot be read right now is listed without them.
     fn devices(&self) -> Result<Vec<AudioDevice>> {
         let host = host();
@@ -160,6 +160,10 @@ impl MicCapture for LinuxMicCapture {
                 is_default,
                 id,
                 name: device.to_string(),
+                input_channels: device
+                    .default_input_config()
+                    .ok()
+                    .and_then(|f| std::num::NonZeroU16::new(f.channels())),
                 sample_rates,
             }))
         })

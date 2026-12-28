@@ -632,6 +632,7 @@ mod tests {
             id: "usb-mic".into(),
             name: "USB microphone".into(),
             is_default: false,
+            input_channels: None,
             sample_rates: vec![16_000],
         });
         mic

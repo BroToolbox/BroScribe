@@ -2063,6 +2063,7 @@ mod tests {
                     id: id.clone(),
                     name: id.clone(),
                     is_default,
+                    input_channels: None,
                     sample_rates: vec![48_000],
                 })
                 .collect();

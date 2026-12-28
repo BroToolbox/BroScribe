@@ -82,6 +82,9 @@ pub struct AudioDevice {
     /// Human-readable name.
     pub name: String,
     pub is_default: bool,
+    /// Channels in this input's default format at enumeration time, if known.
+    /// Capture must read the actual format again when the stream opens.
+    pub input_channels: Option<std::num::NonZeroU16>,
     /// Supported capture rates (Hz), ascending.
     pub sample_rates: Vec<u32>,
 }

@@ -323,6 +323,7 @@ impl FakeMicCapture {
                 id: "fake-mic".into(),
                 name: "Fake microphone".into(),
                 is_default: true,
+                input_channels: Some(std::num::NonZeroU16::MIN),
                 sample_rates: vec![sample_rate],
             }],
             sample_rate,

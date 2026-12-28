@@ -153,7 +153,7 @@ impl MicCapture for WinMicCapture {
     /// Every input through the shared collector: a device whose identifier
     /// cannot be read is left out (logged by position) rather than failing the
     /// list, so a pinned microphone beside it stays selectable; only a listing
-    /// where no device is readable fails. Rates are optional facts: a device
+    /// where no device is readable fails. Formats are optional facts: a device
     /// whose formats cannot be read right now is listed without them.
     fn devices(&self) -> Result<Vec<AudioDevice>> {
         let host = cpal::default_host();
@@ -180,6 +180,10 @@ impl MicCapture for WinMicCapture {
                 id: id.to_string(),
                 name: device_name(&d),
                 is_default: default.as_ref() == Some(&id),
+                input_channels: d
+                    .default_input_config()
+                    .ok()
+                    .and_then(|f| std::num::NonZeroU16::new(f.channels())),
                 sample_rates: rates,
             }))
         })

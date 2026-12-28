@@ -11,6 +11,20 @@ pub(crate) fn spoken_length(seconds: f64) -> String {
     spoken_length_in(Locale::EnUs, seconds)
 }
 
+/// Keep the count in the picker detail so Enter can match the exact device name.
+pub(crate) fn mic_channels_in(
+    locale: Locale,
+    channels: Option<std::num::NonZeroU16>,
+) -> Option<String> {
+    let n = channels?;
+    Some(i18n::fmt_plural_in(
+        locale,
+        PluralKey::SettingsRecordingMicChannels,
+        u64::from(n.get()),
+        &[],
+    ))
+}
+
 /// Voice numbers identify a speaker within a meeting. Keep the digits stable
 /// across languages, just like the markers on the transcript and avatars.
 pub(crate) fn voice_number_in(locale: Locale, number: u32) -> String {

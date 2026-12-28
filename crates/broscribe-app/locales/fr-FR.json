@@ -4604,6 +4604,10 @@
   "speech_models.search_lookup_failed": "Impossible de vérifier le fournisseur de recherche configuré. Rouvrez cette page pour réessayer.",
   "settings.recording.mic_title": "Micro",
   "settings.recording.mic_note": "Utilisé pour la piste Moi. Un micro choisi n’est utilisé que lorsqu’il est connecté. La piste Autres utilise l’audio de l’appel.",
+  "settings.recording.mic_channels": {
+    "one": "{n} canal",
+    "other": "{n} canaux"
+  },
   "settings.recording.mic_default": "Par défaut du système",
   "settings.recording.mic_default_named": "Par défaut du système ({name})",
   "settings.recording.mic_not_connected": "{id} (non connecté)",
