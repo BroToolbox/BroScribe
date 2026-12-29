@@ -102,6 +102,21 @@ pub enum DictationDeliveryRecord {
     },
 }
 
+/// What the saved text represents, independent of delivery or its failure.
+/// Only the two awaiting states carry complete input for a text transform.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DictationStage {
+    Preview,
+    AwaitingTranslation {
+        target_language: String,
+        rewrite_after: bool,
+    },
+    /// If translation succeeded, the entry's text is already in target_language.
+    AwaitingRewrite,
+    Finished,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DictationEntry {
     pub schema_version: u32,
@@ -113,6 +128,9 @@ pub struct DictationEntry {
     pub source_language: Option<String>,
     pub target_language: Option<String>,
     pub ai_rewritten: bool,
+    /// Absent for older entries. Never infer a stage from the delivery reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<DictationStage>,
     pub audio_file: Option<String>,
     pub audio_expires_at: Option<DateTime<FixedOffset>>,
     pub outcome: DictationDeliveryRecord,
@@ -140,9 +158,45 @@ impl DictationEntry {
             )));
         }
         validate_dictation_text(&self.text, self.original_text.as_deref())?;
+        if let Some(stage) = &self.stage {
+            let saved = matches!(
+                self.outcome,
+                DictationDeliveryRecord::SavedOnly { reason: Some(_) }
+            );
+            let valid = match stage {
+                DictationStage::Finished => true,
+                DictationStage::Preview => {
+                    saved && !self.ai_rewritten && self.target_language.is_none()
+                }
+                DictationStage::AwaitingTranslation {
+                    target_language, ..
+                } => {
+                    saved
+                        && !self.ai_rewritten
+                        && self.target_language.is_none()
+                        && valid_translation_target(target_language)
+                }
+                DictationStage::AwaitingRewrite => {
+                    saved
+                        && !self.ai_rewritten
+                        && self
+                            .target_language
+                            .as_deref()
+                            .is_none_or(valid_translation_target)
+                }
+            };
+            if !valid || self.text.trim().is_empty() {
+                return Err(Error::InvalidInput("Invalid dictation stage".into()));
+            }
+        }
         self.audio_name()?;
         Ok(())
     }
+}
+
+fn valid_translation_target(tag: &str) -> bool {
+    tag.len() <= MAX_TEXT_BYTES
+        && crate::dictation_config::normalize_translate_language(tag).as_deref() == Some(tag)
 }
 
 /// Apply the same text limits to private replies and saved history.
@@ -1038,6 +1092,7 @@ mod tests {
             source_language: Some("en".into()),
             target_language: None,
             ai_rewritten: false,
+            stage: None,
             audio_file: None,
             audio_expires_at: None,
             outcome: DictationDeliveryRecord::Pasted,
@@ -1599,6 +1654,29 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn older_history_has_no_stage_and_incomplete_inputs_are_copy_only() {
+        let mut item = entry(now());
+        let old = serde_json::to_value(&item).unwrap();
+        assert!(old.get("stage").is_none());
+        assert_eq!(serde_json::from_value::<DictationEntry>(old).unwrap(), item);
+        item.stage = Some(DictationStage::AwaitingTranslation {
+            target_language: "fr".into(),
+            rewrite_after: true,
+        });
+        assert!(item.validate().is_err());
+        item.outcome = DictationDeliveryRecord::SavedOnly {
+            reason: Some("Interrupted".into()),
+        };
+        item.validate().unwrap();
+        item.target_language = Some("fr".into());
+        assert!(item.validate().is_err());
+        item.stage = Some(DictationStage::AwaitingRewrite);
+        item.validate().unwrap();
+        item.ai_rewritten = true;
+        assert!(item.validate().is_err());
     }
 
     #[test]

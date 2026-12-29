@@ -2213,6 +2213,7 @@ fn read_preset_returns_only_live_dictation_metadata() {
                     source_language: Some("pt-BR".into()),
                     target_language: Some("en".into()),
                     ai_rewritten: false,
+                    stage: None,
                     audio_file: None,
                     audio_expires_at: None,
                     outcome: broscribe_core::dictation::DictationDeliveryRecord::Pasted,

@@ -183,7 +183,12 @@ impl Worker<'_> {
                 wav,
                 ai_rewrite,
                 translate_to,
-            } => (fence, wav, Some((ai_rewrite, translate_to))),
+                report_transform_inputs,
+            } => (
+                fence,
+                wav,
+                Some((ai_rewrite, translate_to, report_transform_inputs)),
+            ),
             WorkerRequest::Cancel | WorkerRequest::Shutdown => {
                 unreachable!("handled by the command reader")
             }
@@ -205,7 +210,7 @@ impl Worker<'_> {
                 },
             });
         }
-        let Some((rewrite, target)) = transforms else {
+        let Some((rewrite, target, report_transform_inputs)) = transforms else {
             return Ok(WorkerReply::Partial { fence, text: raw });
         };
         let cleaned = if config.dictation.remove_hesitations {
@@ -221,11 +226,27 @@ impl Worker<'_> {
             ai_rewritten: false,
         };
         if !result.text.is_empty() && (target.is_some() || rewrite) {
-            progress(WorkerReply::Recognized {
-                fence: fence.clone(),
-                text: result.text.clone(),
-                source_language: result.source_language.clone(),
-            })?;
+            let mut report = |input: &DictationText| {
+                if report_transform_inputs {
+                    progress(WorkerReply::TransformInput {
+                        fence: fence.clone(),
+                        result: DictationText {
+                            original_text: (input.text != raw && raw.len() <= MAX_TEXT_BYTES)
+                                .then(|| raw.clone()),
+                            ..input.clone()
+                        },
+                    })?;
+                } else if input.target_language.is_none() {
+                    // Legacy agents understand only the first progress reply.
+                    progress(WorkerReply::Recognized {
+                        fence: fence.clone(),
+                        text: input.text.clone(),
+                        source_language: input.source_language.clone(),
+                    })?;
+                }
+                Ok(())
+            };
+            report(&result)?;
             check_cancelled(cancelled)?;
             if let Some(error) = fresh_err {
                 return Err(error);
@@ -251,28 +272,16 @@ impl Worker<'_> {
                     self.data_dir,
                 )?;
                 let providers: Vec<_> = providers.iter().map(Box::as_ref).collect();
-                if let Some(tag) = target {
-                    result.text = transform(
-                        &providers,
-                        "Translate the supplied text to the target language. Preserve its meaning.",
-                        Some(&tag),
-                        &result.text,
-                        cancelled,
-                    )?;
-                    result.target_language = Some(tag);
-                }
-                if rewrite {
-                    let instruction = rewrite_instruction(config.dictation.ai_prompt.as_deref());
-                    result.text = transform(
-                        &providers,
-                        &instruction,
-                        result.target_language.as_deref().or(language),
-                        &result.text,
-                        cancelled,
-                    )?;
-                    result.ai_rewritten = true;
-                }
-                Ok(())
+                let instruction =
+                    rewrite.then(|| rewrite_instruction(config.dictation.ai_prompt.as_deref()));
+                apply_transforms(
+                    &providers,
+                    &mut result,
+                    target,
+                    instruction.as_deref(),
+                    cancelled,
+                    report,
+                )
             })();
             // Drop a cached context if an HTTPS probe found the OS trust store
             // unavailable (even if a local/CLI fallback succeeded), without
@@ -282,7 +291,7 @@ impl Worker<'_> {
             }
             transform_outcome?;
         }
-        result.original_text = (result.text != raw).then_some(raw);
+        result.original_text = (result.text != raw && raw.len() <= MAX_TEXT_BYTES).then_some(raw);
         check_cancelled(cancelled)?;
         Ok(WorkerReply::Finished { fence, result })
     }
@@ -367,6 +376,44 @@ fn rewrite_instruction(additional: Option<&str>) -> String {
         instruction.push_str(additional);
     }
     instruction
+}
+
+fn apply_transforms(
+    providers: &[&dyn LlmProvider],
+    result: &mut DictationText,
+    target: Option<String>,
+    rewrite: Option<&str>,
+    cancelled: &AtomicBool,
+    mut report: impl FnMut(&DictationText) -> Result<()>,
+) -> Result<()> {
+    if let Some(tag) = target {
+        result.text = transform(
+            providers,
+            "Translate the supplied text to the target language. Preserve its meaning.",
+            Some(&tag),
+            &result.text,
+            cancelled,
+        )?;
+        result.target_language = Some(tag);
+        if rewrite.is_some() {
+            report(result)?;
+        }
+    }
+    if let Some(instruction) = rewrite {
+        check_cancelled(cancelled)?;
+        result.text = transform(
+            providers,
+            instruction,
+            result
+                .target_language
+                .as_deref()
+                .or(result.source_language.as_deref()),
+            &result.text,
+            cancelled,
+        )?;
+        result.ai_rewritten = true;
+    }
+    Ok(())
 }
 
 fn transform(
@@ -576,6 +623,48 @@ mod tests {
     }
 
     #[test]
+    fn translation_is_reported_before_a_failing_rewrite() {
+        let provider = FakeLlm::new("local-fake");
+        provider.push_reply(json!({"text": "Bonjour"}));
+        for _ in 0..2 {
+            provider.push_error(Error::Inference("rewrite failed".into()));
+        }
+        let mut result = DictationText {
+            text: "Hello".into(),
+            original_text: None,
+            source_language: Some("en".into()),
+            target_language: None,
+            ai_rewritten: false,
+        };
+        let mut inputs = Vec::new();
+        apply_transforms(
+            &[&provider],
+            &mut result,
+            Some("fr".into()),
+            Some("Rewrite."),
+            &AtomicBool::new(false),
+            |translated| {
+                assert_eq!(provider.calls(), 1);
+                inputs.push(translated.clone());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        // Every rewrite attempt must use the translated input.
+        let prompts = provider.prompts();
+        assert!(prompts.len() > 1);
+        assert!(
+            prompts[1..]
+                .iter()
+                .all(|prompt| prompt.contains(r#""text":"Bonjour""#))
+        );
+        assert_eq!(inputs, [result]);
+        assert_eq!(inputs[0].text, "Bonjour");
+        assert_eq!(inputs[0].target_language.as_deref(), Some("fr"));
+        assert!(!inputs[0].ai_rewritten);
+    }
+
+    #[test]
     fn cancellation_reaches_scripted_inference_and_the_outbound_boundary() {
         let asr = TestAsr::default();
         let llm = FakeLlm::new("local-fake");
@@ -699,6 +788,7 @@ mod tests {
                     wav: wav.clone(),
                     ai_rewrite: false,
                     translate_to: None,
+                    report_transform_inputs: false,
                 },
                 &cancel,
                 &mut |_| Ok(()),
@@ -717,27 +807,39 @@ mod tests {
             dictation_id: DictationId::generate(),
             seq: 3,
         };
-        let err = worker
-            .handle(
-                WorkerRequest::Finish {
-                    fence: rewrite.clone(),
-                    wav,
-                    ai_rewrite: true,
-                    translate_to: None,
-                },
-                &cancel,
-                &mut |reply| {
-                    progress.push(reply);
-                    Ok(())
-                },
-            )
-            .unwrap_err();
-        assert_eq!(err.code(), "invalid_input");
+        for report_transform_inputs in [false, true] {
+            let request = WorkerRequest::Finish {
+                fence: rewrite.clone(),
+                wav: wav.clone(),
+                ai_rewrite: true,
+                translate_to: None,
+                report_transform_inputs,
+            };
+            let wire = serde_json::to_value(request).unwrap();
+            assert_eq!(
+                wire.get("report_transform_inputs").is_some(),
+                report_transform_inputs
+            );
+            let err = worker
+                .handle(
+                    serde_json::from_value(wire).unwrap(),
+                    &cancel,
+                    &mut |reply| {
+                        progress.push(reply);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), "invalid_input");
+        }
         assert!(matches!(
             progress.as_slice(),
-            [WorkerReply::Recognized { fence, text, source_language }]
+            [WorkerReply::Recognized { fence, text, source_language },
+             WorkerReply::TransformInput { fence: current, result }]
             if *fence == rewrite && text == "Quero um café. The the answer"
                 && source_language.as_deref() == Some("en")
+                && current == fence && result.text == *text && result.source_language == *source_language
+                && result.original_text.as_deref() == Some("quero um café. the the answer")
         ));
     }
 

@@ -180,6 +180,9 @@ pub enum WorkerRequest {
         wav: PathBuf,
         ai_rewrite: bool,
         translate_to: Option<String>,
+        /// A worker paired with an older agent sends only Recognized.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        report_transform_inputs: bool,
     },
     /// Older workers must not mistake a literal request for a normal finish.
     FinishLiteral {
@@ -220,6 +223,13 @@ pub enum WorkerReply {
         text: String,
         source_language: Option<String>,
     },
+    /// Private input to the next transform. A translated input precedes
+    /// rewriting only when the agent requested this progress format.
+    TransformInput {
+        #[serde(flatten)]
+        fence: WorkerFence,
+        result: DictationText,
+    },
     Finished {
         #[serde(flatten)]
         fence: WorkerFence,
@@ -237,6 +247,7 @@ impl WorkerReply {
         match self {
             Self::Partial { fence, .. }
             | Self::Recognized { fence, .. }
+            | Self::TransformInput { fence, .. }
             | Self::Finished { fence, .. }
             | Self::Failed { fence, .. } => Some(fence),
             _ => None,
