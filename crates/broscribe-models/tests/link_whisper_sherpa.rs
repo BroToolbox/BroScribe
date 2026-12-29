@@ -1,7 +1,6 @@
 //! Link check (plan §12.7, §12.12): sherpa-onnx and whisper.cpp in one test
-//! binary. Building it in debug and release proves the two native libraries
-//! link together without symbol clashes; the default test calls into both,
-//! and the ignored one loads a real model of each in one process.
+//! binary. A successful link alone misses C++ ABI clashes that first surface
+//! during ONNX Runtime device discovery. The ignored tests initialise ORT.
 
 use std::path::PathBuf;
 
@@ -25,9 +24,7 @@ fn both_native_runtimes_are_callable_from_one_binary() {
     );
 }
 
-#[test]
-#[ignore = "needs downloaded models"]
-fn parakeet_and_whisper_load_in_one_process() {
+fn provider(ids: &[&str]) -> SherpaProvider {
     let data_dir = std::env::var_os("BROSCRIBE_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("broscribe-model-tests"));
@@ -37,7 +34,7 @@ fn parakeet_and_whisper_load_in_one_process() {
         NativePlatform::process_tree_control(),
         NativePlatform::trust_store(),
     );
-    for id in ["parakeet-tdt-0.6b-v3", "whisper-large-v3-turbo"] {
+    for id in ids {
         pull(
             registry.get(id).unwrap(),
             &data_dir,
@@ -47,7 +44,22 @@ fn parakeet_and_whisper_load_in_one_process() {
         )
         .unwrap();
     }
-    let p = SherpaProvider::new(registry, &data_dir);
+    SherpaProvider::new(registry, &data_dir)
+}
+
+#[test]
+#[ignore = "needs the 2.3 MB Silero VAD model"]
+fn silero_initialises_onnx_runtime_alongside_whisper() {
+    assert_eq!(whisper_rs::get_lang_id("en"), Some(0));
+    let p = provider(&["silero-vad"]);
+    let mut vad = p.load_vad("silero-vad").unwrap();
+    assert!(vad.segments(&[0.0; 16_000]).unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "needs downloaded models"]
+fn parakeet_and_whisper_load_in_one_process() {
+    let p = provider(&["parakeet-tdt-0.6b-v3", "whisper-large-v3-turbo"]);
     let parakeet = p.load_asr("parakeet-tdt-0.6b-v3").unwrap();
     let whisper = p.load_whisper("whisper-large-v3-turbo").unwrap();
     // One second of a quiet 440 Hz tone: both runtimes run; text is not checked.

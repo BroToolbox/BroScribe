@@ -1818,6 +1818,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         // 1. 4 s AAC M4A missing packets from 1.0..2.0 s, tone at 2.5..3.0 s.
+        // Drop encoded packets in both fixtures. A pre-encoding aselect can
+        // produce a continuous stream on FFmpeg 8.0.1, leaving no gap to fill.
         let gap_m4a = dir.path().join("gap.m4a");
         let made = Command::new(ffmpeg)
             .args(["-nostdin", "-v", "error", "-y"])
@@ -1828,12 +1830,12 @@ mod tests {
                 "aevalsrc='if(between(t,2.5,3.0),0.5*sin(2*PI*440*t),0)':s=48000:c=mono:d=4",
             ])
             .args([
-                "-af",
-                "aselect='lt(t,1.0)+gte(t,2.0)'",
                 "-c:a",
                 "aac",
                 "-b:a",
                 "96k",
+                "-bsf:a",
+                "noise=drop='gte(pts*tb,1)*lt(pts*tb,2)'",
             ])
             .arg(&gap_m4a)
             .status()
@@ -1871,14 +1873,16 @@ mod tests {
                 "aevalsrc='if(between(t,4.5,4.8),0.5*sin(2*PI*440*t),0)':s=48000:c=mono:d=5",
             ])
             .args([
-                "-filter_complex",
-                "[1:a]aselect='between(t,2.0,3.0)+gte(t,4.0)'[a1]",
                 "-map",
                 "0:a",
                 "-map",
-                "[a1]",
+                "1:a",
                 "-c:a",
                 "flac",
+                "-frame_size:a:1",
+                "1024",
+                "-bsf:a:1",
+                "noise=drop='lt(pts*tb,2)+gte(pts*tb,3)*lt(pts*tb,4)'",
             ])
             .arg(&staggered)
             .status()

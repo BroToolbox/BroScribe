@@ -22,6 +22,8 @@ min_silence_duration = 0.5
 min_speech_duration = 0.25
 max_speech_duration = 28.0
 window_size = 512
+# Context for final transcription only. Live endpointing uses unpadded regions.
+offline_pad_ms = 500
 buffer_s = 60.0
 num_threads = 1
 
@@ -69,12 +71,14 @@ speed = 5
 language_scores = { bg = 2, cs = 3, da = 2, de = 4, el = 1, en = 5, es = 5, et = 2, fi = 2, fr = 4, hr = 2, hu = 2, it = 5, lt = 1, lv = 1, mt = 1, nl = 4, pl = 4, pt = 5, ro = 2, ru = 4, sk = 3, sl = 1, sv = 2, uk = 4 }
 license = "CC-BY-4.0"
 license_verified = true
-# Hotwords need modified beam search and a BPE vocabulary the archive lacks (design §6.3).
+# Greedy decoding does not support hotword biasing (design §6.3).
 accepts_hotwords = false
 
 # Files relative to the archive root; greedy search, never hotwords.
 [model.params]
 model_type = "nemo_transducer"
+# With INT8, the other streams in a batch can change text and token times.
+batch_size = 1
 encoder = "encoder.int8.onnx"
 decoder = "decoder.int8.onnx"
 joiner = "joiner.int8.onnx"
@@ -82,8 +86,9 @@ tokens = "tokens.txt"
 
 [[model.files]]
 url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2"
-sha256 = "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9"
-bytes = 487211443
+sha256 = "45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d"
+bytes = 488140948
+previous_archive_sha256 = ["1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9"]
 archive = true
 path_in_archive_root = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
 
@@ -162,7 +167,9 @@ license_verified = true
 accepts_hotwords = false
 
 [[model.files]]
-url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx"
+# Pin the original export. The newer release at the same GitHub URL adds
+# feature_normalize_type=global-mean and changes the voice embedding space.
+url = "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/a8055d6daef723a6a4ecf4de233708575bf4994f/wespeaker_en_voxceleb_resnet34_LM.onnx"
 sha256 = "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012"
 bytes = 26530550
 archive = false

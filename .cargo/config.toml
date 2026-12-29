@@ -17,6 +17,10 @@ global-min-publish-age = "3 days"
 # MSVC uses the same static CRT as the other native dependencies.
 TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF -DTRANSCRIBE_X86_CONSERVATIVE=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"
 SHERPA_ONNX_LIB_DIR = { value = "third_party/sherpa-onnx/lib", relative = true }
+# The pinned linux-x64 ONNX Runtime uses libstdc++'s old string ABI. Match
+# whisper.cpp to it: the two static libraries share std::regex internals
+# during ORT device discovery. linux-aarch64 uses the default (new) ABI.
+CXXFLAGS_x86_64_unknown_linux_gnu = "-D_GLIBCXX_USE_CXX11_ABI=0"
 
 # Match the pinned sherpa-onnx Windows /MT libraries. The target wrapper also
 # selects the same CRT for whisper.cpp's CMake configurations.

@@ -5,9 +5,9 @@ use broscribe_core::{Error, Result};
 use sonora_agc2::vad_wrapper::VoiceActivityDetectorWrapper;
 use sonora_simd::SimdBackend;
 
-use crate::adapters::{SpeechSegment, Vad};
+use crate::adapters::{OfflineSpeech, SpeechSegment, Vad};
 use crate::registry::ModelEntry;
-use crate::sherpa::{MAX_SEGMENT_S, SAMPLE_RATE, split_long};
+use crate::sherpa::{MAX_SEGMENT_S, SAMPLE_RATE, pad_and_merge, split_long};
 
 /// 10 ms at 16 kHz, matching `VoiceActivityDetectorWrapper`'s frame size.
 const FRAME_10MS: usize = 160;
@@ -82,15 +82,30 @@ impl WebRtcVad {
 
 impl Vad for WebRtcVad {
     fn segments(&mut self, samples_16k: &[f32]) -> Result<Vec<SpeechSegment>> {
+        Ok(self.offline_segments(samples_16k)?.regions)
+    }
+
+    fn voice_segments(&mut self, samples_16k: &[f32]) -> Result<Vec<SpeechSegment>> {
+        Ok(self.detect(samples_16k, 0).regions)
+    }
+
+    fn offline_segments(&mut self, samples_16k: &[f32]) -> Result<OfflineSpeech> {
+        let pad_samples = (self.speech_pad_s * f64::from(SAMPLE_RATE)).round() as usize;
+        Ok(self.detect(samples_16k, pad_samples))
+    }
+}
+
+impl WebRtcVad {
+    fn detect(&self, samples_16k: &[f32], pad_samples: usize) -> OfflineSpeech {
         if samples_16k.is_empty() {
-            return Ok(Vec::new());
+            return OfflineSpeech::default();
         }
         let mut detector = VoiceActivityDetectorWrapper::new(self.backend, SAMPLE_RATE);
         let min_silence_frames = ((self.min_silence_s * FRAMES_PER_S).round() as usize).max(1);
         let min_speech_frames = (self.min_speech_s * FRAMES_PER_S).round() as usize;
 
         let mut frame_buf = [0.0_f32; FRAME_10MS];
-        let mut frame_spans = Vec::new();
+        let mut spans = Vec::new();
         let mut start_frame: Option<usize> = None;
         let mut last_speech_frame = 0usize;
         let mut silence_frames = 0usize;
@@ -116,7 +131,7 @@ impl Vad for WebRtcVad {
                 if silence_frames >= min_silence_frames {
                     let end = last_speech_frame + 1;
                     if end - start >= min_speech_frames {
-                        frame_spans.push((start, end));
+                        spans.push((start * FRAME_10MS, end * FRAME_10MS));
                     }
                     start_frame = None;
                     silence_frames = 0;
@@ -126,37 +141,31 @@ impl Vad for WebRtcVad {
         if let Some(start) = start_frame {
             let end = last_speech_frame + 1;
             if end - start >= min_speech_frames {
-                frame_spans.push((start, end));
+                spans.push((
+                    start * FRAME_10MS,
+                    (end * FRAME_10MS).min(samples_16k.len()),
+                ));
             }
         }
-        if frame_spans.is_empty() {
-            return Ok(Vec::new());
+        if spans.is_empty() {
+            return OfflineSpeech::default();
         }
 
-        let pad_samples = (self.speech_pad_s * f64::from(SAMPLE_RATE)).round() as usize;
-        let total = samples_16k.len();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(frame_spans.len());
-        for (sf, ef) in frame_spans {
-            let start = (sf * FRAME_10MS).saturating_sub(pad_samples);
-            let end = (ef * FRAME_10MS).saturating_add(pad_samples).min(total);
-            if let Some((_, prev_end)) = merged.last_mut()
-                && start <= *prev_end
-            {
-                *prev_end = (*prev_end).max(end);
-            } else if end > start {
-                merged.push((start, end));
-            }
-        }
+        let merged = pad_and_merge(spans.iter().copied(), pad_samples, samples_16k.len());
 
         let max_len = ((self.max_speech_s.min(MAX_SEGMENT_S)) * f64::from(SAMPLE_RATE)) as usize;
         let sr = f64::from(SAMPLE_RATE);
-        Ok(split_long(samples_16k, &merged, max_len, SPLIT_FRAME)
+        let regions = split_long(samples_16k, &merged, max_len, SPLIT_FRAME, 0)
             .into_iter()
             .map(|(start, end)| SpeechSegment {
                 start_s: start as f64 / sr,
                 end_s: end as f64 / sr,
             })
-            .collect())
+            .collect();
+        OfflineSpeech {
+            regions,
+            detected_samples: (pad_samples > 0).then_some(spans),
+        }
     }
 }
 
@@ -227,6 +236,15 @@ mod tests {
         assert!(!padded_segs.is_empty());
         assert!(padded_segs[0].start_s >= 0.9, "{padded_segs:?}");
         assert!(padded_segs.last().unwrap().end_s <= 6.2, "{padded_segs:?}");
+        let offline = vad.offline_segments(&padded).unwrap();
+        let detected = offline.detected_samples.unwrap();
+        let voice = vad.voice_segments(&padded).unwrap();
+        assert_eq!(
+            voice[0].start_s,
+            detected[0].0 as f64 / f64::from(SAMPLE_RATE)
+        );
+        assert!(voice[0].start_s > padded_segs[0].start_s);
+        assert_eq!(vad.segments(&padded).unwrap(), padded_segs);
     }
 
     #[test]

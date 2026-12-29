@@ -567,6 +567,22 @@ class DesktopArtifacts(unittest.TestCase):
                     self.assertIn(f"--remap-path-prefix={path}=/{label}", config)
                     self.assertIn(f"-ffile-prefix-map={path}=/{label}", native)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX build paths")
+    def test_linux_package_preserves_the_pinned_onnx_runtime_abi(self):
+        abi = "-D_GLIBCXX_USE_CXX11_ABI=0"
+        for target in LINUX:
+            key = target.replace("-", "_")
+            cxxflags = f"CXXFLAGS_{key}"
+            with self.subTest(target=target), patch.dict(os.environ, {cxxflags: "-DSYNTHETIC"}, clear=True), \
+                    patch.object(package, "run") as cargo:
+                package.build_native(target, self.root / "target", {"source": Path("/src")}, "bash")
+                env = cargo.call_args.kwargs["env"]
+                flags = env[cxxflags].split()
+                self.assertIn("-DSYNTHETIC", flags)
+                self.assertIn("-ffile-prefix-map=/src=/source", flags)
+                self.assertEqual(abi in flags, target == LINUX[0])
+                self.assertNotIn(abi, env[f"CFLAGS_{key}"])
+
     def test_interrupted_native_rebuild_cannot_reuse_the_previous_stamp(self):
         target = self.root / "target"
         cache = target / LINUX[0] / "release/build/transcribe-cpp-sys/cmake"

@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 use broscribe_core::identity::mean_normalized;
 use broscribe_core::schema::{Centroid, LanguageSpan, Meeting, Segment, Speaker, Word};
 use broscribe_core::{Error, Result, SpeakerId};
-use broscribe_models::{Asr, AsrToken, DiarSegment, ModelSet, SpeakerEmbedder, SpeechModels, Vad};
+use broscribe_models::{
+    Asr, AsrToken, DiarSegment, ModelSet, OfflineSpeech, SpeakerEmbedder, SpeechModels, Vad,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{Samples, TARGET_RATE, slice_s};
+use crate::audio::{Samples, TARGET_RATE, part_s};
 use crate::ranges::{self, Range};
 use crate::{ProgressSink, Recognition};
 
@@ -184,18 +186,46 @@ pub(crate) fn transcribe_regions(
     languages: &[LanguageSpan],
     progress: Option<&dyn ProgressSink>,
 ) -> Result<Vec<AsrRegion>> {
-    let mut pieces: Vec<(Range, Option<&str>)> = Vec::new();
-    for seg in vad.segments(samples)? {
+    transcribe_segments(
+        samples,
+        vad.offline_segments(samples)?,
+        asr,
+        languages,
+        progress,
+    )
+}
+
+/// Decode the supplied ranges without expanding them. Single-voice tracks
+/// also use the resulting boundaries to measure speech and select voice samples.
+pub(crate) fn transcribe_segments(
+    samples: &[f32],
+    speech: OfflineSpeech,
+    asr: &dyn Asr,
+    languages: &[LanguageSpan],
+    progress: Option<&dyn ProgressSink>,
+) -> Result<Vec<AsrRegion>> {
+    let mut pieces = Vec::new();
+    let mut inputs = Vec::new();
+    for seg in speech.regions {
         for (range, lang) in split_at_languages((seg.start_s, seg.end_s), languages) {
-            for piece in split_even(range, MAX_ASR_S) {
-                pieces.push((piece, lang));
+            for (start, end) in split_even(range, MAX_ASR_S) {
+                let part = part_s(samples.len(), start, end);
+                if part.is_empty() {
+                    continue;
+                }
+                // Language cuts can isolate a margin or the gap between
+                // merged detections. Check the exact samples sent to ASR.
+                if let Some(spans) = &speech.detected_samples {
+                    let i = spans.partition_point(|&(_, b)| b <= part.start);
+                    if spans.get(i).is_none_or(|&(a, _)| a >= part.end) {
+                        continue;
+                    }
+                }
+                pieces.push((start, end));
+                inputs.push((&samples[part], lang));
             }
         }
     }
-    let inputs: Vec<(&[f32], Option<&str>)> = pieces
-        .iter()
-        .map(|&((start, end), lang)| (slice_s(samples, start, end), lang))
-        .collect();
     let tell = |step| {
         if let Some(progress) = progress {
             progress.recognition(step);
@@ -218,7 +248,7 @@ pub(crate) fn transcribe_regions(
     Ok(pieces
         .into_iter()
         .zip(outputs)
-        .map(|(((start, end), _), out)| {
+        .map(|((start, end), out)| {
             let words = tokens_to_words(&out.tokens, start);
             ((start, end), words, out.text)
         })
@@ -1199,14 +1229,55 @@ mod tests {
     }
 
     #[test]
+    fn language_cuts_keep_context_only_with_detected_speech() {
+        // A 392 ms leading margin alone can produce a spurious word. Two
+        // nearby detections also share context, including a gap between them.
+        let samples = vec![0.0; 4 * TARGET_RATE as usize];
+        let asr = broscribe_models::fakes::FakeAsr::new(&[]);
+        let ranges = |languages: &[LanguageSpan]| {
+            let speech = OfflineSpeech {
+                regions: vec![SpeechSegment {
+                    start_s: 0.458,
+                    end_s: 3.5,
+                }],
+                detected_samples: Some(vec![(15_328, 26_816), (36_000, 48_000)]),
+            };
+            transcribe_segments(&samples, speech, &asr, languages, None)
+                .unwrap()
+                .into_iter()
+                .map(|(range, _, _)| range)
+                .collect::<Vec<_>>()
+        };
+        let span = |from_s, to_s| LanguageSpan {
+            from_s,
+            to_s,
+            lang: "en".into(),
+        };
+        assert_eq!(ranges(&[]), [(0.458, 3.5)]);
+        assert_eq!(
+            ranges(&[span(0.85, 1.8), span(2.1, 3.1)]),
+            [(0.85, 1.8), (2.1, 3.1)]
+        );
+        // Cuts exactly at the detector boundaries and inside speech.
+        assert_eq!(
+            ranges(&[span(0.958, 1.3), span(1.3, 1.676), span(2.25, 3.0)]),
+            [(0.958, 1.3), (1.3, 1.676), (2.25, 3.0)]
+        );
+    }
+
+    #[test]
     fn long_regions_are_cut_for_asr() {
         struct OneRegion;
         impl Vad for OneRegion {
             fn segments(&mut self, _: &[f32]) -> Result<Vec<SpeechSegment>> {
-                Ok(vec![SpeechSegment {
+                panic!("final analysis must request offline speech regions")
+            }
+
+            fn offline_segments(&mut self, _: &[f32]) -> Result<OfflineSpeech> {
+                Ok(OfflineSpeech::unpadded(vec![SpeechSegment {
                     start_s: 0.0,
                     end_s: 70.0,
-                }])
+                }]))
             }
         }
         let mut models = FakeModelProvider::default()
