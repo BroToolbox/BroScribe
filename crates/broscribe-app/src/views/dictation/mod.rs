@@ -5,6 +5,7 @@ mod draft;
 pub(crate) mod permissions;
 pub mod popup;
 mod retry;
+mod spelling;
 mod temporary;
 
 use std::time::Duration;
@@ -258,6 +259,7 @@ pub struct DictationView {
     focus: FocusHandle,
     temporary: Option<TemporaryText>,
     draft: Option<draft::Draft>,
+    spellings: Option<spelling::Panel>,
     retry: Option<retry::Retry>,
     recent_issue: Option<Key>,
     library: Option<std::path::PathBuf>,
@@ -277,6 +279,7 @@ impl DictationView {
         let mut subscriptions = vec![cx.observe(&state, |this: &mut Self, state, cx| {
             if this.library != state.read(cx).config().library {
                 this.library.clone_from(&state.read(cx).config().library);
+                this.spellings = None;
                 this.forget_temporary(cx.entity_id(), cx);
                 this.draft = None;
                 this.retry = None;
@@ -295,6 +298,7 @@ impl DictationView {
             let on_tab = route == Route::Dictation;
             let was_on_tab = this.on_tab;
             if was_on_tab && !on_tab {
+                this.spellings = None;
                 this.expanded_original = None;
                 this.draft = None;
                 this.cancel_retry(cx);
@@ -334,6 +338,7 @@ impl DictationView {
             focus: cx.focus_handle(),
             temporary: None,
             draft: None,
+            spellings: None,
             retry: None,
             recent_issue: None,
             copied: None,
@@ -1149,6 +1154,7 @@ impl Render for DictationView {
             .child(self.status_card(notices.needs_permission, cx))
             .children(notices.rows)
             .child(self.temporary_card(cx))
+            .child(self.spellings_panel(cx))
             .child(self.recents(cx));
         div()
             .size_full()

@@ -917,6 +917,7 @@ impl MeetingView {
             .children(self.translation_status(cx))
             .children(self.line_draft_rows(cx))
             .children(self.edit_line(&EditTarget::Merge, "meeting-merge-status", cx))
+            .when(!self.stacked, |body| body.children(self.spelling_panel(cx)))
             .children(self.replace_status(cx))
             .children(self.line_clip_panel(cx))
             .when_some(self.vector_refresh_failed.as_ref(), |tools, error| {
@@ -1152,7 +1153,10 @@ impl Render for MeetingView {
         };
         let rail_only = self.stacked && self.tab == MeetingTab::Speakers;
         if self.stacked && !rail_only && self.primary_tab == MeetingTab::Transcript {
-            return root.child(self.transcript(cx));
+            // Keep selection controls visible as the transcript scrolls to the match.
+            return root
+                .children(self.spelling_panel(cx))
+                .child(self.transcript(cx));
         }
         if self.stacked && !rail_only && self.primary_tab == MeetingTab::Notes {
             return root.child(

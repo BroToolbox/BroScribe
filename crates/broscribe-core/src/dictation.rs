@@ -23,8 +23,12 @@ use crate::{Error, Result, fsutil};
 
 mod recording;
 mod rewrite;
+mod spelling;
+mod spelling_review;
 pub use recording::{DictationRecognition, DictationRecording, MAX_CAPTURE_SECONDS};
 pub use rewrite::{RewriteReview, RewriteWarning, rewrite_warning};
+pub use spelling::Spelling;
+pub use spelling_review::{SpellingReview, SpellingSelection};
 
 const RECENTS: &str = "recents.json";
 const AUDIO: &str = "audio";
@@ -1261,16 +1265,38 @@ fn update_sentence_end(current: bool, appended: &str) -> bool {
 /// Remove spoken fillers and likely stutters. Pass the language used by
 /// the recognizer, or `None` if it is unknown or varies across the text.
 pub fn clean_dictation_text(text: &str, language: Option<&str>) -> String {
+    clean_before_spelling(text, language, None)
+}
+
+fn clean_before_spelling(
+    text: &str,
+    language: Option<&str>,
+    mut initials: Option<&mut Vec<usize>>,
+) -> String {
     let language = language
         .and_then(|tag| tag.split('-').next())
         .map(str::to_ascii_lowercase);
-    text.split('\n')
-        .map(|line| clean_dictation_line(line, language.as_deref()))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::with_capacity(text.len());
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        out.push_str(&clean_dictation_line(
+            line,
+            language.as_deref(),
+            out.len(),
+            initials.as_deref_mut(),
+        ));
+    }
+    out
 }
 
-fn clean_dictation_line(text: &str, language: Option<&str>) -> String {
+fn clean_dictation_line(
+    text: &str,
+    language: Option<&str>,
+    base: usize,
+    mut initials: Option<&mut Vec<usize>>,
+) -> String {
     let is_word = |c: char| c.is_alphanumeric() || is_combining_mark(c);
     let word_key = |word: &str| word.nfc().collect::<String>().to_lowercase();
     let mut cleaned = String::with_capacity(text.len());
@@ -1374,8 +1400,14 @@ fn clean_dictation_line(text: &str, language: Option<&str>) -> String {
                 && !word.chars().any(char::is_uppercase)
                 && let Some(first) = word.chars().next()
             {
-                cleaned.extend(first.to_uppercase());
-                cleaned.push_str(&word[first.len_utf8()..]);
+                if let Some(positions) = initials.as_deref_mut() {
+                    // Plain dictation matches the recognizer's case first.
+                    positions.push(base + cleaned.len());
+                    cleaned.push_str(word);
+                } else {
+                    cleaned.extend(first.to_uppercase());
+                    cleaned.push_str(&word[first.len_utf8()..]);
+                }
             } else {
                 cleaned.push_str(word);
             }

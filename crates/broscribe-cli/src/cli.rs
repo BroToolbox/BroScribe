@@ -5432,10 +5432,42 @@ pub(crate) enum DictateCmd {
     Warmup,
     /// Release the warm dictation worker after any active dictation finishes.
     Unload,
+    /// Manage exact local spellings for plain dictation, separate from provider vocabulary.
+    Spelling {
+        #[command(subcommand)]
+        action: SpellingCmd,
+    },
     /// View, retry or remove saved dictations.
     Recents {
         #[command(subcommand)]
         action: DictateRecentsCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SpellingCmd {
+    /// Print the approved local pairs.
+    List,
+    /// Number the exact occurrences in a saved transcript without changing it.
+    Preview { meeting: broscribe_core::MeetingId },
+    /// Correct only the selected occurrences from a current preview.
+    Apply {
+        meeting: broscribe_core::MeetingId,
+        /// Read JSON with revision and selected occurrence numbers (starting at 1).
+        #[arg(long, required = true)]
+        spec_stdin: bool,
+    },
+    /// Approve one pair for every exact whole phrase in plain dictation.
+    Add {
+        /// Read a JSON object with heard and written strings.
+        #[arg(long, required = true)]
+        spec_stdin: bool,
+    },
+    /// Remove one exact pair without changing past text.
+    Remove {
+        /// Read a JSON object with heard and written strings.
+        #[arg(long, required = true)]
+        spec_stdin: bool,
     },
 }
 

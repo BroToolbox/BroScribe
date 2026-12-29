@@ -479,6 +479,49 @@ pub(super) fn edit_transcript(
     })
 }
 
+pub(super) fn apply_spellings(
+    ctx: &mut Ctx<'_>,
+    store: &broscribe_core::dictation::DictationStore,
+    id: &MeetingId,
+) -> Result<()> {
+    let selection = ctx.input_json("dictate spelling apply").map_err(|_| {
+        Error::InvalidInput("Supply JSON with revision and selected occurrence numbers.".into())
+    })?;
+    let config = ctx.config()?;
+    let lib = ctx.library_existing(&config)?;
+    let (mut outcome, publication) = ops::with_index_checked(
+        &lib,
+        || ctx.check_request_cancelled(),
+        |tx, index| {
+            let edits = store.spelling_edits(&tx.load_meeting(id)?, &selection)?;
+            let outcome = ops::edit_transcript_text(
+                tx,
+                index,
+                id,
+                &edits,
+                None,
+                Some(&config.profile.speaker_embedding),
+            )?;
+            Ok((outcome, TranscriptRevision::capture(&tx.load_meeting(id)?)?))
+        },
+    )?;
+    transcript_followups(
+        ctx,
+        &lib,
+        &config,
+        &publication,
+        "edit",
+        &mut outcome.followup_warnings,
+    );
+    ctx.emit(to_value(&outcome)?, |out| {
+        writeln!(
+            out,
+            "{id}: updated transcript text for segment(s) {}",
+            list(&outcome.segments)
+        )
+    })
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReplaceSpec {

@@ -610,6 +610,30 @@ fn a_review_cannot_recreate_a_removed_dictation(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn local_spellings_are_private_until_opened_and_can_be_removed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let store = state.read_with(cx, |s, _| DictationStore::new(&s.paths().data_dir));
+    store
+        .set_spelling(
+            &broscribe_core::dictation::Spelling {
+                heard: "synthetic phrase".into(),
+                written: "SyntheticPhrase".into(),
+            },
+            true,
+        )
+        .unwrap();
+    let vcx = mount(&state, cx);
+    assert!(!has(vcx, "dictation-spelling-remove-0"));
+    click_id(vcx, "dictation-spellings");
+    assert!(text(vcx, "dictation-spelling-remove-0").contains("SyntheticPhrase"));
+    click_id(vcx, "dictation-spelling-remove-0");
+    assert!(store.spellings().unwrap().is_empty());
+    assert!(has(vcx, "dictation-spellings-status"));
+}
+
+#[gpui::test]
 fn recent_rows_copy_copy_the_original_and_remove(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let state = dictation_state(cx, dir.path(), quiet);

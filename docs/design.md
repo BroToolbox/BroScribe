@@ -1289,8 +1289,8 @@ removes nothing. The agent recovers system output from
 restore removes the marker. For a pending mute, the agent attempts to restore output directly and keeps the
 marker until it can confirm the restore. Startup and retention
 sweeps remove abandoned scratch WAVs. `uninstall --remove-data` removes the
-Recents store, its audio, the mute marker, scratch WAVs and recognized
-atomic-write files.
+Recents store, its audio, approved local spellings (`dictation/spellings.json`),
+the mute marker, scratch WAVs and recognized atomic-write files.
 
 **Temporary dictation.** The private `temporary_result` event goes only to
 the connection that starts temporary capture or retranscription. For new
@@ -1452,6 +1452,41 @@ formatting, common fillers and immediate restarts across those fillers.
 Cleanup keeps repeated words by default and treats English “um” as a
 hesitation only with evidence of a pause or restart. These decisions stay
 local to the current dictation.
+
+After saving a short transcript correction, the user can explicitly approve
+the changed phrase for plain dictation. Only the two terms go into the
+profile's private `dictation/spellings.json` (version 1, up to 256 pairs,
+four words and 64 characters per term). These rules survive clearing Recent
+and deleting a meeting. They are independent of the provider Word list.
+Suggestions use only text the user edits in BroScribe. Speaker names,
+profiles and voice matches never supply suggestions or create links.
+Forgetting a person leaves independently approved rules intact. Users can
+inspect and remove them under Dictation → Local spellings.
+
+Plain dictation applies the longest exact whole phrase once at each
+position, preserving case and accent distinctions. Optional cleanup
+removes fillers and adjusts spacing before matching. Automatic sentence
+capitals apply only to text outside approved replacements. Contractions,
+hyphenated terms and decimal numbers stay whole. Changing digits or
+simply adding or removing words does not trigger a suggestion.
+It retains the original recognition when the result changes. A missing or
+unreadable list, or text too large to preserve, skips this step. Partial,
+literal, translated and AI results skip it too. Temporary dictations can
+use existing pairs without changing the list or saving history.
+
+Meetings use Transcript → Find → Review spellings. Matches appear in
+transcript order and stay within individual original segments. The
+preview skips ambiguous segments and those that would need whitespace
+normalization. None are selected initially.
+The write rechecks the transcript revision and numbered matches, edits
+only the selected occurrences and creates one Undo step in the app.
+The CLI supports `dictate spelling list`, `add` and `remove` (both read
+`heard` and `written` from JSON via `--spec-stdin`). Use
+`dictate spelling preview <meeting> --json` for context and a revision,
+then `dictate spelling apply <meeting> --spec-stdin` with that `revision`
+and a `selected` array of one-based occurrence numbers. The local spelling
+list is unavailable through MCP. Saved edits are part of the transcript
+and follow the usual sharing and export rules.
 
 Literal dictation is opt-in for each of the hold and toggle shortcuts in
 Settings → Dictation → Text. The app resolves the choice before the start

@@ -8,6 +8,7 @@ use crate::ui::format::integer_in;
 use crate::ui::select::{OptionItem, Picker};
 use crate::views::export;
 use broscribe_core::confirmation;
+use broscribe_core::dictation::{DictationStore, Spelling};
 use broscribe_core::names::fold_search_text;
 use broscribe_core::schema::Bookmark;
 use futures::channel::oneshot;
@@ -993,6 +994,7 @@ impl MeetingView {
             &mut Context<Self>,
         ) -> LineEditKind,
     ) {
+        self.spelling_review = None;
         self.dismiss_line_naming(window, cx);
         self.transcript_menu = None;
         self.keep_line_draft(cx);
@@ -1281,10 +1283,15 @@ impl MeetingView {
         let model = self.model_and_thresholds(cx).0;
         let target = EditTarget::Line(segment_ids.clone());
         let history_target = target.clone();
+        let first_segment = segment_ids.first().copied();
         let (draft, written) = match edit {
             Some((draft, written)) => (Some(draft), Some(written)),
             None => (None, None),
         };
+        let spelling = draft.as_deref().and_then(|draft| {
+            let text = self.line_edit.as_ref()?.text()?;
+            Spelling::from_edit(text.current_text.trim(), draft)
+        });
         self.run_write_then(
             target,
             wait_key,
@@ -1359,13 +1366,16 @@ impl MeetingView {
                     }
                     view.remember_identity(history_target, history_kind, edit_receipt);
                     if outcome.changed {
-                        view.finish_vector_refresh(
-                            vector_err,
-                            SavedEdit::Message(
-                                unfinished(&outcome.followup_warnings).unwrap_or(saved_key),
-                            ),
-                            cx,
-                        )
+                        let edit = match (unfinished(&outcome.followup_warnings), spelling) {
+                            (None, Some(pair)) if vector_err.is_none() => {
+                                // Joining words can empty later segments. Follow
+                                // the surviving row without moving keyboard focus.
+                                view.pending_focus_segment = first_segment.map(|id| (id, false));
+                                SavedEdit::Corrected(pair)
+                            }
+                            (warning, _) => SavedEdit::Message(warning.unwrap_or(saved_key)),
+                        };
+                        view.finish_vector_refresh(vector_err, edit, cx)
                     } else {
                         Notice::Done(unchanged_key)
                     }
@@ -2384,6 +2394,7 @@ impl MeetingView {
         self.close_merge(cx);
         self.dismiss_line_naming(window, cx);
         self.pending_focus_segment = self.pending_focus_segment.map(|(id, _)| (id, false));
+        self.spelling_review = None;
         self.transcript_speaker = key.to_owned();
         if self.transcript_copy_status == Some(CopyStatus::Visible) {
             self.transcript_copy_status = None;
@@ -2474,15 +2485,20 @@ impl MeetingView {
         }
     }
 
-    pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_tab(MeetingTab::Transcript, cx);
-        self.find_open = true;
+    pub(super) fn reveal_find_bar(&self) {
         if self.stacked {
             self.place_transcript().scroll_to(gpui::ListOffset {
                 item_ix: 0,
                 offset_in_item: gpui::Pixels::ZERO,
             });
         }
+    }
+
+    pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.spelling_review = None;
+        self.set_tab(MeetingTab::Transcript, cx);
+        self.find_open = true;
+        self.reveal_find_bar();
         self.find_input.read(cx).focus_handle(cx).focus(window, cx);
         self.update_find(cx);
     }
@@ -2654,6 +2670,40 @@ impl MeetingView {
         let Ok(word) = ops::validate_replacement(&self.find_query, &typed) else {
             return;
         };
+        if self.spelling_review.is_some() {
+            return;
+        }
+        self.commit_replacements(
+            count,
+            Some(word),
+            move |current| {
+                if shown.revision(&meeting)? != shown.revision(current)? {
+                    return Err(confirmation::changed());
+                }
+                Ok(shown.edits)
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Both Find and local spellings publish one reversible transcript edit.
+    /// Only an explicit Replace all can offer a word for the provider list.
+    pub(super) fn commit_replacements(
+        &mut self,
+        count: u64,
+        word: Option<String>,
+        prepare: impl FnOnce(&Meeting) -> Result<Vec<ops::SegmentTextEdit>> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(data) = &self.data else { return };
+        let fence = SpeakerFence::of(&data.meeting);
+        let changed = if word.is_some() {
+            Key::MeetingReplaceChanged
+        } else {
+            Key::DictationSpellingChanged
+        };
         let id = self.meeting_id.clone();
         let model = self.model_and_thresholds(cx).0;
         self.run_write_then(
@@ -2663,18 +2713,14 @@ impl MeetingView {
             cx,
             move |lib| {
                 ops::with_index(lib, |tx, index| {
-                    // The edits were counted on this transcript, not a later one.
-                    if shown.revision(&meeting)? != shown.revision(&tx.load_meeting(&id)?)? {
-                        return Err(confirmation::changed());
-                    }
-                    let fence = SpeakerFence::of(&meeting);
+                    let edits = prepare(&tx.load_meeting(&id)?)?;
                     let (outcome, receipt) =
                         ops::record_review_edit(tx, index, &model, |tx, index| {
                             ops::edit_transcript_text(
                                 tx,
                                 index,
                                 &id,
-                                &shown.edits,
+                                &edits,
                                 Some(&fence),
                                 Some(&model),
                             )
@@ -2697,9 +2743,7 @@ impl MeetingView {
                     };
                     view.finish_vector_refresh(refresh, edit, cx)
                 }
-                Err(e) if e.code() == confirmation::CHANGED_CODE => {
-                    Notice::Failure(Key::MeetingReplaceChanged)
-                }
+                Err(e) if e.code() == confirmation::CHANGED_CODE => Notice::Failure(changed),
                 Err(e) => Notice::failed(Key::MeetingFailureSaveText, &e),
             },
         );
@@ -2746,7 +2790,7 @@ impl MeetingView {
             Notice::Saved {
                 edit: SavedEdit::Replaced { word, .. },
                 ..
-            } => Some(word.clone()),
+            } => word.clone(),
             _ => None,
         }
     }
@@ -2775,7 +2819,10 @@ impl MeetingView {
 
     fn select_find_hit(&mut self, index: usize) {
         self.find_index = Some(index);
-        let ix = self.find_hits[index];
+        self.show_match(self.find_hits[index]);
+    }
+
+    pub(super) fn show_match(&mut self, ix: usize) {
         self.following_transcript = false;
         self.transcript_cursor = self.transcript_row(ix);
         self.reveal_transcript_line(ix);
@@ -2804,7 +2851,7 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.find_open && !self.find_hits.is_empty() {
+        if self.find_open && self.spelling_review.is_none() && !self.find_hits.is_empty() {
             self.set_tab(MeetingTab::Transcript, cx);
             self.step_find(next, cx);
             if !self.find_focused(window, cx)
@@ -2816,6 +2863,7 @@ impl MeetingView {
     }
 
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.spelling_review = None;
         self.find_open = false;
         self.find_debounce = None;
         self.find_query.clear();
@@ -3528,7 +3576,7 @@ impl MeetingView {
                     .ghost(),
                 )
             })
-            .when(self.find_open, |el| {
+            .when(self.find_open && self.spelling_review.is_none(), |el| {
                 let status = self
                     .find_index
                     .map(|ix| {
@@ -3604,6 +3652,20 @@ impl MeetingView {
                     .small(),
                     self.replacement.replaced == 0,
                     i18n::t_in(locale, self.replace_reason(cx)),
+                    cx,
+                ))
+                .child(kit::disable_with_reason(
+                    button(
+                        "transcript-spellings",
+                        i18n::t_in(locale, Key::DictationSpellingReview),
+                        true,
+                        cx,
+                        Self::review_spellings,
+                    )
+                    .ghost()
+                    .small(),
+                    !self.can_review_spellings(cx),
+                    i18n::t_in(locale, Key::DictationSpellingUnavailable),
                     cx,
                 ))
                 .when(self.replacement.skipped > 0, |el| {
@@ -4075,13 +4137,95 @@ impl MeetingView {
         line: &TranscriptLine,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        self.naming_edit_line(
-            EditTarget::Line(line.segment_ids.clone()),
-            ("line-edit-status", ix),
+        if self.bookmark_dialog.is_some() {
+            return None;
+        }
+        let target = EditTarget::Line(line.segment_ids.clone());
+        let status = self.naming_edit_line(target.clone(), ("line-edit-status", ix), cx)?;
+        let Some(pair) = self.offered_spelling(&target).cloned() else {
+            return Some(status);
+        };
+        let label = i18n::fmt(
+            Key::DictationSpellingRemember,
+            &[("heard", &pair.heard), ("written", &pair.written)],
             cx,
+        );
+        Some(
+            kit::stack()
+                .items_start()
+                .child(status)
+                .child(kit::text_action(
+                    ("line-remember-spelling", ix),
+                    label,
+                    cx,
+                    move |this, window, cx| {
+                        if this.offered_spelling(&target) == Some(&pair) {
+                            this.detail_focus.focus(window, cx);
+                            this.remember_spelling(target.clone(), pair.clone(), cx);
+                        }
+                    },
+                ))
+                .into_any_element(),
         )
-        // The bookmark dialog in front shows it.
-        .filter(|_| self.bookmark_dialog.is_none())
+    }
+
+    fn offered_spelling(&self, target: &EditTarget) -> Option<&Spelling> {
+        if self.busy.is_some()
+            || self.last_edit.as_ref() != Some(target)
+            || self.spelling_saves.contains(target)
+        {
+            return None;
+        }
+        match self.edit_status.get(target)? {
+            Notice::Saved {
+                edit: SavedEdit::Corrected(pair),
+                ..
+            } => Some(pair),
+            _ => None,
+        }
+    }
+
+    fn remember_spelling(&mut self, target: EditTarget, pair: Spelling, cx: &mut Context<Self>) {
+        if !self.spelling_saves.insert(target.clone()) {
+            return;
+        }
+        let store = DictationStore::new(&self.state.read(cx).paths().data_dir);
+        let save = cx.background_spawn(async move { store.set_spelling(&pair, true) });
+        self.edit_status
+            .insert(target.clone(), Notice::Done(Key::ReviewSaving));
+        if let EditTarget::Line(ids) = &target {
+            self.remeasure_transcript_line(ids);
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = save.await;
+            let _ = this.update(cx, |view, cx| {
+                view.spelling_saves.remove(&target);
+                if view.edit_status.get(&target) != Some(&Notice::Done(Key::ReviewSaving)) {
+                    if let EditTarget::Line(ids) = &target {
+                        view.remeasure_transcript_line(ids);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let notice = match result {
+                    Ok(_) => Notice::Done(Key::DictationSpellingSaved),
+                    Err(e) if e.code() == "spelling_conflict" => {
+                        Notice::Failure(Key::DictationSpellingConflict)
+                    }
+                    Err(e) if e.code() == "spelling_limit" => {
+                        Notice::Failure(Key::DictationSpellingLimit)
+                    }
+                    Err(_) => Notice::Failure(Key::DictationSpellingFailed),
+                };
+                view.edit_status.insert(target.clone(), notice);
+                if let EditTarget::Line(ids) = target {
+                    view.remeasure_transcript_line(&ids);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn overview_timeline(&self, cx: &Context<Self>) -> Option<Div> {

@@ -225,6 +225,22 @@ BroScribe until the text appears. Hiding Notes or opening Settings cancels
 the dictation. Review the text and save.
 This uses local recognition without translation or a new history entry.
 
+When you correct a short phrase in a transcript and save the line, you
+can approve a local spelling for future plain dictation. For example, you
+can replace “bro scribe” with “BroScribe”. BroScribe matches whole words
+with the same case and accents before adding sentence capitals. A rule for
+“arc” skips “arc’s” and “l’arc”. Changes to numbers and simple word
+insertions or deletions are not suggested.
+Literal, translated and AI dictations skip these rules. View or remove
+pairs in **Dictation → Local spellings**.
+
+To correct a saved meeting, open **Transcript → Find → Review spellings**
+with all speakers and the original language visible. The preview follows
+the transcript in time order and skips lines it cannot safely edit.
+Select each match you want to change, then click **Apply selected**.
+**Undo** restores the whole selection. Removing a pair leaves past text
+unchanged.
+
 If an AI rewrite appears to change a number, reverse a statement, answer
 your question or repeat model instructions, BroScribe pauses delivery.
 Open **Dictation → Recent → Review rewrite** to compare the saved text

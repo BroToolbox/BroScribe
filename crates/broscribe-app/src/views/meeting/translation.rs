@@ -184,6 +184,7 @@ impl MeetingView {
         let Some(data) = &self.data else {
             return;
         };
+        self.spelling_review = None;
         self.translation.language = language.to_owned();
         let _ = self.translation.refresh(data);
         self.close_line_actions(Some(window), cx);

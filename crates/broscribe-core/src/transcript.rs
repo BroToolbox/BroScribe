@@ -651,7 +651,7 @@ pub(crate) fn compare_segments(a: &Segment, b: &Segment) -> std::cmp::Ordering {
 }
 
 /// Indices of the non-empty segments of `meeting` in transcript order.
-fn order(meeting: &Meeting) -> Vec<usize> {
+pub(crate) fn order(meeting: &Meeting) -> Vec<usize> {
     let segs: &[Segment] = &meeting.segments;
     let mut order: Vec<usize> = (0..segs.len())
         .filter(|&i| has_text(&segs[i].text))
