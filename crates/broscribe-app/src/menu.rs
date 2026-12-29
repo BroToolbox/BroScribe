@@ -9,6 +9,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use broscribe_core::config::{Config, ReadingSize};
+use broscribe_core::dictation::{DictationEntry, DictationStore};
 use broscribe_core::ids::{MeetingId, PersonId};
 use broscribe_ipc::recording_words::{JOURNAL_LIBRARY_MISMATCH, JOURNAL_LIBRARY_UNKNOWN};
 use broscribe_ipc::{JournalIssue, RecordingStatus};
@@ -371,6 +372,7 @@ fn agent_label(locale: Locale, status: Option<&AgentStartStatus>, mac: bool) -> 
 struct TrayMenu<'a> {
     mac: bool,
     locale: Locale,
+    copy_dictation: Option<u64>,
     reviews: Option<usize>,
     recording: Option<RecordingStatus>,
     recording_name: Option<&'a str>,
@@ -387,6 +389,7 @@ fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
     let TrayMenu {
         mac,
         locale,
+        copy_dictation,
         reviews,
         recording,
         recording_name,
@@ -548,6 +551,14 @@ fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
                 item.id = recording_link(operation.tray_word(), recording_generation).into_owned();
             }
             items.push(item);
+            if matches!(command, TrayItem::ReviewQueue)
+                && let Some(revision) = copy_dictation
+            {
+                items.push(MenuItemSpec::new(
+                    format!("copy-dictation:{revision}"),
+                    i18n::t_in(locale, Key::TrayCopyDictation),
+                ));
+            }
         }
     }
     items
@@ -716,6 +727,48 @@ pub fn sync_taskbar(
 }
 
 impl StatusSources {
+    fn offered_dictation<'a>(&'a self, cx: &'a App) -> Option<(u64, &'a DictationEntry)> {
+        // A tray click cannot give GPUI a focused Wayland window and press
+        // serial. Both Wayland without focus and headless can silently skip a copy.
+        if matches!(cx.compositor_name(), "Wayland" | "headless") {
+            return None;
+        }
+        let state = self.state.read(cx);
+        let ctl = state.dictation()?.read(cx);
+        let entry =
+            DictationEntry::last_delivered(ctl.recents()?, state.config().dictation.history_max)?;
+        Some((ctl.recents_revision(), entry))
+    }
+
+    fn copy_dictation(&self, revision: u64, cx: &mut App) {
+        let state = self.state.read(cx);
+        let store = DictationStore::new(&state.paths().data_dir);
+        let read = state.cli().spawn(
+            cx.background_executor(),
+            async move { store.last_delivered() },
+        );
+        let sources = self.clone();
+        cx.spawn(async move |cx| {
+            let current = read.await;
+            cx.update(|cx| {
+                // Recheck the menu generation and the exact on-disk entry.
+                // A different text must never inherit an earlier click.
+                if let Ok(Some(copy)) = &current
+                    && sources.offered_dictation(cx) == Some((revision, &copy.entry))
+                {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.entry.text.clone()));
+                    return;
+                }
+                drop(current);
+                if let Some(ctl) = sources.state.read(cx).dictation().cloned() {
+                    ctl.update(cx, |ctl, cx| ctl.refresh_recents(cx));
+                }
+                cx.dispatch_action(&StaleStatusMenu);
+            });
+        })
+        .detach();
+    }
+
     fn presentation(&self, cx: &App) -> StatusPresentation {
         let state = self.state.read(cx);
         let daemon = self.daemon.read(cx);
@@ -737,6 +790,7 @@ impl StatusSources {
             mac: has_global_menu_bar(broscribe_platform_native::NativePlatform::host_platform()),
             locale: i18n::locale(cx),
             reviews: state.review_count(),
+            copy_dictation: self.offered_dictation(cx).map(|(revision, _)| revision),
             recording: status,
             recording_name,
             recording_generation: daemon.recording_menu_generation,
@@ -794,11 +848,12 @@ impl StatusSources {
         };
     }
 
-    fn config_presentation(&self, cx: &App) -> (bool, bool) {
+    fn config_presentation(&self, cx: &App) -> (bool, bool, u16) {
         let config = self.state.read(cx).config();
         (
             config.show_status_item(),
             crate::views::setup::unfinished_essentials(config).is_some(),
+            config.dictation.history_max,
         )
     }
 }
@@ -846,6 +901,22 @@ pub fn install(
     .detach();
     let updates = crate::views::update::UpdateNotices::global(cx);
     sources.refresh(&item, cx);
+    if let Some(controller) = sources.state.read(cx).dictation().cloned() {
+        let item = item.clone();
+        let sources = sources.clone();
+        let revision = |ctl: &crate::dictation::DictationController| {
+            ctl.recents().map(|_| ctl.recents_revision())
+        };
+        let mut last = revision(controller.read(cx));
+        cx.observe(&controller, move |controller, cx| {
+            let next = revision(controller.read(cx));
+            if next != last {
+                last = next;
+                sources.refresh(&item, cx);
+            }
+        })
+        .detach();
+    }
     cx.observe(&updates, {
         let item = item.clone();
         let sources = sources.clone();
@@ -913,6 +984,10 @@ pub fn install(
         while let Some(id) = clicks.next().await {
             if id == broscribe_platform::ui::STATUS_MENU_CHANGED {
                 cx.update(|cx| cx.dispatch_action(&StaleStatusMenu));
+            } else if let Some(revision) = id.strip_prefix("copy-dictation:")
+                && let Ok(revision) = revision.parse::<u64>()
+            {
+                cx.update(|cx| sources.copy_dictation(revision, cx));
             } else if let Some((word, generation)) = id.split_once(':')
                 && let Some(operation) = RecordingOperation::from_tray_word(word)
                 && let Some(generation) = parse_recording_generation(generation)
@@ -3323,6 +3398,82 @@ mod tests {
     use gpui::{AppContext as _, Context, IntoElement, OwnedMenuItem, Render, TestAppContext, div};
 
     use super::*;
+
+    #[gpui::test]
+    fn tray_copy_rechecks_history_and_requires_a_new_click_after_a_change(cx: &mut TestAppContext) {
+        use crate::test_support::{FakeOverlay, attach_dictation, dictation_state, recent_entry};
+        use broscribe_core::dictation::{DictationDeliveryRecord, DictationStage};
+        use broscribe_platform::fakes::{FakeNotifier, FakeStatusItem};
+        let dir = tempfile::tempdir().unwrap();
+        let app = dictation_state(cx, dir.path(), |_| {});
+        let store = app.read_with(cx, |s, _| DictationStore::new(&s.paths().data_dir));
+        let append = |text| {
+            let mut entry = recent_entry(text, Some("Example Editor"), None);
+            entry.stage = Some(DictationStage::Finished);
+            entry.outcome = DictationDeliveryRecord::Pasted;
+            store
+                .append(entry, None, chrono::Local::now().fixed_offset())
+                .unwrap()
+        };
+        append("First note.");
+        let fakes = attach_dictation(&app, Rc::new(FakeOverlay::default()), cx);
+        let (tx, clicks) = futures::channel::mpsc::unbounded();
+        let refusals = Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            let daemon = DaemonClient::detached(unreachable_transport(), cx);
+            let agent = cx.new(|cx| AgentStarter::new(app.clone(), daemon.clone(), cx));
+            let notifications = NotificationHost::attach(
+                daemon.clone(),
+                Box::new(FakeNotifier::default()),
+                dir.path().into(),
+                cx,
+            );
+            let count = refusals.clone();
+            cx.on_action(move |_: &StaleStatusMenu, _| count.set(count.get() + 1));
+            install(
+                Some(Box::new(FakeStatusItem::new(tx.clone()))),
+                clicks,
+                StatusSources {
+                    state: app,
+                    daemon,
+                    notifications,
+                    agent,
+                },
+                None,
+                cx,
+            );
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("Unrelated".into()));
+        });
+        cx.run_until_parked();
+        let offered = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let item = cx.global::<TaskbarStatus>().0.borrow();
+                let menu = &item.shown.as_ref().unwrap().menu;
+                let command = menu
+                    .iter()
+                    .find(|item| item.id.starts_with("copy-dictation:"))
+                    .unwrap();
+                assert_eq!(command.title, "Copy last delivered dictation");
+                command.id.clone()
+            })
+        };
+        let click = |cx: &mut TestAppContext, id: String| {
+            tx.unbounded_send(id).unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text().unwrap())
+        };
+        let first = offered(cx);
+        let second = append("Second note.");
+        assert_eq!(click(cx, first.clone()), "Unrelated");
+        let updated = offered(cx);
+        assert_ne!(updated, first);
+        assert_eq!(click(cx, first), "Unrelated");
+        assert_eq!(click(cx, updated.clone()), "Second note.");
+        store.remove(&second.id).unwrap();
+        assert_eq!(click(cx, updated), "Second note.");
+        assert_eq!(refusals.get(), 3);
+        assert!(fakes.output.take_deliveries().is_empty());
+    }
 
     #[gpui::test]
     fn taskbar_overlay_projects_recording_paused_and_clear_once_per_window(

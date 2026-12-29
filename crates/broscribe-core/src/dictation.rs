@@ -30,6 +30,10 @@ pub const DICTATION_AUDIO_LEFT: &str = "dictation_audio_left";
 const LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const LOCK_POLL: StdDuration = StdDuration::from_millis(15);
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+/// Try it and a shortcut with our window in front must stay distinct even
+/// after a confirmed retry clears the previous delivery reason.
+pub const TEST_TARGET: &str = "BroScribe";
+pub const INTERNAL_TARGET: &str = "broscribe-app";
 
 struct DictationLock(File);
 
@@ -139,6 +143,44 @@ pub struct DictationEntry {
 
 impl DictationEntry {
     pub const SCHEMA_VERSION: u32 = 1;
+
+    /// Only a completed delivery to a known app proves that this is a
+    /// shortcut result. In particular SavedOnly also covers secure fields,
+    /// interrupted delivery and the interval before delivery has settled.
+    pub fn last_delivered(entries: &[Self], history_max: u16) -> Option<&Self> {
+        entries.iter().take(history_max.into()).find(|entry| {
+            entry.stage == Some(DictationStage::Finished)
+                && entry.delivered_to_external_app()
+                && !entry.text.trim().is_empty()
+        })
+    }
+
+    fn delivered_to_external_app(&self) -> bool {
+        let delivered = match &self.outcome {
+            DictationDeliveryRecord::SavedOnly { .. } => false,
+            DictationDeliveryRecord::Pasted => true,
+            DictationDeliveryRecord::Copied { reason } => !matches!(
+                reason.as_deref(),
+                Some("internal_target" | "target_unknown")
+            ),
+        };
+        // Native fallbacks and older copies made inside our own executable
+        // can have a nonempty label even without an identified external app.
+        let app = self.target_app.as_deref().unwrap_or_default().trim();
+        delivered
+            && !app.is_empty()
+            && ![
+                TEST_TARGET,
+                INTERNAL_TARGET,
+                "broscribe-app.exe",
+                "Unknown app",
+            ]
+            .iter()
+            .any(|name| app.eq_ignore_ascii_case(name))
+            && !app
+                .strip_prefix("Process ")
+                .is_some_and(|pid| pid.parse::<u32>().is_ok())
+    }
 
     pub fn can_retry_text(&self) -> bool {
         matches!(
@@ -252,6 +294,13 @@ pub struct DictationStore {
     root: PathBuf,
 }
 
+/// Keep deletion and replacement serialized with the short clipboard handoff.
+/// Drop before any further I/O, UI notifications or other locks.
+pub struct DictationCopy {
+    pub entry: DictationEntry,
+    _lock: DictationLock,
+}
+
 /// Returned only to the caller. The confirmation covers the profile, the
 /// complete saved entry (including the pending step), and the proposed text.
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -291,6 +340,23 @@ impl DictationStore {
         Ok(self.list()?.into_iter().find(|entry| &entry.id == id))
     }
 
+    /// Re-read both the history and its current cap, even before a sweep.
+    pub fn last_delivered(&self) -> Result<Option<DictationCopy>> {
+        if !self.root_exists()? {
+            return Ok(None);
+        }
+        let lock = self.lock()?;
+        let entries = self.list()?;
+        Ok(
+            DictationEntry::last_delivered(&entries, self.policy()?.history_max).map(|entry| {
+                DictationCopy {
+                    entry: entry.clone(),
+                    _lock: lock,
+                }
+            }),
+        )
+    }
+
     /// Honor the current history cap even if the next sweep has not run.
     fn retry_index(&self, entries: &[DictationEntry], id: &DictationId) -> Result<Option<usize>> {
         Ok(entries
@@ -300,17 +366,44 @@ impl DictationStore {
     }
 
     pub fn retry_input(&self, id: &DictationId) -> Result<DictationEntry> {
+        self.retry_input_at(id, None)
+    }
+
+    pub fn retry_input_at(
+        &self,
+        id: &DictationId,
+        expected_revision: Option<&[u8]>,
+    ) -> Result<DictationEntry> {
         let mut entries = self.list()?;
-        let index = self
-            .retry_index(&entries, id)?
-            .ok_or_else(|| Error::NotFound(format!("saved dictation {id}")))?;
+        let Some(index) = self.retry_index(&entries, id)? else {
+            return Err(if expected_revision.is_some() {
+                confirmation::changed()
+            } else {
+                Error::NotFound(format!("saved dictation {id}"))
+            });
+        };
         let entry = entries.swap_remove(index);
+        if let Some(expected) = expected_revision
+            && expected != self.retry_revision(&entry)?.as_bytes()
+        {
+            return Err(confirmation::changed());
+        }
         if !entry.can_retry_text() {
             return Err(Error::InvalidInput(
                 "This dictation has no pending text transformation.".into(),
             ));
         }
         Ok(entry)
+    }
+
+    /// Bind a retry request to the exact row shown by the desktop app.
+    /// Another client may have advanced the same ID to a different step.
+    pub fn retry_revision(&self, input: &DictationEntry) -> Result<String> {
+        confirmation::digest(&(
+            "dictation-input-v1",
+            self.root.as_os_str().as_encoded_bytes(),
+            input,
+        ))
     }
 
     /// Recheck before each provider dispatch and after inference. Never hold
@@ -1237,6 +1330,56 @@ mod tests {
             audio_expires_at: None,
             outcome: DictationDeliveryRecord::Pasted,
         }
+    }
+
+    #[test]
+    fn last_delivered_requires_a_finished_shortcut_inside_the_current_cap() {
+        let mut delivered = entry(now());
+        delivered.stage = Some(DictationStage::Finished);
+        delivered.target_app = Some("Example Editor".into());
+        let mut newer = delivered.clone();
+        newer.id = DictationId::generate();
+        let last = |candidate: &DictationEntry| {
+            DictationEntry::last_delivered(&[candidate.clone(), delivered.clone()], 5)
+                .unwrap()
+                .id
+                .clone()
+        };
+        assert_eq!(last(&newer), newer.id);
+        newer.outcome = DictationDeliveryRecord::Copied {
+            reason: Some("copy_only".into()),
+        };
+        assert_eq!(last(&newer), newer.id);
+        for target in [
+            None,
+            Some(TEST_TARGET),
+            Some(" "),
+            Some("broscribe-app"),
+            Some("BroScribe-App.EXE"),
+            Some("Unknown app"),
+            Some("Process 4242"),
+        ] {
+            newer.target_app = target.map(str::to_owned);
+            assert_eq!(last(&newer), delivered.id, "{target:?}");
+        }
+        newer.target_app.clone_from(&delivered.target_app);
+        for reason in ["internal_target", "target_unknown"] {
+            newer.outcome = DictationDeliveryRecord::Copied {
+                reason: Some(reason.into()),
+            };
+            assert_eq!(last(&newer), delivered.id);
+        }
+        newer.outcome = DictationDeliveryRecord::Pasted;
+        newer.stage = None;
+        assert_eq!(last(&newer), delivered.id);
+        newer.outcome = DictationDeliveryRecord::SavedOnly {
+            reason: Some("Interrupted".into()),
+        };
+        newer.stage = Some(DictationStage::Finished);
+        assert_eq!(last(&newer), delivered.id);
+        let mut rows = vec![newer; 5];
+        rows.push(delivered);
+        assert!(DictationEntry::last_delivered(&rows, 5).is_none());
     }
 
     #[test]

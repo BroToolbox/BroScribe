@@ -536,6 +536,7 @@ mod tests {
             &["dictate", "warmup"],
             &["dictate", "unload"],
             &["dictate", "recents", "list"],
+            &["dictate", "recents", "last"],
             &["dictate", "recents", "delete", "d-0123456789abcdef"],
             &["dictate", "recents", "clear"],
             &["mcp"],

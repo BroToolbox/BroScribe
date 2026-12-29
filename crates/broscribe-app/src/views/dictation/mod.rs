@@ -3,6 +3,7 @@
 
 pub(crate) mod permissions;
 pub mod popup;
+mod retry;
 mod temporary;
 
 use std::time::Duration;
@@ -21,8 +22,8 @@ use gpui::{
 
 use crate::dictation::shortcuts::{self, Shortcut};
 use crate::dictation::{
-    DictationController, Notice, Origin, Phase, RecentIssue, RecentsFailure, TEST_TARGET,
-    TemporaryText,
+    DictationController, INTERNAL_TARGET, Notice, Origin, Phase, RecentIssue, RecentsFailure,
+    TEST_TARGET, TemporaryText,
 };
 use crate::i18n::{self, Key, Locale};
 use crate::state::{AppEvent, AppState, Route, SettingsPage};
@@ -245,6 +246,8 @@ pub struct DictationView {
     state: Entity<AppState>,
     focus: FocusHandle,
     temporary: Option<TemporaryText>,
+    retry: Option<retry::Retry>,
+    retry_issue: Option<Key>,
     library: Option<std::path::PathBuf>,
     copied: Option<(DictationId, bool)>,
     copied_serial: u64,
@@ -263,6 +266,8 @@ impl DictationView {
             if this.library != state.read(cx).config().library {
                 this.library.clone_from(&state.read(cx).config().library);
                 this.forget_temporary(cx.entity_id(), cx);
+                this.retry = None;
+                this.retry_issue = None;
                 cx.notify();
             }
             // Coming back to the tab reads Recent and permissions again.
@@ -278,12 +283,15 @@ impl DictationView {
             let was_on_tab = this.on_tab;
             if was_on_tab && !on_tab {
                 this.expanded_original = None;
+                this.cancel_retry(cx);
+                this.retry_issue = None;
                 // Leaving the tab stops a Recent clip it started.
                 if let Some(controller) = this.controller(cx) {
                     controller.update(cx, |ctl, cx| ctl.stop_recent(cx));
                 }
             }
             this.on_tab = on_tab;
+            this.drop_stale_retry(cx);
             if on_tab || was_on_tab {
                 cx.notify();
             }
@@ -300,6 +308,7 @@ impl DictationView {
             let owner = cx.entity_id();
             subscriptions.push(cx.on_release(move |this, cx| this.forget_temporary(owner, cx)));
             subscriptions.push(cx.observe(&controller, |this, _, cx| {
+                this.drop_stale_retry(cx);
                 if this.on_tab {
                     cx.notify();
                 }
@@ -310,6 +319,8 @@ impl DictationView {
             state,
             focus: cx.focus_handle(),
             temporary: None,
+            retry: None,
+            retry_issue: None,
             copied: None,
             copied_serial: 0,
             expanded_original: None,
@@ -354,6 +365,8 @@ impl DictationView {
             .is_some_and(|s| s.can_cancel())
         {
             controller.update(cx, |ctl, cx| ctl.escape(cx));
+            cx.stop_propagation();
+        } else if self.cancel_retry(cx) {
             cx.stop_propagation();
         }
     }
@@ -671,6 +684,7 @@ impl DictationView {
             (Some(TEST_TARGET), DictationDeliveryRecord::SavedOnly { reason: None }) => {
                 i18n::t_in(locale, Key::DictationRecentThisTest).into()
             }
+            (Some(INTERNAL_TARGET | "broscribe-app.exe"), _) => crate::menu::TITLE.into(),
             (Some(app), _) => app.to_owned().into(),
             (None, _) => SharedString::default(),
         };
@@ -835,7 +849,15 @@ impl DictationView {
             .tooltip(i18n::t_in(locale, Key::DictationRemove))
             .on_click(cx.listener({
                 let id = entry.id.clone();
-                move |this, _, _, cx| {
+                move |this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    if this
+                        .retry
+                        .as_ref()
+                        .is_some_and(|retry| retry.input.id == id)
+                    {
+                        this.cancel_retry(cx);
+                    }
                     if let Some(controller) = this.controller(cx) {
                         controller.update(cx, |ctl, cx| ctl.remove_recent(id.clone(), cx));
                     }
@@ -887,6 +909,7 @@ impl DictationView {
                     .flex_basis(rems(12.))
                     .min_w_0()
                     .gap_0()
+                    .children(self.saved_label(index, entry, cx))
                     .child(
                         text_line(
                             ("dictation-recent-text", index),
@@ -908,6 +931,7 @@ impl DictationView {
                     .child(copy)
                     .child(remove),
             )
+            .children(self.retry_row(index, entry, cx))
             .into_any_element()
     }
 
@@ -924,17 +948,18 @@ impl DictationView {
     fn recents(&self, cx: &mut Context<Self>) -> gpui::Div {
         let locale = i18n::locale(cx);
         let max = self.state.read(cx).config().dictation.history_max;
-        let (entries, failure, fresh, issue) = match self.controller(cx) {
+        let (entries, revision, failure, fresh, issue) = match self.controller(cx) {
             Some(ctl) => {
                 let ctl = ctl.read(cx);
                 (
                     ctl.recents().map(<[DictationEntry]>::to_vec),
+                    ctl.recents_revision(),
                     ctl.recents_failure(),
                     ctl.fresh().cloned(),
                     ctl.recent_issue(),
                 )
             }
-            None => (None, None, None, None),
+            None => (None, 0, None, None, None),
         };
         // Unread is not empty: no count and no "nothing dictated yet".
         let read = entries.is_some();
@@ -971,6 +996,27 @@ impl DictationView {
                 |this, _, cx| this.open_settings(cx),
             ));
         let mut section = kit::stack().items_stretch().gap_0().child(header);
+        if let Some(key) = self.retry_issue {
+            section = section.child(
+                kit::status_line(
+                    "dictation-retry-issue",
+                    StatusKind::Failed,
+                    i18n::t_in(locale, key),
+                    cx,
+                )
+                .mt(kit::SPACE_2)
+                .child(kit::text_action(
+                    "dictation-retry-dismiss",
+                    i18n::t_in(locale, Key::CommonDismiss),
+                    cx,
+                    |this, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.retry_issue = None;
+                        cx.notify();
+                    },
+                )),
+            );
+        }
         if let Some(issue) = issue {
             let key = match issue {
                 RecentIssue::Play => Key::DictationPlayFailed,
@@ -1040,7 +1086,8 @@ impl DictationView {
             .collect();
         section.child(
             kit::stack()
-                .id("dictation-recent-list")
+                // A new row at the same index must never inherit an old press.
+                .id(("dictation-recent-list", revision))
                 .role(Role::List)
                 .gap_0()
                 .children(rows),

@@ -393,6 +393,184 @@ fn closing_the_owning_window_cancels_temporary_capture(cx: &mut TestAppContext) 
     assert!(!fakes.controller.read_with(cx, |ctl, _| ctl.is_active()));
 }
 
+fn retry_fixture(
+    dir: &std::path::Path,
+    cx: &mut TestAppContext,
+) -> (Entity<AppState>, DictationStore, DictationEntry) {
+    use crate::test_support::{app_init_fake, recent_entry, test_paths};
+    use broscribe_core::dictation::DictationStage;
+    let paths = test_paths(dir);
+    let mut config = Config::default();
+    config
+        .setup
+        .completed_steps
+        .push(crate::views::setup::ASSISTANT_DONE.into());
+    quiet(&mut config);
+    config.save(&paths.data_dir).unwrap();
+    let store = DictationStore::new(&paths.data_dir);
+    save_recent(&paths.data_dir, "Older note.", None, None);
+    let mut entry = recent_entry("A short note.", Some(INTERNAL_TARGET), None);
+    entry.stage = Some(DictationStage::AwaitingTranslation {
+        target_language: "fr-CA".into(),
+        rewrite_after: true,
+    });
+    entry.original_text = Some(entry.text.clone());
+    entry.outcome = DictationDeliveryRecord::SavedOnly {
+        reason: Some("Interrupted".into()),
+    };
+    let entry = store
+        .append(entry, None, chrono::Local::now().fixed_offset())
+        .unwrap();
+    let reader = DictationStore::new(&paths.data_dir);
+    let id = entry.id.clone();
+    let library = broscribe_core::Library::open(dir.join("lib")).unwrap();
+    let init = app_init_fake(paths, config, library, move |req, _| {
+        assert_eq!(
+            req.words(),
+            [
+                "dictate",
+                "recents",
+                "retry",
+                id.as_str(),
+                "--expect-revision"
+            ]
+        );
+        let input = reader.retry_input(&id).unwrap();
+        assert_eq!(
+            req.stdin.unwrap(),
+            reader.retry_revision(&input).unwrap().as_bytes()
+        );
+        let text = if input.stage == Some(DictationStage::AwaitingRewrite) {
+            "Une note concise."
+        } else {
+            "Une courte note."
+        };
+        Ok(serde_json::to_value(reader.preview_retry(&input, text).unwrap()).unwrap())
+    });
+    let state = cx.new(|cx| AppState::new(init, cx));
+    attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    state.update(cx, |s, cx| s.navigate(Route::Dictation, cx));
+    (state, store, entry)
+}
+
+#[gpui::test]
+fn a_press_on_one_revision_cannot_act_on_a_replacement(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton};
+    let dir = tempfile::tempdir().unwrap();
+    let (state, store, mut entry) = retry_fixture(dir.path(), cx);
+    let controller = state.read_with(cx, |s, _| s.dictation().unwrap().clone());
+    let vcx = mount(&state, cx);
+    for (button, replacement) in [
+        ("dictation-retry-0", "A new note."),
+        ("dictation-recent-copy-0", "Copy this."),
+        ("dictation-recent-remove-0", "Keep this."),
+    ] {
+        let press = bounds_of(vcx, button).unwrap().center();
+        vcx.simulate_mouse_down(press, MouseButton::Left, Modifiers::none());
+        store.remove(&entry.id).unwrap();
+        entry.text = replacement.into();
+        entry.original_text = Some(entry.text.clone());
+        store
+            .append(entry.clone(), None, chrono::Local::now().fixed_offset())
+            .unwrap();
+        controller.update(vcx, |ctl, cx| ctl.refresh_recents(cx));
+        vcx.run_until_parked();
+        assert_eq!(text(vcx, "dictation-recent-text-0"), replacement);
+        assert_eq!(bounds_of(vcx, button).unwrap().center(), press);
+        vcx.simulate_mouse_up(press, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        assert!(has(vcx, "dictation-retry-0"));
+        assert!(vcx.update(|_, cx| cx.read_from_clipboard().is_none()));
+        assert!(store.get(&entry.id).unwrap().is_some());
+    }
+}
+
+#[gpui::test]
+fn recent_retries_review_each_step_before_replacing_saved_text(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, store, input) = retry_fixture(dir.path(), cx);
+    let vcx = mount(&state, cx);
+    assert!(!has(vcx, "dictation-retry-1"));
+    click_id(vcx, "dictation-retry-0");
+    assert_eq!(text(vcx, "dictation-recent-text-0"), input.text);
+    assert_eq!(text(vcx, "dictation-retry-after-0"), "Une courte note.");
+    assert_eq!(store.get(&input.id).unwrap().as_ref(), Some(&input));
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!has(vcx, "dictation-retry-after-0"));
+    assert!(text(vcx, "dictation-retry-0").contains("fr-CA"));
+    assert_eq!(store.get(&input.id).unwrap().as_ref(), Some(&input));
+    click_id(vcx, "dictation-retry-0");
+    click_id(vcx, "dictation-retry-apply-0");
+    assert_eq!(text(vcx, "dictation-recent-text-0"), "Une courte note.");
+    assert_eq!(text(vcx, "dictation-retry-0"), "Retry rewrite");
+    assert!(!has(vcx, "dictation-retry-apply-0"));
+    click_id(vcx, "dictation-retry-0");
+    assert_eq!(text(vcx, "dictation-retry-after-0"), "Une note concise.");
+    click_id(vcx, "dictation-retry-apply-0");
+    assert_eq!(text(vcx, "dictation-recent-text-0"), "Une note concise.");
+    assert_eq!(text(vcx, "dictation-recent-app-0"), "BroScribe");
+    assert_eq!(text(vcx, "dictation-recent-original-0"), input.text);
+    assert!(!has(vcx, "dictation-retry-0"));
+    assert!(vcx.update(|_, cx| cx.read_from_clipboard().is_none()));
+}
+
+#[gpui::test]
+fn leaving_dictation_drops_the_review_but_keeps_the_saved_input(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, store, input) = retry_fixture(dir.path(), cx);
+    let vcx = mount(&state, cx);
+    vcx.update(|_, cx| crate::i18n::apply_locale(Locale::FrFr, cx));
+    vcx.simulate_resize(size(px(880.), px(900.)));
+    vcx.run_until_parked();
+    click_id(vcx, "dictation-retry-0");
+    let page = vcx.debug_bounds("dictation-page").unwrap();
+    for id in ["dictation-retry-apply-0", "dictation-retry-cancel-0"] {
+        let bounds = bounds_of(vcx, id).unwrap_or_else(|| panic!("{id} not painted"));
+        assert!(bounds.right() <= page.right() && bounds.left() >= page.left());
+    }
+    state.update(vcx, |s, cx| s.navigate(Route::Today, cx));
+    vcx.run_until_parked();
+    state.update(vcx, |s, cx| s.navigate(Route::Dictation, cx));
+    vcx.run_until_parked();
+    assert!(!has(vcx, "dictation-retry-after-0"));
+    assert!(has(vcx, "dictation-retry-0"));
+    assert_eq!(store.get(&input.id).unwrap().as_ref(), Some(&input));
+}
+
+#[gpui::test]
+fn a_review_cannot_recreate_a_removed_dictation(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, store, input) = retry_fixture(dir.path(), cx);
+    let vcx = mount(&state, cx);
+    click_id(vcx, "dictation-retry-0");
+    assert!(store.remove(&input.id).unwrap());
+    // Leave after confirming but before the background save can report failure.
+    let position = bounds_of(vcx, "dictation-retry-apply-0").unwrap().center();
+    vcx.simulate_mouse_down(position, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.update(|window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                position,
+                button: gpui::MouseButton::Left,
+                click_count: 1,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+        state.update(cx, |s, cx| s.navigate(Route::Today, cx));
+    });
+    vcx.run_until_parked();
+    state.update(vcx, |s, cx| s.navigate(Route::Dictation, cx));
+    vcx.run_until_parked();
+    assert!(!has(vcx, "dictation-retry-after-0"));
+    assert_eq!(text(vcx, "dictation-recent-text-0"), "Older note.");
+    assert!(store.get(&input.id).unwrap().is_none());
+    assert!(text(vcx, "dictation-retry-issue").contains("changed"));
+    click_id(vcx, "dictation-retry-dismiss");
+    assert!(!has(vcx, "dictation-retry-issue"));
+}
+
 #[gpui::test]
 fn recent_rows_copy_copy_the_original_and_remove(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -406,7 +584,7 @@ fn recent_rows_copy_copy_the_original_and_remove(cx: &mut TestAppContext) {
         Some(("Nota sintética traduzida.", "pt", "en")),
     );
     attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
-    let vcx = mount(&state, cx);
+    let (view, vcx) = mount_view(&state, cx);
     assert_eq!(
         text(vcx, "dictation-recent-text-0"),
         "Synthetic translated note."
@@ -437,6 +615,7 @@ fn recent_rows_copy_copy_the_original_and_remove(cx: &mut TestAppContext) {
     );
 
     click_id(vcx, "dictation-recent-remove-1");
+    assert!(vcx.update(|window, cx| view.read(cx).focus.is_focused(window)));
     assert_eq!(DictationStore::new(&data).list().unwrap().len(), 1);
     click_id(vcx, "dictation-recent-remove-0");
     assert!(DictationStore::new(&data).list().unwrap().is_empty());

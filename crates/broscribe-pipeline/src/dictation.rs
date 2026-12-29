@@ -52,11 +52,13 @@ pub fn transform(
 pub fn retry(
     data_dir: &Path,
     id: &DictationId,
+    expected_revision: Option<&[u8]>,
+    cancelled: &AtomicBool,
     secrets: &dyn SecretStore,
     execution: &ExecutionContext,
 ) -> Result<DictationRetryPreview> {
     let store = DictationStore::new(data_dir);
-    let input = store.retry_input(id)?;
+    let input = store.retry_input_at(id, expected_revision)?;
     let (config, _) = Config::load_effective(data_dir)?;
     let (instruction, language) = match &input.stage {
         Some(DictationStage::AwaitingTranslation {
@@ -82,6 +84,8 @@ pub fn retry(
         data_dir,
     )
     .map_err(|error| match error {
+        // With no explicit provider or model, this is an empty consented profile.
+        Error::InvalidInput(message) => Error::ConsentRequired(message),
         Error::Unsupported(_) => Error::Unsupported(
             "No enabled provider is available for dictation. Check your provider settings.".into(),
         ),
@@ -94,13 +98,14 @@ pub fn retry(
         language,
         &input.text,
         RequestScope::Dictation {
-            cancelled: None,
+            cancelled: Some(cancelled),
             retry: Some((&store, &input)),
         },
     )
     .map_err(|error| match error.code() {
         // Provider errors can quote parts of the prompt or the response.
-        "consent_required"
+        "interrupted"
+        | "consent_required"
         | broscribe_core::confirmation::CHANGED_CODE
         | broscribe_core::dictation::DICTATION_BUSY => error,
         _ => Error::Inference("Dictation retry failed. The saved text is unchanged.".into()),
