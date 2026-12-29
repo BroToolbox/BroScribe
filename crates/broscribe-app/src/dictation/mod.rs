@@ -264,6 +264,7 @@ pub struct DictationController {
     /// Retain the notice independently of a later agent failure until next start.
     shortcut_interrupted: bool,
     recents: Option<Vec<DictationEntry>>,
+    replay_candidates: std::collections::HashSet<DictationId>,
     recents_failure: Option<RecentsFailure>,
     recents_generation: u64,
     recents_revision: u64,
@@ -339,6 +340,7 @@ impl DictationController {
             last_failure: None,
             shortcut_interrupted: false,
             recents: None,
+            replay_candidates: Default::default(),
             recents_failure: None,
             recents_generation: 0,
             recents_revision: 0,
@@ -487,6 +489,15 @@ impl DictationController {
     /// Recent dictations, newest first; `None` until first read.
     pub fn recents(&self) -> Option<&[DictationEntry]> {
         self.recents.as_deref()
+    }
+
+    pub fn can_retranscribe(&self, entry: &DictationEntry, cx: &App) -> bool {
+        self.replay_candidates.contains(&entry.id)
+            && entry
+                .recording_expiry(self.config(cx).keep_audio, broscribe_core::schema::now())
+                .ok()
+                .flatten()
+                .is_some()
     }
 
     /// Change the identity of row actions when the displayed data changes,
@@ -1577,7 +1588,12 @@ impl DictationController {
         self.recents_generation += 1;
         let generation = self.recents_generation;
         let store = self.store();
-        let read = cx.background_spawn(async move { store.list() });
+        let read = cx.background_spawn(async move {
+            store.list().map(|entries| {
+                let candidates = store.replay_candidates(&entries);
+                (entries, candidates)
+            })
+        });
         cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
@@ -1585,16 +1601,19 @@ impl DictationController {
                     return;
                 }
                 match result {
-                    Ok(mut entries) => {
+                    Ok((mut entries, candidates)) => {
                         entries.truncate(RECENTS_CAP);
-                        if this.recents() != Some(&entries) {
+                        if this.recents() != Some(&entries) || this.replay_candidates != candidates
+                        {
                             this.recents_revision += 1;
                         }
+                        this.replay_candidates = candidates;
                         this.recents = Some(entries);
                         this.recents_failure = None;
                     }
                     Err(error) => {
                         tracing::warn!(code = error.code(), "reading dictation Recent");
+                        this.replay_candidates.clear();
                         this.recents = None;
                         this.recents_failure = Some(match error {
                             broscribe_core::Error::Schema(_) => RecentsFailure::Damaged,

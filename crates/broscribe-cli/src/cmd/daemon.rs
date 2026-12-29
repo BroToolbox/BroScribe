@@ -88,6 +88,7 @@ const SERVICE_CODES: &[&str] = &[
     "dictation_worker_exited",
     "dictation_worker_timeout",
     "dictation_recents_changed",
+    broscribe_core::confirmation::CHANGED_CODE,
     "dictation_history_entry_too_large",
     "already_detected",
     // Integration service failures (`IntegrationError::public`).

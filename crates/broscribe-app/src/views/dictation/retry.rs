@@ -33,11 +33,15 @@ impl Drop for Retry {
     }
 }
 
-fn failure(code: &str) -> Key {
-    match code {
-        "not_found" | "preview_changed" => Key::DictationRetryChanged,
-        "consent_required" | "unsupported" => Key::DictationRetryProvider,
-        _ => Key::DictationRetryFailed,
+fn failure(replay: bool, code: &str) -> Key {
+    match (replay, code) {
+        (false, "not_found" | "preview_changed") => Key::DictationRetryChanged,
+        (false, "consent_required" | "unsupported") => Key::DictationRetryProvider,
+        (false, _) => Key::DictationRetryFailed,
+        (true, "not_found" | "preview_changed") => Key::DictationReplayChanged,
+        (true, "daemon_unavailable" | "helper_outdated") => Key::DictationReplayAgent,
+        (true, "busy" | "recording_active" | "dictation_preempted") => Key::DictationReplayBusy,
+        (true, _) => Key::DictationReplayFailed,
     }
 }
 
@@ -46,9 +50,11 @@ impl DictationView {
         let max = self.state.read(cx).config().dictation.history_max;
         self.on_tab
             && self.controller(cx).is_some_and(|ctl| {
-                ctl.read(cx)
-                    .recents()
-                    .is_some_and(|entries| entries.iter().take(max.into()).any(|row| row == input))
+                let ctl = ctl.read(cx);
+                (input.can_retry_text() || ctl.can_retranscribe(input, cx))
+                    && ctl.recents().is_some_and(|entries| {
+                        entries.iter().take(max.into()).any(|row| row == input)
+                    })
             })
     }
 
@@ -58,7 +64,7 @@ impl DictationView {
             && !matches!(retry.step, Step::Saving)
             && !self.retry_current(&retry.input, cx)
         {
-            self.retry_issue = Some(Key::DictationRetryChanged);
+            self.retry_issue = Some(failure(!retry.input.can_retry_text(), "preview_changed"));
             self.retry = None;
         }
     }
@@ -93,20 +99,22 @@ impl DictationView {
         });
         cx.notify();
         let input = input.clone();
+        let replay = !input.can_retry_text();
         let flag = cancelled.clone();
         let work = cx.background_spawn(async move {
             let args = [
                 "dictate".into(),
                 "recents".into(),
-                "retry".into(),
+                if replay { "retranscribe" } else { "retry" }.into(),
                 input.id.as_str().into(),
                 "--expect-revision".into(),
             ];
+            let failure = |code: &str| failure(replay, code);
             let revision = store
                 .retry_revision(&input)
-                .map_err(|_| Key::DictationRetryFailed)?;
+                .map_err(|error| failure(error.code()))?;
             if flag.load(Ordering::Acquire) {
-                return Err(Key::DictationRetryChanged);
+                return Err(failure("preview_changed"));
             }
             let json = cli
                 .run_blocking_cooperative_stdin(&args, revision.as_bytes(), move |pipe| {
@@ -114,13 +122,20 @@ impl DictationView {
                 })
                 .map_err(|error| failure(&error.code))?;
             let preview: DictationRetryPreview =
-                serde_json::from_value(json).map_err(|_| Key::DictationRetryFailed)?;
-            if store
-                .preview_retry(&input, &preview.after)
-                .map_err(|error| failure(error.code()))?
-                != preview
+                serde_json::from_value(json).map_err(|_| failure("internal"))?;
+            let expected = match (&preview.recognition, replay) {
+                (Some(info), true) => store.preview_recognition(
+                    &input.id,
+                    &preview.after,
+                    info.source_language.clone(),
+                ),
+                (None, false) => store.preview_retry(&input, &preview.after),
+                _ => return Err(failure("preview_changed")),
+            };
+            if expected.map_err(|error| failure(error.code()))? != preview
+                || preview.before != input.text
             {
-                return Err(Key::DictationRetryChanged);
+                return Err(failure("preview_changed"));
             }
             Ok(preview)
         });
@@ -168,7 +183,7 @@ impl DictationView {
         let write = state.cli().spawn(cx.background_executor(), async move {
             store.apply_retry(&preview.id, &preview).map_err(|error| {
                 if error.code() == "preview_changed" {
-                    Key::DictationRetryChanged
+                    failure(preview.recognition.is_some(), error.code())
                 } else {
                     Key::DictationRetrySaveFailed
                 }
@@ -225,6 +240,7 @@ impl DictationView {
             return None;
         }
         let locale = i18n::locale(cx);
+        let replay = !entry.can_retry_text();
         let (label, rewrite_next) = match &entry.stage {
             Some(DictationStage::AwaitingTranslation {
                 target_language,
@@ -243,18 +259,38 @@ impl DictationView {
             Some(DictationStage::AwaitingRewrite) => {
                 (i18n::t_in(locale, Key::DictationRetryRewrite).into(), false)
             }
+            _ if self
+                .controller(cx)
+                .is_some_and(|ctl| ctl.read(cx).can_retranscribe(entry, cx))
+                || self
+                    .retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.input == *entry) =>
+            {
+                (i18n::t_in(locale, Key::DictationReplayAction).into(), false)
+            }
             _ => return None,
         };
         let mut area = kit::stack().w_full().min_w_0().gap(kit::SPACE_2);
         let mut actions = div().flex().flex_wrap().items_center().gap(kit::SPACE_2);
-        let Some(retry) = &self.retry else {
+        // Keep the other rows at their original height so the selected
+        // row and its cancel button stay in view when a preview starts.
+        let Some(retry) = self.retry.as_ref().filter(|retry| retry.input == *entry) else {
             let input = entry.clone();
             return Some(
                 area.child(
                     actions
-                        .child(kit::text_action(
+                        .child(kit::design_button(
                             ("dictation-retry", index),
                             label,
+                            ActionStyle {
+                                variant: ActionVariant::Link,
+                                disabled_reason: self
+                                    .retry
+                                    .as_ref()
+                                    .map(|_| i18n::t_in(locale, Key::DictationRetryBusy).into()),
+                                ..ActionStyle::default()
+                            },
                             cx,
                             move |this, window, cx| {
                                 this.focus.focus(window, cx);
@@ -265,7 +301,14 @@ impl DictationView {
                             text_line(
                                 ("dictation-retry-send", index),
                                 Role::Label,
-                                i18n::t(Key::DictationRetrySend, cx),
+                                i18n::t(
+                                    if replay {
+                                        Key::DictationReplayLocal
+                                    } else {
+                                        Key::DictationRetrySend
+                                    },
+                                    cx,
+                                ),
                             )
                             .min_w_0()
                             .whitespace_normal()
@@ -275,9 +318,6 @@ impl DictationView {
                 ),
             );
         };
-        if retry.input != *entry {
-            return None;
-        }
         let status = ("dictation-retry-status", index);
         let mut dismiss = Key::CommonCancel;
         match &retry.step {
@@ -324,11 +364,18 @@ impl DictationView {
                         cx,
                     ));
                 }
-                if entry.original_text.is_none() {
+                if replay || entry.original_text.is_none() {
                     area = area.child(kit::status_line(
                         ("dictation-retry-no-original", index),
                         StatusKind::Attention,
-                        i18n::t(Key::DictationRetryNoOriginal, cx),
+                        i18n::t(
+                            if replay {
+                                Key::DictationReplayReplace
+                            } else {
+                                Key::DictationRetryNoOriginal
+                            },
+                            cx,
+                        ),
                         cx,
                     ));
                 }

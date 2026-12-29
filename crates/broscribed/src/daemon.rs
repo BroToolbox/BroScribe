@@ -1841,6 +1841,7 @@ impl Daemon {
         match call {
             Call::DictationStart(_)
             | Call::DictationStartTemporary(_)
+            | Call::DictationRetranscribe { .. }
             | Call::DictationFinish { .. }
             | Call::DictationCancel { .. }
             | Call::DictationSetTranslate { .. }
@@ -6488,6 +6489,18 @@ fn dictation_call(
             to_value(
                 &s.dictation
                     .start(id, owner.id, events, params, temporary, || {
+                        s.stopping.load(Ordering::Acquire)
+                            || s.shutdown.is_triggered()
+                            || owner.is_closed()
+                    })?,
+            )
+        }
+        Call::DictationRetranscribe { id, revision } => {
+            let (owner, events) = owner()?;
+            let session = admit_dictation(s, Some(&owner))?;
+            to_value(
+                &s.dictation
+                    .retranscribe(session, owner.id, events, id, revision, || {
                         s.stopping.load(Ordering::Acquire)
                             || s.shutdown.is_triggered()
                             || owner.is_closed()

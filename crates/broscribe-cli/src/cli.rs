@@ -5452,7 +5452,14 @@ pub(crate) enum DictateRecentsCmd {
         #[arg(long, hide = true)]
         expect_revision: bool,
     },
-    /// Save a reviewed retry preview supplied as JSON on stdin.
+    /// Preview a new literal transcription of retained audio with the current local model.
+    Retranscribe {
+        id: String,
+        /// Read the desktop's 64-byte revision on stdin, then cancel on EOF.
+        #[arg(long, hide = true)]
+        expect_revision: bool,
+    },
+    /// Save a reviewed retry or retranscription preview supplied as JSON on stdin.
     ApplyRetry {
         id: String,
         /// Confirm replacement of the saved text.

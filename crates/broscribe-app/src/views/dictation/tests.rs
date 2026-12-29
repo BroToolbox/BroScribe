@@ -1165,6 +1165,79 @@ fn the_tab_loads_the_model_ahead_only_when_a_shortcut_is_on(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn replay_is_local_and_replaces_text_only_after_review(cx: &mut TestAppContext) {
+    use crate::test_support::{app_init_fake, recent_entry, test_paths};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    let mut config = Config::default();
+    quiet(&mut config);
+    config
+        .setup
+        .completed_steps
+        .push(crate::views::setup::ASSISTANT_DONE.into());
+    config.dictation.keep_audio = broscribe_core::dictation_config::DictationAudioRetention::Days3;
+    config.save(&paths.data_dir).unwrap();
+    let store = DictationStore::new(&paths.data_dir);
+    let mut wav = broscribe_core::audio::float_wav_header(4, 16_000).to_vec();
+    wav.extend_from_slice(&0.25f32.to_le_bytes());
+    save_recent(&paths.data_dir, "No audio.", None, None);
+    let entry = recent_entry("Old text.", None, None);
+    let saved = store
+        .append(entry, Some(&wav), chrono::Local::now().fixed_offset())
+        .unwrap();
+    let newer = recent_entry("Another recording.", None, None);
+    store
+        .append(newer, Some(&wav), chrono::Local::now().fixed_offset())
+        .unwrap();
+    let reader = store.clone();
+    let input = saved.clone();
+    let library = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
+    let init = app_init_fake(paths, config, library, move |req, _| {
+        assert_eq!(
+            req.words(),
+            [
+                "dictate",
+                "recents",
+                "retranscribe",
+                input.id.as_str(),
+                "--expect-revision"
+            ]
+        );
+        assert_eq!(
+            req.stdin.unwrap(),
+            reader.retry_revision(&input).unwrap().as_bytes()
+        );
+        Ok(serde_json::to_value(
+            reader
+                .preview_recognition(&input.id, "New text.", None)
+                .unwrap(),
+        )
+        .unwrap())
+    });
+    let state = cx.new(|cx| AppState::new(init, cx));
+    attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    state.update(cx, |s, cx| s.navigate(Route::Dictation, cx));
+    let vcx = mount(&state, cx);
+    assert_eq!(text(vcx, "dictation-retry-1"), "Transcribe again");
+    assert!(!has(vcx, "dictation-retry-2"));
+    assert!(text(vcx, "dictation-retry-send-1").contains("on this device"));
+    let above = bounds_of(vcx, "dictation-retry-0").unwrap();
+    click_id(vcx, "dictation-retry-1");
+    assert_eq!(bounds_of(vcx, "dictation-retry-0"), Some(above));
+    click_id(vcx, "dictation-retry-0");
+    assert_eq!(text(vcx, "dictation-retry-after-1"), "New text.");
+    click_id(vcx, "dictation-retry-cancel-1");
+    assert_eq!(store.get(&saved.id).unwrap().as_ref(), Some(&saved));
+    click_id(vcx, "dictation-retry-1");
+    click_id(vcx, "dictation-retry-apply-1");
+    assert_eq!(text(vcx, "dictation-recent-text-1"), "New text.");
+    let updated = store.get(&saved.id).unwrap().unwrap();
+    assert_eq!(updated.audio_expires_at, saved.audio_expires_at);
+    assert_eq!(updated.text, "New text.");
+    assert!(vcx.update(|_, cx| cx.read_from_clipboard().is_none()));
+}
+
+#[gpui::test]
 fn playing_audio_that_is_gone_says_so(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let state = dictation_state(cx, dir.path(), |config| {
@@ -1182,6 +1255,7 @@ fn playing_audio_that_is_gone_says_so(cx: &mut TestAppContext) {
     std::fs::remove_file(store.audio_path(&saved).unwrap().unwrap()).unwrap();
     attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
     let vcx = mount(&state, cx);
+    assert!(!has(vcx, "dictation-retry-0"));
     assert_eq!(text(vcx, "dictation-recent-play-0"), "Play");
     click_id(vcx, "dictation-recent-play-0");
     assert_eq!(

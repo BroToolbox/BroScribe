@@ -86,7 +86,7 @@ pub enum DictationEvent {
         dictation_id: DictationId,
         entry: Box<DictationEntry>,
     },
-    /// Only on the connection that requested temporary capture. Recovered
+    /// Only on the connection that requested temporary capture or replay. Recovered
     /// results are for manual use and must never trigger automatic paste.
     TemporaryResult {
         dictation_id: DictationId,
@@ -265,7 +265,7 @@ pub struct DictationText {
 }
 
 /// Shared framing bound for the dedicated worker pipe.
-pub const MAX_CAPTURE_SECONDS: u64 = 300;
+pub use broscribe_core::dictation::MAX_CAPTURE_SECONDS;
 
 #[cfg(test)]
 mod tests {

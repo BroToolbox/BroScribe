@@ -270,18 +270,7 @@ pub(crate) fn write_wav(file: &mut std::fs::File, samples: &[f32], rate: u32) ->
     let length = samples.len() as u32 * 4;
     let result = (|| -> std::io::Result<()> {
         let mut out = std::io::BufWriter::new(file);
-        out.write_all(b"RIFF")?;
-        out.write_all(&(length + 36).to_le_bytes())?;
-        out.write_all(b"WAVEfmt ")?;
-        out.write_all(&16u32.to_le_bytes())?;
-        out.write_all(&3u16.to_le_bytes())?;
-        out.write_all(&1u16.to_le_bytes())?;
-        out.write_all(&rate.to_le_bytes())?;
-        out.write_all(&(rate * 4).to_le_bytes())?;
-        out.write_all(&4u16.to_le_bytes())?;
-        out.write_all(&32u16.to_le_bytes())?;
-        out.write_all(b"data")?;
-        out.write_all(&length.to_le_bytes())?;
+        out.write_all(&broscribe_core::audio::float_wav_header(length, rate))?;
         for sample in samples {
             out.write_all(&sample.to_le_bytes())?;
         }

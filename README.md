@@ -218,6 +218,12 @@ Retrying sends the saved text to an approved provider. Compare the preview
 with the saved version, then keep or replace it. If both steps were pending,
 save the translation first and review the rewrite separately.
 
+If you chose to keep the recording, select **Dictation → Recent →
+Transcribe again** before the audio expires. BroScribe uses the current
+local speech model and language. It skips cleanup, translation and rewriting.
+Compare both versions before replacing the saved text. Cancelling leaves the
+history unchanged. Transcribing again never extends the recording's lifetime.
+
 ## Command line and AI tools
 
 ```sh
