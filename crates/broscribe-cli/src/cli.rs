@@ -5443,8 +5443,15 @@ pub(crate) enum DictateCmd {
 pub(crate) enum DictateRecentsCmd {
     /// List saved dictations, newest first.
     List,
+    /// Print just the last completed shortcut text delivered to a known app.
+    Last,
     /// Send saved text to an approved provider to preview a pending translation or rewrite.
-    Retry { id: String },
+    Retry {
+        id: String,
+        /// Read the desktop's 64-byte revision on stdin, then cancel on EOF.
+        #[arg(long, hide = true)]
+        expect_revision: bool,
+    },
     /// Save a reviewed retry preview supplied as JSON on stdin.
     ApplyRetry {
         id: String,

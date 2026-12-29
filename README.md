@@ -193,6 +193,31 @@ each platform, and [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the
 tests. On first launch, a setup assistant walks you through recording permissions,
 downloading the local speech models and recording your voice.
 
+## Recover a dictation
+
+Set a shortcut in **Settings → Dictation → Shortcuts**. Use it while
+another app is in front. To copy the last result again, open BroScribe's
+status menu and choose **Copy last delivered dictation**. This only copies
+the text. You decide where to paste it. A clipboard manager may keep a copy.
+
+On macOS, use the menu bar icon. If it is hidden, turn on **Settings →
+General → Show BroScribe in the menu bar**. On Windows, look in the
+notification area, including hidden icons. On Linux, the menu action
+requires X11 and a desktop that shows tray menus. On Wayland or without
+a tray, use **Dictation → Recent → Copy** on the result you want.
+
+Run `broscribe dictate recents last` to print the text in a terminal.
+The menu and command select the newest finished dictation that BroScribe
+copied or pasted with a known target app. They skip tests, temporary
+dictations and results that were only saved. Wayland shortcuts cannot
+identify the target app, so the command may print a result from an earlier
+session. If the menu selection changed, reopen the menu and choose again.
+
+For an interrupted translation or rewrite, open **Dictation → Recent**.
+Retrying sends the saved text to an approved provider. Compare the preview
+with the saved version, then keep or replace it. If both steps were pending,
+save the translation first and review the rewrite separately.
+
 ## Command line and AI tools
 
 ```sh

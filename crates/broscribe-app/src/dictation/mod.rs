@@ -37,9 +37,7 @@ use self::link::{DictationLink, LinkCommand, LinkEvent, LinkSession};
 use crate::state::AppState;
 use crate::views::dictation::permissions::PermissionBar;
 
-/// What a dictation started from the app itself saves as its target, so
-/// Recents can say where it came from. Nothing is pasted into BroScribe.
-pub const TEST_TARGET: &str = "BroScribe";
+pub use broscribe_core::dictation::{INTERNAL_TARGET, TEST_TARGET};
 /// Audio level steps the popup draws; levels between steps repaint nothing.
 pub const LEVEL_STEPS: u8 = 6;
 /// How long a finished dictation's result stays in the popup.
@@ -268,6 +266,7 @@ pub struct DictationController {
     recents: Option<Vec<DictationEntry>>,
     recents_failure: Option<RecentsFailure>,
     recents_generation: u64,
+    recents_revision: u64,
     fresh: Option<DictationId>,
     recent_issue: Option<RecentIssue>,
     popup: Option<crate::views::dictation::popup::PopupWindow>,
@@ -342,6 +341,7 @@ impl DictationController {
             recents: None,
             recents_failure: None,
             recents_generation: 0,
+            recents_revision: 0,
             fresh: None,
             recent_issue: None,
             popup: None,
@@ -487,6 +487,12 @@ impl DictationController {
     /// Recent dictations, newest first; `None` until first read.
     pub fn recents(&self) -> Option<&[DictationEntry]> {
         self.recents.as_deref()
+    }
+
+    /// Change the identity of row actions when the displayed data changes,
+    /// independently of when a background read started.
+    pub fn recents_revision(&self) -> u64 {
+        self.recents_revision
     }
 
     /// Why the last read of Recent failed; [`Self::recents`] is then `None`.
@@ -812,7 +818,13 @@ impl DictationController {
         let target_app = match origin {
             Origin::Test => Some(TEST_TARGET.to_owned()),
             Origin::Temporary(_) => None,
-            Origin::Shortcut(_) => target.as_ref().map(|target| target.app_name.clone()),
+            Origin::Shortcut(_) => target.as_ref().map(|target| {
+                if target.pid == std::process::id() {
+                    INTERNAL_TARGET.to_owned()
+                } else {
+                    target.app_name.clone()
+                }
+            }),
         };
         self.session = Some(Session {
             serial,
@@ -1545,6 +1557,21 @@ impl DictationController {
         DictationStore::new(&self.data_dir)
     }
 
+    /// Publish a confirmed edit before another refresh can supersede its
+    /// readback. Never revive a removed row or overwrite a newer revision.
+    pub(crate) fn retry_saved(
+        &mut self,
+        before: &DictationEntry,
+        saved: DictationEntry,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row) = self.recents.iter_mut().flatten().find(|row| *row == before) {
+            *row = saved;
+            self.recents_revision += 1;
+            cx.notify();
+        }
+    }
+
     /// Reads Recent from the profile's files (works without the agent).
     pub fn refresh_recents(&mut self, cx: &mut Context<Self>) {
         self.recents_generation += 1;
@@ -1560,6 +1587,9 @@ impl DictationController {
                 match result {
                     Ok(mut entries) => {
                         entries.truncate(RECENTS_CAP);
+                        if this.recents() != Some(&entries) {
+                            this.recents_revision += 1;
+                        }
                         this.recents = Some(entries);
                         this.recents_failure = None;
                     }
@@ -1596,6 +1626,7 @@ impl DictationController {
         let store = self.store();
         if let Some(recents) = &mut self.recents {
             recents.retain(|entry| entry.id != id);
+            self.recents_revision += 1;
             cx.notify();
         }
         let remove = cx.background_spawn(async move { store.remove(&id) });

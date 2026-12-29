@@ -10599,12 +10599,38 @@ fn pending_rewrite(f: &Fixture) -> broscribe_core::dictation::DictationEntry {
 }
 
 #[test]
+fn last_dictation_prints_only_delivered_text_or_fails_without_output() {
+    use broscribe_core::dictation::*;
+    let f = Fixture::new();
+    let store = DictationStore::new(&f.data_dir());
+    let args = ["dictate", "recents", "last"];
+    let mut entry = pending_rewrite(&f);
+    let (code, out, _) = f.run(&args);
+    assert_ne!(code, 0);
+    assert!(out.is_empty());
+    entry.id = DictationId::generate();
+    entry.target_app = Some("Example Editor".into());
+    entry.stage = Some(DictationStage::Finished);
+    entry.outcome = DictationDeliveryRecord::Pasted;
+    store
+        .append(entry.clone(), None, broscribe_core::schema::now())
+        .unwrap();
+    assert_eq!(f.run(&args).1, entry.text);
+    assert_eq!(
+        f.json(&args),
+        serde_json::json!({"id":entry.id,"text":entry.text})
+    );
+}
+
+#[test]
 fn dictation_retry_rewrites_only_the_translation_and_waits_for_confirmation() {
     use broscribe_core::dictation::DictationStore;
     let f = Fixture::new();
     let input = pending_rewrite(&f);
     let store = DictationStore::new(&f.data_dir());
     let id = input.id.as_str();
+    let (_, unapproved) = json_fail(&f, &["dictate", "recents", "retry", id]);
+    assert_eq!(unapproved["error"]["code"], "consent_required");
     let content = serde_json::json!({"text":"Bonjour à tous."}).to_string();
     let (port, server) = serve_once(
         serde_json::json!({
@@ -10613,7 +10639,17 @@ fn dictation_retry_rewrites_only_the_translation_and_waits_for_confirmation() {
         .to_string(),
     );
     enable_http(&f, "openai-http", port);
-    let preview = f.json(&["dictate", "recents", "retry", id]);
+    let args = ["dictate", "recents", "retry", id, "--expect-revision"];
+    let expect_changed = |revision: &str| {
+        let (code, out, err) = f.run_stdin(&[&["--json"][..], &args].concat(), revision);
+        assert_ne!(code, 0);
+        assert!(format!("{out}{err}").contains("preview_changed"));
+    };
+    let mut stale = input.clone();
+    stale.text = "Earlier version.".into();
+    expect_changed(&store.retry_revision(&stale).unwrap());
+    let revision = store.retry_revision(&input).unwrap();
+    let preview = f.json_stdin(&args, &revision);
     let request = server.join().unwrap();
     let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
     let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"]
@@ -10635,6 +10671,71 @@ fn dictation_retry_rewrites_only_the_translation_and_waits_for_confirmation() {
     assert_eq!(saved["stage"]["kind"], "finished");
     assert_eq!(saved["ai_rewritten"], true);
     assert_ne!(f.run_stdin(&apply, &json).0, 0);
+    expect_changed(&revision);
+    store.remove(&input.id).unwrap();
+    expect_changed(&revision);
+}
+
+#[cfg(unix)]
+#[test]
+fn dictation_retry_eof_stops_the_provider_and_removes_its_private_prompt() {
+    use broscribe_core::dictation::DictationStore;
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let f = Fixture::new();
+    let input = pending_rewrite(&f);
+    let store = DictationStore::new(&f.data_dir());
+    f.json(&["providers", "enable", "grok-cli", "--accept"]);
+    // Signal only once the provider has received a real, file-backed request.
+    let dir = f.tmp.path();
+    broscribe_platform::fakes::write_script(
+        &dir.join("grok"),
+        r#"#!/bin/sh
+case "$1" in
+    --version) echo '1.0.77' ;;
+    --help) printf '  %s\n' --prompt-file --output-format --json-schema --tools --disable-web-search --no-subagents --no-plan ;;
+    --prompt-file) test -s "$2" && echo "$2" > "$0.ready" && exec /bin/sleep 30 ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_broscribe"))
+        .env("BROSCRIBE_DATA_DIR", f.data_dir())
+        .env("PATH", dir)
+        .env("TMPDIR", dir)
+        .arg("--library")
+        .arg(f.lib())
+        .args([
+            "--json",
+            "dictate",
+            "recents",
+            "retry",
+            input.id.as_str(),
+            "--expect-revision",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(store.retry_revision(&input).unwrap().as_bytes())
+        .unwrap();
+    let ready = dir.join("grok.ready");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !ready.metadata().is_ok_and(|m| m.len() > 0)
+        && child.try_wait().unwrap().is_none()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(pipe);
+    let output = child.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["error"]["code"], "interrupted", "{reply}");
+    let prompt = std::fs::read_to_string(ready).unwrap();
+    assert!(!prompt.trim().is_empty() && !Path::new(prompt.trim()).exists());
+    assert_eq!(store.get(&input.id).unwrap().as_ref(), Some(&input));
 }
 
 #[test]

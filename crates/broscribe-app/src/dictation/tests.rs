@@ -297,6 +297,22 @@ fn copy_only_and_our_own_window_never_paste_or_press_enter(cx: &mut TestAppConte
         }
         fakes.monitor.emit(HotkeyAction::Toggle);
         cx.run_until_parked();
+        assert_eq!(
+            fakes
+                .link
+                .starts
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .target_app
+                .as_deref(),
+            Some(if own {
+                INTERNAL_TARGET
+            } else {
+                "Example Notes"
+            })
+        );
         started(&fakes, cx);
         let saved = entry(&data_dir, "Synthetic copy.");
         send(

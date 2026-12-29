@@ -173,7 +173,7 @@ flowchart LR
 - **Main window navigation (DS-3).** On desktop (`65.0 rem` or wider), the 14.5 rem left sidebar sits beside an inset rounded `<main>` card containing the page header toolbar, `app-banners` (for notifications, disk pressure, updates, index status, and recording recovery/failures when the sidebar does not host inline cards), and page content. The sidebar opens with the BroScribe waveform and name (clearing macOS traffic lights with a top drag strip in windowed `Full`, `Rail` (`min 88px` on macOS), and overlay modes while keeping native `TitleBar` top strips in `Hidden` and `Identify`), followed by the Record slot (`Record` or live elapsed pill, hosting inline agent-down and start-failure cards when docked in Full mode), 9 navigation destinations across three visual groups (`Today`, `Meetings` with optional library count, `Review` with amber actionable count, `Actions`, `People`; `Capture`: `Live`, `Transcribe a file`, `Dictation`; `System`: `Activity` via leaf `SidebarActivity`), and footer stops for conditional `Finish setup` (`{completed}/{total}`) and `Settings`. Below `65.0 rem` the docked sidebar collapses to a 3.75 rem icon rail (retaining `PaneLayout`'s own `47.5` / `62.5 rem` split threshold) and the expand control or menu toggle opens the Full sidebar as a 14.5 rem overlay (Escape or clicking past 14.5 rem closes it); hiding it moves the sidebar toggle into `<main>`'s header toolbar alongside Back, Forward, page title, compact/inline Search, and the non-macOS Main menu. Tab visits `<main>` toolbar, sidebar, `app-banners`, and content in that order. Arrow keys, Home, and End rove across the 9 sidebar items; `Finish setup` and `Settings` remain separate footer Tab stops; F6 and Shift+F6 cycle the visible areas. Native layout, screen-reader behaviour and focus remain *verify*.
 - **Routes and history.** The shell has Today, Meetings, Meeting by ID, People with an optional person ID, Review, Identify with an optional meeting ID, Search with a query, Actions, Activity, Live, Import and Dictation. The People link to show all meetings for one person still opens Meetings with that person's filter. The meeting opens as a full page. The same meeting list stays in memory and Back restores its filter, selected row and scroll position. After deletion the list selects a neighbour where available. People opens the selected contact on its own page at every width. Back and Forward keep up to 50 entries each. Global Search has its own page, and its query stays in session history. Today is the default for a new profile; saved Today, Meetings, People, Review and Actions sections reopen on launch when available, while Search, Activity, Live, Import and Dictation reopen as Today.
 - **Menus and shortcuts.** macOS has BroScribe, File, Edit, View, Go, Meeting, Recording, Window and Help menus. Windows and Linux open the toolbar’s **Main menu** with the Menu button or F10. Both use the same command definitions, and the native menu, F10 menu, tooltips and Keyboard shortcuts dialog take their accelerators from the app keymap. Go and ⌘1–⌘8 / Ctrl+1–8 address Today, Meetings, Review, Actions, People, Live, Dictation and Activity in that order. Space and Shift+Left/Right for meeting playback stay in the GPUI key context, which gives text fields and speaker samples priority. The corresponding macOS Meeting menu items invoke playback without AppKit key equivalents. The native View and Go items follow sidebar visibility, full screen, history and the key window. File holds Import, Search Meetings, Export Meeting and Close. A currently available update is shown in navigation menus and the status menu while idle. The update pane owns checks and installation. The Recording groups take pending auto-stop decisions and Record or Ignore prompts from the same snapshot builder. Meeting commands identify the view shown when the menu was built. Named Undo and Redo items identify the exact history step. Native Play and Pause keep their displayed intent if playback changes before activation. Edit follows the key window. Native Copy uses the transcript row focused when invoked, so moving between rows leaves the menu bar in place. The in-window menu captures the row when it opens. The app replaces the native menu only when its visible items or captured command targets change, and releases retired targets. GPUI’s macOS backend (`MacPlatform::set_menus`, `set_dock_menu` and `create_menu_item`) still accumulates action entries on each real replacement for the life of the process. Changing how a saved recording is kept also checks the recording shown at that point. A stale selection reports the changed target where the person needs to reopen the menu. Settings and other general commands remain available through recording and transcript changes. Native menu layouts, accelerators and focus remain *verify*.
-- **Status menu.** The menu-bar item and tray share one set of groups for recording, pending Record or Ignore prompts, main-window and Review queue navigation, Settings, About, updates and Quit. The recording caption includes the meeting title or app when known. Capture controls (Start, Pause, Add bookmark, Stop and save) remain in place across idle, recording and paused states. Pause becomes Resume. Add bookmark marks the moment without opening a window; it has no system-wide shortcut. Menu Pause, Resume, Stop and Bookmark bind to the active session and the app's generation for its capture status. The generation changes at session or status transitions and when the agent reconnects. Stop and save has no keyboard shortcut on any platform. Open BroScribe and Window › BroScribe restore the current main-window route. The status item and its clicks run on GPUI's foreground loop and change only when their displayed state changes.
+- **Status menu.** The menu-bar item and tray share one set of groups for recording, pending Record or Ignore prompts, main-window and Review queue navigation, copying the last delivered dictation when available, Settings, About, updates and Quit. The recording caption includes the meeting title or app when known. Capture controls (Start, Pause, Add bookmark, Stop and save) remain in place across idle, recording and paused states. Pause becomes Resume. Add bookmark marks the moment without opening a window; it has no system-wide shortcut. Menu Pause, Resume, Stop and Bookmark bind to the active session and the app's generation for its capture status. The generation changes at session or status transitions and when the agent reconnects. Stop and save has no keyboard shortcut on any platform. Open BroScribe and Window › BroScribe restore the current main-window route. The status item and its clicks run on GPUI's foreground loop and change only when their displayed state changes.
 - **Dock menu and jump list.** The menu offers Start recording while idle or Stop and save recording during an active or paused session. Show recording controls and Review queue stay available when the agent is disconnected. Changes to the displayed recording state rebuild the menu. macOS uses GPUI's Dock menu. Its native click dispatch with no key window remains *verify*. Windows uses the same command model and publishes tasks under its taskbar identity. Each link carries a command word through the app's single-instance channel and preserves explicit data and library folders. Recording links also carry an opaque generation for their displayed target. A replaced menu, an earlier app process or a legacy link without that generation cannot act on a current recording. When a Windows Start recording task launches a new app process, the app binds Start to the connected agent's current idle state. A forwarded task and every Stop still require the displayed generation. Native Windows taskbar registration and task activation remain *verify*.
 - **Menu bar presence.** In macOS General settings, Show BroScribe in the menu bar writes `[app] show_status_item`, on by default. Turning it off drops the status item and keeps the Dock icon through regular activation policy. The Dock can reopen the main window and its Settings. Recording state remains available in the main sidebar (or compact Identify bar) and Recording controls. A pending Record or Ignore ask temporarily brings the status item and its prompt badge back. CLI parity is `broscribe app status-item on|off|status --json`. Native status item and Dock appearance remain *verify*.
 - **Closing a window.** File › Close, the Close Window shortcut and the window controls use the same close checks. With a dialog open, Close runs the dialog's Cancel action when dismissal is allowed. The main window asks before discarding unsaved People edits. If a People save is in progress, it asks the person to try closing again once the save finishes. Settings asks about unsaved summary instructions and template edits, and stays open while uninstalling. Setup asks before discarding a voice clip and saves the deferral before closing. Recording controls asks before discarding unsent notes, tags, participant searches or title edits. Closing returns the overlay's keyboard focus and leaves capture running. Native window and menu dispatch remain *verify*.
@@ -1351,9 +1351,20 @@ The CLI checks the saved entry, history limit and provider approval before
 each send. It checks the entry again when the result arrives. A partial
 preview, a finished result or an unknown stage cannot be retried.
 
-The user reviews both texts before saving. Confirmation binds the profile,
-the entire saved entry and the proposed text. Under the history lock,
-the CLI rejects a stale proposal and updates a matching entry in place.
+In Dictation → Recent, only a pending step offers a retry. The action
+explains that an approved provider receives the saved text. The app passes
+the displayed entry's revision on stdin so a change to that entry cannot
+silently switch the requested step. The app keeps stdin open after the
+64-byte revision. Cancelling or leaving the tab closes the pipe so the CLI
+can stop a local provider process and remove its temporary files. This
+cannot recall text a provider has already received. The user can compare
+the saved and proposed texts before choosing which one to keep. Leaving
+the tab drops an unconfirmed preview. A confirmed save can finish after
+the tab closes.
+
+Confirmation binds the profile, the entire saved entry and the proposed
+text. Under the history lock, both the app and the CLI reject a stale
+proposal and update a matching entry in place.
 It preserves the original, creation time, ordering and audio expiry.
 If rewriting was requested after translation, confirming the translation
 leaves rewriting pending for a separate review. A retry never pastes text.
@@ -2066,11 +2077,31 @@ where supported and while the permission is still needed for paste.
 `broscribe dictate recents list|delete <id>|clear` accesses the profile history.
 `list` reads the saved file directly, as the app does, so it works without the
 agent. `delete` and `clear` go through the agent.
+`broscribe dictate recents last` prints only the text, without an added
+newline. JSON contains the ID and text. It uses the same selection as
+**Copy last delivered dictation** in the status menu. Within the current
+profile's history cap, take the newest finished, nonblank result recorded
+as pasted or copied for an identified app other than BroScribe. Unknown
+stages, tests, pending steps and saved-only results (including confirmed
+retries) remain outside this shortcut. Users can copy a saved result
+explicitly in Recent. The menu exposes only a fixed label and a revision
+number. A click checks that revision against the current list and rereads
+the selection under the history lock. A mismatch leaves the clipboard
+alone and asks the user to reopen the menu. The action never pastes or
+sends a key.
+
+On Linux, only X11 offers the menu action. A tray click cannot provide
+the focused window and input event GPUI needs to set the Wayland clipboard.
+Use Copy on a row in Recent instead. The CLI can still print a qualifying
+entry from an earlier session.
+
 `broscribe dictate recents retry <id>` prints a JSON preview with
 `before` and `after`. Review the changes, then supply that complete JSON
 on standard input to `broscribe dictate recents apply-retry <id> --yes`
-to save the result. Both commands work without the agent. MCP exposes
-only dictation status.
+to save the result. The first Ctrl+C requests cancellation and lets the CLI
+clean up a local provider's temporary files. A second Ctrl+C forces an exit
+and can interrupt cleanup. Both commands work without the agent. MCP
+exposes only dictation status.
 `broscribe settings dictation-retention [show|set [--history-max <n>]
 [--keep-audio never|days3|weeks2|months3] [--yes]]` reads or changes the two
 Recent settings of Settings › Dictation. When `set` would remove saved

@@ -1,6 +1,6 @@
 //! The starting connection owns capture and receives the private result.
 
-use std::io::{ErrorKind, IsTerminal};
+use std::io::{ErrorKind, IsTerminal, Read as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -48,6 +48,18 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
         DictateCmd::Warmup => Call::DictationWarmup,
         DictateCmd::Unload => Call::DictationUnload,
         DictateCmd::Recents {
+            action: DictateRecentsCmd::Last,
+        } => {
+            let entry = DictationStore::new(ctx.data_dir())
+                .last_delivered()?
+                .ok_or_else(|| Error::NotFound("No delivered dictation is available.".into()))?
+                .entry;
+            return ctx.emit(
+                serde_json::json!({"id": entry.id, "text": entry.text}),
+                |out| write!(out, "{}", entry.text),
+            );
+        }
+        DictateCmd::Recents {
             action: DictateRecentsCmd::List,
         } => {
             // From the profile's files, as the app: it works without the agent.
@@ -69,11 +81,41 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
             });
         }
         DictateCmd::Recents {
-            action: DictateRecentsCmd::Retry { id },
+            action:
+                DictateRecentsCmd::Retry {
+                    id,
+                    expect_revision,
+                },
         } => {
+            let cancel = ctx.request_cancel.clone().unwrap_or_default();
+            let revision = if !expect_revision {
+                None
+            } else if ctx.request_input.is_some() || ctx.request_cancel.is_some() {
+                Some(ctx.input_bytes("saved dictation revision", 64)?)
+            } else {
+                // The desktop keeps this pipe open until it discards the
+                // preview. Wait for the revision only, never for EOF.
+                let mut bytes = vec![0; 64];
+                std::io::stdin()
+                    .read_exact(&mut bytes)
+                    .map_err(|e| Error::io("reading the saved dictation revision", e))?;
+                super::models::watch_pull_stdin(cancel.clone(), None);
+                Some(bytes)
+            };
+            // A provider can own a separate process group. Give it the same
+            // cleanup path on a terminal interrupt as on desktop cancellation.
+            if ctx.env_selectors == crate::EnvSelectors::Process && ctx.request_cancel.is_none() {
+                super::enrich::watch_interrupts(
+                    cancel.clone(),
+                    "Stopping the dictation retry. Press Ctrl-C again to quit immediately.",
+                    ctx.background_notes(),
+                );
+            }
             let preview = broscribe_pipeline::dictation::retry(
                 ctx.data_dir(),
                 &DictationId::parse(&id)?,
+                revision.as_deref(),
+                &cancel,
                 ctx.deps.secrets.as_ref(),
                 &ctx.deps.execution,
             )?;
