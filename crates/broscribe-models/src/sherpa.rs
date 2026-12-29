@@ -577,7 +577,7 @@ impl SherpaVad {
         }
         let max_len = (MAX_SEGMENT_S * f64::from(SAMPLE_RATE)) as usize;
         let sr = f64::from(SAMPLE_RATE);
-        split_long(samples_16k, &spans, max_len, FRAME)
+        split_long(samples_16k, &spans, max_len, FRAME, pad)
             .into_iter()
             .map(|(s, e)| SpeechSegment {
                 start_s: s as f64 / sr,
@@ -621,22 +621,27 @@ pub(crate) fn pad_and_merge(
 /// Splits every span longer than `max_len` samples at the centre of its
 /// quietest `frame`-sample frame (frames aligned to the span start, the first
 /// frame excluded; ties go to the later frame, giving longer pieces),
-/// repeating until every piece fits.
+/// repeating until every piece fits. Keep the cut outside the padded edges
+/// so a silent margin cannot become a separate recognition request.
 pub(crate) fn split_long(
     samples: &[f32],
     spans: &[(usize, usize)],
     max_len: usize,
     frame: usize,
+    pad: usize,
 ) -> Vec<(usize, usize)> {
     let (max_len, frame) = (max_len.max(1), frame.max(1));
+    let guard = pad.min(max_len / 2);
+    let first_frame = guard.div_ceil(frame).max(1) * frame;
     let mut out = Vec::with_capacity(spans.len());
     for &(start, end) in spans {
         let end = end.min(samples.len());
         let mut cur = start;
         while end.saturating_sub(cur) > max_len {
             let mut best: Option<(f64, usize)> = None;
-            let mut f = cur + frame;
-            while f + frame <= cur + max_len {
+            let mut f = cur + first_frame;
+            let limit = (cur + max_len).min(end - guard);
+            while f + frame <= limit {
                 let energy: f64 = samples[f..f + frame]
                     .iter()
                     .map(|&x| {
@@ -956,12 +961,26 @@ mod tests {
         // 100 frames of 10 samples; frame 37 is silent.
         let mut samples = vec![0.5f32; 1_000];
         samples[370..380].fill(0.0);
-        let out = split_long(&samples, &[(0, 1_000)], 700, 10);
+        let out = split_long(&samples, &[(0, 1_000)], 700, 10, 0);
         assert_eq!(out, [(0, 375), (375, 1_000)]);
         // Short spans pass through; ends are clamped to the input.
         assert_eq!(
-            split_long(&samples, &[(5, 50), (900, 2_000)], 700, 10),
+            split_long(&samples, &[(5, 50), (900, 2_000)], 700, 10, 0),
             [(5, 50), (900, 1_000)]
+        );
+    }
+
+    #[test]
+    fn long_speech_splits_at_an_interior_pause_instead_of_silent_padding() {
+        let mut samples = vec![0.5f32; 730];
+        samples[..60].fill(0.0);
+        samples[670..].fill(0.0);
+        samples[370..380].fill(0.01);
+        let spans = pad_and_merge([(60, 350), (390, 670)], 60, samples.len());
+        assert_eq!(spans, [(0, 730)]);
+        assert_eq!(
+            split_long(&samples, &spans, 700, 10, 60),
+            [(0, 375), (375, 730)]
         );
     }
 
@@ -972,14 +991,14 @@ mod tests {
         samples[10] = f32::NAN;
         samples[11] = f32::INFINITY;
         samples[370..380].fill(0.0);
-        let out = split_long(&samples, &[(0, 1_000)], 700, 10);
+        let out = split_long(&samples, &[(0, 1_000)], 700, 10, 0);
         assert_eq!(out, [(0, 375), (375, 1_000)]);
     }
 
     #[test]
     fn split_long_handles_many_pieces() {
         let samples = vec![0.1f32; 10_000];
-        let out = split_long(&samples, &[(100, 10_000)], 1_000, 16);
+        let out = split_long(&samples, &[(100, 10_000)], 1_000, 16, 0);
         assert!(out.len() >= 10);
         assert_eq!(out.first().unwrap().0, 100);
         assert_eq!(out.last().unwrap().1, 10_000);

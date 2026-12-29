@@ -141,7 +141,7 @@ impl Vad for WebRtcVad {
 
         let max_len = ((self.max_speech_s.min(MAX_SEGMENT_S)) * f64::from(SAMPLE_RATE)) as usize;
         let sr = f64::from(SAMPLE_RATE);
-        Ok(split_long(samples_16k, &merged, max_len, SPLIT_FRAME)
+        Ok(split_long(samples_16k, &merged, max_len, SPLIT_FRAME, 0)
             .into_iter()
             .map(|(start, end)| SpeechSegment {
                 start_s: start as f64 / sr,
