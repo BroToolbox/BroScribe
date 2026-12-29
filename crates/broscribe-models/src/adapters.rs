@@ -11,13 +11,36 @@ pub struct SpeechSegment {
     pub end_s: f64,
 }
 
+/// Recognition regions and, when context was added, the original ordered,
+/// half-open sample ranges. A later cut can isolate a stretch of context.
+#[derive(Default)]
+pub struct OfflineSpeech {
+    pub regions: Vec<SpeechSegment>,
+    pub detected_samples: Option<Vec<(usize, usize)>>,
+}
+
+impl OfflineSpeech {
+    pub fn unpadded(regions: Vec<SpeechSegment>) -> Self {
+        Self {
+            regions,
+            detected_samples: None,
+        }
+    }
+}
+
 pub trait Vad {
     /// Speech regions of the whole input (stateful runtimes are reset per call).
     fn segments(&mut self, samples_16k: &[f32]) -> Result<Vec<SpeechSegment>>;
 
     /// Final transcription can include extra context around speech without
     /// delaying the live worker's decision that a phrase has ended.
-    fn offline_segments(&mut self, samples_16k: &[f32]) -> Result<Vec<SpeechSegment>> {
+    fn offline_segments(&mut self, samples_16k: &[f32]) -> Result<OfflineSpeech> {
+        self.segments(samples_16k).map(OfflineSpeech::unpadded)
+    }
+
+    /// Regions used to measure a single voice. Detectors that add context
+    /// even to live segments must omit it here.
+    fn voice_segments(&mut self, samples_16k: &[f32]) -> Result<Vec<SpeechSegment>> {
         self.segments(samples_16k)
     }
 }

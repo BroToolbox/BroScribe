@@ -82,7 +82,7 @@ fn one_voice_turns(
 ) -> Result<(Vec<analyze::AsrRegion>, Vec<Turn>)> {
     // Here ASR boundaries double as voice evidence. Context would count
     // silence as talk time and could qualify a short reply for embedding.
-    let speech = vad.segments(samples)?;
+    let speech = broscribe_models::OfflineSpeech::unpadded(vad.voice_segments(samples)?);
     let regions = analyze::transcribe_segments(samples, speech, asr, languages, progress)?;
     let id = SpeakerId::new(1)?;
     let turns = regions
@@ -1244,16 +1244,13 @@ mod participant_tests {
         struct ShortReply;
         impl Vad for ShortReply {
             fn segments(&mut self, _: &[f32]) -> Result<Vec<SpeechSegment>> {
+                panic!("recognition padding must not count towards voice evidence")
+            }
+
+            fn voice_segments(&mut self, _: &[f32]) -> Result<Vec<SpeechSegment>> {
                 Ok(vec![SpeechSegment {
                     start_s: 0.5,
                     end_s: 1.125,
-                }])
-            }
-
-            fn offline_segments(&mut self, _: &[f32]) -> Result<Vec<SpeechSegment>> {
-                Ok(vec![SpeechSegment {
-                    start_s: 0.0,
-                    end_s: 1.625,
                 }])
             }
         }

@@ -9,8 +9,8 @@ use broscribe_core::{Error, Result};
 use sherpa_onnx as so;
 
 use crate::adapters::{
-    Asr, AsrOutput, AsrToken, DiarSegment, Diarizer, ModelProvider, ModelSet, SpeakerEmbedder,
-    SpeechSegment, Vad, l2_normalize,
+    Asr, AsrOutput, AsrToken, DiarSegment, Diarizer, ModelProvider, ModelSet, OfflineSpeech,
+    SpeakerEmbedder, SpeechSegment, Vad, l2_normalize,
 };
 use crate::registry::{ModelEntry, Registry, Role};
 use crate::store::{Health, ModelStore};
@@ -555,9 +555,9 @@ impl SherpaVad {
         }
     }
 
-    fn detect(&mut self, samples_16k: &[f32], pad: usize) -> Vec<SpeechSegment> {
+    fn detect(&mut self, samples_16k: &[f32], pad: usize) -> OfflineSpeech {
         if samples_16k.is_empty() {
-            return Vec::new();
+            return OfflineSpeech::default();
         }
         self.vad.clear();
         self.vad.reset();
@@ -572,27 +572,35 @@ impl SherpaVad {
         self.vad.flush();
         self.drain(&mut spans, total);
         self.vad.reset();
-        if pad > 0 {
-            spans = pad_and_merge(spans, pad, total);
-        }
+        let padded = (pad > 0).then(|| pad_and_merge(spans.iter().copied(), pad, total));
         let max_len = (MAX_SEGMENT_S * f64::from(SAMPLE_RATE)) as usize;
         let sr = f64::from(SAMPLE_RATE);
-        split_long(samples_16k, &spans, max_len, FRAME, pad)
-            .into_iter()
-            .map(|(s, e)| SpeechSegment {
-                start_s: s as f64 / sr,
-                end_s: e as f64 / sr,
-            })
-            .collect()
+        let regions = split_long(
+            samples_16k,
+            padded.as_ref().unwrap_or(&spans),
+            max_len,
+            FRAME,
+            pad,
+        )
+        .into_iter()
+        .map(|(s, e)| SpeechSegment {
+            start_s: s as f64 / sr,
+            end_s: e as f64 / sr,
+        })
+        .collect();
+        OfflineSpeech {
+            regions,
+            detected_samples: padded.map(|_| spans),
+        }
     }
 }
 
 impl Vad for SherpaVad {
     fn segments(&mut self, samples_16k: &[f32]) -> Result<Vec<SpeechSegment>> {
-        Ok(self.detect(samples_16k, 0))
+        Ok(self.detect(samples_16k, 0).regions)
     }
 
-    fn offline_segments(&mut self, samples_16k: &[f32]) -> Result<Vec<SpeechSegment>> {
+    fn offline_segments(&mut self, samples_16k: &[f32]) -> Result<OfflineSpeech> {
         Ok(self.detect(samples_16k, self.offline_pad))
     }
 }
@@ -1525,6 +1533,9 @@ archive = false
             );
             // Offline padding must not leak into live endpointing.
             let offline = vad.offline_segments(&audio).unwrap();
+            let detected = offline.detected_samples.unwrap();
+            assert_eq!(detected[0].0 as f64 / 16_000.0, segs[0].start_s);
+            let offline = offline.regions;
             assert!((segs[0].start_s - offline[0].start_s - 0.5).abs() < 1e-6);
             assert!(
                 offline
