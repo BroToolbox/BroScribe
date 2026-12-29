@@ -1330,9 +1330,11 @@ Before translation or rewriting, the worker sends the complete input to
 the agent over the private pipe. If both run, the worker sends the
 translation before rewriting. That second message replaces the first in
 memory and keeps the existing deadline. On interruption, the result is
-for manual use only. The original, when different and within the text
-limit, stays available alongside the recovered text. No extra copy of
-the intermediate text goes into Recents.
+for manual use only. Pending steps keep the recognized text if it fits
+the size limit, even when it matches the input to that step. This
+distinguishes a matching original from an omitted one. A retry never
+labels cleaned or translated text as a missing original. After the last
+step the original is kept only when it differs from the final text.
 
 The optional Recents field `stage` distinguishes a preview, input awaiting
 translation (with the requested language and whether to rewrite next),
@@ -1341,6 +1343,20 @@ completed has its language in `target_language`. A failed paste leaves a
 finished result complete. Older entries and text recovered from an older
 worker's recognition message have unknown stage. Older agents receive
 only the original recognition message before the final result.
+
+A retry runs one pending step on the saved text using the same pipeline
+as live dictation. It uses the saved translation target or the current
+rewrite instructions. Only the input for that step goes into the prompt.
+The CLI checks the saved entry, history limit and provider approval before
+each send. It checks the entry again when the result arrives. A partial
+preview, a finished result or an unknown stage cannot be retried.
+
+The user reviews both texts before saving. Confirmation binds the profile,
+the entire saved entry and the proposed text. Under the history lock,
+the CLI rejects a stale proposal and updates a matching entry in place.
+It preserves the original, creation time, ordering and audio expiry.
+If rewriting was requested after translation, confirming the translation
+leaves rewriting pending for a separate review. A retry never pastes text.
 
 Recognized and finished dictations keep the requested language in
 `source_language`. Recovery from a partial alone leaves it unset. Local
@@ -1366,7 +1382,8 @@ ignores saved translation targets and rejects requests to add one. Distinct
 start and finish variants make older agents and workers reject a literal
 request instead of silently running the usual transformations.
 
-Dictation translation and AI rewrite run in the dictation worker. They send text
+Live dictation runs translation and AI rewrite in the dictation worker.
+Retries run in the CLI. Both send text
 through `RequestScope::Dictation`, which checks cancellation and applies manual
 provider approval with a fresh consent and destination check at dispatch. Audio
 and embeddings stay local. Translation and rewrite each get up to 90 seconds
@@ -2048,7 +2065,12 @@ copy takes precedence. A permission link opens system settings only on request,
 where supported and while the permission is still needed for paste.
 `broscribe dictate recents list|delete <id>|clear` accesses the profile history.
 `list` reads the saved file directly, as the app does, so it works without the
-agent; `delete` and `clear` go through the agent.
+agent. `delete` and `clear` go through the agent.
+`broscribe dictate recents retry <id>` prints a JSON preview with
+`before` and `after`. Review the changes, then supply that complete JSON
+on standard input to `broscribe dictate recents apply-retry <id> --yes`
+to save the result. Both commands work without the agent. MCP exposes
+only dictation status.
 `broscribe settings dictation-retention [show|set [--history-max <n>]
 [--keep-audio never|days3|weeks2|months3] [--yes]]` reads or changes the two
 Recent settings of Settings › Dictation. When `set` would remove saved

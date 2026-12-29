@@ -5432,7 +5432,7 @@ pub(crate) enum DictateCmd {
     Warmup,
     /// Release the warm dictation worker after any active dictation finishes.
     Unload,
-    /// View or remove saved dictations.
+    /// View, retry or remove saved dictations.
     Recents {
         #[command(subcommand)]
         action: DictateRecentsCmd,
@@ -5443,6 +5443,15 @@ pub(crate) enum DictateCmd {
 pub(crate) enum DictateRecentsCmd {
     /// List saved dictations, newest first.
     List,
+    /// Send saved text to an approved provider to preview a pending translation or rewrite.
+    Retry { id: String },
+    /// Save a reviewed retry preview supplied as JSON on stdin.
+    ApplyRetry {
+        id: String,
+        /// Confirm replacement of the saved text.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Delete one saved dictation and its retained audio.
     Delete { id: String },
     /// Delete all saved dictations and their retained audio.

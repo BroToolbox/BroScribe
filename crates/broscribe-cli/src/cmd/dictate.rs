@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use broscribe_core::dictation::{DictationDeliveryRecord, DictationId, DictationStore};
+use broscribe_core::dictation::{
+    DictationDeliveryRecord, DictationId, DictationStage, DictationStore,
+};
 use broscribe_core::{Error, Result};
 use broscribe_ipc::Call;
 use broscribe_ipc::dictation::{
@@ -54,9 +56,61 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
                 serde_json::to_value(&entries).map_err(|e| Error::Internal(e.to_string()))?;
             return ctx.emit(reply, |out| {
                 for entry in entries {
-                    writeln!(out, "{}\t{}", entry.id, entry.text)?;
+                    let pending = match entry.stage {
+                        Some(DictationStage::AwaitingTranslation { .. }) => {
+                            "[translation pending] "
+                        }
+                        Some(DictationStage::AwaitingRewrite) => "[rewrite pending] ",
+                        _ => "",
+                    };
+                    writeln!(out, "{}\t{pending}{}", entry.id, entry.text)?;
                 }
                 Ok(())
+            });
+        }
+        DictateCmd::Recents {
+            action: DictateRecentsCmd::Retry { id },
+        } => {
+            let preview = broscribe_pipeline::dictation::retry(
+                ctx.data_dir(),
+                &DictationId::parse(&id)?,
+                ctx.deps.secrets.as_ref(),
+                &ctx.deps.execution,
+            )?;
+            if !ctx.json {
+                ctx.note(format_args!(
+                    "Review the proposed text. To save it, pass this JSON on stdin to broscribe dictate recents apply-retry {} --yes.",
+                    preview.id
+                ));
+            }
+            return ctx.emit_try_lazy(
+                || value(&preview),
+                |out| {
+                    serde_json::to_writer_pretty(&mut *out, &preview)?;
+                    writeln!(out)
+                },
+            );
+        }
+        DictateCmd::Recents {
+            action: DictateRecentsCmd::ApplyRetry { id, yes },
+        } => {
+            let id = DictationId::parse(&id)?;
+            if !yes {
+                return Err(Error::InvalidInput(
+                    "Review the preview, then use --yes to save it.".into(),
+                ));
+            }
+            let bytes =
+                ctx.input_bytes("dictation preview", broscribe_ipc::MAX_LINE_BYTES as u64)?;
+            let preview = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::InvalidInput("Invalid dictation preview.".into()))?;
+            let entry = DictationStore::new(ctx.data_dir()).apply_retry(&id, &preview)?;
+            return ctx.emit(value(&entry)?, |out| {
+                if entry.can_retry_text() {
+                    writeln!(out, "Updated {}. Rewriting is still pending.", entry.id)
+                } else {
+                    writeln!(out, "Updated {}.", entry.id)
+                }
             });
         }
         DictateCmd::Recents {

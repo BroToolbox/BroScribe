@@ -140,6 +140,8 @@ fn complete_chain<T>(
                         "interrupted"
                             | "lease_lost"
                             | "consent_required"
+                            | broscribe_core::confirmation::CHANGED_CODE
+                            | broscribe_core::dictation::DICTATION_BUSY
                             | broscribe_core::publication::STALE_TRANSCRIPT
                     ) =>
                 {

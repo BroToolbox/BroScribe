@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use broscribe_core::config::{Config, ProviderConsent};
 use broscribe_core::confirmation::Preview;
+use broscribe_core::dictation::{DictationEntry, DictationStore};
 use broscribe_core::index::{Index, meeting_window_revision};
 use broscribe_core::ops::{ForgottenNames, attribution_revision};
 use broscribe_core::publication::TranscriptRevision;
@@ -371,6 +372,8 @@ pub enum RequestScope<'a> {
     Direct,
     Dictation {
         cancelled: Option<&'a AtomicBool>,
+        /// A retry reads saved text. A live dictation has no history entry yet.
+        retry: Option<(&'a DictationStore, &'a DictationEntry)>,
     },
     Windows {
         library: &'a Library,
@@ -423,7 +426,7 @@ impl RequestScope<'_> {
             Self::Transcript { cancelled, .. }
             | Self::Translation { cancelled, .. }
             | Self::Windows { cancelled, .. }
-            | Self::Dictation { cancelled } => *cancelled,
+            | Self::Dictation { cancelled, .. } => *cancelled,
             Self::Direct => None,
         }
     }
@@ -461,6 +464,7 @@ impl RequestScope<'_> {
             )),
             Self::Dictation {
                 cancelled: Some(flag),
+                ..
             } => Some((*flag, "dictation was interrupted")),
             Self::Direct
             | Self::Transcript { .. }
@@ -524,6 +528,13 @@ fn approve(
     };
     match scope {
         RequestScope::Direct | RequestScope::Dictation { .. } => {
+            if let RequestScope::Dictation {
+                retry: Some((store, input)),
+                ..
+            } = scope
+            {
+                store.check_retry_input(input)?;
+            }
             check_destination(AutoApproval::Manual, None)?;
         }
         RequestScope::Windows {
