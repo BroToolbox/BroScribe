@@ -1345,14 +1345,35 @@ finished result complete. Older entries and text recovered from an older
 worker's recognition message have unknown stage. Older agents receive
 only the original recognition message before the final result.
 
-A retry runs one pending step on the saved text using the same pipeline
+**Review rewrite.** After a provider returns a valid single-field JSON
+response, the worker compares the rewrite with its actual input, including
+any completed translation. It checks numeric tokens, negation, question
+and request cues in English, Portuguese and French, and echoes of built-in
+or custom instructions. To distinguish Portuguese “no” from English “no”,
+the check uses the translation target, then the decoder language, then the
+requested language. With no hint, it treats “no” as a possible negative.
+These local heuristics can miss changes and can also flag harmless edits.
+They never run on translation alone or literal
+dictation. A warning ends inference without retry or fallback.
+
+For a flagged rewrite the worker sends a distinct terminal reply. The agent
+pairs it only with the matching input awaiting rewrite. In Recent, the
+input remains the saved text and the optional `rewrite_review` holds
+the warning and suggestion. The entry stays saved only. The shortcut
+never copies, pastes or presses Enter. **Review rewrite** compares both
+versions locally. Closing the preview keeps both. Replacing the text
+clears the suggestion and keeps the original recognition when available.
+The CLI's temporary mode returns both versions privately without saving
+either. Older workers lack these checks.
+
+For an interrupted step, a retry runs on the saved text using the same pipeline
 as live dictation. It uses the saved translation target or the current
 rewrite instructions. Only the input for that step goes into the prompt.
 The CLI checks the saved entry, history limit and provider approval before
 each send. It checks the entry again when the result arrives. A partial
 preview, a finished result or an unknown stage cannot be retried.
 
-In Dictation → Recent, only a pending step offers a retry. The action
+In Dictation → Recent, only an interrupted step offers a provider retry. The action
 explains that an approved provider receives the saved text. The app passes
 the displayed entry's revision on stdin so a change to that entry cannot
 silently switch the requested step. The app keeps stdin open after the
@@ -2120,8 +2141,14 @@ the focused window and input event GPUI needs to set the Wayland clipboard.
 Use Copy on a row in Recent instead. The CLI can still print a qualifying
 entry from an earlier session.
 
+A held rewrite makes `dictate start` exit nonzero. JSON includes
+`rewrite_review` with `warning` and `suggestion` alongside the input
+in `text`. Temporary mode shows both texts immediately.
+
 `broscribe dictate recents retry <id>` prints a JSON preview with
-`before` and `after`. Review the changes, then supply that complete JSON
+`before` and `after`. It reads a held suggestion locally. For interrupted
+steps it sends the saved text to an approved provider.
+Review the changes, then supply that complete JSON
 on standard input to `broscribe dictate recents apply-retry <id> --yes`
 to save the result. The first Ctrl+C requests cancellation and lets the CLI
 clean up a local provider's temporary files. A second Ctrl+C forces an exit

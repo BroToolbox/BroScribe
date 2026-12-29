@@ -75,6 +75,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
             return ctx.emit(reply, |out| {
                 for entry in entries {
                     let pending = match entry.stage {
+                        _ if entry.rewrite_review.is_some() => "[review rewrite] ",
                         Some(DictationStage::AwaitingTranslation { .. }) => {
                             "[translation pending] "
                         }
@@ -349,6 +350,7 @@ fn retranscribe(
                 dictation_id,
                 result,
                 incomplete_reason: None,
+                rewrite_review: None,
             } if dictation_id == started.dictation_id
                 && !result.ai_rewritten
                 && result.target_language.is_none() =>
@@ -511,7 +513,10 @@ fn start(
                 dictation_id,
                 entry,
             } if dictation_id == started.dictation_id && !temporary => {
-                if let DictationDeliveryRecord::SavedOnly {
+                if let Some(review) = &entry.rewrite_review {
+                    ctx.note(format!("{} Compare the saved versions locally with broscribe dictate recents retry {}.", review.warning.message(), entry.id));
+                    ctx.exit_code = Some(1);
+                } else if let DictationDeliveryRecord::SavedOnly {
                     reason: Some(reason),
                 } = &entry.outcome
                 {
@@ -526,6 +531,7 @@ fn start(
                 dictation_id,
                 result,
                 incomplete_reason,
+                rewrite_review,
             } if dictation_id == started.dictation_id && temporary => {
                 ctx.check_request_cancelled()?;
                 let mut payload = value(&result)?;
@@ -537,6 +543,21 @@ fn start(
                     ));
                     ctx.exit_code = Some(1);
                     payload["incomplete_reason"] = Value::String(reason);
+                }
+                if let Some(review) = rewrite_review {
+                    ctx.note(review.warning.message());
+                    ctx.exit_code = Some(1);
+                    payload["rewrite_review"] = value(&review)?;
+                    if let Some(input) = input {
+                        payload["input"] = input;
+                    }
+                    return ctx.emit(payload, |out| {
+                        writeln!(
+                            out,
+                            "Before rewrite\n{}\n\nProposed text\n{}",
+                            result.text, review.suggestion
+                        )
+                    });
                 }
                 return emit_text(ctx, &result.text, payload, input);
             }

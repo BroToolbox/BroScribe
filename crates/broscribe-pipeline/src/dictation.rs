@@ -59,6 +59,11 @@ pub fn retry(
 ) -> Result<DictationRetryPreview> {
     let store = DictationStore::new(data_dir);
     let input = store.retry_input_at(id, expected_revision)?;
+    // A held suggestion is already complete. Never send it (or the input)
+    // to another provider, even if the user's settings have changed.
+    if let Some(review) = &input.rewrite_review {
+        return store.preview_retry(&input, &review.suggestion);
+    }
     let (config, _) = Config::load_effective(data_dir)?;
     let (instruction, language) = match &input.stage {
         Some(DictationStage::AwaitingTranslation {

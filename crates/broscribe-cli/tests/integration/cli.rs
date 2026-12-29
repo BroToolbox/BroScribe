@@ -10588,6 +10588,7 @@ fn pending_rewrite(f: &Fixture) -> broscribe_core::dictation::DictationEntry {
                 stage: Some(DictationStage::AwaitingRewrite),
                 audio_file: None,
                 audio_expires_at: None,
+                rewrite_review: None,
                 audio_sha256: None,
                 outcome: DictationDeliveryRecord::SavedOnly {
                     reason: Some("Interrupted".into()),
@@ -10621,6 +10622,36 @@ fn last_dictation_prints_only_delivered_text_or_fails_without_output() {
         f.json(&args),
         serde_json::json!({"id":entry.id,"text":entry.text})
     );
+}
+
+#[test]
+fn dictation_review_uses_the_saved_suggestion_without_a_provider() {
+    use broscribe_core::dictation::*;
+    let f = Fixture::new();
+    let store = DictationStore::new(&f.data_dir());
+    let mut entry = pending_rewrite(&f);
+    entry.id = DictationId::generate();
+    entry.rewrite_review = Some(RewriteReview {
+        warning: RewriteWarning::Answer,
+        suggestion: "Voici ma réponse.".into(),
+    });
+    let entry = store
+        .append(entry, None, broscribe_core::schema::now())
+        .unwrap();
+    let id = entry.id.as_str();
+    assert!(store.preview_retry(&entry, "Other text").is_err());
+    let preview = f.json(&["dictate", "recents", "retry", id]);
+    assert_eq!(preview["before"], "Bonjour.");
+    assert_eq!(preview["after"], "Voici ma réponse.");
+    assert_eq!(store.get(&entry.id).unwrap().as_ref(), Some(&entry));
+    let apply = ["dictate", "recents", "apply-retry", id, "--yes"];
+    let saved = f.json_stdin(&apply, &preview.to_string());
+    assert_eq!(saved["original_text"], "Hello.");
+    assert_eq!(saved["ai_rewritten"], true);
+    assert_eq!(saved["text"], preview["after"]);
+    assert!(saved.get("rewrite_review").is_none());
+    assert!(store.last_delivered().unwrap().is_none());
+    assert_ne!(f.run_stdin(&apply, &preview.to_string()).0, 0);
 }
 
 #[test]

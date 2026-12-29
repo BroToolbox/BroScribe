@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use broscribe_core::config::Config;
-use broscribe_core::dictation::{MAX_TEXT_BYTES, clean_dictation_text};
+use broscribe_core::dictation::{
+    MAX_TEXT_BYTES, RewriteReview, clean_dictation_text, rewrite_warning,
+};
 use broscribe_core::{Error, Result};
 use broscribe_ipc::dictation::{DictationText, MAX_CAPTURE_SECONDS, WorkerReply, WorkerRequest};
 use broscribe_models::llm::{LlmProvider, ProviderRegistry, SearchPaths};
@@ -259,7 +261,7 @@ impl Worker<'_> {
                     NativePlatform::trust_store(),
                 )
             });
-            let transform_outcome: Result<()> = (|| {
+            let transform_outcome: Result<Option<RewriteReview>> = (|| {
                 let (providers, _) = broscribe_pipeline::enrich::open_llm_providers_at(
                     &config,
                     &ProviderRegistry::load_with_config(self.data_dir, &config)?,
@@ -271,13 +273,13 @@ impl Worker<'_> {
                     self.data_dir,
                 )?;
                 let providers: Vec<_> = providers.iter().map(Box::as_ref).collect();
-                let instruction =
-                    rewrite.then(|| rewrite_instruction(config.dictation.ai_prompt.as_deref()));
+                let custom = config.dictation.ai_prompt.as_deref().unwrap_or_default();
                 apply_transforms(
                     &providers,
                     &mut result,
                     target,
-                    instruction.as_deref(),
+                    rewrite.then_some(custom),
+                    cleanup_language.as_deref(),
                     cancelled,
                     report,
                 )
@@ -288,7 +290,10 @@ impl Worker<'_> {
             if exec_ctx.tls_is_unavailable() {
                 self.exec_ctx = None;
             }
-            transform_outcome?;
+            if let Some(review) = transform_outcome? {
+                check_cancelled(cancelled)?;
+                return Ok(WorkerReply::ReviewRewrite { fence, review });
+            }
         }
         result.original_text = (result.text != raw && raw.len() <= MAX_TEXT_BYTES).then_some(raw);
         check_cancelled(cancelled)?;
@@ -372,9 +377,10 @@ fn apply_transforms(
     result: &mut DictationText,
     target: Option<String>,
     rewrite: Option<&str>,
+    recognized_language: Option<&str>,
     cancelled: &AtomicBool,
     mut report: impl FnMut(&DictationText) -> Result<()>,
-) -> Result<()> {
+) -> Result<Option<RewriteReview>> {
     if let Some(tag) = target {
         result.text = transform(providers, TRANSLATE, Some(&tag), &result.text, cancelled)?;
         result.target_language = Some(tag);
@@ -382,11 +388,12 @@ fn apply_transforms(
             report(result)?;
         }
     }
-    if let Some(instruction) = rewrite {
+    if let Some(custom) = rewrite {
+        let custom = (!custom.is_empty()).then_some(custom);
         check_cancelled(cancelled)?;
-        result.text = transform(
+        let suggestion = transform(
             providers,
-            instruction,
+            &rewrite_instruction(custom),
             result
                 .target_language
                 .as_deref()
@@ -394,9 +401,25 @@ fn apply_transforms(
             &result.text,
             cancelled,
         )?;
+        // This is a valid response, not a transport/JSON failure. A
+        // warning must never trigger retries or provider fallback.
+        // A requested language can disambiguate "no" for this warning
+        // when the decoder reports none. It never controls cleanup.
+        let language = result
+            .target_language
+            .as_deref()
+            .or(recognized_language)
+            .or(result.source_language.as_deref());
+        if let Some(warning) = rewrite_warning(&result.text, &suggestion, language, custom) {
+            return Ok(Some(RewriteReview {
+                warning,
+                suggestion,
+            }));
+        }
+        result.text = suggestion;
         result.ai_rewritten = true;
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -537,6 +560,53 @@ mod tests {
     }
 
     #[test]
+    fn valid_but_suspicious_rewrites_stop_after_one_reply_and_keep_the_step_input() {
+        use broscribe_core::dictation::RewriteWarning;
+        for (suggestion, warning) in [
+            ("Confirmo 15.", Some(RewriteWarning::Negation)),
+            ("Nesse caso, não confirmo 15.", None),
+        ] {
+            let provider = FakeLlm::new("local-fake");
+            provider.push_reply(json!({"text": "No caso, não confirmo 15."}));
+            provider.push_reply(json!({"text": suggestion}));
+            let mut result = DictationText {
+                text: "I do not confirm fifteen.".into(),
+                original_text: None,
+                source_language: Some("en".into()),
+                target_language: None,
+                ai_rewritten: false,
+            };
+            let review = apply_transforms(
+                &[&provider],
+                &mut result,
+                Some("pt-BR".into()),
+                Some("Use short sentences."),
+                Some("en"),
+                &AtomicBool::new(false),
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(provider.calls(), 2);
+            assert_eq!(
+                review,
+                warning.map(|warning| RewriteReview {
+                    warning,
+                    suggestion: suggestion.into()
+                })
+            );
+            assert_eq!(result.ai_rewritten, warning.is_none());
+            assert_eq!(
+                result.text,
+                if warning.is_some() {
+                    "No caso, não confirmo 15."
+                } else {
+                    suggestion
+                }
+            );
+        }
+    }
+
+    #[test]
     fn translation_is_reported_before_a_failing_rewrite() {
         let provider = FakeLlm::new("local-fake");
         provider.push_reply(json!({"text": "Bonjour"}));
@@ -556,6 +626,7 @@ mod tests {
             &mut result,
             Some("fr".into()),
             Some("Rewrite."),
+            Some("en"),
             &AtomicBool::new(false),
             |translated| {
                 assert_eq!(provider.calls(), 1);

@@ -2216,6 +2216,7 @@ fn read_preset_returns_only_live_dictation_metadata() {
                     stage: None,
                     audio_file: None,
                     audio_expires_at: None,
+                    rewrite_review: None,
                     audio_sha256: None,
                     outcome: broscribe_core::dictation::DictationDeliveryRecord::Pasted,
                 },

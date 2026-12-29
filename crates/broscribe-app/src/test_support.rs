@@ -727,6 +727,7 @@ pub(crate) fn recent_entry(
         stage: None,
         audio_file: None,
         audio_expires_at: None,
+        rewrite_review: None,
         audio_sha256: None,
         outcome: DictationDeliveryRecord::SavedOnly { reason: None },
     }

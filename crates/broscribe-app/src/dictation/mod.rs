@@ -112,6 +112,7 @@ pub enum Failure {
     ShortcutSaved,
     /// Processing failed; the text heard so far is in Recent.
     KeptInRecent,
+    ReviewRewrite,
     Delivery,
     Failed,
 }
@@ -1067,6 +1068,7 @@ impl DictationController {
                 dictation_id,
                 result,
                 incomplete_reason,
+                ..
             }) => {
                 let Origin::Temporary(owner) = session.origin else {
                     self.fail(Failure::Failed, cx);
@@ -1326,6 +1328,10 @@ impl DictationController {
         let literal = session.literal;
         let target = session.target.take();
         self.sync_cancel_hotkey();
+        if entry.rewrite_review.is_some() {
+            self.fail(Failure::ReviewRewrite, cx);
+            return;
+        }
         if matches!(
             entry.outcome,
             DictationDeliveryRecord::SavedOnly { reason: Some(_) }

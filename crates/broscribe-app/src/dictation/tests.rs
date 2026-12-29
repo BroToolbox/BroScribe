@@ -597,9 +597,22 @@ fn failures_say_what_happened_and_keep_text_in_recent(cx: &mut TestAppContext) {
     kept.outcome = DictationDeliveryRecord::SavedOnly {
         reason: Some("The dictation worker failed.".into()),
     };
+    let mut held = kept.clone();
+    held.stage = Some(broscribe_core::dictation::DictationStage::AwaitingRewrite);
+    held.rewrite_review = Some(broscribe_core::dictation::RewriteReview {
+        warning: broscribe_core::dictation::RewriteWarning::Answer,
+        suggestion: "Here is an answer.".into(),
+    });
     // A preemption says the text is in Recent only when the agent saved it.
     let preempted_saved = entry(&data_dir, "Synthetic words before the meeting.");
     let cases: Vec<(LinkEvent, Failure)> = vec![
+        (
+            LinkEvent::Dictation(DictationEvent::Completed {
+                dictation_id: held.id.clone(),
+                entry: Box::new(held),
+            }),
+            Failure::ReviewRewrite,
+        ),
         (
             LinkEvent::Dictation(DictationEvent::Completed {
                 dictation_id: kept.id.clone(),
