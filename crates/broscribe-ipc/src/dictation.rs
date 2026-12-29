@@ -267,6 +267,9 @@ impl WorkerReply {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DictationText {
+    /// Model loaded at warmup for literal recognition. Older workers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_model: Option<String>,
     pub text: String,
     pub original_text: Option<String>,
     pub source_language: Option<String>,

@@ -584,6 +584,7 @@ fn retranscription_returns_a_private_preview_only_while_the_source_exists() {
                         incomplete_reason: None,
                         rewrite_review: None,
                         result: Box::new(DictationText {
+                            asr_model: None,
                             text: "New text.".into(),
                             original_text: None,
                             source_language: None,
@@ -7261,4 +7262,79 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
     assert_eq!(code, 0, "{res}");
     assert_eq!(res["state"], "deleted", "{res}");
     agent.join().unwrap();
+}
+
+#[test]
+fn literal_temporary_cli_reports_the_loaded_model_and_both_delays() {
+    use broscribe_core::dictation::DictationId;
+    use broscribe_ipc::dictation::{DictationEvent, DictationInput, DictationMode, DictationText};
+    use broscribe_ipc::{Call, Request, Response};
+    let home = temp_home();
+    let deps = fixture(home.path());
+    let server = spawn_agent(&deps, move |mut listener| async move {
+        let (mut reader, mut writer, request) = next_request(&mut listener).await;
+        assert!(matches!(request.call, Call::DictationStartTemporary(p)
+            if p.mode == DictationMode::Literal && !p.ai_rewrite && p.translate_to.is_none()));
+        let dictation_id = DictationId::generate();
+        let reply = Response::ok(
+            request.id,
+            serde_json::json!({"dictation_id": dictation_id}),
+        );
+        writer.write_line(reply.to_line().unwrap()).await.unwrap();
+        let level = DictationEvent::Level {
+            dictation_id: dictation_id.clone(),
+            level: 0.3,
+            input: Some(DictationInput {
+                first_signal_age_ms: Some(0),
+                ..Default::default()
+            }),
+        };
+        writer.write_line(level.to_line().unwrap()).await.unwrap();
+        let line = tokio::time::timeout(AGENT_WAIT, reader.read_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let finish = Request::parse(&line).unwrap();
+        assert_eq!(
+            finish.call,
+            Call::DictationFinish {
+                dictation_id: dictation_id.clone()
+            }
+        );
+        writer
+            .write_line(Response::ok(finish.id, Value::Null).to_line().unwrap())
+            .await
+            .unwrap();
+        let event = DictationEvent::TemporaryResult {
+            dictation_id,
+            rewrite_review: None,
+            incomplete_reason: None,
+            result: Box::new(DictationText {
+                asr_model: Some("warm".into()),
+                text: "Synthetic sample".into(),
+                original_text: None,
+                source_language: None,
+                target_language: None,
+                ai_rewritten: false,
+            }),
+        };
+        writer.write_line(event.to_line().unwrap()).await.unwrap();
+    });
+    let (code, reply) = command(
+        &deps,
+        &[
+            "dictate",
+            "start",
+            "--temporary",
+            "--literal",
+            "--duration",
+            "1",
+        ],
+    );
+    assert_eq!(code, 0, "{reply}");
+    server.join().unwrap();
+    assert_eq!(reply["asr_model"], "warm");
+    assert!(reply["input"]["first_signal_ms"].is_u64());
+    assert!(reply["final_wait_ms"].is_u64());
 }

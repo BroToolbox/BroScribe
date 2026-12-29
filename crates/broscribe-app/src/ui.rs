@@ -4244,6 +4244,15 @@ impl Render for MainWindow {
             )
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
+                // RightCtrl+Esc can cancel through the hold monitor. If Ctrl
+                // comes up first, X11 can repeat Esc as a fresh plain press.
+                if this.settings_open
+                    && event.keystroke.key == "escape"
+                    && modifiers.modified()
+                    && let Some(view) = &this.settings
+                {
+                    view.update(cx, |view, _| view.set_practice_escape_down(true));
+                }
                 if !modifiers.modified()
                     && !crate::menu::has_global_menu_bar(this.host)
                     && this.main_menu.is_none()
@@ -4268,6 +4277,14 @@ impl Render for MainWindow {
                     window.prevent_default();
                 }
             }))
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
+                if this.settings_open
+                    && event.keystroke.key == "escape"
+                    && let Some(view) = &this.settings
+                {
+                    view.update(cx, |view, _| view.set_practice_escape_down(false));
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let has_dialog =
                     window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
@@ -4278,7 +4295,15 @@ impl Render for MainWindow {
                     && this.main_menu.is_none()
                     && !this.sidebar_open_narrow
                 {
-                    this.leave_settings(window, cx);
+                    // Holding Escape should never cancel an attempt and
+                    // discard all comparison times in the same gesture.
+                    if !event.is_held
+                        && !this.settings.as_ref().is_some_and(|settings| {
+                            settings.update(cx, |view, cx| view.escape_practice(window, cx))
+                        })
+                    {
+                        this.leave_settings(window, cx);
+                    }
                     cx.stop_propagation();
                     window.prevent_default();
                 }

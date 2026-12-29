@@ -213,6 +213,8 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A search result can target a hidden heading on the current page.
+        self.stop_practice(cx);
         // "Choose tools" stands in for its page.
         self.agents.update(cx, |view, cx| view.reset_subview(cx));
         let id = id.unwrap_or(page_title(self.window_page));

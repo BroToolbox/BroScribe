@@ -1603,3 +1603,38 @@ fn refresh_recents_stops_playing_or_preparing_clip_when_row_or_audio_disappears(
         assert_eq!(s.player_mut().unwrap().poll(), PlayerState::Stopped);
     });
 }
+
+#[gpui::test]
+fn shortcut_practice_ignores_actions_queued_before_switching_modes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), quiet);
+    let owner = state.entity_id();
+    fakes.controller.update(cx, |ctl, cx| {
+        let stale = Instant::now() - Duration::from_secs(1);
+        assert!(ctl.begin_practice(owner, cx));
+        ctl.hotkey(HotkeyAction::Toggle, stale, cx);
+        assert!(!ctl.is_active());
+        ctl.hotkey(HotkeyAction::Toggle, Instant::now(), cx);
+        assert!(ctl.is_active());
+        // A cancelled Fn combination is unrelated to this toggle recording.
+        ctl.hotkey(HotkeyAction::Cancel, Instant::now(), cx);
+        assert!(ctl.is_active());
+        let release = Instant::now();
+        ctl.cancel(cx);
+        ctl.hotkey(HotkeyAction::Toggle, release, cx);
+        assert!(!ctl.is_active(), "a queued stop must not reopen the mic");
+        ctl.hotkey(HotkeyAction::HoldDown, Instant::now(), cx);
+    });
+    started(&fakes, cx);
+    fakes.controller.update(cx, |ctl, cx| {
+        ctl.hotkey(HotkeyAction::HoldUp, Instant::now(), cx);
+        // A new Fn chord cannot cancel work already being transcribed.
+        ctl.hotkey(HotkeyAction::Cancel, Instant::now(), cx);
+        assert_eq!(ctl.session().map(|s| s.phase), Some(Phase::Writing));
+        let during_practice = Instant::now();
+        ctl.leave_practice(owner, cx);
+        ctl.hotkey(HotkeyAction::Toggle, during_practice, cx);
+        assert!(!ctl.is_active());
+    });
+    assert_eq!(fakes.link.starts.lock().unwrap().len(), 2);
+}

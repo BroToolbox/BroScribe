@@ -43,6 +43,7 @@ pub fn run(data_dir: &Path) -> Result<()> {
     let mut worker = Worker {
         data_dir,
         asr: None,
+        loaded_model: None,
         local_config: None,
         decoders: NativePlatform::decoder_chain(),
         exec_ctx: None,
@@ -133,6 +134,8 @@ fn read_commands(
 struct Worker<'a> {
     data_dir: &'a Path,
     asr: Option<Box<dyn Asr + Send>>,
+    // The configuration can change between warmup and the final reply.
+    loaded_model: Option<String>,
     local_config: Option<Config>,
     decoders: broscribe_platform::DecoderChain,
     /// Reused across warm AI-transform requests so TLS trust store loading and
@@ -167,6 +170,7 @@ impl Worker<'_> {
                 .as_deref()
                 .unwrap_or(&config.profile.asr);
             self.asr = Some(SherpaProvider::from_data_dir(self.data_dir)?.load_any_asr(model)?);
+            self.loaded_model = Some(model.to_owned());
         }
         let asr = self
             .asr
@@ -202,6 +206,7 @@ impl Worker<'_> {
             return Ok(WorkerReply::Finished {
                 fence,
                 result: DictationText {
+                    asr_model: self.loaded_model.clone(),
                     text: raw,
                     original_text: None,
                     source_language: language.map(str::to_owned),
@@ -225,6 +230,7 @@ impl Worker<'_> {
             raw.clone()
         };
         let mut result = DictationText {
+            asr_model: None,
             text: cleaned,
             original_text: None,
             source_language: language.map(str::to_owned),
@@ -576,6 +582,7 @@ mod tests {
             provider.push_reply(json!({"text": "No caso, não confirmo 15."}));
             provider.push_reply(json!({"text": suggestion}));
             let mut result = DictationText {
+                asr_model: None,
                 text: "I do not confirm fifteen.".into(),
                 original_text: None,
                 source_language: Some("en".into()),
@@ -620,6 +627,7 @@ mod tests {
             provider.push_error(Error::Inference("rewrite failed".into()));
         }
         let mut result = DictationText {
+            asr_model: None,
             text: "Hello".into(),
             original_text: None,
             source_language: Some("en".into()),
@@ -730,6 +738,7 @@ mod tests {
         let mut worker = Worker {
             data_dir: dir.path(),
             asr: Some(Box::new(TestAsr::default())),
+            loaded_model: Some("synthetic-warm".into()),
             local_config: None,
             decoders: NativePlatform::decoder_chain(),
             exec_ctx: None,
@@ -772,6 +781,7 @@ mod tests {
             reply,
             WorkerReply::Finished { fence, result }
             if fence == literal && result.text == "quero um café. the the answer"
+                && result.asr_model.as_deref() == Some("synthetic-warm")
                 && result.original_text.is_none() && !result.ai_rewritten
                 && result.target_language.is_none() && result.source_language.as_deref() == Some("en")
         ));

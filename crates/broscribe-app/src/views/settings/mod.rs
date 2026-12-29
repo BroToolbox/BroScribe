@@ -1885,6 +1885,9 @@ impl SettingsView {
                 cx.notify();
             }),
             cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.stop_practice(cx);
+                }
                 if this.active && window.is_window_active() {
                     this.maybe_switch_library(cx);
                     reload_config(&this.state, cx).detach();
@@ -2503,7 +2506,10 @@ impl SettingsView {
                 .search_providers
                 .update(cx, |view, cx| view.reset_drafts(cx)),
             SettingsPage::Calendars => self.integrations.update(cx, |view, cx| view.deactivate(cx)),
-            SettingsPage::Dictation => self.stop_recording(cx),
+            SettingsPage::Dictation => {
+                self.stop_practice(cx);
+                self.stop_recording(cx);
+            }
             SettingsPage::Storage => {
                 self.retention.invalidate();
                 self.disk_use_generation.fetch_add(1, Ordering::Release);
