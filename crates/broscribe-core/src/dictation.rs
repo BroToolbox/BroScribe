@@ -139,19 +139,20 @@ impl DictationEntry {
                 self.schema_version
             )));
         }
-        if self.text.len() > MAX_TEXT_BYTES
-            || self
-                .original_text
-                .as_ref()
-                .is_some_and(|s| s.len() > MAX_TEXT_BYTES)
-        {
-            return Err(Error::InvalidInput(format!(
-                "Dictation text must be at most {MAX_TEXT_BYTES} bytes"
-            )));
-        }
+        validate_dictation_text(&self.text, self.original_text.as_deref())?;
         self.audio_name()?;
         Ok(())
     }
+}
+
+/// Apply the same text limits to private replies and saved history.
+pub fn validate_dictation_text(text: &str, original: Option<&str>) -> Result<()> {
+    if text.len() > MAX_TEXT_BYTES || original.is_some_and(|s| s.len() > MAX_TEXT_BYTES) {
+        return Err(Error::InvalidInput(format!(
+            "Dictation text must be at most {MAX_TEXT_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 /// What a retention policy removes: the one plan that is announced and applied.

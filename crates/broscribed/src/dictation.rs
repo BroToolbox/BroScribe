@@ -100,6 +100,7 @@ struct Active {
     meeting_pending: bool,
     events: Events,
     params: DictationStart,
+    temporary: bool,
     created_at: chrono::DateTime<chrono::FixedOffset>,
     deadline: Instant,
     recording: bool,
@@ -325,10 +326,11 @@ impl Manager {
         owner: ConnectionId,
         events: Events,
         params: DictationStart,
+        temporary: bool,
         closed: impl Fn() -> bool,
     ) -> Result<DictationStarted, IpcError> {
         self.with_reservation(&id, || {
-            self.open_capture(&id, owner, events, params, closed)
+            self.open_capture(&id, owner, events, params, temporary, closed)
         })
     }
 
@@ -338,6 +340,7 @@ impl Manager {
         owner: ConnectionId,
         events: Events,
         mut params: DictationStart,
+        temporary: bool,
         closed: impl Fn() -> bool,
     ) -> Result<DictationStarted, IpcError> {
         let config = self.refresh()?;
@@ -424,6 +427,7 @@ impl Manager {
             meeting_pending: false,
             events,
             params,
+            temporary,
             created_at: now(),
             deadline: start + limit,
             recording: true,
@@ -859,7 +863,10 @@ impl Manager {
         let (end, mut active, mut worker) = {
             let mut state = lock(&self.state);
             let active = state.active.take();
-            let end = if active.as_ref().is_some_and(|active| active.meeting_pending) {
+            let end = if active
+                .as_ref()
+                .is_some_and(|a| a.meeting_pending && !(a.temporary && matches!(end, End::Cancel)))
+            {
                 End::Meeting
             } else {
                 end
@@ -870,7 +877,13 @@ impl Manager {
                 End::Meeting if active.is_some() => state.metrics.preempted += 1,
                 End::Failed(code) => {
                     state.metrics.failed += 1;
-                    state.last_issue = Some(format!("{} ({code})", failure_message(code)));
+                    // Worker codes arrive as strings. Only fixed messages
+                    // belong in shared diagnostics for temporary sessions.
+                    state.last_issue = Some(if active.as_ref().is_some_and(|a| a.temporary) {
+                        failure_message(code).to_owned()
+                    } else {
+                        format!("{} ({code})", failure_message(code))
+                    });
                 }
                 _ => {}
             }
@@ -934,19 +947,18 @@ impl Manager {
             }),
             End::Meeting => {
                 let reason = "A meeting recording started.";
-                self.save_copy_only(&mut active, finished, reason);
-                active.send(DictationEvent::Preempted {
-                    dictation_id: active.id.clone(),
-                    reason: reason.into(),
-                });
+                match self.recover(&mut active, finished, reason) {
+                    Some(event @ DictationEvent::TemporaryResult { .. }) => active.send(event),
+                    _ => active.send(DictationEvent::Preempted {
+                        dictation_id: active.id.clone(),
+                        reason: reason.into(),
+                    }),
+                }
             }
             End::Failed(code) => {
                 let message = failure_message(code);
-                if let Some(entry) = self.save_copy_only(&mut active, finished, message) {
-                    active.send(DictationEvent::Completed {
-                        dictation_id: active.id.clone(),
-                        entry: Box::new(entry),
-                    });
+                if let Some(event) = self.recover(&mut active, finished, message) {
+                    active.send(event);
                 } else {
                     active.send(DictationEvent::Failed {
                         dictation_id: active.id.clone(),
@@ -958,12 +970,12 @@ impl Manager {
         }
     }
 
-    fn save_copy_only(
+    fn recover(
         &self,
         active: &mut Active,
         finished: Option<DictationText>,
         reason: &str,
-    ) -> Option<DictationEntry> {
+    ) -> Option<DictationEvent> {
         let result = finished
             .filter(|result| !result.text.trim().is_empty())
             .unwrap_or_else(|| {
@@ -983,11 +995,11 @@ impl Manager {
         if result.text.trim().is_empty() {
             return None;
         }
-        match self.save(active, result, Some(reason), None) {
-            Ok(entry) => Some(entry),
+        match self.result_event(active, result, Some(reason), None) {
+            Ok(event) => Some(event),
             Err(error) => {
                 self.issue(format!(
-                    "Could not save dictation for copying ({})",
+                    "Could not recover dictation for copying ({})",
                     error.code()
                 ));
                 None
@@ -995,13 +1007,26 @@ impl Manager {
         }
     }
 
-    fn save(
+    fn result_event(
         &self,
         active: &Active,
         result: DictationText,
         reason: Option<&str>,
         wav: Option<&Path>,
-    ) -> broscribe_core::Result<DictationEntry> {
+    ) -> broscribe_core::Result<DictationEvent> {
+        // Decide before reading retention settings, copying audio or touching
+        // Recents. This covers recovery as well as successful recognition.
+        if active.temporary {
+            broscribe_core::dictation::validate_dictation_text(
+                &result.text,
+                result.original_text.as_deref(),
+            )?;
+            return Ok(DictationEvent::TemporaryResult {
+                dictation_id: active.id.clone(),
+                result: Box::new(result),
+                incomplete_reason: reason.map(str::to_owned),
+            });
+        }
         let entry = DictationEntry {
             schema_version: DictationEntry::SCHEMA_VERSION,
             id: active.id.clone(),
@@ -1040,7 +1065,11 @@ impl Manager {
                 }
             },
         };
-        self.store.append(entry, bytes.as_deref(), now())
+        let entry = self.store.append(entry, bytes.as_deref(), now())?;
+        Ok(DictationEvent::Completed {
+            dictation_id: active.id.clone(),
+            entry: Box::new(entry),
+        })
     }
 
     fn tick(&self) -> Duration {
@@ -1240,6 +1269,9 @@ impl Manager {
                         let active = active.take().expect("fenced dictation");
                         let worker = state.take_invalidated_worker();
                         drop(state);
+                        // Drop temporary audio before publishing the result,
+                        // even when an invalidated worker still needs reaping.
+                        let wav = wav.filter(|_| !active.temporary);
                         self.complete(
                             active,
                             result,
@@ -1283,13 +1315,10 @@ impl Manager {
             self.report_failure(&active, "dictation_no_speech");
             return;
         }
-        match self.save(&active, result, None, wav) {
-            Ok(entry) => {
+        match self.result_event(&active, result, None, wav) {
+            Ok(event) => {
                 lock(&self.state).metrics.completed += 1;
-                active.send(DictationEvent::Completed {
-                    dictation_id: active.id.clone(),
-                    entry: Box::new(entry),
-                });
+                active.send(event);
             }
             Err(error) => {
                 // A failed Recents write may already have committed. Never
@@ -1881,6 +1910,7 @@ mod tests {
                     OWNER,
                     send,
                     DictationStart::default(),
+                    false,
                     || false,
                 )
                 .unwrap();
@@ -2231,6 +2261,129 @@ mod tests {
         assert_eq!(fixture.manager.status().worker, DictationWorkerState::Ready);
     }
 
+    #[tokio::test]
+    async fn temporary_dictation_never_saves_text_or_audio_even_during_recovery() {
+        use broscribe_ipc::{Call, Request};
+        let text = "Private synthetic phrase.";
+        for end in [
+            None,
+            Some(End::Meeting),
+            Some(End::Failed(text)), // Even a bad worker code must stay out of shared status.
+            Some(End::Cancel),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut daemon = crate::daemon::tests::fake_recording_daemon(tmp.path());
+            // The profile normally retains both text and audio.
+            let fixture = Fixture::new(false, CAPTURE_LIMIT);
+            fixture.seed_history("Existing", 1);
+            let root = fixture.data.path().join("dictation");
+            let history = || std::fs::read(root.join("recents.json")).unwrap();
+            let before = history();
+            Arc::get_mut(&mut daemon.shared).unwrap().dictation = fixture.manager;
+            let manager = &daemon.shared.dictation;
+            let mut owner = daemon.connect();
+            let mut events = owner.take_dictation_events();
+            let mut other = daemon.connect();
+            let mut unrelated = other.take_dictation_events();
+            let start = Request::new(Call::DictationStartTemporary(Default::default()));
+            let started: DictationStarted =
+                serde_json::from_value(owner.handle(start).await.outcome.unwrap()).unwrap();
+            let id = started.dictation_id;
+            let call = |call| owner.handle(Request::new(call));
+            call(Call::DictationFinish {
+                dictation_id: id.clone(),
+            })
+            .await
+            .outcome
+            .unwrap();
+            manager.tick();
+            assert!(matches!(
+                events.try_recv(),
+                Ok(DictationEvent::Processing { .. })
+            ));
+            let (fence, scratch) = {
+                let requests = lock(&fixture.requests);
+                let [WorkerRequest::Finish { fence, wav, .. }] = requests.as_slice() else {
+                    panic!("expected temporary working audio")
+                };
+                (fence.clone(), wav.clone())
+            };
+            assert!(scratch.exists());
+            fixture
+                .replies
+                .send(WorkerReply::Recognized {
+                    fence: fence.clone(),
+                    text: text.into(),
+                    source_language: None,
+                })
+                .unwrap();
+            manager.tick();
+            match end {
+                None => {
+                    fixture
+                        .replies
+                        .send(WorkerReply::Finished {
+                            fence,
+                            result: DictationText {
+                                text: text.into(),
+                                original_text: None,
+                                source_language: None,
+                                target_language: None,
+                                ai_rewritten: false,
+                            },
+                        })
+                        .unwrap();
+                    manager.tick();
+                }
+                Some(End::Meeting) => manager.preempt(),
+                Some(End::Failed(code)) => {
+                    fixture
+                        .replies
+                        .send(WorkerReply::Failed {
+                            fence,
+                            code: code.into(),
+                        })
+                        .unwrap();
+                    manager.tick();
+                }
+                Some(End::Cancel) => {
+                    manager.reserve_meeting();
+                    call(Call::DictationCancel {
+                        dictation_id: id.clone(),
+                    })
+                    .await
+                    .outcome
+                    .unwrap();
+                }
+            }
+            let event = events.try_recv().unwrap();
+            if matches!(end, Some(End::Cancel)) {
+                assert_eq!(event, DictationEvent::Cancelled { dictation_id: id });
+            } else {
+                let DictationEvent::TemporaryResult {
+                    dictation_id,
+                    result,
+                    incomplete_reason,
+                } = event
+                else {
+                    panic!("expected a private result")
+                };
+                assert_eq!(dictation_id, id);
+                assert_eq!(result.text, text);
+                assert_eq!(incomplete_reason.is_some(), end.is_some());
+            }
+            assert!(unrelated.try_recv().is_err());
+            assert!(
+                !serde_json::to_string(&manager.status())
+                    .unwrap()
+                    .contains(text)
+            );
+            assert_eq!(history(), before);
+            assert!(!scratch.exists());
+            assert!(!root.join("audio").exists());
+        }
+    }
+
     #[test]
     fn meeting_preemption_keeps_finished_text_and_rewrite_metadata() {
         let fixture = Fixture::new(true, CAPTURE_LIMIT);
@@ -2468,6 +2621,7 @@ mod tests {
                         OWNER,
                         events.clone(),
                         Default::default(),
+                        false,
                         || false,
                     )
                     .unwrap();
@@ -2989,6 +3143,7 @@ mod tests {
                     translate_to,
                     ..Default::default()
                 },
+                false,
                 || false,
             )
         };
@@ -3080,6 +3235,7 @@ mod tests {
                 translate_to: Some("en-a".into()),
                 ..Default::default()
             },
+            false,
             || false,
         );
         assert_eq!(result.unwrap_err().code, IpcError::INVALID_REQUEST);

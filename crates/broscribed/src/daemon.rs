@@ -1840,6 +1840,7 @@ impl Daemon {
         let s = Arc::clone(&self.shared);
         match call {
             Call::DictationStart(_)
+            | Call::DictationStartTemporary(_)
             | Call::DictationFinish { .. }
             | Call::DictationCancel { .. }
             | Call::DictationSetTranslate { .. }
@@ -6479,13 +6480,19 @@ fn dictation_call(
             )
         })
     };
+    let temporary = matches!(call, Call::DictationStartTemporary(_));
     match call {
-        Call::DictationStart(params) => {
+        Call::DictationStart(params) | Call::DictationStartTemporary(params) => {
             let (owner, events) = owner()?;
             let id = admit_dictation(s, Some(&owner))?;
-            to_value(&s.dictation.start(id, owner.id, events, params, || {
-                s.stopping.load(Ordering::Acquire) || s.shutdown.is_triggered() || owner.is_closed()
-            })?)
+            to_value(
+                &s.dictation
+                    .start(id, owner.id, events, params, temporary, || {
+                        s.stopping.load(Ordering::Acquire)
+                            || s.shutdown.is_triggered()
+                            || owner.is_closed()
+                    })?,
+            )
         }
         Call::DictationWarmup => {
             let id = admit_dictation(s, None)?;

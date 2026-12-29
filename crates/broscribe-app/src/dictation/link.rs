@@ -79,6 +79,7 @@ pub(crate) fn is_terminal(event: &DictationEvent) -> bool {
     matches!(
         event,
         DictationEvent::Completed { .. }
+            | DictationEvent::TemporaryResult { .. }
             | DictationEvent::Failed { .. }
             | DictationEvent::Cancelled { .. }
             | DictationEvent::Preempted { .. }
