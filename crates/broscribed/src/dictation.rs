@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use broscribe_core::config::{Config, validate_model_id};
 use broscribe_core::dictation::{
-    DictationDeliveryRecord, DictationEntry, DictationId, DictationStore,
+    DictationDeliveryRecord, DictationEntry, DictationId, DictationStage, DictationStore,
+    MAX_TEXT_BYTES, validate_dictation_text,
 };
 use broscribe_core::dictation_config::{
     DictationAudioRetention, DictationPopupMode, DictationUnloadPolicy,
@@ -111,7 +112,7 @@ struct Active {
     partial_end: usize,
     partial: String,
     final_sent: bool,
-    recognized: Option<(String, Option<String>)>,
+    recognized: Option<(DictationText, Option<DictationStage>)>,
 }
 
 #[derive(Default)]
@@ -372,13 +373,7 @@ impl Manager {
             .as_deref()
             .or_else(|| config.dictation.translation_target())
         {
-            params.translate_to =
-                Some(normalize_translate_language(tag.trim()).ok_or_else(|| {
-                    IpcError::new(
-                        IpcError::INVALID_REQUEST,
-                        "translation needs a BCP 47 language tag",
-                    )
-                })?);
+            params.translate_to = Some(translation_target(tag)?);
         }
         params.ai_rewrite |= params.mode == DictationMode::Ai;
         params.emit_partials &= config.dictation.popup == DictationPopupMode::WithText;
@@ -594,14 +589,8 @@ impl Manager {
         translate_to: Option<String>,
     ) -> Result<(), IpcError> {
         let translate_to = translate_to
-            .map(|tag| {
-                normalize_translate_language(tag.trim()).ok_or_else(|| {
-                    IpcError::new(
-                        IpcError::INVALID_REQUEST,
-                        "translation needs a BCP 47 language tag",
-                    )
-                })
-            })
+            .as_deref()
+            .map(translation_target)
             .transpose()?;
         let mut state = lock(&self.state);
         state.check_owner(owner, id)?;
@@ -917,13 +906,8 @@ impl Manager {
                 }
                 match reply {
                     WorkerReply::Partial { text, .. } => active.add_partial(&text),
-                    WorkerReply::Recognized {
-                        text,
-                        source_language,
-                        ..
-                    } => {
-                        active.recognized = Some((text, source_language));
-                    }
+                    reply @ (WorkerReply::Recognized { .. }
+                    | WorkerReply::TransformInput { .. }) => active.note_progress(reply),
                     WorkerReply::Finished { result, .. } => finished = Some(result),
                     _ => {}
                 }
@@ -976,26 +960,30 @@ impl Manager {
         finished: Option<DictationText>,
         reason: &str,
     ) -> Option<DictationEvent> {
-        let result = finished
-            .filter(|result| !result.text.trim().is_empty())
-            .unwrap_or_else(|| {
-                let (text, source_language) = active
-                    .recognized
-                    .take()
-                    .filter(|(text, _)| !text.trim().is_empty())
-                    .unwrap_or_else(|| (std::mem::take(&mut active.partial), None));
+        let finished =
+            finished.filter(|r| r.text.len() <= MAX_TEXT_BYTES && !r.text.trim().is_empty());
+        let (result, stage) = if let Some(result) = finished {
+            (result, Some(DictationStage::Finished))
+        } else if let Some(input) = active.recognized.take().filter(|(result, _)| {
+            validate_dictation_text(&result.text, result.original_text.as_deref()).is_ok()
+        }) {
+            input
+        } else {
+            (
                 DictationText {
-                    text,
-                    source_language,
+                    text: std::mem::take(&mut active.partial),
+                    source_language: None,
                     original_text: None,
                     target_language: None,
                     ai_rewritten: false,
-                }
-            });
+                },
+                Some(DictationStage::Preview),
+            )
+        };
         if result.text.trim().is_empty() {
             return None;
         }
-        match self.result_event(active, result, Some(reason), None) {
+        match self.result_event(active, result, stage, Some(reason), None) {
             Ok(event) => Some(event),
             Err(error) => {
                 self.issue(format!(
@@ -1010,17 +998,19 @@ impl Manager {
     fn result_event(
         &self,
         active: &Active,
-        result: DictationText,
+        mut result: DictationText,
+        stage: Option<DictationStage>,
         reason: Option<&str>,
         wav: Option<&Path>,
     ) -> broscribe_core::Result<DictationEvent> {
+        // Older workers can attach an oversized original to a usable result.
+        result.original_text = result
+            .original_text
+            .filter(|text| text.len() <= MAX_TEXT_BYTES);
         // Decide before reading retention settings, copying audio or touching
         // Recents. This covers recovery as well as successful recognition.
         if active.temporary {
-            broscribe_core::dictation::validate_dictation_text(
-                &result.text,
-                result.original_text.as_deref(),
-            )?;
+            validate_dictation_text(&result.text, result.original_text.as_deref())?;
             return Ok(DictationEvent::TemporaryResult {
                 dictation_id: active.id.clone(),
                 result: Box::new(result),
@@ -1037,6 +1027,7 @@ impl Manager {
             source_language: result.source_language,
             target_language: result.target_language,
             ai_rewritten: result.ai_rewritten,
+            stage,
             audio_file: None,
             audio_expires_at: None,
             outcome: DictationDeliveryRecord::SavedOnly {
@@ -1234,14 +1225,11 @@ impl Manager {
             }
         };
         match reply {
-            Some(WorkerReply::Recognized {
-                text,
-                source_language,
-                ..
-            }) => {
+            Some(reply @ (WorkerReply::Recognized { .. } | WorkerReply::TransformInput { .. })) => {
                 let active = active.as_mut().expect("fenced dictation");
-                if active.recognized.is_none() {
-                    active.recognized = Some((text, source_language));
+                let first = active.recognized.is_none();
+                active.note_progress(reply);
+                if first && active.recognized.is_some() {
                     worker.deadline = time + TRANSFORMS_TIMEOUT;
                 }
             }
@@ -1315,7 +1303,7 @@ impl Manager {
             self.report_failure(&active, "dictation_no_speech");
             return;
         }
-        match self.result_event(&active, result, None, wav) {
+        match self.result_event(&active, result, Some(DictationStage::Finished), None, wav) {
             Ok(event) => {
                 lock(&self.state).metrics.completed += 1;
                 active.send(event);
@@ -1464,6 +1452,7 @@ impl Manager {
                     wav: wav.path().into(),
                     ai_rewrite,
                     translate_to,
+                    report_transform_inputs: true,
                 }
             };
             worker.send(&request)?;
@@ -1503,6 +1492,22 @@ enum End<'a> {
     Failed(&'a str),
 }
 
+fn translation_target(tag: &str) -> Result<String, IpcError> {
+    let tag = tag.trim();
+    if tag.len() > MAX_TEXT_BYTES {
+        return Err(IpcError::new(
+            IpcError::INVALID_REQUEST,
+            "Translation language tag is too long.",
+        ));
+    }
+    normalize_translate_language(tag).ok_or_else(|| {
+        IpcError::new(
+            IpcError::INVALID_REQUEST,
+            "translation needs a BCP 47 language tag",
+        )
+    })
+}
+
 fn failure_message(code: &str) -> &'static str {
     match code {
         "model_missing" => "Install the selected dictation ASR model and try again.",
@@ -1517,6 +1522,60 @@ fn failure_message(code: &str) -> &'static str {
 }
 
 impl Active {
+    // Both live polling and the final drain must advance through the same
+    // stages. A duplicate or out-of-order reply cannot undo a translation.
+    fn note_progress(&mut self, reply: WorkerReply) {
+        let (result, stage) = match reply {
+            WorkerReply::Recognized {
+                text,
+                source_language,
+                ..
+            } if self.recognized.is_none() => (
+                DictationText {
+                    text,
+                    source_language,
+                    original_text: None,
+                    target_language: None,
+                    ai_rewritten: false,
+                },
+                None,
+            ),
+            WorkerReply::TransformInput { result, .. } if !result.ai_rewritten => {
+                let target = self.params.translate_to.as_ref();
+                let rewrite = self.params.ai_rewrite;
+                let stage = match (&self.recognized, &result.target_language, target) {
+                    (None, None, Some(tag)) => Some(DictationStage::AwaitingTranslation {
+                        target_language: tag.clone(),
+                        rewrite_after: rewrite,
+                    }),
+                    (None, None, None) if rewrite => Some(DictationStage::AwaitingRewrite),
+                    (
+                        Some((previous, Some(DictationStage::AwaitingTranslation { .. }))),
+                        Some(tag),
+                        Some(requested),
+                    ) if rewrite
+                        && tag == requested
+                        && previous.source_language == result.source_language =>
+                    {
+                        Some(DictationStage::AwaitingRewrite)
+                    }
+                    _ => return,
+                };
+                (result, stage)
+            }
+            _ => return,
+        };
+        // Even a recognition too long for Recents starts the transform timer
+        // and can produce a short translation. Check its size on recovery.
+        // An oversized later reply must never displace a usable input.
+        if !result.text.trim().is_empty()
+            && (self.recognized.is_none()
+                || validate_dictation_text(&result.text, result.original_text.as_deref()).is_ok())
+        {
+            self.recognized = Some((result, stage));
+        }
+    }
+
     fn send(&self, event: DictationEvent) {
         // Leave room for the processing and terminal transitions even if
         // the client is consuming telemetry slowly.
@@ -1754,6 +1813,7 @@ impl Worker {
             | (
                 Some(Pending::Finish(fence)),
                 WorkerReply::Recognized { .. }
+                | WorkerReply::TransformInput { .. }
                 | WorkerReply::Finished { .. }
                 | WorkerReply::Failed { .. },
             ) => fence,
@@ -2427,6 +2487,7 @@ mod tests {
         );
         let entry = fixture.manager.store.get(&id).unwrap().unwrap();
         assert_eq!(entry.text, "Phrase reformulée.");
+        assert_eq!(entry.stage, Some(DictationStage::Finished));
         assert_eq!(entry.original_text.as_deref(), Some("Original sentence."));
         assert_eq!(entry.source_language.as_deref(), Some("en"));
         assert_eq!(entry.target_language.as_deref(), Some("fr"));
@@ -2444,6 +2505,134 @@ mod tests {
             &lock(&fixture.requests)[1..],
             [WorkerRequest::Cancel, WorkerRequest::Shutdown]
         ));
+    }
+
+    #[test]
+    fn recovery_keeps_the_last_complete_input_without_pasting_or_restarting_the_timeout() {
+        let raw = Some("Um, hello.");
+        for (translated, meeting, temporary, original) in [
+            (false, false, false, raw),
+            (true, false, false, raw),
+            (true, true, false, raw),
+            (true, true, true, raw),
+            // A long recognition can still have a short translation.
+            (true, false, false, None),
+        ] {
+            let fixture = Fixture::new(false, CAPTURE_LIMIT);
+            let manager = &fixture.manager;
+            let (send, mut events) = async_mpsc::channel(32);
+            let id = manager
+                .start(
+                    manager.reserve(Some(OWNER)).unwrap(),
+                    OWNER,
+                    send,
+                    DictationStart {
+                        translate_to: Some("fr".into()),
+                        ai_rewrite: true,
+                        ..Default::default()
+                    },
+                    temporary,
+                    || false,
+                )
+                .unwrap()
+                .dictation_id;
+            let fence = fixture.finish(&id);
+            assert!(matches!(
+                lock(&fixture.requests).last(),
+                Some(WorkerRequest::Finish {
+                    report_transform_inputs: true,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                events.try_recv(),
+                Ok(DictationEvent::Processing { .. })
+            ));
+            let text = |translated: bool| DictationText {
+                text: if translated {
+                    "Bonjour.".into()
+                } else if original.is_none() {
+                    "a".repeat(MAX_TEXT_BYTES + 1)
+                } else {
+                    "Hello.".into()
+                },
+                original_text: original.map(str::to_owned),
+                source_language: Some("en".into()),
+                target_language: translated.then(|| "fr".into()),
+                ai_rewritten: false,
+            };
+            let input = |translated| WorkerReply::TransformInput {
+                fence: fence.clone(),
+                result: text(translated),
+            };
+            fixture.replies.send(input(false)).unwrap();
+            if meeting {
+                // Both progress replies are still queued at preemption.
+                fixture.replies.send(input(true)).unwrap();
+                if temporary {
+                    // An unusable final message cannot displace the translation.
+                    let mut result = text(true);
+                    result.text = "a".repeat(MAX_TEXT_BYTES + 1);
+                    result.ai_rewritten = true;
+                    fixture
+                        .replies
+                        .send(WorkerReply::Finished { fence, result })
+                        .unwrap();
+                }
+                manager.preempt();
+            } else {
+                manager.tick();
+                if translated {
+                    let deadline = || lock(&manager.state).worker.as_ref().unwrap().deadline;
+                    let before = deadline();
+                    fixture.replies.send(input(true)).unwrap();
+                    manager.tick();
+                    fixture.replies.send(input(false)).unwrap();
+                    manager.tick();
+                    assert_eq!(deadline(), before);
+                }
+                fixture
+                    .replies
+                    .send(WorkerReply::Failed {
+                        fence,
+                        code: "inference_error".into(),
+                    })
+                    .unwrap();
+                manager.tick();
+            }
+            let saved = manager.store.get(&id).unwrap();
+            if temporary {
+                assert!(saved.is_none());
+                assert!(
+                    matches!(events.try_recv(), Ok(DictationEvent::TemporaryResult {
+                    result, incomplete_reason: Some(_), ..
+                }) if result.text == "Bonjour." && result.original_text.as_deref() == Some("Um, hello."))
+                );
+                continue;
+            }
+            let entry = saved.unwrap();
+            assert_eq!(entry.original_text.as_deref(), original);
+            assert!(matches!(
+                entry.outcome,
+                DictationDeliveryRecord::SavedOnly { reason: Some(_) }
+            ));
+            assert!(!entry.ai_rewritten && entry.audio_file.is_none());
+            if translated {
+                assert_eq!(entry.stage, Some(DictationStage::AwaitingRewrite));
+                assert_eq!(entry.text, "Bonjour.");
+                assert_eq!(entry.target_language.as_deref(), Some("fr"));
+            } else {
+                assert_eq!(
+                    entry.stage,
+                    Some(DictationStage::AwaitingTranslation {
+                        target_language: "fr".into(),
+                        rewrite_after: true
+                    })
+                );
+                assert_eq!(entry.text, "Hello.");
+                assert_eq!(entry.target_language, None);
+            }
+        }
     }
 
     #[test]
@@ -2513,6 +2702,7 @@ mod tests {
                 }
             );
             assert_eq!(entry.text, "Keep my words.");
+            assert_eq!(entry.stage, None, "legacy progress has no stage");
             assert_eq!(entry.source_language.as_deref(), Some("en"));
             assert!(entry.audio_file.is_none());
             assert_eq!(fixture.manager.store.get(&id).unwrap(), Some(*entry));
@@ -2907,6 +3097,7 @@ mod tests {
             source_language: None,
             target_language: None,
             ai_rewritten: false,
+            stage: None,
             audio_file: None,
             audio_expires_at: None,
             outcome: DictationDeliveryRecord::SavedOnly { reason: None },
@@ -3074,7 +3265,7 @@ mod tests {
     }
 
     #[test]
-    fn finished_text_is_saved_when_optional_audio_cannot_be_persisted() {
+    fn finished_text_survives_an_oversized_original_and_unwritable_audio() {
         let fixture = Fixture::new(false, CAPTURE_LIMIT);
         let (id, mut events) = fixture.start();
         let fence = fixture.finish(&id);
@@ -3095,7 +3286,7 @@ mod tests {
                 fence,
                 result: DictationText {
                     text: "Finished rewrite.".into(),
-                    original_text: Some("Recognized text.".into()),
+                    original_text: Some("a".repeat(MAX_TEXT_BYTES + 1)),
                     source_language: Some("en".into()),
                     target_language: Some("fr".into()),
                     ai_rewritten: true,
@@ -3114,6 +3305,7 @@ mod tests {
         };
         assert_eq!(entry.id, id);
         assert_eq!(entry.text, "Finished rewrite.");
+        assert!(entry.original_text.is_none());
         assert_eq!(entry.target_language.as_deref(), Some("fr"));
         assert!(entry.ai_rewritten);
         assert!(entry.audio_file.is_none());
@@ -3188,13 +3380,16 @@ mod tests {
             .set_translate(OWNER, &id, Some(" FR ".into()))
             .unwrap();
         assert_eq!(target().as_deref(), Some("fr"));
-        assert_eq!(
-            manager
-                .set_translate(OWNER, &id, Some("off".into()))
-                .unwrap_err()
-                .code,
-            IpcError::INVALID_REQUEST
-        );
+        for invalid in [
+            "off".to_owned(),
+            format!("x{}", "-a".repeat(MAX_TEXT_BYTES / 2)),
+        ] {
+            let error = manager
+                .set_translate(OWNER, &id, Some(invalid))
+                .unwrap_err();
+            assert_eq!(error.code, IpcError::INVALID_REQUEST);
+            assert_eq!(target().as_deref(), Some("fr"));
+        }
         assert_eq!(
             manager.set_translate(OTHER, &id, None).unwrap_err().code,
             "dictation_not_owned"
@@ -3600,6 +3795,7 @@ mod tests {
             panic!("expected Copy-only completed event from queued partial");
         };
         assert_eq!(entry.text, "queued partial transcript");
+        assert_eq!(entry.stage, Some(DictationStage::Preview));
         assert!(entry.source_language.is_none());
         assert!(matches!(
             entry.outcome,

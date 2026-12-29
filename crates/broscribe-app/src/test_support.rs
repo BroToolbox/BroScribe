@@ -724,6 +724,7 @@ pub(crate) fn recent_entry(
         source_language: original.map(|(_, source, _)| source.to_owned()),
         target_language: original.map(|(_, _, target)| target.to_owned()),
         ai_rewritten: false,
+        stage: None,
         audio_file: None,
         audio_expires_at: None,
         outcome: DictationDeliveryRecord::SavedOnly { reason: None },

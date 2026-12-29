@@ -1267,6 +1267,7 @@ fn dictations(data: &Path, count: usize) -> broscribe_core::dictation::Dictation
             source_language: None,
             target_language: None,
             ai_rewritten: false,
+            stage: None,
             audio_file: None,
             audio_expires_at: None,
             outcome: DictationDeliveryRecord::Pasted,
