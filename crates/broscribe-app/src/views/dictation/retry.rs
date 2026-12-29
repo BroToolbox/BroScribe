@@ -58,13 +58,14 @@ impl DictationView {
             })
     }
 
-    pub(super) fn drop_stale_retry(&mut self, cx: &App) {
+    pub(super) fn drop_stale_actions(&mut self, cx: &App) {
+        self.drop_stale_draft(cx);
         // A save reports its own outcome, even if a refresh wins the race.
         if let Some(retry) = &self.retry
             && !matches!(retry.step, Step::Saving)
             && !self.retry_current(&retry.input, cx)
         {
-            self.retry_issue = Some(failure(!retry.input.can_retry_text(), "preview_changed"));
+            self.recent_issue = Some(failure(!retry.input.can_retry_text(), "preview_changed"));
             self.retry = None;
         }
     }
@@ -91,7 +92,7 @@ impl DictationView {
         let cli = state.cli().clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let (send, stdin) = std::sync::mpsc::channel();
-        self.retry_issue = None;
+        self.recent_issue = None;
         self.retry = Some(Retry {
             input: input.clone(),
             cancelled: cancelled.clone(),
@@ -158,7 +159,7 @@ impl DictationView {
                     }
                     Err(key) => {
                         this.retry = None;
-                        this.retry_issue = Some(key);
+                        this.recent_issue = Some(key);
                     }
                 }
                 if let Some(controller) = this.controller(cx) {
@@ -171,7 +172,7 @@ impl DictationView {
     }
 
     fn apply_retry(&mut self, attempt: &Arc<AtomicBool>, cx: &mut Context<Self>) {
-        self.drop_stale_retry(cx);
+        self.drop_stale_actions(cx);
         let Some(controller) = self.controller(cx) else {
             return;
         };
@@ -209,7 +210,7 @@ impl DictationView {
                         this.copied = None;
                         controller.update(cx, |ctl, cx| ctl.retry_saved(&retry.input, saved, cx));
                     }
-                    Err(key) => this.retry_issue = Some(key),
+                    Err(key) => this.recent_issue = Some(key),
                 }
                 cx.notify();
             });

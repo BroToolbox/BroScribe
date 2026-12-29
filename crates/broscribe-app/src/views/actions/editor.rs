@@ -18,7 +18,7 @@ use gpui::{StatefulInteractiveElement as _, component::Disableable as _};
 
 use super::{ActionsView, Pane, data, key_id};
 use crate::i18n::{self, Key};
-use crate::state::SpokenLine;
+use crate::state::ActionDraft;
 use crate::ui::kit::{DateField, DateFieldEvent, DateSelection};
 use crate::ui::select::{OptionItem, Picker};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
@@ -134,7 +134,7 @@ impl ActionsView {
         &mut self,
         shown: Option<ActionItem>,
         meeting: Option<MeetingId>,
-        line: Option<SpokenLine>,
+        line: Option<ActionDraft>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -203,17 +203,18 @@ impl ActionsView {
         } else {
             self.new_action_focus.clone()
         };
+        let defaults = shown.is_none() && line.as_ref().is_none_or(|draft| draft.start.is_some());
         let mut editor = Editor {
             opener,
             previous_outcome,
             text,
-            preset: shown.is_none().then_some(Key::ActionsThisWeek),
+            preset: defaults.then_some(Key::ActionsThisWeek),
             owner: shown.as_ref().and_then(|item| item.owner_person_id.clone()),
             unlinked_owner: shown
                 .as_ref()
                 .is_some_and(|item| item.owner.is_some() && item.owner_person_id.is_none()),
-            default_owner: shown.is_none(),
-            at_s: line.map(|line| line.start),
+            default_owner: defaults,
+            at_s: line.and_then(|line| line.start),
             meeting: meeting.or_else(|| shown.as_ref().and_then(|item| item.meeting_id.clone())),
             shown,
             date,

@@ -1563,6 +1563,47 @@ fn meeting_action_opens_a_focused_form_and_saves_the_preset_and_selected_person(
 }
 
 #[gpui::test]
+fn meeting_drafts_start_unassigned_without_a_deadline_or_transcript_link(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (meeting, ..) = seed(&lib, 0);
+    let app = state(cx, dir.path(), lib.clone());
+    app.update(cx, |s, cx| s.navigate(Route::Dictation, cx));
+    let (main, v) = crate::ui::u56_tests::root_shell(&app, cx);
+    let view = main.read_with(v, |main, _| main.actions_surface().view().clone());
+    for text in ["Review the map", "Do not overwrite"] {
+        app.update(v, |_, cx| {
+            cx.emit(AppEvent::NewMeetingAction {
+                meeting: meeting.clone(),
+                line: Some(ActionDraft {
+                    text: text.into(),
+                    start: None,
+                }),
+            })
+        });
+        v.run_until_parked();
+        view.read_with(v, |view, cx| {
+            let fields = view
+                .editor
+                .as_ref()
+                .unwrap()
+                .fields(chrono::Local::now().date_naive(), cx)
+                .unwrap();
+            assert_eq!(fields.text, "Review the map");
+            assert_eq!(fields.meeting_id.as_ref(), Some(&meeting));
+            assert!(fields.owner.is_none() && fields.at_s.is_none() && fields.due.is_none());
+        });
+        app.update(v, |s, cx| s.navigate(Route::Dictation, cx));
+        v.run_until_parked();
+    }
+    assert!(
+        broscribe_core::manual_actions::load(&lib)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[gpui::test]
 fn an_action_from_a_line_is_filled_in_and_opens_that_line_again(cx: &mut TestAppContext) {
     use crate::ui::kit::dialog_gate::click;
     let dir = tempfile::tempdir().unwrap();
@@ -1577,9 +1618,9 @@ fn an_action_from_a_line_is_filled_in_and_opens_that_line_again(cx: &mut TestApp
     app.update(visual, |_, cx| {
         cx.emit(AppEvent::NewMeetingAction {
             meeting: meeting.clone(),
-            line: Some(SpokenLine {
+            line: Some(ActionDraft {
                 text: "A synthetic source line.".into(),
-                start: 6.,
+                start: Some(6.),
             }),
         })
     });

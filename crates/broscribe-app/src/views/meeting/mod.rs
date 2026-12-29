@@ -3549,6 +3549,7 @@ impl MeetingView {
         let recording_retention_focus = cx.focus_handle();
         let delete_focus = cx.focus_handle();
         let mut this = Self {
+            notes: document::Notes::new(&state, shown_token, window, cx),
             state,
             embedded: false,
             setup_tips: [None; 2],
@@ -3664,7 +3665,6 @@ impl MeetingView {
             follow_up_open: false,
             created_reminders: Vec::new(),
             bookmark_dialog: None,
-            notes: document::Notes::new(window, cx),
             rail_scroll: ScrollHandle::new(),
             rail_focus: cx.focus_handle(),
             action_sort_focus: cx.focus_handle(),
@@ -3966,6 +3966,10 @@ impl MeetingView {
             || (!self.stacked && self.primary_tab == MeetingTab::Transcript)
     }
 
+    fn notes_visible(&self) -> bool {
+        self.primary_tab == MeetingTab::Notes && !(self.stacked && self.tab == MeetingTab::Speakers)
+    }
+
     /// Whether the Speakers rail is on screen.
     fn speakers_visible(&self) -> bool {
         !self.stacked || self.tab == MeetingTab::Speakers
@@ -4033,6 +4037,9 @@ impl MeetingView {
                 self.new_review_notes = 0;
             }
             self.tab = tab;
+            if !self.notes_visible() {
+                self.interrupt_note(cx);
+            }
             if tab != MeetingTab::Speakers {
                 self.speaker_details = None;
             }
@@ -4293,6 +4300,7 @@ impl MeetingView {
         let data = match result {
             Ok(data) => data,
             Err(e) => {
+                self.interrupt_note(cx);
                 self.meeting_not_found = matches!(e, Error::NotFound(_));
                 if !self.meeting_not_found {
                     tracing::warn!(code = e.code(), "reading the meeting");
@@ -4554,9 +4562,10 @@ impl MeetingView {
             cx,
         );
         self.live_review_segments = data.live_review_segments.clone();
+        let mut appended_notes = false;
         if let Some(place) = self.restore_place.take() {
             if let Some(draft) = place.notes_draft {
-                self.notes.restore(
+                appended_notes = self.notes.restore(
                     draft,
                     self.state.read(cx).library().root().to_owned(),
                     window,
@@ -4819,9 +4828,13 @@ impl MeetingView {
             self.open_generated(tab, window, cx);
         }
         // A meeting can receive focus while it is still loading. Transfer
-        // that focus when its transcript arrives if the user has stayed there.
+        // that focus to the new draft or transcript if the user stayed there.
         if first_load && self.detail_focus.is_focused(window) {
-            self.detail_focus().focus(window, cx);
+            if appended_notes && self.notes_visible() {
+                self.notes.input.read(cx).focus_handle(cx).focus(window, cx);
+            } else {
+                self.detail_focus().focus(window, cx);
+            }
         }
         if let Some((at, speaker)) = self.pending_time.take() {
             self.open_transcript_time(at, speaker, window, cx);
@@ -4997,6 +5010,7 @@ impl MeetingView {
 
     fn state_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.state.read(cx).route(), Route::Meeting { id } if *id == self.meeting_id) {
+            self.interrupt_note(cx);
             self.end_naming(cx);
         }
         let (meetings, people, voice_settings, completed, failure) = {
@@ -7123,6 +7137,12 @@ impl MeetingView {
     }
 
     fn cancel_transient(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.note_serial(cx).is_some() {
+            self.cancel_note(cx.entity_id(), cx);
+            self.notes.input.read(cx).focus_handle(cx).focus(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         let transcript_visible = self.transcript_visible();
         let find_focused = transcript_visible && self.find_focused(window, cx);
         if self

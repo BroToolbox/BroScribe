@@ -310,7 +310,7 @@ The meeting’s action editor checks the owner or due date it opened with when i
 
 **All action items and decisions.** Today links to Actions, and Search's **All action items** link beside the results status carries the search words there. Actions reads the library index through the same queries as the CLI and MCP. Its unfiltered lists and filter choices stay in memory and are read again only when the index revision, the language or the local day changed, also between visits and when another page opens Actions with its filters. Words, meeting and an inclusive local meeting-date range filter both lists. Owner, status and due-date filters apply to action items, and the topic filter applies to decisions. The due-date filter is part of the index query, so the app, CLI (`--due today|overdue|week|none`) and MCP (`due`) choose the same rows before any limit or page. Today and Due this week respect the selected status. A week ends on Sunday. Overdue means an open item with a past deadline. The Actions and Decisions tabs each keep their own selection and variable-height virtual list. **Copy list** in the filter bar copies the active tab's currently visible actions (plain text, reusing `follow_up::format_task_list_with`, with status markers and meeting titles) or decisions (plain text grouped by meeting title and date) to the clipboard without private Saved Notes, and announces the count in an accessible status notice. Actions starts with all statuses grouped as Open, Done and Dropped. Filter to a single status or sort each group by due date or owner. Undated or unassigned items come last in their respective sorts. The footer opens Meetings filtered to those without a summary. Both the count and the list opened from Actions exclude other audio. It counts meetings across the library, including ones outside the current filters. User-set statuses survive summary regeneration. Undo and Redo in a meeting restore the status, its original source and its timestamp. If a refresh moves the selected action out of view, Space first reveals it. Press Space again to change its status. Find in this view (⌘F or Ctrl+F) focuses Filter by words. The inline Undo and Edit → Undo (⌘Z or Ctrl+Z outside a text field) restore the displayed edit’s previous status through the same checked write path. Meeting links open the transcript without playing audio when the current enrichment timestamp identifies a line, and open the meeting page otherwise. A stale action badge distinguishes an item kept from a previous summary from a summary that predates a transcript change. Live screen-reader output remains *verify*.
 
-**Creating and editing actions.** **New action** in Actions focuses the text field. **Action** in the meeting header opens the same form with that meeting selected. Choose an existing person, a due date and a meeting, or leave any of them unset. New items default to Me when configured and This week. Relative deadlines use the local date at save time. Choose a date opens a calendar on the deadline in effect, and the chosen day stays fixed. Clear in the calendar returns to No due date, and Save waits while no day is chosen. An existing deadline stays fixed until a new option is chosen. This week and Next week use the Sundays ending the current and following Monday-to-Sunday weeks. Enter in the text field saves a valid change. Escape closes an open calendar first, then cancels. The row menu edits manual fields, drops or restores an item, and asks for confirmation before deleting a manual item. Manual edits and deletes check the displayed revision. For summary items, the menu allows owner and deadline corrections. The text and source stay with the meeting.
+**Creating and editing actions.** **New action** in Actions focuses the text field. **Action** in the meeting header opens the same form with that meeting selected. Choose an existing person, a due date and a meeting, or leave any of them unset. New items default to Me when configured and This week. An action drafted from a Recent dictation starts without an owner or deadline. Relative deadlines use the local date at save time. Choose a date opens a calendar on the deadline in effect, and the chosen day stays fixed. Clear in the calendar returns to No due date, and Save waits while no day is chosen. An existing deadline stays fixed until a new option is chosen. This week and Next week use the Sundays ending the current and following Monday-to-Sunday weeks. Enter in the text field saves a valid change. Escape closes an open calendar first, then cancels. The row menu edits manual fields, drops or restores an item, and asks for confirmation before deleting a manual item. Manual edits and deletes check the displayed revision. For summary items, the menu allows owner and deadline corrections. The text and source stay with the meeting.
 
 **Missing summaries.** Meetings offers mutually exclusive Has a summary and No summary filters. Today counts meetings without a summary for the current local day and opens Meetings with both filters applied (Today and No summary). The link from Actions covers all dates. Both exclude imports of other audio.
 
@@ -1345,6 +1345,33 @@ finished result complete. Older entries and text recovered from an older
 worker's recognition message have unknown stage. Older agents receive
 only the original recognition message before the final result.
 
+**Meeting drafts.** In Recent, **Use in a meeting** offers a searchable
+destination for a finished result. Before opening an editor, the app
+checks the meeting still exists and is neither provisional nor pending
+deletion. It checks the full selected entry against the current profile
+history and its limit. Leaving the page cancels the handoff.
+**Append to notes draft** keeps unsaved text and the revision on which
+the draft was based. Saving uses the usual conflict and Undo checks.
+**Draft an action** opens a separate manual item with the meeting linked.
+Review the text, owner and deadline before adding. A previous edit takes
+precedence. No speaker, transcript position, assignee or due date is
+inferred. Deleting the source dictation leaves the copies intact. The
+usual manual action policy applies on meeting deletion. Authorized MCP
+tools can read saved items, even though dictation history stays private.
+
+After recording, **Notes → Dictate locally** uses temporary literal
+dictation, including its working audio file. It ignores translation and
+rewrite preferences, never touches the clipboard and creates no history
+entry. A completed result waits for any text composition to finish, then
+appends as one undoable edit for review. A long result remains editable
+until the user shortens it to fit the saved notes limit. Escape, hiding
+Notes or losing the meeting on reload cancels the session. Switching
+windows cancels a starting or listening microphone. If the agent has yet
+to confirm startup, Stop cancels the request. Otherwise, Stop allows
+recognition to finish while the window is inactive. An interruption
+leaves the editor unchanged. The agent still arbitrates recording and
+dictation.
+
 **Review rewrite.** After a provider returns a valid single-field JSON
 response, the worker compares the rewrite with its actual input, including
 any completed translation. It checks numeric tokens, negation, question
@@ -1472,13 +1499,19 @@ page or Settings closing. A shortcut captures the frontmost target
 the start chime and waits until `CuePlayer` reports it played (at most the
 chime's length plus 0.4 s, for a stalled device), then opens a private
 connection and sends `dictation.start` with the translation target picked so
-far, so the chime ends before the agent mutes system output. The global
-Escape is armed exactly while a started dictation can still be cancelled and
-the popup's language search does not hold the keyboard. Esc closes the
-language list first. Cancel works in every state before delivery (chime,
-`dictation.start` in flight, listening, writing): the popup goes at once and
-the connection is let go, which sends `dictation.cancel`; an end the agent
-sent anyway only refreshes Recents. If the desktop loses the active shortcut
+far, so the chime ends before the agent mutes system output. Global
+Escape is armed while dictation can still be cancelled, except when the
+popup's language search holds the keyboard or the dictation belongs to
+meeting notes. Notes handles Escape while the meeting view has focus so that Escape
+in another app cannot discard a stopped result. Esc closes the language
+list first. Cancel works in every state before delivery (chime,
+`dictation.start` in flight, listening, writing). The popup closes at once.
+While a temporary start awaits a reply, cancellation interrupts the wait
+and closes the private connection. The agent checks that the owner is still
+connected after device selection and stops any capture that finished opening
+after disconnection. For an acknowledged start the app sends `dictation.cancel`.
+A completion already sent by the agent only refreshes Recents.
+If the desktop loses the active shortcut
 or the user replaces the portal session before completion, finish the
 shortcut dictation once without copying,
 pasting or pressing Return. Show the interruption and offer text in Recent
@@ -2144,6 +2177,15 @@ entry from an earlier session.
 A held rewrite makes `dictate start` exit nonzero. JSON includes
 `rewrite_review` with `warning` and `suggestion` alongside the input
 in `text`. Temporary mode shows both texts immediately.
+
+`broscribe dictate recents draft <id> --meeting <meeting> [--action]`
+prints a local preview with `meeting_id` and `title`. No copy is committed.
+For notes, review `notes` (saved notes plus the dictation) and supply the
+edited text to `meeting notes <meeting> --stdin --expect <notes_revision>`.
+For actions, review the nested `action` object and pass it alone to
+`actions add --spec-stdin`. For new speech after a meeting, use
+`dictate start --temporary --literal` and review the result before
+appending it. The MCP dictation interface remains limited to status.
 
 `broscribe dictate recents retry <id>` prints a JSON preview with
 `before` and `after`. It reads a held suggestion locally. For interrupted

@@ -213,6 +213,18 @@ dictations and results that were only saved. Wayland shortcuts cannot
 identify the target app, so the command may print a result from an earlier
 session. If the menu selection changed, reopen the menu and choose again.
 
+In **Dictation → Recent**, click **+** on a finished result and choose
+a meeting. Append it to your notes draft or review it as an action with
+an optional owner and due date. Save or add the item when ready. Connected
+tools with permission can read saved copies, which remain if you delete
+the dictation. For a new note after recording, open the meeting and choose
+**Notes → Dictate locally**. Switching windows while the microphone is
+starting or listening cancels capture. Click **Stop** after speaking and
+you can switch apps while recognition finishes. Keep Notes open in
+BroScribe until the text appears. Hiding Notes or opening Settings cancels
+the dictation. Review the text and save.
+This uses local recognition without translation or a new history entry.
+
 If an AI rewrite appears to change a number, reverse a statement, answer
 your question or repeat model instructions, BroScribe pauses delivery.
 Open **Dictation → Recent → Review rewrite** to compare the saved text

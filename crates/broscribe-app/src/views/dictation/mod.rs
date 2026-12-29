@@ -1,6 +1,7 @@
 //! The Dictation tab (`Route::Dictation`): whether dictation is ready and
 //! with which shortcuts, Try it, the way to its settings, and Recent.
 
+mod draft;
 pub(crate) mod permissions;
 pub mod popup;
 mod retry;
@@ -256,8 +257,9 @@ pub struct DictationView {
     state: Entity<AppState>,
     focus: FocusHandle,
     temporary: Option<TemporaryText>,
+    draft: Option<draft::Draft>,
     retry: Option<retry::Retry>,
-    retry_issue: Option<Key>,
+    recent_issue: Option<Key>,
     library: Option<std::path::PathBuf>,
     copied: Option<(DictationId, bool)>,
     copied_serial: u64,
@@ -276,8 +278,9 @@ impl DictationView {
             if this.library != state.read(cx).config().library {
                 this.library.clone_from(&state.read(cx).config().library);
                 this.forget_temporary(cx.entity_id(), cx);
+                this.draft = None;
                 this.retry = None;
-                this.retry_issue = None;
+                this.recent_issue = None;
                 cx.notify();
             }
             // Coming back to the tab reads Recent and permissions again.
@@ -293,15 +296,16 @@ impl DictationView {
             let was_on_tab = this.on_tab;
             if was_on_tab && !on_tab {
                 this.expanded_original = None;
+                this.draft = None;
                 this.cancel_retry(cx);
-                this.retry_issue = None;
+                this.recent_issue = None;
                 // Leaving the tab stops a Recent clip it started.
                 if let Some(controller) = this.controller(cx) {
                     controller.update(cx, |ctl, cx| ctl.stop_recent(cx));
                 }
             }
             this.on_tab = on_tab;
-            this.drop_stale_retry(cx);
+            this.drop_stale_actions(cx);
             if on_tab || was_on_tab {
                 cx.notify();
             }
@@ -318,7 +322,7 @@ impl DictationView {
             let owner = cx.entity_id();
             subscriptions.push(cx.on_release(move |this, cx| this.forget_temporary(owner, cx)));
             subscriptions.push(cx.observe(&controller, |this, _, cx| {
-                this.drop_stale_retry(cx);
+                this.drop_stale_actions(cx);
                 if this.on_tab {
                     cx.notify();
                 }
@@ -329,8 +333,9 @@ impl DictationView {
             state,
             focus: cx.focus_handle(),
             temporary: None,
+            draft: None,
             retry: None,
-            retry_issue: None,
+            recent_issue: None,
             copied: None,
             copied_serial: 0,
             expanded_original: None,
@@ -362,7 +367,12 @@ impl DictationView {
 
     /// Esc cancels a dictation started here (Try it works with every
     /// shortcut off, when no global Escape is registered).
-    fn key_down(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
             return;
         }
@@ -375,6 +385,10 @@ impl DictationView {
             .is_some_and(|s| s.can_cancel())
         {
             controller.update(cx, |ctl, cx| ctl.escape(cx));
+            cx.stop_propagation();
+        } else if self.draft.is_some() {
+            self.cancel_draft(cx);
+            self.focus.focus(window, cx);
             cx.stop_propagation();
         } else if self.cancel_retry(cx) {
             cx.stop_propagation();
@@ -940,9 +954,11 @@ impl DictationView {
                     .flex_none()
                     .gap(px(2.))
                     .children(play)
+                    .children(self.draft_button(index, entry, cx))
                     .child(copy)
                     .child(remove),
             )
+            .children(self.draft_row(index, entry, cx))
             .children(self.retry_row(index, entry, cx))
             .into_any_element()
     }
@@ -1098,10 +1114,10 @@ impl Render for DictationView {
             self.visit = Some(self.state.read(cx).route_visit());
             self.arrived(cx);
         }
-        self.drop_stale_retry(cx);
+        self.drop_stale_actions(cx);
         // Keep failures visible even when the triggering row is several
         // screens down. Never move focus on an asynchronous completion.
-        let issue = self.retry_issue.map(|key| {
+        let issue = self.recent_issue.map(|key| {
             kit::status_line(
                 "dictation-retry-issue",
                 StatusKind::Failed,
@@ -1117,7 +1133,7 @@ impl Render for DictationView {
                 cx,
                 |this, window, cx| {
                     this.focus.focus(window, cx);
-                    this.retry_issue = None;
+                    this.recent_issue = None;
                     cx.notify();
                 },
             ))

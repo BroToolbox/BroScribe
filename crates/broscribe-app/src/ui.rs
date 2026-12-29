@@ -568,7 +568,13 @@ impl MainWindow {
                 window,
                 |this, _, event: &crate::state::AppEvent, window, cx| {
                     if let crate::state::AppEvent::NewMeetingAction { meeting, line } = event
-                        && this.state.read(cx).route() == &Route::meeting(meeting.clone())
+                        && !this.settings_open
+                        && *this.state.read(cx).route()
+                            == if line.as_ref().is_some_and(|draft| draft.start.is_none()) {
+                                Route::Dictation
+                            } else {
+                                Route::meeting(meeting.clone())
+                            }
                     {
                         this.state
                             .update(cx, |state, cx| state.navigate(Route::Actions, cx));
@@ -1153,6 +1159,11 @@ impl MainWindow {
         self.sync_live_active(window, cx);
         // Settings temporarily replaces the page without changing Route.
         // Never keep a private transcription hidden behind it.
+        if let Some((_, meeting)) = &self.meeting {
+            meeting.update(cx, |view, cx| view.interrupt_note(cx));
+        }
+        self.dictation_page
+            .update(cx, |view, cx| view.cancel_draft(cx));
         if self
             .import_page
             .as_ref()

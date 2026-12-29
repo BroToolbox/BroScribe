@@ -155,6 +155,19 @@ pub struct DictationEntry {
 impl DictationEntry {
     pub const SCHEMA_VERSION: u32 = 1;
 
+    pub fn can_draft(&self) -> bool {
+        self.stage == Some(DictationStage::Finished) && !self.text.trim().is_empty()
+    }
+
+    /// A separate editable copy. Dictation has no transcript time or speaker.
+    pub fn action_draft(&self, meeting: crate::MeetingId) -> crate::manual_actions::Create {
+        crate::manual_actions::Create {
+            text: self.text.split_whitespace().collect::<Vec<_>>().join(" "),
+            meeting_id: Some(meeting),
+            ..Default::default()
+        }
+    }
+
     /// Only a completed delivery to a known app proves that this is a
     /// shortcut result. In particular SavedOnly also covers secure fields,
     /// interrupted delivery and the interval before delivery has settled.
@@ -395,6 +408,52 @@ impl DictationStore {
         id: &DictationId,
         expected_revision: Option<&[u8]>,
     ) -> Result<DictationEntry> {
+        let entry = self.recent_input(id, expected_revision)?;
+        if !entry.can_retry_text() {
+            return Err(Error::InvalidInput(
+                "This dictation has no pending text transformation.".into(),
+            ));
+        }
+        Ok(entry)
+    }
+
+    /// Read the destination first, then recheck the selected row under
+    /// the history lock. Creating a draft writes neither file.
+    pub fn meeting_draft(
+        &self,
+        lib: &crate::Library,
+        meeting: &crate::MeetingId,
+        id: &DictationId,
+        shown: Option<&DictationEntry>,
+    ) -> Result<(crate::schema::Meeting, DictationEntry)> {
+        let target = lib.load_meeting_without_segments(meeting)?;
+        if target.id != *meeting
+            || target.processing.status == crate::schema::ProcessingStatus::Provisional
+            || crate::lifecycle::deletion_pending(lib, meeting)?
+        {
+            return Err(Error::InvalidInput(
+                "Choose a saved meeting that is not pending deletion.".into(),
+            ));
+        }
+        if !self.root_exists()? {
+            return Err(Error::NotFound("No recent dictation is available.".into()));
+        }
+        let _lock = self.lock()?;
+        let entry = self.recent_input(id, None)?;
+        if shown.is_some_and(|expected| *expected != entry) {
+            return Err(confirmation::changed());
+        }
+        if !entry.can_draft() {
+            return Err(Error::InvalidInput("Choose a finished dictation.".into()));
+        }
+        Ok((target, entry))
+    }
+
+    fn recent_input(
+        &self,
+        id: &DictationId,
+        expected_revision: Option<&[u8]>,
+    ) -> Result<DictationEntry> {
         let mut entries = self.list()?;
         let Some(index) = self.retry_index(&entries, id)? else {
             return Err(if expected_revision.is_some() {
@@ -408,11 +467,6 @@ impl DictationStore {
             && expected != self.retry_revision(&entry)?.as_bytes()
         {
             return Err(confirmation::changed());
-        }
-        if !entry.can_retry_text() {
-            return Err(Error::InvalidInput(
-                "This dictation has no pending text transformation.".into(),
-            ));
         }
         Ok(entry)
     }
