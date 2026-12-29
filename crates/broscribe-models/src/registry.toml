@@ -69,12 +69,14 @@ speed = 5
 language_scores = { bg = 2, cs = 3, da = 2, de = 4, el = 1, en = 5, es = 5, et = 2, fi = 2, fr = 4, hr = 2, hu = 2, it = 5, lt = 1, lv = 1, mt = 1, nl = 4, pl = 4, pt = 5, ro = 2, ru = 4, sk = 3, sl = 1, sv = 2, uk = 4 }
 license = "CC-BY-4.0"
 license_verified = true
-# Hotwords need modified beam search and a BPE vocabulary the archive lacks (design §6.3).
+# Greedy decoding does not support hotword biasing (design §6.3).
 accepts_hotwords = false
 
 # Files relative to the archive root; greedy search, never hotwords.
 [model.params]
 model_type = "nemo_transducer"
+# With INT8, the other streams in a batch can change text and token times.
+batch_size = 1
 encoder = "encoder.int8.onnx"
 decoder = "decoder.int8.onnx"
 joiner = "joiner.int8.onnx"

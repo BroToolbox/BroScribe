@@ -22,8 +22,6 @@ pub const SAMPLE_RATE: i32 = 16_000;
 pub const MAX_SEGMENT_S: f64 = 30.0;
 /// 32 ms at 16 kHz.
 const FRAME: usize = 512;
-/// One second of input per VAD feed.
-const FEED_CHUNK: usize = 16_000;
 /// Registry `runtime` of sherpa-onnx models.
 pub const RUNTIME: &str = "onnx";
 const PROVIDER: &str = "cpu";
@@ -122,10 +120,19 @@ impl SherpaProvider {
             provider: Some(PROVIDER.into()),
             debug: false,
         };
+        let window_size = config.silero_vad.window_size;
+        if window_size <= 0 {
+            return Err(Error::InvalidInput(format!(
+                "model {id}: parameter `window_size` must be positive"
+            )));
+        }
         let buffer_s = f32_param(entry, "buffer_s", 60.0)?;
         let vad =
             so::VoiceActivityDetector::create(&config, buffer_s).ok_or_else(|| load_failed(id))?;
-        Ok(Box::new(SherpaVad { vad }))
+        Ok(Box::new(SherpaVad {
+            vad,
+            window_size: window_size as usize,
+        }))
     }
 
     /// Offline ONNX recognizer (transducer or Moonshine).
@@ -280,6 +287,12 @@ fn sherpa_asr_arch(entry: &ModelEntry) -> Result<SherpaAsrArch> {
 /// An offline transducer recognizer (greedy search, no hotwords) from an
 /// installed model folder.
 fn transducer(id: &str, entry: &ModelEntry, root: &Path) -> Result<SherpaAsr> {
+    let batch_size = i32_param(entry, "batch_size", 8)?;
+    if !(1..=8).contains(&batch_size) {
+        return Err(Error::InvalidInput(format!(
+            "model {id}: parameter `batch_size` must be in 1..=8"
+        )));
+    }
     let mut config = so::OfflineRecognizerConfig::default();
     config.model_config.transducer = so::OfflineTransducerModelConfig {
         encoder: Some(model_path(entry, root, ENCODER)?),
@@ -302,7 +315,7 @@ fn transducer(id: &str, entry: &ModelEntry, root: &Path) -> Result<SherpaAsr> {
     Ok(SherpaAsr {
         recognizer,
         allow_untimed: false,
-        batch_size: 8,
+        batch_size: batch_size as usize,
     })
 }
 
@@ -506,6 +519,7 @@ fn model_path(entry: &ModelEntry, root: &Path, spec: ModelPath) -> Result<String
 /// Silero VAD; the detector is reset around every call.
 pub struct SherpaVad {
     vad: so::VoiceActivityDetector,
+    window_size: usize,
 }
 
 impl SherpaVad {
@@ -533,7 +547,9 @@ impl Vad for SherpaVad {
         self.vad.reset();
         let total = samples_16k.len();
         let mut spans = Vec::new();
-        for chunk in samples_16k.chunks(FEED_CHUNK) {
+        // sherpa ORs the speech decisions in one call and dates the onset
+        // from the end of that call. A multi-window feed can cut off words.
+        for chunk in samples_16k.chunks(self.window_size) {
             self.vad.accept_waveform(chunk);
             self.drain(&mut spans, total);
         }
@@ -845,6 +861,18 @@ pub(crate) fn en_wav(p: &SherpaProvider) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transducer_rejects_invalid_batch_sizes_before_loading() {
+        let reg = Registry::builtin().unwrap();
+        let mut entry = reg.get("parakeet-tdt-0.6b-v3").unwrap().clone();
+        assert_eq!(entry.param_i64("batch_size").unwrap(), Some(1));
+        for size in [0, -1, 9] {
+            entry.params.insert("batch_size".into(), size.into());
+            let err = transducer(&entry.id, &entry, Path::new("")).err().unwrap();
+            assert!(err.to_string().contains("batch_size"), "{err}");
+        }
+    }
 
     #[test]
     fn split_long_cuts_at_the_quietest_frame() {
@@ -1350,6 +1378,40 @@ archive = false
 
         #[test]
         #[ignore = "needs downloaded models"]
+        fn wespeaker_embeds_the_bundled_speech_clip() {
+            let id = "wespeaker-resnet34-lm";
+            let p = provider(&[id]);
+            let e = p.load_embedder(id).unwrap();
+            let v = e
+                .embed(&crate::sample_clip_5s_pcm16k())
+                .unwrap()
+                .expect("embedding");
+            assert_eq!(v.len(), 256);
+            assert!((v.iter().map(|x| x * x).sum::<f32>() - 1.0).abs() < 1e-4);
+        }
+
+        #[test]
+        #[ignore = "needs downloaded models"]
+        fn silero_onset_is_stable_when_only_leading_silence_changes() {
+            let p = provider(&["parakeet-tdt-0.6b-v3", "silero-vad"]);
+            let mut vad = p.load_vad("silero-vad").unwrap();
+            let speech = en_wav(&p);
+            let sr = SAMPLE_RATE as usize;
+            let offsets = [sr, sr + sr / 2].map(|padding| {
+                let mut audio = vec![0.0; padding];
+                audio.extend_from_slice(&speech);
+                let first = vad.segments(&audio).unwrap()[0].start_s;
+                first - padding as f64 / sr as f64
+            });
+            let two_windows = (2 * FRAME) as f64 / sr as f64;
+            assert!(
+                (offsets[0] - offsets[1]).abs() <= two_windows,
+                "{offsets:?}"
+            );
+        }
+
+        #[test]
+        #[ignore = "needs downloaded models"]
         fn vad_finds_speech_between_silences() {
             let p = provider(&["parakeet-tdt-0.6b-v3", "silero-vad"]);
             let mut vad = p.load_vad("silero-vad").unwrap();
@@ -1417,20 +1479,51 @@ archive = false
 
         #[test]
         #[ignore = "needs downloaded models"]
+        fn opt_in_native_batches_restore_input_order_and_progress() {
+            let id = "parakeet-tdt-0.6b-v3";
+            let mut p = provider(&[id]);
+            let entry = p.registry.models.iter_mut().find(|m| m.id == id).unwrap();
+            entry.params.insert("batch_size".into(), 2.into());
+            let asr = p.load_asr(id).unwrap();
+            let clip = en_wav(&p);
+            let long = &clip[..];
+            let short = &clip[..clip.len() / 4];
+            // Sorting pairs identical inputs so this tests the multi-stream
+            // path without assuming parity between different INT8 batches.
+            let inputs = [long, short, &[], long, short].map(|s| (s, None));
+            let mut progress = Vec::new();
+            let out = asr
+                .transcribe_batch(&inputs, &mut |n| progress.push(n))
+                .unwrap();
+            assert_eq!(progress, [2 * short.len(), 2 * long.len()]);
+            assert_eq!(out.len(), inputs.len());
+            assert_eq!(out[2], AsrOutput::default());
+            assert!(out[0].tokens.len() > out[1].tokens.len());
+            assert_eq!(out[0], out[3]);
+            assert_eq!(out[1], out[4]);
+        }
+
+        #[test]
+        #[ignore = "needs downloaded models"]
         fn transcribe_batch_matches_single_stream_transcribe() {
             let p = provider(&["parakeet-tdt-0.6b-v3"]);
             let asr = p.load_asr("parakeet-tdt-0.6b-v3").unwrap();
             let clip = en_wav(&p);
             let q = clip.len() / 4;
-            // Deliberately unsorted lengths so length-sorting and index
-            // restoration in `transcribe_batch` are exercised directly.
+            // Text and word timing must not change with the surrounding
+            // clips. Native INT8 batches can shift timestamps by 80 ms.
             let slices: Vec<(&[f32], Option<&str>)> = vec![
                 (&clip[..], Some("en")),
                 (&clip[..q], Some("en")),
                 (&clip[q..3 * q], None),
                 (&clip[q..], Some("en")),
             ];
-            let batched = asr.transcribe_batch(&slices, &mut |_| {}).unwrap();
+            let mut done = 0;
+            let batched = asr.transcribe_batch(&slices, &mut |n| done += n).unwrap();
+            assert_eq!(
+                done,
+                slices.iter().map(|(audio, _)| audio.len()).sum::<usize>()
+            );
             assert_eq!(batched.len(), slices.len());
             for (idx, (batch_out, &(audio, lang))) in batched.iter().zip(&slices).enumerate() {
                 let single_out = asr.transcribe_with(audio, lang).unwrap();
