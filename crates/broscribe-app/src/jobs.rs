@@ -2812,7 +2812,10 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "uncalibrated-me-suggestions",
         ],
     ),
-    ("audio", &["pin-status", "check-status", "devices", "pin"]),
+    (
+        "audio",
+        &["pin-status", "check-status", "devices", "channel", "pin"],
+    ),
     ("audio-check", &[]),
     ("bench", &["excerpt", "run", "worker"]),
     ("calendar", &["upcoming", "policy"]),

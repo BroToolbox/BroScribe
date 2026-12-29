@@ -3463,6 +3463,17 @@ pub(crate) enum AudioCmd {
     CheckStatus,
     /// Audio input devices.
     Devices,
+    /// Save a channel for this microphone across recordings, dictation and setup.
+    Channel {
+        /// A device ID from `audio devices`. This does not pin the microphone.
+        device: String,
+        /// Input number, starting at 1.
+        #[arg(long, required_unless_present = "average", conflicts_with = "average")]
+        channel: Option<std::num::NonZeroU16>,
+        /// Restore the average of all inputs.
+        #[arg(long)]
+        average: bool,
+    },
     /// Record with this microphone (an `audio devices` ID) while it is
     /// connected; `--clear` goes back to the system default.
     Pin {

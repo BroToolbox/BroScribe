@@ -142,7 +142,7 @@ impl SetupAssistant {
                 }
                 let unsaved = result.unsaved().or_else(|| {
                     (!result.matches_input(self.state.read(cx).config()))
-                        .then_some(Key::SetupStepsChannelUnavailable)
+                        .then_some(Key::SetupStepsChannelMismatch)
                 });
                 if let Some(reason) = unsaved {
                     el = el.child(crate::ui::kit::status_line(

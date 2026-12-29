@@ -12861,23 +12861,19 @@ fn parity_people_search_and_sample_projection_keep_embeddings_private() {
 fn microphone_check_measures_the_selected_channel_and_reports_fallback() {
     let mut f = Fixture::new();
     let mut mic = FakeMicCapture::new(16_000);
+    // The device advertises three inputs but opens in stereo.
+    mic.devices[0].input_channels = std::num::NonZeroU16::new(3);
     mic.channel_gains = vec![1., -1.];
     mic.failure = Some("end of test".into());
     f.deps.mic = Box::new(mic);
-    let check = |channel: u16| {
-        Config::update(&f.data_dir(), |c| {
-            c.audio
-                .mic_channels
-                .insert("fake-mic".into(), channel.try_into().unwrap());
-            Ok(())
-        })
-        .unwrap();
+    let check = |channel: &str| {
+        f.json(&["audio", "channel", "fake-mic", "--channel", channel]);
         f.json(&["setup", "mic-test"])
     };
-    let selected = check(2);
+    let selected = check("2");
     assert_eq!(selected["input_channel"]["selected"], 2);
     assert!((selected["peak_dbfs"].as_f64().unwrap() + 6.02).abs() < 0.01);
-    let fallback = check(3);
+    let fallback = check("3");
     assert_eq!(
         fallback["input_channel"],
         serde_json::json!({"unavailable":{"requested":3, "available":2}})
@@ -12887,6 +12883,15 @@ fn microphone_check_measures_the_selected_channel_and_reports_fallback() {
         selected["channel_peaks_dbfs"],
         fallback["channel_peaks_dbfs"]
     );
+    assert_ne!(
+        f.run(&["audio", "channel", "fake-mic", "--channel", "4"]).0,
+        0
+    );
+    let listed = f.json(&["audio", "devices"]);
+    assert_eq!(listed["devices"][0]["preferred_channel"], 3);
+    assert!(f.json(&["audio", "pin-status"])["pinned_mic"].is_null());
+    f.json(&["audio", "channel", "fake-mic", "--average"]);
+    assert_eq!(f.json(&["setup", "mic-test"])["input_channel"], "average");
 }
 
 #[test]

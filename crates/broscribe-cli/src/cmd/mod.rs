@@ -539,6 +539,11 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             AudioCmd::PinStatus => audio::pin_status(ctx),
             AudioCmd::CheckStatus => audio::check_status(ctx),
             AudioCmd::Devices => voice::audio_devices(ctx),
+            AudioCmd::Channel {
+                device,
+                channel,
+                average,
+            } => audio::channel(ctx, &device, channel, average),
             AudioCmd::Pin { device, clear } => audio::pin(ctx, device.filter(|_| !clear)),
         },
         Command::Cleanup { action } => match action {

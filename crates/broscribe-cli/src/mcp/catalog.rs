@@ -287,6 +287,7 @@ const CATALOG: &[(&str, Group, Access)] = &[
     ("set_app_language", Settings, Changes),
     ("set_app_setting", Settings, Changes),
     ("set_default_language", Settings, Changes),
+    ("set_microphone_channel", Settings, Changes),
     ("set_microphone_pin", Settings, Changes),
     ("set_notification_settings", Settings, Changes),
     ("set_preferred_languages", Settings, Changes),

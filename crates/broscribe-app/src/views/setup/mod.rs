@@ -4359,7 +4359,7 @@ impl SetupAssistant {
                     Ok(true) => cx.notify(),
                     Ok(false) => {
                         this.audio_check =
-                            Some(Err(SetupCause::Label(Key::FeedbackAgentDeviceChanged)));
+                            Some(Err(SetupCause::Label(Key::SetupStepsChannelChanged)));
                         cx.notify();
                     }
                     Err(e) => {
@@ -9141,7 +9141,7 @@ mod tests {
             .update(cx, |this, _, _| {
                 assert_eq!(
                     this.audio_check,
-                    Some(Err(SetupCause::Label(Key::FeedbackAgentDeviceChanged)))
+                    Some(Err(SetupCause::Label(Key::SetupStepsChannelChanged)))
                 );
             })
             .unwrap();
