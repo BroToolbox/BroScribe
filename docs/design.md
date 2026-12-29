@@ -1304,6 +1304,16 @@ discards the result. Private working WAVs still exist during processing.
 The agent removes them on completion and sweeps abandoned files at startup.
 Temporary dictation does not change approvals for translation or rewriting.
 
+The Dictation tab starts one temporary capture at a time. Try it and the
+global shortcuts still start ordinary dictations. The originating window
+offers Copy and, when available, Copy original. Temporary text never triggers
+automatic paste or Enter and never replaces the last saved dictation.
+Interrupted results are labelled for review. Discard clears the result.
+Settings waits for dictation to finish before switching libraries (§3.1).
+Closing the window or applying a library change clears the result and
+cancels any temporary capture still active in that window. Clipboard
+managers and approved text providers may retain their own copies.
+
 The start chime precedes microphone opening. Its bounded wait ends even if
 playback stalls. The agent opens the input before muting system output and
 attempts to restore output when capture stops, before the completion chime.
@@ -1419,8 +1429,12 @@ dictation until its final audio goes to the worker or a meeting reserves the
 microphone (`dictation_processing`); the app keeps the agent's answer per
 pick, rolls the chip back when a pick is refused, and records a language as
 last used only once the agent took it. If the agent refuses Finish or Cancel
-with `dictation_not_owned`, the connection forwards the end it had already
-buffered. Recents are read from and removed in the profile's store directly,
+with `dictation_not_owned` for an ordinary dictation, the connection forwards
+the buffered outcome. For a temporary dictation, Finish waits for a private
+result that may still be in transit after a meeting interruption. Cancel
+closes the connection without waiting for that text.
+
+Recents are read from and removed in the profile's store directly,
 so they work without the agent; a tighter history or audio setting applies at
 once through `DictationStore::prune_retained`, which prunes committed entries
 and their audio under the store lock and never touches the agent's scratch

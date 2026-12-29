@@ -174,7 +174,7 @@ fn a_shortcut_dictation_captures_the_target_first_and_pastes_with_the_settings(
     send(
         &fakes,
         LinkEvent::Dictation(DictationEvent::Level {
-            dictation_id: id,
+            dictation_id: id.clone(),
             level: 0.,
             input: Some(broscribe_ipc::dictation::DictationInput {
                 first_signal_age_ms: Some(0),
@@ -193,7 +193,7 @@ fn a_shortcut_dictation_captures_the_target_first_and_pastes_with_the_settings(
     send(
         &fakes,
         LinkEvent::Dictation(DictationEvent::Partial {
-            dictation_id: DictationId::generate(),
+            dictation_id: id,
             text: "Synthetic words so far".into(),
         }),
         cx,

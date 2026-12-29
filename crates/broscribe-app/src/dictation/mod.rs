@@ -80,6 +80,8 @@ impl DictationPlatform {
 pub enum Origin {
     /// Try it, from the Dictation tab or Settings › Dictation.
     Test,
+    /// One capture for a specific Dictation tab, with manual copy only.
+    Temporary(gpui::EntityId),
     Shortcut(HotkeyKind),
 }
 
@@ -91,6 +93,7 @@ pub enum Done {
     Protected,
     /// Try it only saves the result.
     Saved,
+    Temporary,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +104,8 @@ pub enum Failure {
     NoSpeech,
     Microphone,
     Agent,
+    UpdateAgent,
+    TemporaryIncomplete,
     /// A meeting recording took the microphone; the text so far is in Recent.
     Meeting,
     /// A meeting recording took the microphone before any text was heard.
@@ -141,7 +146,7 @@ pub enum RecentsFailure {
 }
 
 pub struct Session {
-    serial: u64,
+    pub(crate) serial: u64,
     pub origin: Origin,
     /// Resolved before the start chime, independent of later settings edits.
     pub literal: bool,
@@ -279,6 +284,18 @@ pub struct DictationController {
 pub struct LiveInput;
 
 impl EventEmitter<LiveInput> for DictationController {}
+
+/// Delivered to the originating view, never stored on the app-wide controller.
+#[derive(Clone)]
+pub(crate) struct TemporaryText {
+    pub owner: gpui::EntityId,
+    pub id: DictationId,
+    pub text: String,
+    pub original: Option<String>,
+    pub incomplete: bool,
+}
+
+impl EventEmitter<TemporaryText> for DictationController {}
 
 impl DictationController {
     pub fn new(
@@ -425,7 +442,7 @@ impl DictationController {
     /// Tie the stop control to the recording it was drawn for.
     pub fn desktop_stop_id(&self) -> Option<u64> {
         let session = self.session.as_ref()?;
-        (!session.is_test()
+        (matches!(session.origin, Origin::Shortcut(_))
             && matches!(session.phase, Phase::Arming | Phase::Listening)
             && self.desktop_shortcuts().is_some())
         .then_some(session.serial)
@@ -766,7 +783,7 @@ impl DictationController {
         // The target is the app in front now, before anything of ours shows.
         // Without one, nothing is pasted or typed anywhere.
         let target = match origin {
-            Origin::Test => None,
+            Origin::Test | Origin::Temporary(_) => None,
             Origin::Shortcut(_) => match self.platform.output.capture_target_at(triggered) {
                 Ok(target) => Some(target),
                 Err(error) => {
@@ -780,7 +797,9 @@ impl DictationController {
             Origin::Shortcut(HotkeyKind::Hold) if config.hold_literal => DictationMode::Literal,
             Origin::Shortcut(HotkeyKind::Toggle) if config.toggle_literal => DictationMode::Literal,
             Origin::Shortcut(HotkeyKind::Hold) => DictationMode::Hold,
-            Origin::Test | Origin::Shortcut(HotkeyKind::Toggle) => DictationMode::Toggle,
+            Origin::Test | Origin::Temporary(_) | Origin::Shortcut(HotkeyKind::Toggle) => {
+                DictationMode::Toggle
+            }
             Origin::Shortcut(HotkeyKind::AiToggle) => DictationMode::Ai,
         };
         let literal = mode == DictationMode::Literal;
@@ -792,6 +811,7 @@ impl DictationController {
             .map(str::to_owned);
         let target_app = match origin {
             Origin::Test => Some(TEST_TARGET.to_owned()),
+            Origin::Temporary(_) => None,
             Origin::Shortcut(_) => target.as_ref().map(|target| target.app_name.clone()),
         };
         self.session = Some(Session {
@@ -899,7 +919,10 @@ impl DictationController {
         let LinkSession {
             mut events,
             commands,
-        } = self.platform.link.start(params);
+        } = self
+            .platform
+            .link
+            .start(params, matches!(session.origin, Origin::Temporary(_)));
         session.commands = Some(commands);
         let tx = self.input_tx.clone();
         cx.background_spawn(async move {
@@ -992,8 +1015,10 @@ impl DictationController {
                 cx.emit(LiveInput);
                 return;
             }
-            LinkEvent::Dictation(DictationEvent::Partial { text, .. }) => {
-                if session.phase != Phase::Listening {
+            LinkEvent::Dictation(DictationEvent::Partial { dictation_id, text }) => {
+                if session.phase != Phase::Listening
+                    || session.started.as_ref() != Some(&dictation_id)
+                {
                     return;
                 }
                 session.partial = text;
@@ -1008,12 +1033,44 @@ impl DictationController {
                 self.sync_cancel_hotkey();
             }
             LinkEvent::Dictation(DictationEvent::Completed { entry, .. }) => {
-                self.complete(serial, *entry, cx);
+                if matches!(session.origin, Origin::Temporary(_)) {
+                    self.fail(Failure::Failed, cx);
+                } else {
+                    self.complete(serial, *entry, cx);
+                }
                 return;
             }
-            LinkEvent::Dictation(DictationEvent::TemporaryResult { .. }) => {
-                // A regular session must never deliver a temporary result.
-                self.fail(Failure::Failed, cx);
+            LinkEvent::Dictation(DictationEvent::TemporaryResult {
+                dictation_id,
+                result,
+                incomplete_reason,
+            }) => {
+                let Origin::Temporary(owner) = session.origin else {
+                    self.fail(Failure::Failed, cx);
+                    return;
+                };
+                if session.started.as_ref() != Some(&dictation_id) || !session.is_active() {
+                    self.fail(Failure::Failed, cx);
+                    return;
+                }
+                let incomplete = incomplete_reason.is_some();
+                cx.emit(TemporaryText {
+                    owner,
+                    id: dictation_id,
+                    original: result
+                        .original_text
+                        .filter(|text| !text.trim().is_empty() && *text != result.text),
+                    text: result.text,
+                    incomplete,
+                });
+                self.settle(
+                    if incomplete {
+                        Phase::Failed(Failure::TemporaryIncomplete)
+                    } else {
+                        Phase::Done(Done::Temporary)
+                    },
+                    cx,
+                );
                 return;
             }
             LinkEvent::Dictation(DictationEvent::Failed { code, .. }) => {
@@ -1033,7 +1090,11 @@ impl DictationController {
                 return;
             }
             LinkEvent::Dictation(DictationEvent::Preempted { dictation_id, .. }) => {
-                self.interrupted(serial, dictation_id, false, cx);
+                if matches!(session.origin, Origin::Temporary(_)) {
+                    self.fail(Failure::MeetingStopped, cx);
+                } else {
+                    self.interrupted(serial, dictation_id, false, cx);
+                }
                 return;
             }
             LinkEvent::Dictation(DictationEvent::Cancelled { .. }) => {
@@ -1067,11 +1128,23 @@ impl DictationController {
                 if !session.is_active() || session.ipc_ended || session.delivering {
                     return;
                 }
-                let failure = match error.as_ref().map(|e| e.code.as_str()) {
-                    Some(
-                        crate::daemon::AGENT_UNREACHABLE | crate::daemon::AGENT_NOT_OPERATIONAL,
-                    ) => Failure::Agent,
-                    Some("dictation_microphone") => Failure::Microphone,
+                let failure = match error.as_ref() {
+                    Some(e)
+                        if matches!(session.origin, Origin::Temporary(_))
+                            && (e.code == IpcError::UNSUPPORTED_VERSION
+                                || e.is_missing_method("dictation.start_temporary")) =>
+                    {
+                        Failure::UpdateAgent
+                    }
+                    Some(e)
+                        if matches!(
+                            e.code.as_str(),
+                            crate::daemon::AGENT_UNREACHABLE | crate::daemon::AGENT_NOT_OPERATIONAL
+                        ) =>
+                    {
+                        Failure::Agent
+                    }
+                    Some(e) if e.code == "dictation_microphone" => Failure::Microphone,
                     _ => Failure::Failed,
                 };
                 self.fail(failure, cx);
@@ -1389,8 +1462,8 @@ impl DictationController {
         }
     }
 
-    /// A finished dictation: result in the popup, stop chime, fresh Recent.
-    /// Runs once per dictation.
+    /// Show the outcome and play the stop chime once. Only ordinary
+    /// dictations can change Recent.
     fn settle(&mut self, phase: Phase, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_mut().filter(|s| s.is_active()) else {
             return;
@@ -1400,6 +1473,10 @@ impl DictationController {
         session.languages_open = false;
         session.picker_has_focus = false;
         session.level = 0;
+        let temporary = matches!(session.origin, Origin::Temporary(_));
+        if temporary {
+            session.partial.clear();
+        }
         let serial = session.serial;
         self.sync_cancel_hotkey();
         let config = self.config(cx);
@@ -1407,7 +1484,9 @@ impl DictationController {
             // The agent restored system audio before reporting the end.
             let _ = self.play_cue(config.sound_name, Cue::Stop);
         }
-        self.refresh_recents(cx);
+        if !temporary {
+            self.refresh_recents(cx);
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RESULT_HOLD).await;
