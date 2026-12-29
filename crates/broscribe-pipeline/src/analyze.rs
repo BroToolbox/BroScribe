@@ -184,8 +184,26 @@ pub(crate) fn transcribe_regions(
     languages: &[LanguageSpan],
     progress: Option<&dyn ProgressSink>,
 ) -> Result<Vec<AsrRegion>> {
+    transcribe_segments(
+        samples,
+        vad.offline_segments(samples)?,
+        asr,
+        languages,
+        progress,
+    )
+}
+
+/// Decode the supplied ranges without expanding them. Single-voice tracks
+/// also use the resulting boundaries to measure speech and select voice samples.
+pub(crate) fn transcribe_segments(
+    samples: &[f32],
+    segments: Vec<broscribe_models::SpeechSegment>,
+    asr: &dyn Asr,
+    languages: &[LanguageSpan],
+    progress: Option<&dyn ProgressSink>,
+) -> Result<Vec<AsrRegion>> {
     let mut pieces: Vec<(Range, Option<&str>)> = Vec::new();
-    for seg in vad.offline_segments(samples)? {
+    for seg in segments {
         for (range, lang) in split_at_languages((seg.start_s, seg.end_s), languages) {
             for piece in split_even(range, MAX_ASR_S) {
                 pieces.push((piece, lang));

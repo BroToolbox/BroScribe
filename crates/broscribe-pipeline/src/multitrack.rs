@@ -80,7 +80,10 @@ fn one_voice_turns(
     languages: &[LanguageSpan],
     progress: Option<&dyn ProgressSink>,
 ) -> Result<(Vec<analyze::AsrRegion>, Vec<Turn>)> {
-    let regions = analyze::transcribe_regions(samples, vad, asr, languages, progress)?;
+    // Here ASR boundaries double as voice evidence. Context would count
+    // silence as talk time and could qualify a short reply for embedding.
+    let speech = vad.segments(samples)?;
+    let regions = analyze::transcribe_segments(samples, speech, asr, languages, progress)?;
     let id = SpeakerId::new(1)?;
     let turns = regions
         .iter()
@@ -1232,6 +1235,39 @@ mod participant_tests {
                 "single-person track must not invoke diarization".into(),
             ))
         }
+    }
+
+    #[test]
+    fn single_voice_context_cannot_turn_a_short_reply_into_voice_evidence() {
+        use broscribe_models::{SpeechSegment, Vad};
+
+        struct ShortReply;
+        impl Vad for ShortReply {
+            fn segments(&mut self, _: &[f32]) -> Result<Vec<SpeechSegment>> {
+                Ok(vec![SpeechSegment {
+                    start_s: 0.5,
+                    end_s: 1.125,
+                }])
+            }
+
+            fn offline_segments(&mut self, _: &[f32]) -> Result<Vec<SpeechSegment>> {
+                Ok(vec![SpeechSegment {
+                    start_s: 0.0,
+                    end_s: 1.625,
+                }])
+            }
+        }
+
+        let mut set = models();
+        set.vad = Box::new(ShortReply);
+        set.diarizer = Box::new(RejectDiarization);
+        let audio = conversation(&[(None, 0.5), (Some(0), 0.625), (None, 0.5)]);
+        let analysis = single_person(&audio, &mut set, &[], None).unwrap();
+        assert_eq!(analysis.speakers[0].talk_s, 0.625);
+        assert!(analysis.speakers[0].centroid.is_none());
+        assert_eq!(analysis.diar_segments[0].start, 0.5);
+        assert_eq!(analysis.diar_segments[0].end, 1.125);
+        assert!(!analysis.segments.is_empty());
     }
 
     #[test]
