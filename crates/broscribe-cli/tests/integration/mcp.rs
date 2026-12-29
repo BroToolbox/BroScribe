@@ -2843,6 +2843,11 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
                 vec!["app", "live-identity", "off"],
             ),
             (
+                "set_microphone_channel",
+                json!({"device":"fake-mic","channel":1}),
+                vec!["audio", "channel", "fake-mic", "--channel", "1"],
+            ),
+            (
                 "set_microphone_pin",
                 json!({"clear":true}),
                 vec!["audio", "pin", "--clear"],

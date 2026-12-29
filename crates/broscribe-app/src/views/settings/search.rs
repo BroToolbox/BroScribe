@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 /// the title. A page shows each of these headings also while it reads its data;
 /// without one, the result goes to the top of the page.
 #[rustfmt::skip]
-const PLACES: [(SettingsPage, Option<&str>, Key); 51] = [
+const PLACES: [(SettingsPage, Option<&str>, Key); 53] = [
     (SettingsPage::General, None, Key::SettingsGeneralThemeTitle),
     (SettingsPage::General, None, Key::SettingsGeneralTextSizeTitle),
     (SettingsPage::General, None, Key::SettingsGeneralAppLanguageLabel),
@@ -24,6 +24,7 @@ const PLACES: [(SettingsPage, Option<&str>, Key); 51] = [
     (SettingsPage::General, None, Key::SettingsGeneralSetupLabel),
     (SettingsPage::General, Some("settings-agent-heading"), Key::SettingsAgentHeading),
     (SettingsPage::Recording, Some("settings-mic-title"), Key::SettingsRecordingMicTitle),
+    (SettingsPage::Recording, Some("settings-mic-title"), Key::SettingsRecordingChannelTitle),
     (SettingsPage::Recording, None, Key::SettingsRecordingLiveIdentityTitle),
     (SettingsPage::Recording, None, Key::SettingsRecordingConsentTitle),
     (SettingsPage::Recording, Some("recording-meeting-apps"), Key::SettingsRecordingMeetingAppsHeading),
@@ -40,6 +41,7 @@ const PLACES: [(SettingsPage, Option<&str>, Key); 51] = [
     (SettingsPage::Dictation, Some("settings-dictation-shortcuts-heading"), Key::SettingsDictationShortcutsHeading),
     (SettingsPage::Dictation, Some("settings-dictation-popup-heading"), Key::SettingsDictationPopupHeading),
     (SettingsPage::Dictation, Some("settings-dictation-mic-heading"), Key::SettingsDictationMicHeading),
+    (SettingsPage::Dictation, Some("settings-dictation-mic-heading"), Key::SettingsRecordingChannelTitle),
     (SettingsPage::Dictation, Some("settings-dictation-language-heading"), Key::SettingsDictationLanguageHeading),
     (SettingsPage::Dictation, Some("settings-dictation-text-heading"), Key::SettingsDictationTextHeading),
     (SettingsPage::Dictation, Some("settings-dictation-output-heading"), Key::SettingsDictationOutputHeading),

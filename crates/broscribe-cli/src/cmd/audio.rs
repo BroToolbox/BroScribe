@@ -1,10 +1,61 @@
-//! `audio pin`: the microphone recordings use while it is connected.
+//! Microphone preferences and saved audio checks.
 
 use broscribe_core::config::Config;
 use broscribe_core::{Error, Result};
 use serde_json::json;
 
 use crate::Ctx;
+
+pub(super) fn channel(
+    ctx: &mut Ctx<'_>,
+    device: &str,
+    channel: Option<std::num::NonZeroU16>,
+    average: bool,
+) -> Result<()> {
+    if channel.is_some() == average {
+        return Err(Error::InvalidInput(
+            "supply exactly one of channel or average".into(),
+        ));
+    }
+    if !broscribe_core::audio::supports_input_channel(device) {
+        return Err(Error::InvalidInput(
+            "choose a microphone with a stable device ID".into(),
+        ));
+    }
+    if let Some(number) = channel {
+        let devices = ctx.deps.mic.devices()?;
+        let input = devices.iter().find(|d| d.id == device).ok_or_else(|| {
+            Error::NotFound(format!(
+                "audio input device {device}. See `broscribe audio devices`"
+            ))
+        })?;
+        let count = input.input_channels.ok_or_else(|| {
+            Error::InvalidInput("could not confirm the number of inputs for this microphone".into())
+        })?;
+        if number > count {
+            return Err(Error::InvalidInput(format!(
+                "channel {number} unavailable ({count} available)"
+            )));
+        }
+    }
+    // Removing a preference is safe even if the microphone has been unplugged.
+    Config::update(ctx.data_dir(), |c| {
+        ctx.check_request_cancelled()?;
+        if let Some(number) = channel {
+            c.audio.mic_channels.insert(device.to_owned(), number);
+        } else {
+            c.audio.mic_channels.remove(device);
+        }
+        Ok(())
+    })?;
+    ctx.emit(
+        json!({"device": device, "preferred_channel": channel}),
+        |out| match channel {
+            Some(n) => writeln!(out, "Saved channel {n} for {device}."),
+            None => writeln!(out, "Restored the average of all inputs for {device}."),
+        },
+    )
+}
 
 /// Pins `device` (an `audio devices` ID), or unpins with `None`, in the data
 /// directory's config only: no library is opened or created.

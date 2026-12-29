@@ -2824,33 +2824,42 @@ impl SettingsView {
 
     /// Brings up the standalone setup assistant.
     pub fn open_setup(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.show_setup(None, cx);
+    }
+
+    fn show_setup(&mut self, step: Option<Step>, cx: &mut Context<Self>) {
+        self.setting_notices.remove("setup");
+        self.setting_notices.remove("mic-test");
+        cx.notify();
         let assistant = match crate::ui::setup_window::show(&self.state, &self.deps, cx) {
             Ok(assistant) => assistant,
             Err(error) => {
                 tracing::error!(%error, "cannot open the setup assistant");
                 self.report_setting(
-                    "setup",
+                    if step == Some(Step::Permissions) {
+                        "mic-test"
+                    } else {
+                        "setup"
+                    },
                     SettingNotice::Failed(Key::SettingsGeneralSetupOpenFailed),
                     cx,
                 );
                 return;
             }
         };
-        if self.setup.as_ref() == Some(&assistant) {
-            return;
+        if self.setup.as_ref() != Some(&assistant) {
+            self.retention.invalidate();
+            self.setup = Some(assistant);
         }
-        self.retention.invalidate();
-        self.setup = Some(assistant);
-        cx.notify();
+        if let Some(step) = step {
+            crate::ui::setup_window::request_step(step, cx);
+        }
     }
 
     // ---- General ----
 
-    fn open_setup_step(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_setup(window, cx);
-        if self.setup.is_some() {
-            crate::ui::setup_window::request_step(step, cx);
-        }
+    fn open_setup_step(&mut self, step: Step, _window: &mut Window, cx: &mut Context<Self>) {
+        self.show_setup(Some(step), cx);
     }
 
     /// One rule is saved at a time, so that a late answer about one cannot

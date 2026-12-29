@@ -978,6 +978,27 @@ impl Server {
         .await
     }
 
+    #[tool(
+        description = "Save a 1-based channel or average=true for a device ID from list_audio_devices. Does not pin."
+    )]
+    async fn set_microphone_channel(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<MicrophoneChannelInput>,
+    ) -> CallToolResult {
+        self.command_write(
+            &ctx,
+            Command::Audio {
+                action: AudioCmd::Channel {
+                    device: p.device,
+                    channel: p.channel,
+                    average: p.average,
+                },
+            },
+        )
+        .await
+    }
+
     #[tool(description = "Pin a connected microphone, or restore the system default.")]
     async fn set_microphone_pin(
         &self,

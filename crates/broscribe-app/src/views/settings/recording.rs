@@ -9,6 +9,9 @@ use crate::i18n::{self, Key};
 use super::render::{settings_card, settings_card_row, settings_section};
 use super::*;
 
+const MIC_CHANNEL: &str = "mic-channel";
+pub(super) const DICTATION_CHANNEL: &str = "dictation-channel";
+
 impl PermissionStatusBadge {
     pub(super) fn tone_and_key(self) -> (kit::BadgeTone, Key) {
         match self {
@@ -31,6 +34,12 @@ impl SettingsView {
     ) -> kit::ScrollArea {
         let recording_card = settings_card(cx)
             .child(settings_card_row(false, cx).child(self.render_mic(cx)))
+            .children(self.channel_row(
+                self.state.read(cx).config().audio.pinned_mic.as_deref(),
+                self.mics.pinning,
+                cx,
+            ))
+            .children(self.channel_notice(cx))
             .child(settings_card_row(true, cx).child(self.render_live_identity(cx)))
             .child(settings_card_row(true, cx).child(self.render_speaker_activity(cx)))
             .child(settings_card_row(true, cx).child(self.render_visual_fallback(cx)))
@@ -317,9 +326,191 @@ impl SettingsView {
             options,
             pinned.unwrap_or_default(),
             cx,
-            |this, id, _, cx| this.pin_mic((!id.is_empty()).then(|| id.to_owned()), cx),
+            |this, id, _, cx| {
+                this.setting_notices.remove(MIC_CHANNEL);
+                this.pin_mic((!id.is_empty()).then(|| id.to_owned()), cx)
+            },
         )
-        .disabled(self.mics.pinning)
+        .disabled(self.mics.pinning || self.saving_channel())
+    }
+
+    // Both pages edit the same preference, but each owns its feedback.
+    pub(super) fn saving_channel(&self) -> bool {
+        self.saving.contains(MIC_CHANNEL) || self.saving.contains(DICTATION_CHANNEL)
+    }
+
+    fn channel_control(&self) -> &'static str {
+        match self.current_page() {
+            SettingsPage::Dictation => DICTATION_CHANNEL,
+            _ => MIC_CHANNEL,
+        }
+    }
+
+    pub(super) fn channel_notice(&self, cx: &App) -> Option<Div> {
+        self.setting_notice(self.channel_control(), cx)
+            .map(|notice| settings_card_row(false, cx).pt_0().child(notice))
+    }
+
+    /// The preference follows the named device, even when it happens to be
+    /// today's system default. Never write a preference for a default alias.
+    pub(super) fn channel_row(
+        &self,
+        selected: Option<&str>,
+        changing_mic: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        use crate::ui::select::{OptionItem, Picker};
+        let locale = i18n::locale(cx);
+        let devices = self.mics.devices.as_deref()?;
+        let device = devices
+            .iter()
+            .find(|d| selected.map_or(d.is_default, |id| id == d.id));
+        let id = selected.or_else(|| device.map(|d| d.id.as_str()))?;
+        let count = device.and_then(|d| d.input_channels).map_or(0, |n| n.get());
+        let channels = &self.state.read(cx).config().audio.mic_channels;
+        let has_picker = |id: &str, count: u16| {
+            broscribe_core::audio::supports_input_channel(id)
+                && (count >= 2 || channels.contains_key(id))
+        };
+        // The PipeWire default always opens a mix, even if the device list
+        // identifies the physical node it follows.
+        if selected.is_none() && id.starts_with("pipewire:") {
+            if !devices.iter().any(|d| {
+                (d.id == id || broscribe_core::audio::is_device_alias(id))
+                    && has_picker(&d.id, d.input_channels.map_or(0, |n| n.get()))
+            }) {
+                return None;
+            }
+            return Some(settings_card_row(true, cx).child(muted(
+                "settings-channel-default",
+                i18n::t_in(locale, Key::SettingsRecordingChannelDefault),
+                cx,
+            )));
+        }
+        if !has_picker(id, count) {
+            return None;
+        }
+        let saved = channels.get(id).copied();
+        let label = i18n::t_in(locale, Key::SettingsRecordingChannelTitle);
+        let mut options = vec![OptionItem::new(
+            "average",
+            i18n::t_in(locale, Key::SettingsRecordingChannelAverage),
+        )];
+        for number in 1..=count {
+            let n = number.to_string();
+            options.push(OptionItem::new(
+                n.clone(),
+                i18n::fmt_in(
+                    locale,
+                    Key::SettingsRecordingChannelNumber,
+                    &[("number", &n)],
+                ),
+            ));
+        }
+        let missing = saved.filter(|n| n.get() > count);
+        if let Some(number) = missing {
+            let n = number.to_string();
+            options.push(
+                OptionItem::new(
+                    n.clone(),
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsRecordingChannelSaved,
+                        &[("number", &n)],
+                    ),
+                )
+                .disabled(true),
+            );
+        }
+        let help = i18n::fmt_in(
+            locale,
+            Key::SettingsRecordingChannelNote,
+            &[("name", device.map_or(id, |d| d.name.as_str()))],
+        );
+        let target = id.to_owned();
+        let busy = changing_mic || self.mics.loading || self.saving_channel();
+        let picker = Picker::new(
+            format!("settings-mic-channel-{id}"),
+            label,
+            options,
+            saved.map_or_else(|| "average".into(), |n| n.to_string()),
+            cx,
+            move |this, value, _, cx| this.save_channel(&target, value, cx),
+        )
+        .disabled(busy);
+        Some(
+            settings_card_row(true, cx)
+                .child(kit::field_row(
+                    "settings-channel-title",
+                    label,
+                    Some(("settings-channel-note".into(), help.into())),
+                    self.use_vertical_fields(cx),
+                    move |_| div().w(gpui::rems(18.)).max_w_full().child(picker),
+                    cx,
+                ))
+                .when(missing.is_some(), |el| {
+                    el.child(kit::status_line(
+                        "settings-channel-missing",
+                        StatusKind::Attention,
+                        i18n::t_in(locale, Key::SettingsRecordingChannelMissing),
+                        cx,
+                    ))
+                })
+                // Setup tests the recording input. Dictation can use a different one.
+                .when(
+                    self.current_page() == SettingsPage::Recording && device.is_some(),
+                    |el| {
+                        el.child(
+                            div().child(kit::focus_target(
+                                Button::new("settings-channel-test")
+                                    .outline()
+                                    .label(i18n::t_in(locale, Key::SettingsRecordingChannelTest))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_setup_step(Step::Permissions, window, cx);
+                                    })),
+                            )),
+                        )
+                        .children(self.setting_notice("mic-test", cx))
+                    },
+                ),
+        )
+    }
+
+    fn save_channel(&mut self, device: &str, value: &str, cx: &mut Context<Self>) {
+        let control = self.channel_control();
+        if self.saving_channel() || !self.begin_save(control, cx) {
+            return;
+        }
+        let command = if value == "average" {
+            args(["audio", "channel", "--average", "--", device])
+        } else {
+            args(["audio", "channel", "--channel", value, "--", device])
+        };
+        let state = self.state.clone();
+        let task = state.read(cx).run_cli(command, ChildKind::Command, cx);
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let reload = state
+                .update(cx, |state, cx| state.reload_config_checked(cx))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Err(error) => {
+                        // The device or its format may have changed since listing.
+                        view.load_mics(cx);
+                        view.finish_command_save(control, Key::SettingsSaveFailed, Err(error), cx);
+                    }
+                    Ok(_) => view.finish_command_save(
+                        control,
+                        Key::SettingsRecordingChannelRefresh,
+                        reload.map(|_| ()).map_err(|error| error.into_cli_error()),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn render_mic(&self, cx: &mut Context<Self>) -> impl IntoElement {

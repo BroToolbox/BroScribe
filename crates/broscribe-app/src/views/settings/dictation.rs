@@ -901,10 +901,12 @@ impl SettingsView {
             cx,
             |this, id, _, cx| {
                 let mic = (!id.is_empty()).then(|| id.to_owned());
+                this.setting_notices
+                    .remove(super::recording::DICTATION_CHANNEL);
                 this.save_dictation(SOUND, move |c| c.mic = mic, cx);
             },
         )
-        .disabled(saving);
+        .disabled(saving || self.saving_channel());
         let tones = [
             (DictationSound::Marimba, Key::SettingsDictationSoundMarimba),
             (DictationSound::Pop, Key::SettingsDictationSoundPop),
@@ -955,6 +957,8 @@ impl SettingsView {
                 move |_| div().w(rems(18.)).max_w_full().child(mic),
                 cx,
             )))
+            .children(self.channel_row(config.mic.as_deref(), saving, cx))
+            .children(self.channel_notice(cx))
             .child(settings_card_row(true, cx).child(kit::field_row(
                 "settings-dictation-sound-title",
                 sound_title,

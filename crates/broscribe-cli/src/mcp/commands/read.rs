@@ -117,7 +117,7 @@ const FIXED_READS: &[FixedCommand] = &[
     ),
     (
         "list_audio_devices",
-        "Microphones and the system default.",
+        "Microphones, system default and preferred channels (null for average).",
         || Command::Audio {
             action: AudioCmd::Devices,
         },

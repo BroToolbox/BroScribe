@@ -328,6 +328,21 @@ struct Captured {
     by_agent: bool,
 }
 
+// JSON and MCP callers do not receive the live capture notices.
+fn reading_error(mut error: Error, channel: broscribe_platform::InputChannel) -> Error {
+    if let Error::InvalidInput(message) = &mut error
+        && let broscribe_platform::InputChannel::Unavailable {
+            requested,
+            available,
+        } = channel
+    {
+        message.push_str(&format!(
+            " The first recording used the average because channel {requested} was unavailable ({available} available)."
+        ));
+    }
+    error
+}
+
 impl Captured {
     fn microphone_changed(&self, other: &Self) -> bool {
         fn mic(c: &Captured) -> (Option<&str>, Option<&str>) {
@@ -641,19 +656,33 @@ fn check_seconds(seconds: f64, max: f64) -> Result<f64> {
 
 pub(super) fn audio_devices(ctx: &mut Ctx<'_>) -> Result<()> {
     let devices = ctx.deps.mic.devices()?;
+    // Keep hardware diagnostics usable even when the configuration cannot be read.
+    let channels = ctx.config().ok().map(|c| c.audio.mic_channels);
     let list: Vec<Value> = devices
         .iter()
         .map(|d| {
-            json!({
+            let mut row = json!({
                 "id": d.id,
                 "name": d.name,
                 "is_default": d.is_default,
                 "input_channels": d.input_channels,
+                "channel_selectable": d.input_channels.is_some() && broscribe_core::audio::supports_input_channel(&d.id),
                 "sample_rates": d.sample_rates,
-            })
+            });
+            if let Some(channels) = &channels {
+                row["preferred_channel"] = json!(channels.get(&d.id));
+            }
+            row
         })
         .collect();
-    ctx.emit(json!({ "devices": list }), |out| {
+    let report = json!({ "devices": list, "preferences_available": channels.is_some() });
+    ctx.emit(report, |out| {
+        if channels.is_none() {
+            writeln!(
+                out,
+                "Microphone channel preferences are unavailable. Check your configuration."
+            )?;
+        }
         if devices.is_empty() {
             return writeln!(out, "No audio input devices.");
         }
@@ -663,6 +692,9 @@ pub(super) fn audio_devices(ctx: &mut Ctx<'_>) -> Result<()> {
             if let Some(n) = d.input_channels {
                 let unit = if n.get() == 1 { "channel" } else { "channels" };
                 write!(out, "  {n} input {unit}")?;
+            }
+            if let Some(n) = channels.as_ref().and_then(|c| c.get(&d.id)) {
+                write!(out, "  preferred channel {n}")?;
             }
             writeln!(out)?;
         }
@@ -782,6 +814,7 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
         .deps
         .models
         .load_embedder(&config.profile.speaker_embedding)?;
+    let mut first_channel = broscribe_platform::InputChannel::Average;
     let (passage, phrase, device, analysis, microphone) = if a.mic {
         let p = passage_for(lang.as_deref());
         ctx.note(format!(
@@ -789,9 +822,13 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
             p.text
         ));
         let first = capture(ctx, a.device.as_deref(), seconds, "enrollment")?;
+        first_channel = first.input_channel;
         let analysis = analyze_reading(vad.as_mut(), &first.samples)?;
         if !analysis.ready() {
-            return Err(too_few_parts(analysis.chunks.len(), &analysis.checks));
+            return Err(reading_error(
+                too_few_parts(analysis.chunks.len(), &analysis.checks),
+                first_channel,
+            ));
         }
         ctx.note(format!(
             "Recording 2 of 2, confirmation reading ({CONFIRM_MAX_CAPTURE_S} s, recording now). Keep the same microphone and position. Read this short text aloud at a natural pace, and when you reach the end, read it again from the start: keep reading until the recording stops. At least {CONFIRM_MIN_SPEECH_S:.0} s of detected speech is needed; silence and pauses do not count, and the speech is measured after the recording stops. It is separate from the first recording and does not count towards its time. This is not a pronunciation test:\n\n{}\n",
@@ -817,9 +854,12 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
                 }
                 _ => "the microphone or channel changed between recordings".into(),
             };
-            return Err(Error::InvalidInput(format!(
-                "{reason}. Nothing was saved. Retry with the same microphone and channel."
-            )));
+            return Err(reading_error(
+                Error::InvalidInput(format!(
+                    "{reason}. Nothing was saved. Retry with the same microphone and channel."
+                )),
+                first_channel,
+            ));
         }
         let microphone = json!({
             "device_id": first.device_id,
@@ -868,7 +908,8 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
             emails: &a.emails,
             expect,
         },
-    )?;
+    )
+    .map_err(|error| reading_error(error, first_channel))?;
     drop(private);
     if let Some(microphone) = microphone {
         value["microphone"] = microphone;
