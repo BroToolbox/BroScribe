@@ -1078,6 +1078,7 @@ mod tests {
         );
 
         // 2. Two-track MKV where track 1 has a 1.0..2.0 s packet gap and tone at 2.5 s.
+        // Drop the packets after encoding so the gap survives on FFmpeg 8.0.1.
         let gapped = dir.path().join("gapped.mkv");
         let made = Command::new(&ffmpeg)
             .args(["-nostdin", "-v", "error", "-y"])
@@ -1089,14 +1090,16 @@ mod tests {
                 "aevalsrc='if(between(t,2.5,3.0),0.5*sin(2*PI*440*t),0)':s=48000:c=mono:d=5",
             ])
             .args([
-                "-filter_complex",
-                "[1:a]aselect='lt(t,1.0)+gte(t,2.0)'[a1]",
                 "-map",
                 "0:a",
                 "-map",
-                "[a1]",
+                "1:a",
                 "-c:a",
                 "flac",
+                "-frame_size:a:1",
+                "1024",
+                "-bsf:a:1",
+                "noise=drop='gte(pts*tb,1)*lt(pts*tb,2)'",
             ])
             .arg(&gapped)
             .status()
