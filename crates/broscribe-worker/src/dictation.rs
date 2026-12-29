@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use broscribe_core::config::Config;
 use broscribe_core::dictation::{
-    MAX_TEXT_BYTES, RewriteReview, clean_dictation_text, rewrite_warning,
+    DictationStore, MAX_TEXT_BYTES, RewriteReview, clean_dictation_text, rewrite_warning,
 };
 use broscribe_core::{Error, Result};
 use broscribe_ipc::dictation::{DictationText, MAX_CAPTURE_SECONDS, WorkerReply, WorkerRequest};
@@ -213,7 +213,13 @@ impl Worker<'_> {
         let Some((rewrite, target, report_transform_inputs)) = transforms else {
             return Ok(WorkerReply::Partial { fence, text: raw });
         };
-        let cleaned = if config.dictation.remove_hesitations {
+        let cleaned = if !rewrite && target.is_none() {
+            DictationStore::new(self.data_dir).plain_text(
+                &raw,
+                cleanup_language.as_deref(),
+                config.dictation.remove_hesitations,
+            )
+        } else if config.dictation.remove_hesitations {
             clean_dictation_text(&raw, cleanup_language.as_deref())
         } else {
             raw.clone()
@@ -739,6 +745,15 @@ mod tests {
 
         std::fs::write(dir.path().join("config.toml"), "not = [valid").unwrap();
 
+        DictationStore::new(dir.path())
+            .set_spelling(
+                &broscribe_core::dictation::Spelling {
+                    heard: "café".into(),
+                    written: "Café".into(),
+                },
+                true,
+            )
+            .unwrap();
         let literal = WorkerFence {
             dictation_id: DictationId::generate(),
             seq: 1,
@@ -782,7 +797,7 @@ mod tests {
         assert!(matches!(
             reply,
             WorkerReply::Finished { fence, result }
-            if fence == plain && result.text == "Quero um café. The the answer"
+            if fence == plain && result.text == "Quero um Café. The the answer"
                 && result.original_text.as_deref() == Some("quero um café. the the answer")
                 && result.source_language.as_deref() == Some("en")
         ));

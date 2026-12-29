@@ -2840,7 +2840,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
     ("diagnostics", &[]),
     (
         "dictate",
-        &["status", "start", "warmup", "unload", "recents"],
+        &["status", "start", "warmup", "unload", "recents", "spelling"],
     ),
     ("doctor", &[]),
     ("enrich", &["restore", "instructions", "template"]),

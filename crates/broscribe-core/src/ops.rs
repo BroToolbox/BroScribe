@@ -152,6 +152,7 @@ pub use short_review::{
     BulkDismiss, ShortReviewOutcome, ShortReviewPreview, ShortReviewTarget, dismiss_short_reviews,
     preview_short_reviews,
 };
+pub(crate) use transcript_edits::text_position;
 pub use transcript_edits::{
     EditTextOutcome, LineWordSlot, MAX_SEGMENT_TEXT_BYTES, MergeKeep, MergeLinesOutcome,
     MergeLinesSpec, SegmentSplitPoint, SegmentTextEdit, SpeakerCentroidsInput, SplitOutcome,

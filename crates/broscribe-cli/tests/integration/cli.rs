@@ -10601,6 +10601,68 @@ fn pending_rewrite(f: &Fixture) -> broscribe_core::dictation::DictationEntry {
 }
 
 #[test]
+fn approved_spellings_apply_only_selected_hits_and_reject_stale_previews() {
+    use broscribe_core::schema::{Meeting, ProcessingStatus, Segment, Source, now};
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let mut m = Meeting::new(MeetingId::random(), Source::Import, now());
+    m.processing.status = ProcessingStatus::Done;
+    m.duration_s = 5.0;
+    let original = "café x café x café";
+    let padding = "x".repeat(broscribe_core::ops::MAX_SEGMENT_TEXT_BYTES - " café".len());
+    m.segments = vec![
+        Segment::new(2, "mic", None, 4., 5., "later café"),
+        Segment::new(1, "mic", None, 0., 1., original),
+        Segment::new(3, "mic", None, 1., 2., "café  twice"),
+        Segment::new(4, "mic", None, 2., 3., "café twin"),
+        Segment::new(5, "mic", None, 2., 3., "café twin"),
+        Segment::new(6, "mic", None, 3., 4., "café"),
+        Segment::new(7, "mic", None, 3., 4., "CaféGrande"),
+        Segment::new(8, "mic", None, 3., 4., format!("{padding} café")),
+    ];
+    broscribe_core::ops::with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&m)?;
+        tx.save_meeting(&m)?;
+        index.upsert_meeting(tx, &m)
+    })
+    .unwrap();
+    let pair = r#"{"heard":"café","written":"CaféGrande"}"#;
+    let add = ["dictate", "spelling", "add", "--spec-stdin"];
+    f.json_stdin(&add, pair);
+    let preview = f.json(&["dictate", "spelling", "preview", m.id.as_str()]);
+    let segments: Vec<_> = preview["occurrences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["segment_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(segments, [1, 1, 1, 2]);
+    let apply = [
+        "dictate",
+        "spelling",
+        "apply",
+        m.id.as_str(),
+        "--spec-stdin",
+    ];
+    let selection = |selected: &[usize]| {
+        serde_json::json!({"revision":preview["revision"],"selected": selected}).to_string()
+    };
+    for invalid in [&[][..], &[0], &[1, 5]] {
+        assert_ne!(f.run_stdin(&apply, &selection(invalid)).0, 0);
+    }
+    let spec = selection(&[1, 3]);
+    f.json_stdin(&["dictate", "spelling", "remove", "--spec-stdin"], pair);
+    assert_ne!(f.run_stdin(&apply, &spec).0, 0);
+    assert_eq!(lib.load_meeting(&m.id).unwrap().segments[1].text, original);
+    f.json_stdin(&add, pair);
+    assert_eq!(f.json_stdin(&apply, &spec)["changed"], true);
+    assert_ne!(f.run_stdin(&apply, &spec).0, 0);
+    let updated = lib.load_meeting(&m.id).unwrap();
+    assert_eq!(updated.segments[1].text, "CaféGrande x café x CaféGrande");
+    assert_eq!(updated.segments[1].original_text.as_deref(), Some(original));
+}
+
+#[test]
 fn meeting_drafts_are_read_only_and_use_the_existing_confirmed_writes() {
     use broscribe_core::dictation::*;
     let f = Fixture::new();

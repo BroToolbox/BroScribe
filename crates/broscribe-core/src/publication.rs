@@ -150,7 +150,17 @@ pub fn transcript_revision(meeting: &Meeting) -> Result<String> {
             "cannot compute transcript revision from a meeting loaded without words".into(),
         ));
     }
-    ProviderConsent::fingerprint(&(
+    ProviderConsent::fingerprint(&transcript_inputs(meeting))
+}
+
+/// Compare the revision inputs on reload without serializing every word on
+/// the UI thread. Writes still verify the fingerprint under the library lock.
+pub fn same_transcript_inputs(a: &Meeting, b: &Meeting) -> bool {
+    !a.words_stripped && !b.words_stripped && transcript_inputs(a) == transcript_inputs(b)
+}
+
+fn transcript_inputs(meeting: &Meeting) -> impl Serialize + PartialEq + '_ {
+    (
         &meeting.segments,
         attribution_revision(meeting),
         &meeting.notes,
@@ -158,5 +168,5 @@ pub fn transcript_revision(meeting: &Meeting) -> Result<String> {
         [(); 0],
         meeting.grouping_revision(),
         &meeting.languages,
-    ))
+    )
 }

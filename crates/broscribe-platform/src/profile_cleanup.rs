@@ -1345,6 +1345,8 @@ mod tests {
             "dictation/.lock",
             "dictation/recents.json",
             "dictation/.recents.json.tmp-42-12abcdef",
+            "dictation/spellings.json",
+            "dictation/.spellings.json.tmp-42-12abcdef",
             "dictation/mute-recovery.json",
             "dictation/.mute-recovery.json.tmp-42-12abcdef",
             "dictation/.scratch-0123456789abcdef.wav",

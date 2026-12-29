@@ -535,6 +535,11 @@ mod tests {
             &["dictate", "start"],
             &["dictate", "warmup"],
             &["dictate", "unload"],
+            &["dictate", "spelling", "list"],
+            &["dictate", "spelling", "preview", "m-000001"],
+            &["dictate", "spelling", "apply", "m-000001", "--spec-stdin"],
+            &["dictate", "spelling", "add", "--spec-stdin"],
+            &["dictate", "spelling", "remove", "--spec-stdin"],
             &["dictate", "recents", "list"],
             &["dictate", "recents", "last"],
             &[

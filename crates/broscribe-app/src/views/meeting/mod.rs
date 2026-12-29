@@ -42,6 +42,7 @@ use recording_actions::RecordingResult;
 mod render;
 mod saved_transcript;
 pub(crate) mod speakers;
+mod spellings;
 mod templates;
 mod translation;
 
@@ -2528,6 +2529,7 @@ fn banner_notes<'a>(meeting: &'a Meeting, live_review: &[LiveReviewItem]) -> Vec
 #[derive(Clone, Debug, PartialEq)]
 enum SavedEdit {
     Message(Key),
+    Corrected(broscribe_core::dictation::Spelling),
     Date {
         saved: Key,
         suffix: Option<Key>,
@@ -2539,7 +2541,7 @@ enum SavedEdit {
     },
     Replaced {
         count: u64,
-        word: String,
+        word: Option<String>,
         suffix: Option<Key>,
     },
 }
@@ -2771,6 +2773,9 @@ impl Notice {
                 };
                 let saved = match edit {
                     SavedEdit::Message(key) => i18n::t_in(locale, *key).to_owned(),
+                    SavedEdit::Corrected(_) => {
+                        i18n::t_in(locale, Key::MeetingEditTextSaved).to_owned()
+                    }
                     SavedEdit::Date { saved, suffix } => {
                         with_suffix(i18n::t_in(locale, *saved).to_owned(), *suffix)
                     }
@@ -3258,6 +3263,8 @@ pub struct MeetingView {
     replace_input: Entity<InputState>,
     replace_whole_words: bool,
     replacement: ops::TextReplacement,
+    spelling_review: Option<spellings::Panel>,
+    spelling_saves: std::collections::HashSet<EditTarget>,
     restore_place: Option<crate::state::MeetingPlace>,
     choose_initial_tab: bool,
     new_review_notes: usize,
@@ -3645,6 +3652,8 @@ impl MeetingView {
             replace_input,
             replace_whole_words: true,
             replacement: Default::default(),
+            spelling_review: None,
+            spelling_saves: Default::default(),
             find_debounce: None,
             choose_initial_tab: restore_place.is_none(),
             restore_place,
@@ -4033,6 +4042,7 @@ impl MeetingView {
             MeetingTab::Transcript | MeetingTab::Notes => {}
         }
         if self.tab != tab {
+            self.spelling_review = None;
             if matches!(tab, MeetingTab::Overview | MeetingTab::Speakers) {
                 self.new_review_notes = 0;
             }
@@ -4314,6 +4324,7 @@ impl MeetingView {
                 self.line_edit = None;
                 self.speaker_details = None;
                 self.sync_transcript_rows(Some(&[]), Vec::new(), window, cx);
+                self.spelling_review = None;
                 self.data = None;
                 if let Some(draft) = self
                     .restore_place
@@ -4772,6 +4783,24 @@ impl MeetingView {
         if self.delete.is_none() || self.last_neighbours == [None, None] {
             self.last_neighbours = data.neighbours.clone();
         }
+        // A queue or people refresh can reload the same transcript mid-review.
+        // The writer still checks the full revision and spelling list on Apply.
+        let review_changed = self.spelling_review.is_some()
+            && (self.translation.active()
+                || data.meeting.processing.status != ProcessingStatus::Done
+                || self.data.as_ref().is_none_or(|old| {
+                    !broscribe_core::publication::same_transcript_inputs(
+                        &old.meeting,
+                        &data.meeting,
+                    )
+                }));
+        if review_changed {
+            self.spelling_review = None;
+            self.edit_status.insert(
+                EditTarget::Replace,
+                Notice::Failure(Key::DictationSpellingChanged),
+            );
+        }
         self.data = Some(data);
         if translation_changed && !self.transcript_rows.is_empty() {
             self.snapshot_playback_away();
@@ -4802,6 +4831,9 @@ impl MeetingView {
         self.sync_about_visibility(cx);
         if self.find_open {
             self.update_find(cx);
+            if review_changed {
+                self.reveal_find_bar();
+            }
         }
         if let Some((seg_id, focus_row)) = self.pending_focus_segment.take()
             && focus_row
@@ -20487,6 +20519,124 @@ mod lane_tests {
         // Cancel is a decision: nothing is kept.
         meeting.update_in(visual, |view, window, cx| view.cancel_line_edit(window, cx));
         assert!(visual.update(|_, cx| pending_notes(cx)).is_none());
+    }
+
+    #[gpui::test]
+    fn a_short_line_edit_needs_separate_approval_to_change_future_dictation(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::dictation::{DictationStore, Spelling};
+        let (meeting, visual, app, lib, s, _dir) = fixture::open_edited_rooted(cx, |meeting, _| {
+            // A single visible line can span multiple recognition segments.
+            meeting.segments[0].text = "bro".into();
+            meeting.segments[1].speaker = meeting.segments[0].speaker;
+            meeting.segments[1].text = "scribe".into();
+        });
+        let store = app.read_with(visual, |s, _| DictationStore::new(&s.paths().data_dir));
+        let words = app.read_with(visual, |s, _| s.config().hotwords.clone());
+        fixture::type_in_line(&meeting, visual, 0, "BroScribe");
+        meeting.update_in(visual, |view, window, cx| {
+            view.submit_transcript_text_edit(window, cx)
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            lib.load_meeting(&s.meeting).unwrap().segments[0].text,
+            "BroScribe"
+        );
+        assert!(store.spellings().unwrap().is_empty());
+        fixture::click_meeting_control(visual, "line-remember-spelling-0");
+        visual.run_until_parked();
+        assert_eq!(
+            store.spellings().unwrap(),
+            vec![Spelling {
+                heard: "bro scribe".into(),
+                written: "BroScribe".into()
+            }]
+        );
+        assert_eq!(
+            app.read_with(visual, |s, _| s.config().hotwords.clone()),
+            words
+        );
+        meeting.update_in(visual, |view, window, cx| {
+            view.replay_edit(false, window, cx)
+        });
+        visual.run_until_parked();
+        let restored = lib.load_meeting(&s.meeting).unwrap();
+        assert_eq!(restored.segments[0].text, "bro");
+        assert_eq!(restored.segments[1].text, "scribe");
+    }
+
+    #[gpui::test]
+    fn spelling_review_selects_individual_matches_and_undo_restores_the_set(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::dictation::{DictationStore, Spelling};
+        let before = ["An arc, another arc.", "The arc opens."];
+        let (meeting, visual, app, lib, s, _dir) = fixture::open_edited_rooted(cx, |m, _| {
+            for (segment, text) in m.segments.iter_mut().zip(before) {
+                segment.text = text.into();
+            }
+        });
+        let saved = || {
+            lib.load_meeting(&s.meeting)
+                .unwrap()
+                .segments
+                .into_iter()
+                .take(2)
+                .map(|s| s.text)
+        };
+        let store = app.read_with(visual, |s, _| DictationStore::new(&s.paths().data_dir));
+        let pair = Spelling {
+            heard: "arc".into(),
+            written: "Arc".into(),
+        };
+        store.set_spelling(&pair, true).unwrap();
+        meeting.update_in(visual, |view, window, cx| view.open_find(window, cx));
+        visual.run_until_parked();
+        let click = |visual: &mut VisualTestContext, id: &str| {
+            fixture::click_meeting_control(visual, id);
+            visual.run_until_parked();
+        };
+        click(visual, "transcript-spellings");
+        click(visual, "spelling-toggle");
+        lib.write(|tx| {
+            let mut updated = tx.load_meeting(&s.meeting)?;
+            updated.notes.push(broscribe_core::schema::Note {
+                at_s: 0.,
+                text: "New note".into(),
+            });
+            tx.save_meeting(&updated)
+        })
+        .unwrap();
+        meeting.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("meeting-replace-status")).1,
+                i18n::t(Key::DictationSpellingChanged, cx)
+            );
+        });
+        click(visual, "transcript-spellings");
+        click(visual, "spelling-toggle");
+        meeting.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        click(visual, "spelling-next");
+        click(visual, "spelling-next");
+        meeting.read_with(visual, |view, _| {
+            assert_eq!(view.transcript_cursor, view.transcript_row(1));
+        });
+        click(visual, "spelling-toggle");
+        assert!(saved().eq(before));
+        click(visual, "spelling-apply");
+        assert!(saved().eq(["An Arc, another arc.", "The Arc opens."]));
+        assert!(visual.debug_bounds("replace-add-word").is_none());
+        meeting.update_in(visual, |view, window, cx| {
+            assert_eq!(view.undo_edits.len(), 1);
+            view.replay_edit(false, window, cx);
+        });
+        visual.run_until_parked();
+        assert!(saved().eq(before));
     }
 
     #[gpui::test]

@@ -19,7 +19,7 @@ use broscribe_platform_native::ipc::{ANSWER_TIMEOUT, CallError, CancelToken, Cli
 use serde_json::Value;
 
 use crate::Ctx;
-use crate::cli::{DictateCmd, DictateRecentsCmd};
+use crate::cli::{DictateCmd, DictateRecentsCmd, SpellingCmd};
 
 use super::daemon::{call_error, connect};
 
@@ -53,6 +53,51 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
         DictateCmd::Status => Call::DictationStatus,
         DictateCmd::Warmup => Call::DictationWarmup,
         DictateCmd::Unload => Call::DictationUnload,
+        DictateCmd::Spelling { action } => {
+            let store = DictationStore::new(ctx.data_dir());
+            if let SpellingCmd::Preview { meeting } = action {
+                let lib = ctx.library_existing(&ctx.config()?)?;
+                let preview = store.review_spellings(&lib.load_meeting(&meeting)?)?;
+                return ctx.emit(value(&preview)?, |out| {
+                    for hit in preview.occurrences {
+                        writeln!(
+                            out,
+                            "{}. {:.1}s  {}[{} → {}]{}",
+                            hit.number, hit.at_s, hit.prefix, hit.heard, hit.written, hit.suffix
+                        )?;
+                    }
+                    writeln!(out, "Revision: {}", preview.revision)
+                });
+            }
+            if let SpellingCmd::Apply { meeting, .. } = action {
+                return super::write::apply_spellings(ctx, &store, &meeting);
+            }
+            if matches!(action, SpellingCmd::List) {
+                let pairs = store.spellings()?;
+                return ctx.emit(value(&pairs)?, |out| {
+                    for pair in pairs {
+                        writeln!(out, "{} → {}", pair.heard, pair.written)?;
+                    }
+                    Ok(())
+                });
+            }
+            let pair = ctx.input_json("dictate spelling").map_err(|_| {
+                Error::InvalidInput("Supply JSON with heard and written strings.".into())
+            })?;
+            ctx.check_request_cancelled()?;
+            let changed = store.set_spelling(&pair, matches!(action, SpellingCmd::Add { .. }))?;
+            return ctx.emit(serde_json::json!({"changed": changed}), |out| {
+                writeln!(
+                    out,
+                    "{}",
+                    if changed {
+                        "Local spellings updated."
+                    } else {
+                        "No change."
+                    }
+                )
+            });
+        }
         DictateCmd::Recents {
             action: DictateRecentsCmd::Last,
         } => {
