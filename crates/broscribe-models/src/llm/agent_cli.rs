@@ -844,7 +844,10 @@ args = [
                     "Synthetic prompt.",
                     &schema,
                     Duration::from_secs(5),
-                    &RequestScope::Dictation { cancelled: None },
+                    &RequestScope::Dictation {
+                        cancelled: None,
+                        retry: None,
+                    },
                 );
                 if valid {
                     assert_eq!(result.unwrap().value, json!({"text": "synthetic"}));

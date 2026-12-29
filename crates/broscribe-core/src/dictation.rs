@@ -17,13 +17,14 @@ use unicode_normalization::char::is_combining_mark;
 
 use crate::cleanup::StoreRoot;
 use crate::config::{Config, ConfigLock};
+use crate::confirmation;
 use crate::dictation_config::{DictationAudioRetention, DictationConfig};
 use crate::{Error, Result, fsutil};
 
 const RECENTS: &str = "recents.json";
 const AUDIO: &str = "audio";
 const PRIVATE_FILE_MODE: u32 = 0o600;
-const DICTATION_BUSY: &str = "dictation_busy";
+pub const DICTATION_BUSY: &str = "dictation_busy";
 /// The history was emptied, but some of its audio could not be deleted.
 pub const DICTATION_AUDIO_LEFT: &str = "dictation_audio_left";
 const LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(5);
@@ -139,6 +140,13 @@ pub struct DictationEntry {
 impl DictationEntry {
     pub const SCHEMA_VERSION: u32 = 1;
 
+    pub fn can_retry_text(&self) -> bool {
+        matches!(
+            self.stage,
+            Some(DictationStage::AwaitingTranslation { .. } | DictationStage::AwaitingRewrite)
+        )
+    }
+
     fn audio_name(&self) -> Result<Option<&str>> {
         if let Some(name) = self.audio_file.as_deref()
             && name != self.id.audio_name()
@@ -244,6 +252,17 @@ pub struct DictationStore {
     root: PathBuf,
 }
 
+/// Returned only to the caller. The confirmation covers the profile, the
+/// complete saved entry (including the pending step), and the proposed text.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DictationRetryPreview {
+    pub id: DictationId,
+    pub before: String,
+    pub after: String,
+    pub confirmation: String,
+}
+
 impl DictationStore {
     pub fn new(data_dir: &Path) -> Self {
         Self {
@@ -270,6 +289,127 @@ impl DictationStore {
 
     pub fn get(&self, id: &DictationId) -> Result<Option<DictationEntry>> {
         Ok(self.list()?.into_iter().find(|entry| &entry.id == id))
+    }
+
+    /// Honor the current history cap even if the next sweep has not run.
+    fn retry_index(&self, entries: &[DictationEntry], id: &DictationId) -> Result<Option<usize>> {
+        Ok(entries
+            .iter()
+            .take(self.policy()?.history_max.into())
+            .position(|entry| &entry.id == id))
+    }
+
+    pub fn retry_input(&self, id: &DictationId) -> Result<DictationEntry> {
+        let mut entries = self.list()?;
+        let index = self
+            .retry_index(&entries, id)?
+            .ok_or_else(|| Error::NotFound(format!("saved dictation {id}")))?;
+        let entry = entries.swap_remove(index);
+        if !entry.can_retry_text() {
+            return Err(Error::InvalidInput(
+                "This dictation has no pending text transformation.".into(),
+            ));
+        }
+        Ok(entry)
+    }
+
+    /// Recheck before each provider dispatch and after inference. Never hold
+    /// the history lock while a provider is processing the request.
+    pub fn check_retry_input(&self, input: &DictationEntry) -> Result<()> {
+        if !input.can_retry_text() || !self.root_exists()? {
+            return Err(confirmation::changed());
+        }
+        // Wait for any deletion or retention change already in progress.
+        let _lock = self.lock()?;
+        let entries = self.list()?;
+        let index = self
+            .retry_index(&entries, &input.id)?
+            .ok_or_else(confirmation::changed)?;
+        if entries[index] != *input {
+            return Err(confirmation::changed());
+        }
+        Ok(())
+    }
+
+    fn proposal(&self, input: &DictationEntry, text: &str) -> Result<DictationRetryPreview> {
+        validate_dictation_text(text, None)?;
+        if text.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "The proposed dictation is empty.".into(),
+            ));
+        }
+        Ok(DictationRetryPreview {
+            id: input.id.clone(),
+            before: input.text.clone(),
+            after: text.to_owned(),
+            confirmation: confirmation::digest(&(
+                "dictation-retry-v1",
+                self.root.as_os_str().as_encoded_bytes(),
+                input,
+                text,
+            ))?,
+        })
+    }
+
+    pub fn preview_retry(
+        &self,
+        input: &DictationEntry,
+        text: &str,
+    ) -> Result<DictationRetryPreview> {
+        self.check_retry_input(input)?;
+        self.proposal(input, text)
+    }
+
+    /// Replace only the text and its processing state, in place. The other
+    /// entries, creation date, retained audio and its expiry are untouched.
+    pub fn apply_retry(
+        &self,
+        id: &DictationId,
+        preview: &DictationRetryPreview,
+    ) -> Result<DictationEntry> {
+        if !self.root_exists()? {
+            return Err(confirmation::changed());
+        }
+        let _lock = self.lock()?;
+        let mut entries = self.list()?;
+        let index = self
+            .retry_index(&entries, id)?
+            .ok_or_else(confirmation::changed)?;
+        let entry = &mut entries[index];
+        if self.proposal(entry, &preview.after)? != *preview {
+            return Err(confirmation::changed());
+        }
+        let rewrite_pending = match entry.stage.take() {
+            Some(DictationStage::AwaitingTranslation {
+                target_language,
+                rewrite_after,
+            }) => {
+                entry.target_language = Some(target_language);
+                rewrite_after
+            }
+            Some(DictationStage::AwaitingRewrite) => {
+                entry.ai_rewritten = true;
+                false
+            }
+            _ => return Err(confirmation::changed()),
+        };
+        // Cleanup or translation can fit even when the recognition did not.
+        // Never reconstruct a missing original from the input to this step.
+        entry.text.clone_from(&preview.after);
+        if !rewrite_pending && entry.original_text.as_ref() == Some(&entry.text) {
+            entry.original_text = None;
+        }
+        entry.stage = Some(if rewrite_pending {
+            DictationStage::AwaitingRewrite
+        } else {
+            DictationStage::Finished
+        });
+        entry.outcome = DictationDeliveryRecord::SavedOnly {
+            reason: rewrite_pending.then(|| "Rewriting is still pending.".into()),
+        };
+        entry.validate()?;
+        self.save(&entries)?;
+        Ok(entries.swap_remove(index))
     }
 
     /// Return a checked path if the named audio file still exists.
@@ -1097,6 +1237,102 @@ mod tests {
             audio_expires_at: None,
             outcome: DictationDeliveryRecord::Pasted,
         }
+    }
+
+    #[test]
+    fn retry_confirms_one_step_without_reordering_or_replacing_a_newer_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let mut input = entry(now());
+        input.original_text = Some(input.text.clone());
+        input.stage = Some(DictationStage::AwaitingTranslation {
+            target_language: "fr".into(),
+            rewrite_after: true,
+        });
+        input.outcome = DictationDeliveryRecord::SavedOnly {
+            reason: Some("Interrupted".into()),
+        };
+        let id = input.id.clone();
+        store.append(input.clone(), None, now()).unwrap();
+        let first = store.preview_retry(&input, "Essai.").unwrap();
+        let mut second = store.preview_retry(&input, "Test.").unwrap();
+        second.after = "Edited.".into();
+        assert!(store.apply_retry(&id, &second).is_err());
+        second.after = "Test.".into();
+        let newer = store.append(entry(now()), None, now()).unwrap();
+        assert_eq!(store.get(&id).unwrap(), Some(input.clone()));
+        let translated = store.apply_retry(&id, &first).unwrap();
+        assert_eq!(translated.stage, Some(DictationStage::AwaitingRewrite));
+        assert_eq!(translated.target_language.as_deref(), Some("fr"));
+        assert_eq!(translated.text, "Essai.");
+        assert!(store.apply_retry(&id, &second).is_err());
+        assert!(store.preview_retry(&input, "Late.").is_err());
+        let rewrite = store.preview_retry(&translated, "Un essai.").unwrap();
+        let saved = store.apply_retry(&id, &rewrite).unwrap();
+        assert_eq!(saved.stage, Some(DictationStage::Finished));
+        assert!(saved.ai_rewritten);
+        assert_eq!(saved.text, rewrite.after);
+        assert_eq!(saved.original_text, Some(input.text));
+        assert!(store.retry_input(&id).is_err());
+        assert_eq!(store.list().unwrap(), vec![newer, saved]);
+    }
+
+    #[test]
+    fn retry_never_labels_cleaned_or_translated_text_as_the_missing_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let mut input = entry(now());
+        input.stage = Some(DictationStage::AwaitingRewrite);
+        input.outcome = DictationDeliveryRecord::SavedOnly {
+            reason: Some("Interrupted".into()),
+        };
+        for language in [None, Some("fr".into())] {
+            input.id = DictationId::generate();
+            input.target_language = language;
+            store.append(input.clone(), None, now()).unwrap();
+            let rewrite = store.preview_retry(&input, "Rewritten.").unwrap();
+            let saved = store.apply_retry(&input.id, &rewrite).unwrap();
+            assert!(saved.original_text.is_none());
+        }
+    }
+
+    #[test]
+    fn retry_respects_removal_and_a_lower_cap_before_the_next_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let mut input = entry(now());
+        input.stage = Some(DictationStage::AwaitingRewrite);
+        input.outcome = DictationDeliveryRecord::SavedOnly {
+            reason: Some("Interrupted".into()),
+        };
+        store.append(input.clone(), None, now()).unwrap();
+        let preview = store.preview_retry(&input, "Rewritten.").unwrap();
+        for stage in [
+            None,
+            Some(DictationStage::Preview),
+            Some(DictationStage::Finished),
+            None,
+            None,
+        ] {
+            let mut other = entry(now());
+            other.stage = stage;
+            other.outcome = input.outcome.clone();
+            let other = store.append(other, None, now()).unwrap();
+            assert!(store.retry_input(&other.id).is_err());
+        }
+        policy(&store, 5, DictationAudioRetention::Never);
+        assert!(store.get(&input.id).unwrap().is_some());
+        assert!(store.check_retry_input(&input).is_err());
+        assert!(store.apply_retry(&input.id, &preview).is_err());
+        policy(&store, 10, DictationAudioRetention::Never);
+        assert!(store.remove(&input.id).unwrap());
+        assert!(matches!(
+            store.retry_input(&input.id),
+            Err(Error::NotFound(_))
+        ));
+        assert!(store.preview_retry(&input, "Late.").is_err());
+        assert!(store.apply_retry(&input.id, &preview).is_err());
+        assert!(store.get(&input.id).unwrap().is_none());
     }
 
     #[test]

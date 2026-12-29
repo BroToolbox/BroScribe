@@ -548,7 +548,10 @@ impl OpenAiHttpProvider {
 pub(crate) mod tests {
     #[test]
     fn dictation_reply_requires_one_complete_json_object() {
-        let scope = RequestScope::Dictation { cancelled: None };
+        let scope = RequestScope::Dictation {
+            cancelled: None,
+            retry: None,
+        };
         let body = |content| json!({"choices": [{"message": {"content": content}}]}).to_string();
         for content in [
             r#"Here is the transcription: {"text":"one"}"#,

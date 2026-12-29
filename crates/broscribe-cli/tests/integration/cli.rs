@@ -10570,6 +10570,115 @@ fn enable_http(f: &Fixture, id: &str, port: u16) {
     .unwrap();
 }
 
+fn pending_rewrite(f: &Fixture) -> broscribe_core::dictation::DictationEntry {
+    use broscribe_core::dictation::*;
+    let now = broscribe_core::schema::now();
+    DictationStore::new(&f.data_dir())
+        .append(
+            DictationEntry {
+                schema_version: DictationEntry::SCHEMA_VERSION,
+                id: DictationId::generate(),
+                created_at: now,
+                target_app: None,
+                text: "Bonjour.".into(),
+                original_text: Some("Hello.".into()),
+                source_language: Some("en".into()),
+                target_language: Some("fr".into()),
+                ai_rewritten: false,
+                stage: Some(DictationStage::AwaitingRewrite),
+                audio_file: None,
+                audio_expires_at: None,
+                outcome: DictationDeliveryRecord::SavedOnly {
+                    reason: Some("Interrupted".into()),
+                },
+            },
+            None,
+            now,
+        )
+        .unwrap()
+}
+
+#[test]
+fn dictation_retry_rewrites_only_the_translation_and_waits_for_confirmation() {
+    use broscribe_core::dictation::DictationStore;
+    let f = Fixture::new();
+    let input = pending_rewrite(&f);
+    let store = DictationStore::new(&f.data_dir());
+    let id = input.id.as_str();
+    let content = serde_json::json!({"text":"Bonjour à tous."}).to_string();
+    let (port, server) = serve_once(
+        serde_json::json!({
+            "choices":[{"message":{"content":content}}]
+        })
+        .to_string(),
+    );
+    enable_http(&f, "openai-http", port);
+    let preview = f.json(&["dictate", "recents", "retry", id]);
+    let request = server.join().unwrap();
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(prompt.contains("Rewrite"));
+    assert!(prompt.contains(r#""language":"fr""#));
+    assert!(prompt.contains("Bonjour."));
+    assert!(!request.contains("Hello."));
+    assert_eq!(preview["before"], input.text);
+    assert_eq!(preview["after"], "Bonjour à tous.");
+    let json = preview.to_string();
+    let apply = ["dictate", "recents", "apply-retry", id, "--yes"];
+    assert_ne!(f.run_stdin(&apply[..4], &json).0, 0);
+    assert_eq!(store.get(&input.id).unwrap().as_ref(), Some(&input));
+    let saved = f.json_stdin(&apply, &json);
+    assert_eq!(saved["original_text"], "Hello.");
+    assert_eq!(saved["text"], preview["after"]);
+    assert_eq!(saved["stage"]["kind"], "finished");
+    assert_eq!(saved["ai_rewritten"], true);
+    assert_ne!(f.run_stdin(&apply, &json).0, 0);
+}
+
+#[test]
+fn dictation_retry_rechecks_consent_and_saved_input_before_provider_retries() {
+    use broscribe_core::dictation::DictationStore;
+    for remove in [false, true] {
+        let f = Fixture::new();
+        let input = pending_rewrite(&f);
+        let id = input.id.clone();
+        let data = f.data_dir();
+        // An invalid result would normally cause another request to the same endpoint.
+        let (port, server) = serve_once_with(
+            serde_json::json!({"choices":[{"message":{"content":"{}"}}]}).to_string(),
+            move || {
+                if remove {
+                    assert!(DictationStore::new(&data).remove(&id).unwrap());
+                } else {
+                    Config::update(&data, |config| {
+                        config.providers.get_mut("openai-http").unwrap().enabled = false;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            },
+        );
+        enable_http(&f, "openai-http", port);
+        let (code, out, err) = f.run(&["--json", "dictate", "recents", "retry", input.id.as_str()]);
+        assert_ne!(code, 0);
+        let result: Value = serde_json::from_str(&out).unwrap();
+        let expected = if remove {
+            "preview_changed"
+        } else {
+            "consent_required"
+        };
+        assert_eq!(result["error"]["code"], expected, "{out}{err}");
+        assert!(server.join().unwrap().contains("Bonjour."));
+        assert!(!out.contains("Bonjour.") && !err.contains("Bonjour."));
+        assert_eq!(
+            DictationStore::new(&f.data_dir()).get(&input.id).unwrap(),
+            (!remove).then_some(input)
+        );
+    }
+}
+
 /// A destination which records unintended connections without hanging its caller.
 fn observe_requests() -> (u16, impl FnOnce() -> usize) {
     use std::sync::atomic::{AtomicBool, Ordering};

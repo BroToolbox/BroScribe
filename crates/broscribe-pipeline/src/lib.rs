@@ -18,6 +18,7 @@ pub mod bench;
 pub mod calibrate;
 mod caption_replay;
 pub mod confirm;
+pub mod dictation;
 #[cfg(test)]
 #[path = "tests/engine_proptest.rs"]
 mod engine_proptest;
