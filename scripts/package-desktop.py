@@ -121,9 +121,13 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
         if any(not re.fullmatch(r"/[A-Za-z0-9._/+@,-]+", str(path)) for _, path in spellings):
             raise ValueError("Linux build paths must allow unquoted C/C++ prefix-map flags")
         maps = " ".join(f"-ffile-prefix-map={source}=/{label}" for label, source in spellings)
+    # Exporting prefix maps shadows Cargo's [env] defaults. Keep the target's
+    # native flags (in particular the Linux x64 ONNX Runtime ABI) in the build
+    # and in the fingerprint that invalidates cached CMake objects.
+    cargo_env = tomllib.loads((REPO / ".cargo/config.toml").read_text(encoding="utf-8"))["env"]
     for language in ("CFLAGS", "CXXFLAGS"):
         name = f"{language}_{target_key}"
-        env[name] = " ".join(value for value in (env.get(name), maps) if value)
+        env[name] = " ".join(value for value in (env.get(name), cargo_env.get(name), maps) if value)
     stamp_payload = json.dumps({
         "target": target,
         "native_settings": native_build_fingerprint(env),
