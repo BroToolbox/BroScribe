@@ -22,6 +22,8 @@ min_silence_duration = 0.5
 min_speech_duration = 0.25
 max_speech_duration = 28.0
 window_size = 512
+# Context for final transcription only. Live endpointing uses unpadded regions.
+offline_pad_ms = 500
 buffer_s = 60.0
 num_threads = 1
 

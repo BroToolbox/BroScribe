@@ -14,6 +14,12 @@ pub struct SpeechSegment {
 pub trait Vad {
     /// Speech regions of the whole input (stateful runtimes are reset per call).
     fn segments(&mut self, samples_16k: &[f32]) -> Result<Vec<SpeechSegment>>;
+
+    /// Final transcription can include extra context around speech without
+    /// delaying the live worker's decision that a phrase has ended.
+    fn offline_segments(&mut self, samples_16k: &[f32]) -> Result<Vec<SpeechSegment>> {
+        self.segments(samples_16k)
+    }
 }
 
 /// A recognised token; times are seconds from the start of the input.

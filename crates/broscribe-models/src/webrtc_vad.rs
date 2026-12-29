@@ -7,7 +7,7 @@ use sonora_simd::SimdBackend;
 
 use crate::adapters::{SpeechSegment, Vad};
 use crate::registry::ModelEntry;
-use crate::sherpa::{MAX_SEGMENT_S, SAMPLE_RATE, split_long};
+use crate::sherpa::{MAX_SEGMENT_S, SAMPLE_RATE, pad_and_merge, split_long};
 
 /// 10 ms at 16 kHz, matching `VoiceActivityDetectorWrapper`'s frame size.
 const FRAME_10MS: usize = 160;
@@ -134,19 +134,10 @@ impl Vad for WebRtcVad {
         }
 
         let pad_samples = (self.speech_pad_s * f64::from(SAMPLE_RATE)).round() as usize;
-        let total = samples_16k.len();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(frame_spans.len());
-        for (sf, ef) in frame_spans {
-            let start = (sf * FRAME_10MS).saturating_sub(pad_samples);
-            let end = (ef * FRAME_10MS).saturating_add(pad_samples).min(total);
-            if let Some((_, prev_end)) = merged.last_mut()
-                && start <= *prev_end
-            {
-                *prev_end = (*prev_end).max(end);
-            } else if end > start {
-                merged.push((start, end));
-            }
-        }
+        let spans = frame_spans
+            .into_iter()
+            .map(|(sf, ef)| (sf * FRAME_10MS, ef * FRAME_10MS));
+        let merged = pad_and_merge(spans, pad_samples, samples_16k.len());
 
         let max_len = ((self.max_speech_s.min(MAX_SEGMENT_S)) * f64::from(SAMPLE_RATE)) as usize;
         let sr = f64::from(SAMPLE_RATE);

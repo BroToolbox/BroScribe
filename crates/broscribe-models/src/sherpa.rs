@@ -105,13 +105,14 @@ impl SherpaProvider {
             return Ok(Box::new(crate::webrtc_vad::WebRtcVad::from_entry(entry)?));
         }
         let (entry, root) = self.installed(id, Role::Vad)?;
+        let offline_pad = silero_offline_pad(entry)?;
         let config = so::VadModelConfig {
             silero_vad: so::SileroVadModelConfig {
                 model: Some(model_path(entry, &root, MODEL)?),
                 threshold: f32_param(entry, "threshold", 0.5)?,
                 min_silence_duration: f32_param(entry, "min_silence_duration", 0.5)?,
                 min_speech_duration: f32_param(entry, "min_speech_duration", 0.25)?,
-                window_size: i32_param(entry, "window_size", FRAME as i64)?,
+                window_size: FRAME as i32,
                 max_speech_duration: f32_param(entry, "max_speech_duration", 28.0)?,
             },
             ten_vad: so::TenVadModelConfig::default(),
@@ -120,19 +121,10 @@ impl SherpaProvider {
             provider: Some(PROVIDER.into()),
             debug: false,
         };
-        let window_size = config.silero_vad.window_size;
-        if window_size <= 0 {
-            return Err(Error::InvalidInput(format!(
-                "model {id}: parameter `window_size` must be positive"
-            )));
-        }
         let buffer_s = f32_param(entry, "buffer_s", 60.0)?;
         let vad =
             so::VoiceActivityDetector::create(&config, buffer_s).ok_or_else(|| load_failed(id))?;
-        Ok(Box::new(SherpaVad {
-            vad,
-            window_size: window_size as usize,
-        }))
+        Ok(Box::new(SherpaVad { vad, offline_pad }))
     }
 
     /// Offline ONNX recognizer (transducer or Moonshine).
@@ -284,15 +276,23 @@ fn sherpa_asr_arch(entry: &ModelEntry) -> Result<SherpaAsrArch> {
     }
 }
 
+fn transducer_batch_size(entry: &ModelEntry) -> Result<usize> {
+    // User registry entries replace the whole model. Older overrides have
+    // no batch_size and must not silently re-enable INT8 batch-dependent output.
+    let batch_size = i32_param(entry, "batch_size", 1)?;
+    if !(1..=8).contains(&batch_size) {
+        return Err(Error::InvalidInput(format!(
+            "model {}: parameter `batch_size` must be in 1..=8",
+            entry.id
+        )));
+    }
+    Ok(batch_size as usize)
+}
+
 /// An offline transducer recognizer (greedy search, no hotwords) from an
 /// installed model folder.
 fn transducer(id: &str, entry: &ModelEntry, root: &Path) -> Result<SherpaAsr> {
-    let batch_size = i32_param(entry, "batch_size", 8)?;
-    if !(1..=8).contains(&batch_size) {
-        return Err(Error::InvalidInput(format!(
-            "model {id}: parameter `batch_size` must be in 1..=8"
-        )));
-    }
+    let batch_size = transducer_batch_size(entry)?;
     let mut config = so::OfflineRecognizerConfig::default();
     config.model_config.transducer = so::OfflineTransducerModelConfig {
         encoder: Some(model_path(entry, root, ENCODER)?),
@@ -315,7 +315,7 @@ fn transducer(id: &str, entry: &ModelEntry, root: &Path) -> Result<SherpaAsr> {
     Ok(SherpaAsr {
         recognizer,
         allow_untimed: false,
-        batch_size: batch_size as usize,
+        batch_size,
     })
 }
 
@@ -516,10 +516,28 @@ fn model_path(entry: &ModelEntry, root: &Path, spec: ModelPath) -> Result<String
         .ok_or_else(|| Error::InvalidInput(format!("{} is not valid UTF-8", path.display())))
 }
 
+fn silero_offline_pad(entry: &ModelEntry) -> Result<usize> {
+    // sherpa exits the process when Silero v5 gets a different window at 16 kHz.
+    if i32_param(entry, "window_size", FRAME as i64)? != FRAME as i32 {
+        return Err(Error::InvalidInput(format!(
+            "model {}: the Silero v5 adapter requires `window_size` = {FRAME} at 16 kHz",
+            entry.id
+        )));
+    }
+    let ms = i32_param(entry, "offline_pad_ms", 0)?;
+    if ms < 0 {
+        return Err(Error::InvalidInput(format!(
+            "model {}: parameter `offline_pad_ms` must be non-negative",
+            entry.id
+        )));
+    }
+    Ok((ms as usize).saturating_mul(SAMPLE_RATE as usize / 1000))
+}
+
 /// Silero VAD; the detector is reset around every call.
 pub struct SherpaVad {
     vad: so::VoiceActivityDetector,
-    window_size: usize,
+    offline_pad: usize,
 }
 
 impl SherpaVad {
@@ -536,12 +554,10 @@ impl SherpaVad {
             }
         }
     }
-}
 
-impl Vad for SherpaVad {
-    fn segments(&mut self, samples_16k: &[f32]) -> Result<Vec<SpeechSegment>> {
+    fn detect(&mut self, samples_16k: &[f32], pad: usize) -> Vec<SpeechSegment> {
         if samples_16k.is_empty() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         self.vad.clear();
         self.vad.reset();
@@ -549,23 +565,57 @@ impl Vad for SherpaVad {
         let mut spans = Vec::new();
         // sherpa ORs the speech decisions in one call and dates the onset
         // from the end of that call. A multi-window feed can cut off words.
-        for chunk in samples_16k.chunks(self.window_size) {
+        for chunk in samples_16k.chunks(FRAME) {
             self.vad.accept_waveform(chunk);
             self.drain(&mut spans, total);
         }
         self.vad.flush();
         self.drain(&mut spans, total);
         self.vad.reset();
+        if pad > 0 {
+            spans = pad_and_merge(spans, pad, total);
+        }
         let max_len = (MAX_SEGMENT_S * f64::from(SAMPLE_RATE)) as usize;
         let sr = f64::from(SAMPLE_RATE);
-        Ok(split_long(samples_16k, &spans, max_len, FRAME)
+        split_long(samples_16k, &spans, max_len, FRAME)
             .into_iter()
             .map(|(s, e)| SpeechSegment {
                 start_s: s as f64 / sr,
                 end_s: e as f64 / sr,
             })
-            .collect())
+            .collect()
     }
+}
+
+impl Vad for SherpaVad {
+    fn segments(&mut self, samples_16k: &[f32]) -> Result<Vec<SpeechSegment>> {
+        Ok(self.detect(samples_16k, 0))
+    }
+
+    fn offline_segments(&mut self, samples_16k: &[f32]) -> Result<Vec<SpeechSegment>> {
+        Ok(self.detect(samples_16k, self.offline_pad))
+    }
+}
+
+/// Extend ordered speech ranges within the track and decode shared context once.
+pub(crate) fn pad_and_merge(
+    spans: impl IntoIterator<Item = (usize, usize)>,
+    pad: usize,
+    total: usize,
+) -> Vec<(usize, usize)> {
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        let start = start.saturating_sub(pad);
+        let end = end.saturating_add(pad).min(total);
+        if let Some((_, prev_end)) = merged.last_mut()
+            && start <= *prev_end
+        {
+            *prev_end = (*prev_end).max(end);
+        } else if end > start {
+            merged.push((start, end));
+        }
+    }
+    merged
 }
 
 /// Splits every span longer than `max_len` samples at the centre of its
@@ -863,15 +913,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transducer_rejects_invalid_batch_sizes_before_loading() {
+    fn transducer_defaults_to_one_stream_and_rejects_invalid_batch_sizes() {
         let reg = Registry::builtin().unwrap();
         let mut entry = reg.get("parakeet-tdt-0.6b-v3").unwrap().clone();
         assert_eq!(entry.param_i64("batch_size").unwrap(), Some(1));
+        entry.params.remove("batch_size");
+        assert_eq!(transducer_batch_size(&entry).unwrap(), 1);
+        entry.params.insert("batch_size".into(), 8.into());
+        assert_eq!(transducer_batch_size(&entry).unwrap(), 8);
         for size in [0, -1, 9] {
             entry.params.insert("batch_size".into(), size.into());
             let err = transducer(&entry.id, &entry, Path::new("")).err().unwrap();
             assert!(err.to_string().contains("batch_size"), "{err}");
         }
+    }
+
+    #[test]
+    fn silero_checks_the_window_and_offline_context_before_native_initialization() {
+        let reg = Registry::builtin().unwrap();
+        let mut entry = reg.get("silero-vad").unwrap().clone();
+        assert_eq!(silero_offline_pad(&entry).unwrap(), 8_000);
+        entry.params.insert("offline_pad_ms".into(), (-1).into());
+        assert!(silero_offline_pad(&entry).is_err());
+        entry.params.remove("offline_pad_ms");
+        assert_eq!(silero_offline_pad(&entry).unwrap(), 0);
+        for size in [-1, 0, 256, 1024] {
+            entry.params.insert("window_size".into(), size.into());
+            assert!(silero_offline_pad(&entry).is_err());
+        }
+    }
+
+    #[test]
+    fn offline_context_clamps_to_the_track_and_never_duplicates_audio() {
+        let spans = [(1, 12), (16, 20), (26, 30), (40, 49)];
+        assert_eq!(pad_and_merge(spans, 3, 50), [(0, 33), (37, 50)]);
+        assert_eq!(pad_and_merge(spans, 0, 50), spans);
+        assert!(pad_and_merge([], 3, 50).is_empty());
     }
 
     #[test]
@@ -1427,7 +1504,14 @@ archive = false
                 segs.iter()
                     .all(|s| s.end_s <= total && s.end_s - s.start_s <= 30.0)
             );
-            // State is reset between calls.
+            // Offline padding must not leak into live endpointing.
+            let offline = vad.offline_segments(&audio).unwrap();
+            assert!((segs[0].start_s - offline[0].start_s - 0.5).abs() < 1e-6);
+            assert!(
+                offline
+                    .windows(2)
+                    .all(|pair| pair[0].end_s <= pair[1].start_s)
+            );
             assert_eq!(vad.segments(&audio).unwrap(), segs);
         }
 

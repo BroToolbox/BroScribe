@@ -185,7 +185,7 @@ pub(crate) fn transcribe_regions(
     progress: Option<&dyn ProgressSink>,
 ) -> Result<Vec<AsrRegion>> {
     let mut pieces: Vec<(Range, Option<&str>)> = Vec::new();
-    for seg in vad.segments(samples)? {
+    for seg in vad.offline_segments(samples)? {
         for (range, lang) in split_at_languages((seg.start_s, seg.end_s), languages) {
             for piece in split_even(range, MAX_ASR_S) {
                 pieces.push((piece, lang));
@@ -1203,6 +1203,10 @@ mod tests {
         struct OneRegion;
         impl Vad for OneRegion {
             fn segments(&mut self, _: &[f32]) -> Result<Vec<SpeechSegment>> {
+                panic!("final analysis must request offline speech regions")
+            }
+
+            fn offline_segments(&mut self, _: &[f32]) -> Result<Vec<SpeechSegment>> {
                 Ok(vec![SpeechSegment {
                     start_s: 0.0,
                     end_s: 70.0,
