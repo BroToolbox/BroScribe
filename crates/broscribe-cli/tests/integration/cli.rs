@@ -10588,6 +10588,7 @@ fn pending_rewrite(f: &Fixture) -> broscribe_core::dictation::DictationEntry {
                 stage: Some(DictationStage::AwaitingRewrite),
                 audio_file: None,
                 audio_expires_at: None,
+                audio_sha256: None,
                 outcome: DictationDeliveryRecord::SavedOnly {
                     reason: Some("Interrupted".into()),
                 },

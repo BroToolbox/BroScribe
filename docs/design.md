@@ -1292,8 +1292,9 @@ sweeps remove abandoned scratch WAVs. `uninstall --remove-data` removes the
 Recents store, its audio, the mute marker, scratch WAVs and recognized
 atomic-write files.
 
-**Temporary dictation.** Only the connection that sends
-`dictation.start_temporary` receives the private `temporary_result` event.
+**Temporary dictation.** The private `temporary_result` event goes only to
+the connection that starts temporary capture or retranscription. For new
+audio, use `dictation.start_temporary`.
 A separate method makes older agents reject the request before capture.
 Clients must never retry it as an ordinary start. The choice lasts for one
 dictation and stays outside the request log. The agent checks the same text
@@ -1368,6 +1369,30 @@ proposal and update a matching entry in place.
 It preserves the original, creation time, ordering and audio expiry.
 If rewriting was requested after translation, confirming the translation
 leaves rewriting pending for a separate review. A retry never pastes text.
+
+**Transcribe again.** A finished dictation with retained audio can use the
+current local speech model and language. Older rows without stage metadata
+also qualify when they have a complete recording. Recent checks the current
+history limit, the earlier of the saved and current expiry dates, and the
+file type, WAV header and length in the background. Opening a recording for
+recognition also checks every sample and the SHA-256 saved with new audio.
+For older recordings without that checksum, the first read establishes the
+audio revision for this attempt. Only the agent's mono 16 kHz float WAV up
+to five minutes is accepted. A changed or missing source invalidates the
+attempt, including at confirmation.
+
+A fresh connection-owned session uses normal meeting admission and the
+dictation worker. It opens no microphone and does not mute other audio.
+After warmup, the agent checks the source again and gives the worker a
+private scratch copy for literal recognition. It skips cleanup, translation
+and rewriting. A meeting preempts the attempt. Failure or cancellation
+discards even a queued result. No path appends a row or rescues partial text
+from a replay. The agent returns the successful preview privately and
+leaves history untouched. Confirming replaces only the selected entry's
+text and processing metadata, clears prior delivery, translation and
+rewrite status, and preserves any distinct stored original. The recording
+and its deadline stay unchanged. Retry failures stay visible above the
+scrolling page without moving keyboard focus.
 
 Recognized and finished dictations keep the requested language in
 `source_language`. Recovery from a partial alone leaves it unset. Local
@@ -2100,8 +2125,13 @@ entry from an earlier session.
 on standard input to `broscribe dictate recents apply-retry <id> --yes`
 to save the result. The first Ctrl+C requests cancellation and lets the CLI
 clean up a local provider's temporary files. A second Ctrl+C forces an exit
-and can interrupt cleanup. Both commands work without the agent. MCP
-exposes only dictation status.
+and can interrupt cleanup. Both commands work without the agent.
+
+`broscribe dictate recents retranscribe <id>` requires the agent and
+returns a JSON preview with a `recognition` field. Review it and pass
+the complete JSON on stdin to the same `apply-retry` command to save.
+Only the saved ID and a revision go to the agent. Old agents reject the
+new method without starting capture. MCP exposes only dictation status.
 `broscribe settings dictation-retention [show|set [--history-max <n>]
 [--keep-audio never|days3|weeks2|months3] [--yes]]` reads or changes the two
 Recent settings of Settings › Dictation. When `set` would remove saved
@@ -2114,7 +2144,7 @@ All of these commands accept `--json`.
 
 The agent exposes `dictation.start`, `dictation.start_temporary`, `dictation.finish`, `dictation.cancel`,
 `dictation.translate`, `dictation.status`, `dictation.warmup`, `dictation.unload`, and
-`dictation.recents.list|delete|clear` on control IPC. Listed history pages carry
+`dictation.recents.list|delete|clear|retranscribe` on control IPC. Listed history pages carry
 a `next_before` cursor when more entries remain. Private `dictation_event` frames
 carry the originating dictation ID. While dictation starts or runs, the agent
 refuses setup capture, audio checks, capture permission prompts and idle-only

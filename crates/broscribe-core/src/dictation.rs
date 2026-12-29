@@ -21,6 +21,9 @@ use crate::confirmation;
 use crate::dictation_config::{DictationAudioRetention, DictationConfig};
 use crate::{Error, Result, fsutil};
 
+mod recording;
+pub use recording::{DictationRecognition, DictationRecording, MAX_CAPTURE_SECONDS};
+
 const RECENTS: &str = "recents.json";
 const AUDIO: &str = "audio";
 const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -137,6 +140,8 @@ pub struct DictationEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<DictationStage>,
     pub audio_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sha256: Option<String>,
     pub audio_expires_at: Option<DateTime<FixedOffset>>,
     pub outcome: DictationDeliveryRecord,
 }
@@ -310,6 +315,8 @@ pub struct DictationRetryPreview {
     pub before: String,
     pub after: String,
     pub confirmation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognition: Option<DictationRecognition>,
 }
 
 impl DictationStore {
@@ -434,6 +441,7 @@ impl DictationStore {
         Ok(DictationRetryPreview {
             id: input.id.clone(),
             before: input.text.clone(),
+            recognition: None,
             after: text.to_owned(),
             confirmation: confirmation::digest(&(
                 "dictation-retry-v1",
@@ -469,22 +477,34 @@ impl DictationStore {
             .retry_index(&entries, id)?
             .ok_or_else(confirmation::changed)?;
         let entry = &mut entries[index];
-        if self.proposal(entry, &preview.after)? != *preview {
-            return Err(confirmation::changed());
-        }
-        let rewrite_pending = match entry.stage.take() {
-            Some(DictationStage::AwaitingTranslation {
-                target_language,
-                rewrite_after,
-            }) => {
-                entry.target_language = Some(target_language);
-                rewrite_after
+        let rewrite_pending = if let Some(recognition) = &preview.recognition {
+            self.check_recognition(entry, preview, recognition)?;
+            // This is the literal recognition from the current model. A
+            // translation or rewrite of the old text no longer describes it.
+            entry
+                .source_language
+                .clone_from(&recognition.source_language);
+            entry.target_language = None;
+            entry.ai_rewritten = false;
+            false
+        } else {
+            if self.proposal(entry, &preview.after)? != *preview {
+                return Err(confirmation::changed());
             }
-            Some(DictationStage::AwaitingRewrite) => {
-                entry.ai_rewritten = true;
-                false
+            match entry.stage.take() {
+                Some(DictationStage::AwaitingTranslation {
+                    target_language,
+                    rewrite_after,
+                }) => {
+                    entry.target_language = Some(target_language);
+                    rewrite_after
+                }
+                Some(DictationStage::AwaitingRewrite) => {
+                    entry.ai_rewritten = true;
+                    false
+                }
+                _ => return Err(confirmation::changed()),
             }
-            _ => return Err(confirmation::changed()),
         };
         // Cleanup or translation can fit even when the recognition did not.
         // Never reconstruct a missing original from the input to this step.
@@ -497,8 +517,14 @@ impl DictationStore {
         } else {
             DictationStage::Finished
         });
+        // None is reserved for an unsettled delivery. A late shortcut
+        // receipt must not attach to a reviewed version, even with equal text.
         entry.outcome = DictationDeliveryRecord::SavedOnly {
-            reason: rewrite_pending.then(|| "Rewriting is still pending.".into()),
+            reason: Some(if rewrite_pending {
+                "Rewriting is still pending.".into()
+            } else {
+                "reviewed".into()
+            }),
         };
         entry.validate()?;
         self.save(&entries)?;
@@ -526,6 +552,7 @@ impl DictationStore {
         // The store owns the audio metadata; it never adopts a caller's filename.
         entry.audio_file = None;
         entry.audio_expires_at = None;
+        entry.audio_sha256 = None;
 
         let lock = self.lock()?;
         let mut entries = self.list()?;
@@ -561,6 +588,8 @@ impl DictationStore {
             match create_private_dir(&dir).and_then(|()| write_private(&dir.join(&name), wav)) {
                 Ok(()) => {
                     entry.audio_file = Some(name);
+                    entry.audio_sha256 = Some(crate::schema::sha256_hex(wav));
+                    saved.audio_sha256.clone_from(&entry.audio_sha256);
                     entry.audio_expires_at = Some(expiry);
                     saved.audio_file.clone_from(&entry.audio_file);
                     saved.audio_expires_at = entry.audio_expires_at;
@@ -812,11 +841,7 @@ impl DictationStore {
         entries.truncate(policy.history_max.into());
         for entry in entries {
             let (expiry, has_audio) = if entry.audio_file.is_some() {
-                let policy_expiry = retention_expiry(entry.created_at.min(now), policy.keep_audio)?;
-                let expiry = policy_expiry
-                    .zip(entry.audio_expires_at)
-                    .map(|(policy, saved)| policy.min(saved))
-                    .filter(|expiry| *expiry > now);
+                let expiry = entry.recording_expiry(policy.keep_audio, now)?;
                 match self.audio_path(entry) {
                     Ok(path) => {
                         let has_audio = path.is_some() && expiry.is_some();
@@ -851,6 +876,7 @@ impl DictationStore {
             entry.audio_expires_at = expiry;
             if !has_audio {
                 entry.audio_file = None;
+                entry.audio_sha256 = None;
             }
         }
         Ok(changed)
@@ -1328,6 +1354,7 @@ mod tests {
             stage: None,
             audio_file: None,
             audio_expires_at: None,
+            audio_sha256: None,
             outcome: DictationDeliveryRecord::Pasted,
         }
     }
@@ -1476,6 +1503,79 @@ mod tests {
         assert!(store.preview_retry(&input, "Late.").is_err());
         assert!(store.apply_retry(&input.id, &preview).is_err());
         assert!(store.get(&input.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn replay_binds_the_audio_and_rechecks_retention_before_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let today = crate::schema::now();
+        policy(&store, 5, DictationAudioRetention::Days3);
+        let mut wav = crate::audio::float_wav_header(4, 16_000).to_vec();
+        wav.extend_from_slice(&0.25f32.to_le_bytes());
+        let mut input = entry(today);
+        input.text = "Literal.".into();
+        input.outcome = DictationDeliveryRecord::SavedOnly { reason: None };
+        input.ai_rewritten = true;
+        input.target_language = Some("fr".into());
+        input.original_text = Some("Original.".into());
+        input.stage = Some(DictationStage::Finished);
+        let saved = store.append(input, Some(&wav), today).unwrap();
+        let id = &saved.id;
+        let path = store.audio_path(&saved).unwrap().unwrap();
+        let mut preview = store
+            .preview_recognition(id, "Literal.", Some("pt".into()))
+            .unwrap();
+        assert_eq!(store.get(id).unwrap().as_ref(), Some(&saved));
+        fs::write(&path, &wav[..47]).unwrap();
+        assert!(
+            !store
+                .replay_candidates(std::slice::from_ref(&saved))
+                .contains(id)
+        );
+        assert!(store.recording(id).is_err());
+        let mut swapped = wav.clone();
+        swapped[47] ^= 128;
+        fs::write(&path, swapped).unwrap();
+        assert!(store.apply_retry(id, &preview).is_err());
+        fs::write(&path, wav).unwrap();
+        policy(&store, 5, DictationAudioRetention::Never);
+        assert!(store.apply_retry(id, &preview).is_err());
+        policy(&store, 5, DictationAudioRetention::Days3);
+        preview.after.push('!');
+        assert!(store.apply_retry(id, &preview).is_err());
+        preview.after.pop();
+        let updated = store.apply_retry(id, &preview).unwrap();
+        store
+            .record_delivery(id, DictationDeliveryRecord::Pasted)
+            .unwrap();
+        assert_eq!(store.get(id).unwrap().unwrap(), updated);
+        assert_eq!(updated.created_at, saved.created_at);
+        assert_eq!(updated.audio_expires_at, saved.audio_expires_at);
+        assert_eq!(updated.original_text, saved.original_text);
+        assert_eq!(updated.source_language.as_deref(), Some("pt"));
+        assert!(!updated.ai_rewritten && updated.target_language.is_none());
+        assert_eq!(updated.text, "Literal.");
+        let again = store.preview_recognition(id, "Second.", None).unwrap();
+        store.remove(id).unwrap();
+        assert!(store.apply_retry(id, &again).is_err());
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replay_rejects_expired_or_malformed_recordings_before_the_next_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        policy(&store, 5, DictationAudioRetention::Days3);
+        let today = crate::schema::now();
+        for (age, rate, sample) in [(4, 16_000, 0.1f32), (0, 8_000, 0.1), (0, 16_000, f32::NAN)] {
+            let when = today - Duration::days(age);
+            let mut wav = crate::audio::float_wav_header(4, rate).to_vec();
+            wav.extend_from_slice(&sample.to_le_bytes());
+            let saved = store.append(entry(when), Some(&wav), when).unwrap();
+            assert!(store.audio_path(&saved).unwrap().is_some());
+            assert!(store.recording(&saved.id).is_err());
+        }
     }
 
     #[test]

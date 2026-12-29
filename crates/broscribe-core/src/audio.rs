@@ -1,6 +1,24 @@
 //! Microphone routing shared by the capture adapters and recording status.
 use std::num::NonZeroU16;
 
+/// The agent writes this exact mono IEEE float format for scratch audio.
+pub fn float_wav_header(length: u32, rate: u32) -> [u8; 44] {
+    let mut out = Vec::with_capacity(44);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(length + 36).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&length.to_le_bytes());
+    out.try_into().expect("fixed WAV header")
+}
+
 /// The choice made at stream open. A missing channel falls back to the
 /// average for this stream only. The caller can report why to the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

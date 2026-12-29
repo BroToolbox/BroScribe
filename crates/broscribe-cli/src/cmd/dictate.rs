@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use broscribe_core::dictation::{
-    DictationDeliveryRecord, DictationId, DictationStage, DictationStore,
+    DictationDeliveryRecord, DictationId, DictationRetryPreview, DictationStage, DictationStore,
 };
 use broscribe_core::{Error, Result};
 use broscribe_ipc::Call;
@@ -24,6 +24,12 @@ use crate::cli::{DictateCmd, DictateRecentsCmd};
 use super::daemon::{call_error, connect};
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
+    let replay = matches!(
+        &action,
+        DictateCmd::Recents {
+            action: DictateRecentsCmd::Retranscribe { .. }
+        }
+    );
     let call = match action {
         DictateCmd::Start {
             temporary,
@@ -85,6 +91,10 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
                 DictateRecentsCmd::Retry {
                     id,
                     expect_revision,
+                }
+                | DictateRecentsCmd::Retranscribe {
+                    id,
+                    expect_revision,
                 },
         } => {
             let cancel = ctx.request_cancel.clone().unwrap_or_default();
@@ -107,18 +117,23 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
             if ctx.env_selectors == crate::EnvSelectors::Process && ctx.request_cancel.is_none() {
                 super::enrich::watch_interrupts(
                     cancel.clone(),
-                    "Stopping the dictation retry. Press Ctrl-C again to quit immediately.",
+                    "Stopping the preview. Press Ctrl-C again to quit immediately.",
                     ctx.background_notes(),
                 );
             }
-            let preview = broscribe_pipeline::dictation::retry(
-                ctx.data_dir(),
-                &DictationId::parse(&id)?,
-                revision.as_deref(),
-                &cancel,
-                ctx.deps.secrets.as_ref(),
-                &ctx.deps.execution,
-            )?;
+            let id = DictationId::parse(&id)?;
+            let preview = if replay {
+                retranscribe(ctx, &id, revision.as_deref(), &cancel)?
+            } else {
+                broscribe_pipeline::dictation::retry(
+                    ctx.data_dir(),
+                    &id,
+                    revision.as_deref(),
+                    &cancel,
+                    ctx.deps.secrets.as_ref(),
+                    &ctx.deps.execution,
+                )?
+            };
             if !ctx.json {
                 ctx.note(format_args!(
                     "Review the proposed text. To save it, pass this JSON on stdin to broscribe dictate recents apply-retry {} --yes.",
@@ -261,6 +276,103 @@ fn request_unload(data_dir: &std::path::Path) -> Result<Option<DictationStatus>>
         Ok(reply) => from_value(reply).map(Some),
         Err(CallError::Remote(error)) if error.is_missing_method("dictation.unload") => Ok(None),
         Err(error) => Err(call_error(error)),
+    }
+}
+
+fn retranscribe(
+    ctx: &Ctx<'_>,
+    id: &DictationId,
+    expected: Option<&[u8]>,
+    cancelled: &AtomicBool,
+) -> Result<DictationRetryPreview> {
+    let store = DictationStore::new(ctx.data_dir());
+    let check = || {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(service("dictation_cancelled", "Transcription cancelled."));
+        }
+        Ok(())
+    };
+    check()?;
+    let input = store.recording(id).map_err(|error| {
+        if expected.is_none() && error.code() == broscribe_core::confirmation::CHANGED_CODE {
+            Error::NotFound(
+                "No recording is available to transcribe again for this dictation.".into(),
+            )
+        } else {
+            error
+        }
+    })?;
+    if let Some(expected) = expected
+        && expected != store.retry_revision(&input.entry)?.as_bytes()
+    {
+        return Err(broscribe_core::confirmation::changed());
+    }
+    let revision = input.revision;
+    drop(input.wav);
+    let mut client = open(ctx)?;
+    check()?;
+    let call = Call::DictationRetranscribe {
+        id: id.clone(),
+        revision: revision.clone(),
+    };
+    let method = call.method();
+    let started: DictationStarted = match client.call(call) {
+        Ok(reply) => from_value(reply)?,
+        Err(CallError::Remote(error)) if error.is_missing_method(method) => {
+            return Err(service(
+                "helper_outdated",
+                "Update and restart BroScribe Agent to transcribe a recording again.",
+            ));
+        }
+        Err(error) => return Err(call_error(error)),
+    };
+    // Closing this private connection cancels the worker on an interrupt,
+    // a desktop cancellation or timeout. No capture and no automatic save.
+    let deadline = Instant::now() + WORKER_TIMEOUT + RECOGNITION_TIMEOUT + ANSWER_TIMEOUT;
+    loop {
+        check()?;
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(service(
+                "dictation_timeout",
+                "Timed out waiting for transcription.",
+            ));
+        }
+        let event = match client.next_dictation_before(now + Duration::from_millis(100)) {
+            Ok(Some(event)) => event,
+            Ok(None) => return Err(unavailable()),
+            Err(error) if error.kind() == ErrorKind::TimedOut => continue,
+            Err(error) => return Err(error.into()),
+        };
+        match event {
+            DictationEvent::TemporaryResult {
+                dictation_id,
+                result,
+                incomplete_reason: None,
+            } if dictation_id == started.dictation_id
+                && !result.ai_rewritten
+                && result.target_language.is_none() =>
+            {
+                let current = store.recording(id)?;
+                check()?;
+                if current.revision != revision {
+                    return Err(broscribe_core::confirmation::changed());
+                }
+                return current.proposal(&store, &result.text, result.source_language);
+            }
+            DictationEvent::Preempted { reason, .. } => {
+                return Err(service("dictation_preempted", &reason));
+            }
+            DictationEvent::Cancelled { .. } => {
+                return Err(service("dictation_cancelled", "Transcription cancelled."));
+            }
+            DictationEvent::Failed { code, message, .. } => {
+                return Err(call_error(CallError::Remote(broscribe_ipc::IpcError::new(
+                    code, message,
+                ))));
+            }
+            _ => return Err(Error::Internal("Unexpected transcription reply.".into())),
+        }
     }
 }
 

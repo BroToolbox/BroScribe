@@ -512,6 +512,107 @@ fn fake_daemon(deps: &Deps, replies: Vec<(&'static str, Value)>) -> std::thread:
 }
 
 #[test]
+fn retranscription_returns_a_private_preview_only_while_the_source_exists() {
+    use broscribe_core::dictation::*;
+    use broscribe_ipc::dictation::{DictationEvent, DictationText};
+    use broscribe_ipc::{Call, Response};
+    use serde_json::json;
+    let home = temp_home();
+    let deps = fixture(home.path());
+    let data = deps.paths.data_dir();
+    broscribe_core::config::Config::update(&data, |config| {
+        config.dictation.keep_audio =
+            broscribe_core::dictation_config::DictationAudioRetention::Days3;
+        Ok(())
+    })
+    .unwrap();
+    let store = DictationStore::new(&data);
+    let now = broscribe_core::schema::now();
+    let mut wav = broscribe_core::audio::float_wav_header(4, 16_000).to_vec();
+    wav.extend_from_slice(&0.5f32.to_le_bytes());
+    let entry = store
+        .append(
+            DictationEntry {
+                schema_version: DictationEntry::SCHEMA_VERSION,
+                id: DictationId::generate(),
+                created_at: now,
+                text: "Old text.".into(),
+                original_text: None,
+                target_app: None,
+                stage: Some(DictationStage::Finished),
+                ai_rewritten: false,
+                target_language: None,
+                source_language: None,
+                audio_file: None,
+                audio_sha256: None,
+                audio_expires_at: None,
+                outcome: DictationDeliveryRecord::Pasted,
+            },
+            Some(&wav),
+            now,
+        )
+        .unwrap();
+    let id = entry.id.clone();
+    let revision = store.recording(&id).unwrap().revision;
+    let agent = spawn_agent(&deps, move |mut listener| async move {
+        for delete in [false, true] {
+            let (_reader, mut writer, request) = next_request(&mut listener).await;
+            assert_eq!(
+                request.call,
+                Call::DictationRetranscribe {
+                    id: id.clone(),
+                    revision: revision.clone()
+                }
+            );
+            let dictation_id = DictationId::generate();
+            writer
+                .write_line(
+                    Response::ok(request.id, json!({"dictation_id": dictation_id}))
+                        .to_line()
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if delete {
+                DictationStore::new(&data).remove(&id).unwrap();
+            }
+            writer
+                .write_line(
+                    DictationEvent::TemporaryResult {
+                        dictation_id,
+                        incomplete_reason: None,
+                        result: Box::new(DictationText {
+                            text: "New text.".into(),
+                            original_text: None,
+                            source_language: None,
+                            target_language: None,
+                            ai_rewritten: false,
+                        }),
+                    }
+                    .to_line()
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let args = ["dictate", "recents", "retranscribe", entry.id.as_str()];
+    let (code, preview) = command(&deps, &args);
+    assert_eq!(code, 0, "{preview}");
+    assert_eq!(preview["before"], entry.text);
+    assert_eq!(preview["after"], "New text.");
+    assert_eq!(store.get(&entry.id).unwrap().as_ref(), Some(&entry));
+    let (code, reply) = command(&deps, &args);
+    assert_ne!(code, 0);
+    assert_eq!(reply["error"]["code"], "preview_changed");
+    assert!(!reply.to_string().contains("New text."));
+    agent.join().unwrap();
+    let (code, reply) = command(&deps, &args);
+    assert_ne!(code, 0);
+    assert_eq!(reply["error"]["code"], "not_found");
+}
+
+#[test]
 fn r27_discard_cli_retry_notifies_agent_after_commit() {
     use broscribe_core::{Library, lifecycle};
     use broscribe_ipc::{Call, Response};

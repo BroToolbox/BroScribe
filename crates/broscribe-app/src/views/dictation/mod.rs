@@ -681,7 +681,9 @@ impl DictationView {
             .map(|(_, o)| *o);
         let time = crate::ui::format::local_time_in(locale, &entry.created_at);
         let app: SharedString = match (entry.target_app.as_deref(), &entry.outcome) {
-            (Some(TEST_TARGET), DictationDeliveryRecord::SavedOnly { reason: None }) => {
+            (Some(TEST_TARGET), DictationDeliveryRecord::SavedOnly { reason })
+                if matches!(reason.as_deref(), None | Some("reviewed")) =>
+            {
                 i18n::t_in(locale, Key::DictationRecentThisTest).into()
             }
             (Some(INTERNAL_TARGET | "broscribe-app.exe"), _) => crate::menu::TITLE.into(),
@@ -996,27 +998,6 @@ impl DictationView {
                 |this, _, cx| this.open_settings(cx),
             ));
         let mut section = kit::stack().items_stretch().gap_0().child(header);
-        if let Some(key) = self.retry_issue {
-            section = section.child(
-                kit::status_line(
-                    "dictation-retry-issue",
-                    StatusKind::Failed,
-                    i18n::t_in(locale, key),
-                    cx,
-                )
-                .mt(kit::SPACE_2)
-                .child(kit::text_action(
-                    "dictation-retry-dismiss",
-                    i18n::t_in(locale, Key::CommonDismiss),
-                    cx,
-                    |this, window, cx| {
-                        this.focus.focus(window, cx);
-                        this.retry_issue = None;
-                        cx.notify();
-                    },
-                )),
-            );
-        }
         if let Some(issue) = issue {
             let key = match issue {
                 RecentIssue::Play => Key::DictationPlayFailed,
@@ -1107,6 +1088,30 @@ impl Render for DictationView {
             self.visit = Some(self.state.read(cx).route_visit());
             self.arrived(cx);
         }
+        self.drop_stale_retry(cx);
+        // Keep failures visible even when the triggering row is several
+        // screens down. Never move focus on an asynchronous completion.
+        let issue = self.retry_issue.map(|key| {
+            kit::status_line(
+                "dictation-retry-issue",
+                StatusKind::Failed,
+                i18n::t(key, cx),
+                cx,
+            )
+            .mx(kit::SPACE_4)
+            .mt(kit::SPACE_2)
+            .flex_none()
+            .child(kit::text_action(
+                "dictation-retry-dismiss",
+                i18n::t(Key::CommonDismiss, cx),
+                cx,
+                |this, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.retry_issue = None;
+                    cx.notify();
+                },
+            ))
+        });
         let notices = self.notices(cx);
         let body = kit::stack()
             .w_full()
@@ -1126,6 +1131,7 @@ impl Render for DictationView {
             .flex_col()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .children(issue)
             .child(
                 kit::scroll_y("dictation-page")
                     .debug_selector(|| "dictation-page".into())

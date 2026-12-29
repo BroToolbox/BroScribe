@@ -94,6 +94,22 @@ struct Starting {
     cancelled: bool,
 }
 
+#[derive(Clone)]
+struct Replay {
+    id: DictationId,
+    revision: String,
+}
+
+impl Replay {
+    fn wav(&self, store: &DictationStore) -> broscribe_core::Result<Vec<u8>> {
+        let recording = store.recording(&self.id)?;
+        if recording.revision != self.revision {
+            return Err(broscribe_core::confirmation::changed());
+        }
+        Ok(recording.wav)
+    }
+}
+
 struct Active {
     id: DictationId,
     owner: ConnectionId,
@@ -102,6 +118,7 @@ struct Active {
     events: Events,
     params: DictationStart,
     temporary: bool,
+    replay: Option<Replay>,
     created_at: chrono::DateTime<chrono::FixedOffset>,
     deadline: Instant,
     recording: bool,
@@ -335,6 +352,77 @@ impl Manager {
         })
     }
 
+    /// One fresh, connection-owned session per replay. It uses the same
+    /// meeting preemption and worker timeouts without opening a microphone.
+    pub(crate) fn retranscribe(
+        &self,
+        id: DictationId,
+        owner: ConnectionId,
+        events: Events,
+        saved: DictationId,
+        revision: String,
+        closed: impl Fn() -> bool,
+    ) -> Result<DictationStarted, IpcError> {
+        self.with_reservation(&id, || {
+            self.refresh()?;
+            let replay = Replay {
+                id: saved,
+                revision,
+            };
+            // Even a direct IPC caller must have a current recording before
+            // we load a model. Recheck after warmup and before returning text.
+            replay.wav(&self.store)?;
+            self.check_start(&id)?;
+            let check_client = || {
+                if closed() || events.is_closed() || events.capacity() < 2 {
+                    return Err(IpcError::new(
+                        "dictation_connection_closed",
+                        "No active client for the preview.",
+                    ));
+                }
+                Ok(())
+            };
+            check_client()?;
+            self.ensure_worker()?;
+            let mut state = lock(&self.state);
+            if let Err(error) = state.check_start(&id).and_then(|()| check_client()) {
+                drop(state);
+                self.end(End::Cancel);
+                return Err(error);
+            }
+            let time = Instant::now();
+            state.active = Some(Active {
+                id: id.clone(),
+                owner,
+                events,
+                disconnected: false,
+                meeting_pending: false,
+                params: DictationStart {
+                    mode: DictationMode::Literal,
+                    ..Default::default()
+                },
+                temporary: true,
+                replay: Some(replay),
+                created_at: now(),
+                deadline: time,
+                recording: false,
+                muted: false,
+                mic_fallback: false,
+                audio: Arc::default(),
+                last_level: time,
+                partial_end: 0,
+                partial: String::new(),
+                final_sent: false,
+                recognized: None,
+            });
+            state.metrics.started += 1;
+            self.wake.notify_one();
+            Ok(DictationStarted {
+                dictation_id: id.clone(),
+            })
+        })
+    }
+
     fn open_capture(
         &self,
         id: &DictationId,
@@ -423,6 +511,7 @@ impl Manager {
             events,
             params,
             temporary,
+            replay: None,
             created_at: now(),
             deadline: start + limit,
             recording: true,
@@ -960,6 +1049,11 @@ impl Manager {
         finished: Option<DictationText>,
         reason: &str,
     ) -> Option<DictationEvent> {
+        // A replay has no live capture to rescue. Even a queued final
+        // reply loses to a meeting, cancellation or worker failure.
+        if active.replay.is_some() {
+            return None;
+        }
         let finished =
             finished.filter(|r| r.text.len() <= MAX_TEXT_BYTES && !r.text.trim().is_empty());
         let (result, stage) = if let Some(result) = finished {
@@ -1030,6 +1124,7 @@ impl Manager {
             stage,
             audio_file: None,
             audio_expires_at: None,
+            audio_sha256: None,
             outcome: DictationDeliveryRecord::SavedOnly {
                 reason: reason.map(str::to_owned),
             },
@@ -1254,7 +1349,23 @@ impl Manager {
                         }
                     }
                     WorkerReply::Finished { result, .. } => {
-                        let active = active.take().expect("fenced dictation");
+                        if let Some(replay) = active.as_ref().and_then(|a| a.replay.clone()) {
+                            // Keep the session visible to reserve_meeting and
+                            // disconnect while the history lock may block.
+                            drop(state);
+                            let checked = replay.wav(&self.store).map(drop);
+                            state = lock(&self.state);
+                            if state.active.as_ref().is_none_or(Active::interrupted) {
+                                return;
+                            }
+                            if let Err(error) = checked {
+                                drop(state);
+                                drop(wav);
+                                self.end(End::Failed(error.code()));
+                                return;
+                            }
+                        }
+                        let active = state.active.take().expect("fenced dictation");
                         let worker = state.take_invalidated_worker();
                         drop(state);
                         // Drop temporary audio before publishing the result,
@@ -1399,7 +1510,7 @@ impl Manager {
         let Some(samples) = samples else {
             return Ok(());
         };
-        if samples.is_empty() {
+        if samples.is_empty() && active.replay.is_none() {
             let active = state.active.take().expect("dictation active");
             let worker = state.take_invalidated_worker();
             drop(state);
@@ -1419,6 +1530,7 @@ impl Manager {
             dictation_id: active.id.clone(),
             seq: worker.next_seq,
         };
+        let replay = active.replay.clone();
         let literal = active.params.mode == DictationMode::Literal;
         let (ai_rewrite, translate_to) =
             (active.params.ai_rewrite, active.params.translate_to.clone());
@@ -1435,7 +1547,21 @@ impl Manager {
                 .suffix(".wav")
                 .rand_bytes(0)
                 .tempfile_in(dir)?;
-            crate::audio_check::write_wav(wav.as_file_mut(), &samples, rate)?;
+            if let Some(replay) = replay {
+                let bytes = replay.wav(&self.store)?;
+                wav.write_all(&bytes).map_err(|error| {
+                    broscribe_core::Error::io("writing dictation preview", error)
+                })?;
+                if lock(&self.state)
+                    .active
+                    .as_ref()
+                    .is_none_or(Active::interrupted)
+                {
+                    return Ok(());
+                }
+            } else {
+                crate::audio_check::write_wav(wav.as_file_mut(), &samples, rate)?;
+            }
             let request = if recording {
                 WorkerRequest::TranscribeChunk {
                     fence,
@@ -1522,6 +1648,10 @@ fn failure_message(code: &str) -> &'static str {
 }
 
 impl Active {
+    fn interrupted(&self) -> bool {
+        self.meeting_pending || self.disconnected || self.events.is_closed()
+    }
+
     // Both live polling and the final drain must advance through the same
     // stages. A duplicate or out-of-order reply cannot undo a translation.
     fn note_progress(&mut self, reply: WorkerReply) {
@@ -3100,7 +3230,117 @@ mod tests {
             stage: None,
             audio_file: None,
             audio_expires_at: None,
+            audio_sha256: None,
             outcome: DictationDeliveryRecord::SavedOnly { reason: None },
+        }
+    }
+
+    #[test]
+    fn replay_uses_only_literal_recognition_and_never_recovers_a_late_result() {
+        for end in ["complete", "meeting", "validating", "delete", "cancel"] {
+            let fixture = Fixture::new(true, CAPTURE_LIMIT);
+            let manager = &fixture.manager;
+            let mut bytes = broscribe_core::audio::float_wav_header(4, 16_000).to_vec();
+            bytes.extend_from_slice(&0.25f32.to_le_bytes());
+            let saved = manager
+                .store
+                .append(recent_entry(), Some(&bytes), now())
+                .unwrap();
+            let revision = manager.store.recording(&saved.id).unwrap().revision;
+            let (events, mut receive) = async_mpsc::channel(8);
+            let session = manager.reserve(Some(OWNER)).unwrap();
+            assert_ne!(session, saved.id);
+            manager
+                .retranscribe(
+                    session.clone(),
+                    OWNER,
+                    events,
+                    saved.id.clone(),
+                    revision,
+                    || false,
+                )
+                .unwrap();
+            assert!(lock(&manager.capture).is_none());
+            assert!(!fixture.muter.muted());
+            assert!(manager.cancel(OTHER, &session).is_err());
+            manager.tick();
+            let path = {
+                let requests = lock(&fixture.requests);
+                let [WorkerRequest::FinishLiteral { wav, .. }] = requests.as_slice() else {
+                    panic!("expected only a literal request");
+                };
+                assert_eq!(std::fs::read(wav).unwrap(), bytes);
+                assert_ne!(*wav, manager.store.audio_path(&saved).unwrap().unwrap());
+                wav.clone()
+            };
+            fixture
+                .replies
+                .send(WorkerReply::Finished {
+                    fence: fixture.fence(),
+                    result: DictationText {
+                        text: "Fresh recognition.".into(),
+                        original_text: None,
+                        source_language: None,
+                        target_language: None,
+                        ai_rewritten: false,
+                    },
+                })
+                .unwrap();
+            match end {
+                "meeting" => manager.preempt(),
+                "validating" => {
+                    // Reserve the meeting after taking the worker reply, while
+                    // the final recording check is blocked on the history.
+                    let history = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(fixture.data.path().join("dictation/.lock"))
+                        .unwrap();
+                    history.lock().unwrap();
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| manager.tick());
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while lock(&manager.state)
+                            .worker
+                            .as_ref()
+                            .unwrap()
+                            .pending
+                            .is_some()
+                        {
+                            assert!(Instant::now() < deadline);
+                            std::thread::yield_now();
+                        }
+                        manager.reserve_meeting();
+                        history.unlock().unwrap();
+                    });
+                    manager.preempt();
+                }
+                "delete" => {
+                    manager.store.remove(&saved.id).unwrap();
+                    manager.tick();
+                }
+                "cancel" => manager.cancel(OWNER, &session).unwrap(),
+                _ => {
+                    manager.tick();
+                }
+            }
+            assert!(!path.exists());
+            match (end, receive.try_recv().unwrap()) {
+                (
+                    "complete",
+                    DictationEvent::TemporaryResult {
+                        result,
+                        incomplete_reason: None,
+                        ..
+                    },
+                ) => assert_eq!(result.text, "Fresh recognition."),
+                ("meeting" | "validating", DictationEvent::Preempted { .. })
+                | ("delete", DictationEvent::Failed { .. })
+                | ("cancel", DictationEvent::Cancelled { .. }) => {}
+                _ => panic!("unexpected replay outcome for {end}"),
+            }
+            let expected = if end == "delete" { vec![] } else { vec![saved] };
+            assert_eq!(manager.store.list().unwrap(), expected);
         }
     }
 

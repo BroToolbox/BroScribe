@@ -282,6 +282,12 @@ pub enum Call {
     /// before capture rather than create a Recent.
     #[serde(rename = "dictation.start_temporary")]
     DictationStartTemporary(crate::dictation::DictationStart),
+    /// Reuse the private result channel, never an old agent's capture path.
+    #[serde(rename = "dictation.recents.retranscribe")]
+    DictationRetranscribe {
+        id: broscribe_core::dictation::DictationId,
+        revision: String,
+    },
     #[serde(rename = "dictation.finish")]
     DictationFinish {
         dictation_id: broscribe_core::dictation::DictationId,
@@ -655,6 +661,7 @@ impl Call {
         match self {
             Call::DictationStart(_) => "dictation.start",
             Call::DictationStartTemporary(_) => "dictation.start_temporary",
+            Call::DictationRetranscribe { .. } => "dictation.recents.retranscribe",
             Call::DictationFinish { .. } => "dictation.finish",
             Call::DictationCancel { .. } => "dictation.cancel",
             Call::DictationSetTranslate { .. } => "dictation.translate",
@@ -729,6 +736,7 @@ impl Call {
             self,
             Call::DictationStart(_)
                 | Call::DictationStartTemporary(_)
+                | Call::DictationRetranscribe { .. }
                 | Call::DictationFinish { .. }
                 | Call::DictationCancel { .. }
                 | Call::DictationSetTranslate { .. }

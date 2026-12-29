@@ -584,6 +584,10 @@ mod tests {
                 },
                 Call::DictationStatus,
                 Call::DictationRecentsList { before: None },
+                Call::DictationRetranscribe {
+                    id: id.clone(),
+                    revision: "a".repeat(64),
+                },
                 Call::DictationRecentsDelete { id },
                 Call::DictationRecentsClear,
                 Call::DictationWarmup,
