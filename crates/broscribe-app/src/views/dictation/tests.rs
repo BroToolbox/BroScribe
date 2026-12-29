@@ -198,7 +198,7 @@ fn the_tab_shows_readiness_with_the_hosts_shortcuts_or_says_they_are_off(cx: &mu
     assert_eq!(text(vcx, "dictation-recent-count"), "0 of up to 10");
     assert_eq!(
         text(vcx, "dictation-recent-empty"),
-        "Nothing dictated yet. Use a shortcut in any app or click Try it."
+        "No saved dictations yet. Temporary dictations never appear here."
     );
     assert!(!has(vcx, "dictation-off-notice"));
 
@@ -215,7 +215,7 @@ fn the_tab_shows_readiness_with_the_hosts_shortcuts_or_says_they_are_off(cx: &mu
     );
     assert_eq!(
         text(vcx, "dictation-off-notice"),
-        "With every shortcut off, dictation starts only from Try it."
+        "Tests are saved in Recent. To dictate without history, start a temporary dictation on the Dictation tab."
     );
 }
 
@@ -287,6 +287,110 @@ fn try_it_tests_in_the_app_without_pasting_and_lists_the_result(cx: &mut TestApp
         "Synthetic test words."
     );
     assert_eq!(text(vcx, "dictation-recent-count"), "1 of up to 10");
+}
+
+fn temporary_result(dictation_id: DictationId, interrupted: bool) -> LinkEvent {
+    LinkEvent::Dictation(DictationEvent::TemporaryResult {
+        dictation_id,
+        result: Box::new(broscribe_ipc::dictation::DictationText {
+            text: "Synthetic words.".into(),
+            original_text: Some("Palavras sintéticas.".into()),
+            source_language: Some("pt".into()),
+            target_language: Some("en".into()),
+            ai_rewritten: false,
+        }),
+        incomplete_reason: interrupted.then(|| "meeting_started".into()),
+    })
+}
+
+#[gpui::test]
+fn temporary_text_stays_out_of_recent_and_requires_explicit_copy(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), |config| {
+        quiet(config);
+        config.dictation.hold_enabled = false;
+        config.dictation.toggle_enabled = false;
+        config.dictation.ai_enabled = false;
+    });
+    let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    save_recent(&data, "Earlier note.", None, None);
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let vcx = mount(&state, cx);
+    let clipboard = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+    };
+    vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("Before".into())));
+    click_id(vcx, "dictation-temporary-start");
+    assert!(
+        fakes
+            .link
+            .temporary
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    assert!(fakes.link.starts.lock().unwrap()[0].target_app.is_none());
+    let id = DictationId::generate();
+    send(&fakes, LinkEvent::Started(id.clone()), vcx);
+    click_id(vcx, "dictation-temporary-start");
+    assert_eq!(fakes.link.session().1, [LinkCommand::Finish]);
+    send(&fakes, temporary_result(id, false), vcx);
+    vcx.executor().advance_clock(Duration::from_secs(2));
+    vcx.run_until_parked();
+    assert_eq!(text(vcx, "dictation-temporary-text"), "Synthetic words.");
+    assert_eq!(text(vcx, "dictation-recent-text-0"), "Earlier note.");
+    assert_eq!(clipboard(vcx).as_deref(), Some("Before"));
+    assert!(fakes.output.take_deliveries().is_empty());
+    click_id(vcx, "dictation-temporary-copy");
+    assert_eq!(clipboard(vcx).as_deref(), Some("Synthetic words."));
+    click_id(vcx, "dictation-temporary-copy-original");
+    assert_eq!(clipboard(vcx).as_deref(), Some("Palavras sintéticas."));
+    click_id(vcx, "dictation-temporary-discard");
+    assert!(!has(vcx, "dictation-temporary-text"));
+    assert!(has(vcx, "dictation-temporary-start"));
+}
+
+#[gpui::test]
+fn temporary_recovery_stays_with_its_session_and_library(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let vcx = mount(&state, cx);
+    click_id(vcx, "dictation-temporary-start");
+    let old = DictationId::generate();
+    send(&fakes, LinkEvent::Started(old.clone()), vcx);
+    click_id(vcx, "dictation-temporary-cancel");
+    let (sender, commands) = fakes.link.session();
+    assert_eq!(commands, [LinkCommand::Cancel]);
+    click_id(vcx, "dictation-temporary-start");
+    let current = DictationId::generate();
+    send(&fakes, LinkEvent::Started(current.clone()), vcx);
+    sender.unbounded_send(temporary_result(old, false)).unwrap();
+    vcx.run_until_parked();
+    assert!(!has(vcx, "dictation-temporary-text"));
+    send(&fakes, temporary_result(current, true), vcx);
+    assert!(text(vcx, "dictation-temporary-status").contains("recovered"));
+    assert!(has(vcx, "dictation-temporary-copy"));
+    assert!(fakes.output.take_deliveries().is_empty());
+    state.update(vcx, |state, cx| {
+        let mut config = state.config().clone();
+        config.library = Some(dir.path().join("another"));
+        state.set_config(config, cx);
+    });
+    vcx.run_until_parked();
+    assert!(!has(vcx, "dictation-temporary-text"));
+}
+
+#[gpui::test]
+fn closing_the_owning_window_cancels_temporary_capture(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let vcx = mount(&state, cx);
+    click_id(vcx, "dictation-temporary-start");
+    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    vcx.update(crate::ui::windows::close_window_checked);
+    cx.run_until_parked();
+    assert_eq!(fakes.link.session().1, [LinkCommand::Cancel]);
+    assert!(!fakes.controller.read_with(cx, |ctl, _| ctl.is_active()));
 }
 
 #[gpui::test]
@@ -468,6 +572,7 @@ fn dictation_tab_reveals_its_controls_and_fits_french_at_880(cx: &mut TestAppCon
         &[
             "Try it",
             "Configure dictation",
+            "Start temporary dictation",
             "Change limit",
             "Copy original",
         ],
@@ -480,6 +585,7 @@ fn dictation_tab_reveals_its_controls_and_fits_french_at_880(cx: &mut TestAppCon
     for id in [
         "dictation-try",
         "dictation-configure",
+        "dictation-temporary-start",
         "dictation-change-limit",
         "dictation-recent-copy-original-0",
         "dictation-recent-copy-0",
@@ -993,7 +1099,7 @@ fn the_meter_and_preview_redraw_the_popup_and_not_the_tab(cx: &mut TestAppContex
     send(
         &fakes,
         LinkEvent::Dictation(DictationEvent::Partial {
-            dictation_id: DictationId::generate(),
+            dictation_id: id,
             text: "Synthetic words so far".into(),
         }),
         vcx,

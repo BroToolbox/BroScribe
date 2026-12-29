@@ -3,6 +3,7 @@
 
 pub(crate) mod permissions;
 pub mod popup;
+mod temporary;
 
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use gpui::{
 use crate::dictation::shortcuts::{self, Shortcut};
 use crate::dictation::{
     DictationController, Notice, Origin, Phase, RecentIssue, RecentsFailure, TEST_TARGET,
+    TemporaryText,
 };
 use crate::i18n::{self, Key, Locale};
 use crate::state::{AppEvent, AppState, Route, SettingsPage};
@@ -242,6 +244,8 @@ fn copy_key(reason: &str) -> Key {
 pub struct DictationView {
     state: Entity<AppState>,
     focus: FocusHandle,
+    temporary: Option<TemporaryText>,
+    library: Option<std::path::PathBuf>,
     copied: Option<(DictationId, bool)>,
     copied_serial: u64,
     /// Keep a cleaned or rewritten source folded until the user asks for it.
@@ -256,6 +260,11 @@ pub struct DictationView {
 impl DictationView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = vec![cx.observe(&state, |this: &mut Self, state, cx| {
+            if this.library != state.read(cx).config().library {
+                this.library.clone_from(&state.read(cx).config().library);
+                this.forget_temporary(cx.entity_id(), cx);
+                cx.notify();
+            }
             // Coming back to the tab reads Recent and permissions again.
             let (route, visit) = {
                 let state = state.read(cx);
@@ -280,6 +289,16 @@ impl DictationView {
             }
         })];
         if let Some(controller) = state.read(cx).dictation().cloned() {
+            subscriptions.push(
+                cx.subscribe(&controller, |this, _, text: &TemporaryText, cx| {
+                    if text.owner == cx.entity_id() {
+                        this.temporary = Some(text.clone());
+                        cx.notify();
+                    }
+                }),
+            );
+            let owner = cx.entity_id();
+            subscriptions.push(cx.on_release(move |this, cx| this.forget_temporary(owner, cx)));
             subscriptions.push(cx.observe(&controller, |this, _, cx| {
                 if this.on_tab {
                     cx.notify();
@@ -287,8 +306,10 @@ impl DictationView {
             }));
         }
         Self {
+            library: state.read(cx).config().library.clone(),
             state,
             focus: cx.focus_handle(),
+            temporary: None,
             copied: None,
             copied_serial: 0,
             expanded_original: None,
@@ -349,8 +370,12 @@ impl DictationView {
         } else {
             entry.text.clone()
         };
+        self.copy_text(entry.id.clone(), text, original, cx);
+    }
+
+    fn copy_text(&mut self, id: DictationId, text: String, original: bool, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-        self.copied = Some((entry.id.clone(), original));
+        self.copied = Some((id, original));
         self.copied_serial += 1;
         let serial = self.copied_serial;
         cx.spawn(async move |this, cx| {
@@ -1045,6 +1070,7 @@ impl Render for DictationView {
             .p(kit::SPACE_6)
             .child(self.status_card(notices.needs_permission, cx))
             .children(notices.rows)
+            .child(self.temporary_card(cx))
             .child(self.recents(cx));
         div()
             .size_full()

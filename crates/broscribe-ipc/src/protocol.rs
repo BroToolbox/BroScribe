@@ -142,6 +142,16 @@ impl IpcError {
         Self::new(Self::PROTOCOL, message)
     }
 
+    /// Older agents can reject an unknown method while decoding the request.
+    /// Other invalid parameters must still surface as request errors.
+    pub fn is_missing_method(&self, method: &str) -> bool {
+        matches!(self.code.as_str(), "unknown_method" | "unsupported_method")
+            || (self.code == Self::INVALID_REQUEST
+                && self
+                    .message
+                    .starts_with(&format!("unknown variant `{method}`")))
+    }
+
     pub fn from_core(e: &Error) -> Self {
         Self::new(e.code(), e.to_string())
     }

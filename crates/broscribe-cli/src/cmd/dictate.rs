@@ -163,17 +163,9 @@ fn request_unload(data_dir: &std::path::Path) -> Result<Option<DictationStatus>>
         &CancelToken::new(),
     ) {
         Ok(reply) => from_value(reply).map(Some),
-        Err(CallError::Remote(error)) if missing_method(&error, "dictation.unload") => Ok(None),
+        Err(CallError::Remote(error)) if error.is_missing_method("dictation.unload") => Ok(None),
         Err(error) => Err(call_error(error)),
     }
-}
-
-fn missing_method(error: &broscribe_ipc::IpcError, method: &str) -> bool {
-    matches!(error.code.as_str(), "unknown_method" | "unsupported_method")
-        || (error.code == broscribe_ipc::IpcError::INVALID_REQUEST
-            && error
-                .message
-                .starts_with(&format!("unknown variant `{method}`")))
 }
 
 fn start(
@@ -193,7 +185,7 @@ fn start(
     let method = call.method();
     let started: DictationStarted = match client.call(call) {
         Ok(reply) => from_value(reply)?,
-        Err(CallError::Remote(error)) if temporary && missing_method(&error, method) => {
+        Err(CallError::Remote(error)) if temporary && error.is_missing_method(method) => {
             return Err(service(
                 "helper_outdated",
                 "Update and restart BroScribe Agent to use temporary dictation.",
@@ -420,12 +412,11 @@ fn from_value<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use broscribe_ipc::IpcError;
 
     #[test]
     fn unload_accepts_only_old_agents_that_lack_the_method() {
-        let unload_unsupported = |error: &IpcError| missing_method(error, "dictation.unload");
+        let unload_unsupported = |error: &IpcError| error.is_missing_method("dictation.unload");
         for error in [
             IpcError::new("unknown_method", "unsupported"),
             IpcError::new("unsupported_method", "unsupported"),

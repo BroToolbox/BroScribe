@@ -528,7 +528,7 @@ fn a_damaged_history_is_not_an_empty_one_and_can_be_cleared(cx: &mut TestAppCont
         .update(visual, |ctl, cx| ctl.refresh_recents(cx));
     visual.run_until_parked();
     view.update(visual, |_, cx| cx.notify());
-    let damaged = "The dictation history can't be read. It is damaged or from a newer BroScribe. New dictations will fail until you clear it or update.";
+    let damaged = "The dictation history can't be read. It is damaged or from a newer BroScribe. Only temporary dictation works until you clear it or update.";
     assert_eq!(text(visual, "settings-dictation-clear-count"), damaged);
     click_id(visual, "settings-dictation-clear");
     click_id(visual, "dictation-clear-cancel");

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use broscribe_core::dictation::DictationId;
 use broscribe_ipc::dictation::{DictationEvent, DictationStart, DictationStarted};
 use broscribe_ipc::{Call, IpcError};
-use broscribe_platform_native::ipc::{Client, DEFAULT_TIMEOUT, Endpoint};
+use broscribe_platform_native::ipc::{ANSWER_TIMEOUT, Client, DEFAULT_TIMEOUT, Endpoint};
 use futures::channel::mpsc;
 use serde_json::Value;
 
@@ -47,7 +47,7 @@ pub struct LinkSession {
 
 pub trait DictationLink: Send + Sync {
     /// Opens a connection and starts capture without blocking the caller.
-    fn start(&self, params: DictationStart) -> LinkSession;
+    fn start(&self, params: DictationStart, temporary: bool) -> LinkSession;
     /// One call that does not carry dictation text. Blocking.
     fn call(&self, call: Call) -> Result<Value, IpcError>;
 }
@@ -120,14 +120,14 @@ impl Connection for Client {
 }
 
 /// The agent refuses Finish and Cancel with `dictation_not_owned` once the
-/// dictation has ended; its terminal event was written first and may sit in
-/// the client's buffer. Forwards what is there; `true` when the end was
-/// among it.
+/// dictation has ended. The queued result may arrive before or after
+/// that refusal. All intervening events share a single deadline.
 fn drain_terminal(
     connection: &mut impl Connection,
     events: &mpsc::UnboundedSender<LinkEvent>,
+    wait: Duration,
 ) -> Result<bool, IpcError> {
-    let deadline = Instant::now() + DRAIN_WAIT;
+    let deadline = Instant::now() + wait;
     loop {
         match connection.next(deadline)? {
             Next::Event(event) => {
@@ -163,6 +163,7 @@ fn drain_pre_start(
 fn run(
     endpoint: &Endpoint,
     params: DictationStart,
+    temporary: bool,
     events: &mpsc::UnboundedSender<LinkEvent>,
     commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
 ) -> Result<(), IpcError> {
@@ -171,7 +172,7 @@ fn run(
         return Ok(());
     }
     let mut client = connect(endpoint)?;
-    drive_with_pending(&mut client, params, events, commands, pending)
+    drive_with_pending(&mut client, params, temporary, events, commands, pending)
 }
 
 #[cfg(test)]
@@ -181,12 +182,13 @@ fn drive(
     events: &mpsc::UnboundedSender<LinkEvent>,
     commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
 ) -> Result<(), IpcError> {
-    drive_with_pending(connection, params, events, commands, VecDeque::new())
+    drive_with_pending(connection, params, false, events, commands, VecDeque::new())
 }
 
 fn drive_with_pending(
     connection: &mut impl Connection,
     params: DictationStart,
+    temporary: bool,
     events: &mpsc::UnboundedSender<LinkEvent>,
     commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
     mut pending: VecDeque<LinkCommand>,
@@ -194,16 +196,18 @@ fn drive_with_pending(
     if drain_pre_start(commands, &mut pending) {
         return Ok(());
     }
-    let started: DictationStarted =
-        connection
-            .call(Call::DictationStart(params))
-            .and_then(|value| {
-                serde_json::from_value(value)
-                    .map_err(|e| IpcError::new(IpcError::PROTOCOL, e.to_string()))
-            })?;
+    // Old agents must refuse temporary capture before opening the microphone.
+    let start = if temporary {
+        Call::DictationStartTemporary(params)
+    } else {
+        Call::DictationStart(params)
+    };
+    let started: DictationStarted = connection.call(start).and_then(|value| {
+        serde_json::from_value(value).map_err(|e| IpcError::new(IpcError::PROTOCOL, e.to_string()))
+    })?;
     let id = started.dictation_id;
     let _ = events.unbounded_send(LinkEvent::Started(id.clone()));
-    // After Cancel the app has let go; only the agent's end is still read.
+    // A regular dictation may still have reached Recent before Cancel.
     let mut cancelled = false;
     loop {
         while !cancelled {
@@ -237,15 +241,22 @@ fn drive_with_pending(
                 (LinkCommand::Translate(target), Err(_)) => {
                     let _ = events.unbounded_send(LinkEvent::TranslateRejected(target));
                 }
+                // Discard temporary text even if the agent finished first.
+                (LinkCommand::Cancel, reply) if temporary => return reply.map(|_| ()),
                 (LinkCommand::Cancel, Ok(_)) => cancelled = true,
                 (LinkCommand::Finish, Ok(_)) => {}
                 (LinkCommand::Finish | LinkCommand::Cancel, Err(error)) => {
-                    match error.code.as_str() {
-                        "dictation_not_owned" if drain_terminal(connection, events)? => {
-                            return Ok(());
-                        }
+                    let wait = match error.code.as_str() {
+                        "dictation_not_owned" if temporary => ANSWER_TIMEOUT,
+                        "dictation_not_owned" => DRAIN_WAIT,
+                        AGENT_UNREACHABLE if temporary => Duration::from_millis(100),
                         _ => return Err(error),
-                    }
+                    };
+                    return if drain_terminal(connection, events, wait)? {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    };
                 }
             }
         }
@@ -263,12 +274,12 @@ fn drive_with_pending(
 }
 
 impl DictationLink for SocketLink {
-    fn start(&self, params: DictationStart) -> LinkSession {
+    fn start(&self, params: DictationStart, temporary: bool) -> LinkSession {
         let (events, events_rx) = mpsc::unbounded();
         let (commands_tx, mut commands) = mpsc::unbounded();
         let endpoint = self.endpoint.clone();
         std::thread::spawn(move || {
-            let result = run(&endpoint, params, &events, &mut commands);
+            let result = run(&endpoint, params, temporary, &events, &mut commands);
             let _ = events.unbounded_send(LinkEvent::Closed(result.err()));
         });
         LinkSession {
@@ -293,6 +304,7 @@ impl DictationLink for SocketLink {
 #[derive(Default)]
 pub struct FakeLink {
     pub starts: std::sync::Mutex<Vec<DictationStart>>,
+    pub temporary: std::sync::atomic::AtomicBool,
     pub sessions: std::sync::Mutex<
         Vec<(
             mpsc::UnboundedSender<LinkEvent>,
@@ -318,7 +330,9 @@ impl FakeLink {
 
 #[cfg(test)]
 impl DictationLink for FakeLink {
-    fn start(&self, params: DictationStart) -> LinkSession {
+    fn start(&self, params: DictationStart, temporary: bool) -> LinkSession {
+        self.temporary
+            .store(temporary, std::sync::atomic::Ordering::Relaxed);
         self.starts.lock().unwrap().push(params);
         let (events, events_rx) = mpsc::unbounded();
         let (commands, commands_rx) = mpsc::unbounded();
@@ -380,6 +394,27 @@ mod tests {
             out.push(event);
         }
         out
+    }
+
+    #[test]
+    fn temporary_capture_never_falls_back_to_recording_history() {
+        let mut script = Script {
+            replies: VecDeque::from([Err(IpcError::new(IpcError::INVALID_REQUEST, "old agent"))]),
+            ..Script::default()
+        };
+        let (events, _received) = mpsc::unbounded();
+        let (_commands, mut queue) = mpsc::unbounded();
+        let error = drive_with_pending(
+            &mut script,
+            DictationStart::default(),
+            true,
+            &events,
+            &mut queue,
+            VecDeque::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, IpcError::INVALID_REQUEST);
+        assert_eq!(script.calls, ["dictation.start_temporary"]);
     }
 
     #[test]

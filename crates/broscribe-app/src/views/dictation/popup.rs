@@ -767,6 +767,7 @@ pub(crate) fn done_key(done: Done) -> Key {
         Done::Copied(reason) => super::copy_key(reason),
         Done::Protected => Key::DictationProtected,
         Done::Saved => Key::DictationPopupSaved,
+        Done::Temporary => Key::DictationTemporaryReady,
     }
 }
 
@@ -777,6 +778,8 @@ pub(crate) fn failure_key(failure: Failure) -> Key {
         Failure::NoSpeech => Key::DictationPopupNoSpeech,
         Failure::Microphone => Key::DictationPopupMicrophone,
         Failure::Agent => Key::DictationPopupAgent,
+        Failure::UpdateAgent => Key::DictationTemporaryUpdate,
+        Failure::TemporaryIncomplete => Key::DictationTemporaryIncomplete,
         Failure::ShortcutInterrupted => Key::DictationShortcutInterrupted,
         Failure::ShortcutSaved => Key::DictationShortcutSaved,
         Failure::Meeting => Key::DictationPopupMeeting,
