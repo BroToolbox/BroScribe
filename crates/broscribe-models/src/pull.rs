@@ -1366,6 +1366,7 @@ mod tests {
             url: format!("https://models.invalid/files/{name}"),
             sha256: broscribe_core::schema::hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes)),
             bytes: bytes.len() as u64,
+            previous_archive_sha256: Vec::new(),
             archive: false,
             path_in_archive_root: None,
         }
@@ -2307,6 +2308,52 @@ mod tests {
             std::fs::read(dir.join("tiny-root/a.txt")).unwrap(),
             b"alpha"
         );
+    }
+
+    #[test]
+    fn previous_archive_pins_only_apply_to_verified_installs() {
+        let mirror = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(data.path());
+        let mut options = opts(mirror.path());
+        let old_bytes = tar_bz2("root", &[("extra.onnx", b"old")]);
+        let old = archive_entry(mirror.path(), &old_bytes);
+        let install = |model: &ModelEntry, options: &PullOptions| {
+            pull(model, data.path(), options, &mut |_, _| {}, &x())
+        };
+        install(&old, &options).unwrap();
+        let new_bytes = tar_bz2("root", &[("extra.onnx", b"new")]);
+        let mut current = archive_entry(mirror.path(), &new_bytes);
+        assert!(matches!(
+            store.doctor(&current, false).unwrap(),
+            Health::Corrupt { .. }
+        ));
+        current.files[0]
+            .previous_archive_sha256
+            .push(old.files[0].sha256.clone());
+        assert_eq!(store.doctor(&current, true).unwrap(), Health::Installed);
+        assert_eq!(
+            install(&current, &options).unwrap(),
+            PullOutcome::AlreadyInstalled
+        );
+        let file = store.model_dir(&old.id).unwrap().join("root/extra.onnx");
+        std::fs::write(&file, b"bad").unwrap();
+        assert!(matches!(
+            store.doctor(&current, true).unwrap(),
+            Health::Corrupt { .. }
+        ));
+        std::fs::write(&file, b"old").unwrap();
+
+        // Even a forced reinstall from an old mirror must match today's pin.
+        options.force = true;
+        let path = mirror.path().join(old.files[0].file_name());
+        std::fs::write(&path, old_bytes).unwrap();
+        assert!(install(&current, &options).is_err());
+        assert_eq!(store.doctor(&old, true).unwrap(), Health::Installed);
+        std::fs::write(&path, new_bytes).unwrap();
+        assert_eq!(install(&current, &options).unwrap(), PullOutcome::Installed);
+        assert_eq!(store.doctor(&current, true).unwrap(), Health::Installed);
+        assert_eq!(std::fs::read(file).unwrap(), b"new");
     }
 
     #[test]

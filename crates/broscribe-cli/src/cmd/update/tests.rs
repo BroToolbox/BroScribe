@@ -4530,6 +4530,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
             url: "https://models.example/synthetic.onnx".into(),
             sha256: schema::sha256_hex(bytes),
             bytes: bytes.len() as u64,
+            previous_archive_sha256: Vec::new(),
             archive: false,
             path_in_archive_root: None,
         }];

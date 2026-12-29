@@ -49,14 +49,14 @@ pub struct InstalledFile {
 }
 
 impl VerifiedMarker {
-    /// Whether this install came from exactly the entry's pinned downloads.
+    /// Whether each source has a current or explicitly compatible install pin.
     pub fn matches(&self, entry: &ModelEntry) -> bool {
         self.id == entry.id
             && self.sources.len() == entry.files.len()
             && entry.files.iter().all(|f| {
                 self.sources
                     .iter()
-                    .any(|s| s.file == f.file_name() && s.sha256.eq_ignore_ascii_case(&f.sha256))
+                    .any(|s| s.file == f.file_name() && f.matches_installed_source(&s.sha256))
             })
     }
 

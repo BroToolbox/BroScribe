@@ -181,6 +181,10 @@ pub struct ModelFile {
     pub url: String,
     pub sha256: String,
     pub bytes: u64,
+    /// Source hashes of compatible, already extracted archives. Downloads
+    /// always have to match the current SHA-256 and size.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_archive_sha256: Vec<String>,
     /// A `.tar.bz2` extracted into the model folder.
     #[serde(default)]
     pub archive: bool,
@@ -190,6 +194,15 @@ pub struct ModelFile {
 }
 
 impl ModelFile {
+    pub(crate) fn matches_installed_source(&self, sha256: &str) -> bool {
+        self.sha256.eq_ignore_ascii_case(sha256)
+            || (self.archive
+                && self
+                    .previous_archive_sha256
+                    .iter()
+                    .any(|sha| sha.eq_ignore_ascii_case(sha256)))
+    }
+
     /// Last URL path segment.
     pub fn file_name(&self) -> &str {
         let path = self.url.split(['?', '#']).next().unwrap_or_default();
@@ -321,9 +334,20 @@ impl Registry {
             }
             let mut total_bytes = 0_u64;
             for f in &m.files {
-                if f.sha256.len() != 64 || !f.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let valid_hash =
+                    |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+                if !valid_hash(&f.sha256) {
                     return Err(Error::InvalidInput(format!(
                         "{what}: model {} has an invalid sha256",
+                        m.id
+                    )));
+                }
+                if f.previous_archive_sha256
+                    .iter()
+                    .any(|sha| !f.archive || !valid_hash(sha))
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "{what}: model {} has an invalid previous archive pin",
                         m.id
                     )));
                 }
@@ -700,7 +724,15 @@ mod tests {
         assert!(!parakeet.accepts_hotwords);
         assert_eq!(
             parakeet.files[0].sha256,
+            "45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d"
+        );
+        assert!(parakeet.files[0].matches_installed_source(
             "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9"
+        ));
+        let speaker = r.get("wespeaker-resnet34-lm").unwrap();
+        assert_eq!(
+            speaker.files[0].sha256,
+            "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012"
         );
         assert_eq!(
             parakeet.files[0].file_name(),
@@ -895,6 +927,30 @@ files = [{{ url = "https://example.org/a", sha256 = "{digest}", bytes = 1 }}]"#
             let err = Registry::parse(&text, "test").unwrap_err();
             assert!(err.to_string().contains("invalid sha256"), "{err}");
         }
+    }
+
+    #[test]
+    fn previous_pins_require_an_archive_and_a_valid_hash() {
+        let old = "b".repeat(64);
+        let text = |hash: &str, archive: bool| {
+            format!(
+                r#"[[model]]
+id = "custom"
+roles = ["asr"]
+runtime = "whisper"
+license = "MIT"
+[[model.files]]
+url = "https://example.org/a.tar.bz2"
+sha256 = "{current}"
+bytes = 10
+archive = {archive}
+previous_archive_sha256 = ["{hash}"]"#,
+                current = "a".repeat(64),
+            )
+        };
+        assert!(Registry::parse(&text("invalid", true), "test").is_err());
+        assert!(Registry::parse(&text(&old, false), "test").is_err());
+        assert!(Registry::parse(&text(&old, true), "test").is_ok());
     }
 
     #[test]

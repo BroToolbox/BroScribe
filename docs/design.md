@@ -1555,6 +1555,8 @@ The model registry has loaders for `vad`, `live`, `asr`, `diarization`, `speaker
 
 This excerpt from the [built-in registry](../crates/broscribe-models/src/registry.toml) shows a model, its pinned download and the named profile that uses it. User `models.toml` files can add `[[model]]` entries. Reusing an ID replaces the entire entry, including its files and live preview dependency. Only the built-in registry accepts `[[profile]]`.
 
+Every download, including a forced reinstall, must match the current file size and SHA-256. When an archive is repackaged at the same URL with a compatible layout, `previous_archive_sha256` can list the source hashes of existing installations. The `.verified` marker must still identify the same archive name, the extracted inventory must include the required files and `models doctor` rehashes the installed files as usual. WeSpeaker ResNet34-LM stays pinned to its original export on Hugging Face. The December 2026 re-export on GitHub added global mean normalization, changing voice vectors for identical audio. Comparing those vectors with existing enrollments under the same model ID would be unsafe.
+
 ```toml
 [[model]]
 id = "parakeet-tdt-0.6b-v3"
@@ -1578,8 +1580,9 @@ tokens = "tokens.txt"
 
 [[model.files]]
 url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2"
-sha256 = "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9"
-bytes = 487211443
+sha256 = "45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d"
+bytes = 488140948
+previous_archive_sha256 = ["1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9"]
 archive = true
 path_in_archive_root = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
 
