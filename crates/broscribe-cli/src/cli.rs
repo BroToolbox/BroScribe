@@ -5445,7 +5445,7 @@ pub(crate) enum DictateRecentsCmd {
     List,
     /// Print just the last completed shortcut text delivered to a known app.
     Last,
-    /// Send saved text to an approved provider to preview a pending translation or rewrite.
+    /// Review a held rewrite locally or send an interrupted step to an approved provider.
     Retry {
         id: String,
         /// Read the desktop's 64-byte revision on stdin, then cancel on EOF.

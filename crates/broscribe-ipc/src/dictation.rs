@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use broscribe_core::dictation::{DictationEntry, DictationId};
+use broscribe_core::dictation::{DictationEntry, DictationId, RewriteReview};
 use serde::{Deserialize, Serialize};
 
 pub const WORKER_TIMEOUT: Duration = Duration::from_secs(120);
@@ -91,6 +91,8 @@ pub enum DictationEvent {
     TemporaryResult {
         dictation_id: DictationId,
         result: Box<DictationText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rewrite_review: Option<RewriteReview>,
         incomplete_reason: Option<String>,
     },
     Failed {
@@ -230,6 +232,13 @@ pub enum WorkerReply {
         fence: WorkerFence,
         result: DictationText,
     },
+    /// Only a suggestion. The agent holds the exact rewrite input from
+    /// TransformInput. Older agents must never treat this as Finished.
+    ReviewRewrite {
+        #[serde(flatten)]
+        fence: WorkerFence,
+        review: RewriteReview,
+    },
     Finished {
         #[serde(flatten)]
         fence: WorkerFence,
@@ -248,6 +257,7 @@ impl WorkerReply {
             Self::Partial { fence, .. }
             | Self::Recognized { fence, .. }
             | Self::TransformInput { fence, .. }
+            | Self::ReviewRewrite { fence, .. }
             | Self::Finished { fence, .. }
             | Self::Failed { fence, .. } => Some(fence),
             _ => None,

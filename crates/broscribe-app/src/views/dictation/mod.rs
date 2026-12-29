@@ -242,6 +242,16 @@ fn copy_key(reason: &str) -> Key {
     }
 }
 
+fn warning_key(warning: broscribe_core::dictation::RewriteWarning) -> Key {
+    use broscribe_core::dictation::RewriteWarning;
+    match warning {
+        RewriteWarning::Numbers => Key::DictationReviewNumbers,
+        RewriteWarning::Negation => Key::DictationReviewNegation,
+        RewriteWarning::Answer => Key::DictationReviewAnswer,
+        RewriteWarning::Instruction => Key::DictationReviewInstruction,
+    }
+}
+
 pub struct DictationView {
     state: Entity<AppState>,
     focus: FocusHandle,

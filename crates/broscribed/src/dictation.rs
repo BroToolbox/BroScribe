@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use broscribe_core::config::{Config, validate_model_id};
 use broscribe_core::dictation::{
     DictationDeliveryRecord, DictationEntry, DictationId, DictationStage, DictationStore,
-    MAX_TEXT_BYTES, validate_dictation_text,
+    MAX_TEXT_BYTES, RewriteReview, validate_dictation_text,
 };
 use broscribe_core::dictation_config::{
     DictationAudioRetention, DictationPopupMode, DictationUnloadPolicy,
@@ -130,6 +130,7 @@ struct Active {
     partial: String,
     final_sent: bool,
     recognized: Option<(DictationText, Option<DictationStage>)>,
+    rewrite_review: Option<RewriteReview>,
 }
 
 #[derive(Default)]
@@ -414,6 +415,7 @@ impl Manager {
                 partial: String::new(),
                 final_sent: false,
                 recognized: None,
+                rewrite_review: None,
             });
             state.metrics.started += 1;
             self.wake.notify_one();
@@ -523,6 +525,7 @@ impl Manager {
             partial: String::new(),
             final_sent: false,
             recognized: None,
+            rewrite_review: None,
         };
         let prepare = self.check_start(id).and_then(|()| {
             active.muted = config.dictation.mute_system && self.mute();
@@ -997,7 +1000,10 @@ impl Manager {
                     WorkerReply::Partial { text, .. } => active.add_partial(&text),
                     reply @ (WorkerReply::Recognized { .. }
                     | WorkerReply::TransformInput { .. }) => active.note_progress(reply),
-                    WorkerReply::Finished { result, .. } => finished = Some(result),
+                    reply @ (WorkerReply::Finished { .. } | WorkerReply::ReviewRewrite { .. }) => {
+                        finished = active.final_text(reply);
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -1101,6 +1107,7 @@ impl Manager {
         result.original_text = result
             .original_text
             .filter(|text| text.len() <= MAX_TEXT_BYTES);
+        let review = active.rewrite_review.clone();
         // Decide before reading retention settings, copying audio or touching
         // Recents. This covers recovery as well as successful recognition.
         if active.temporary {
@@ -1108,9 +1115,18 @@ impl Manager {
             return Ok(DictationEvent::TemporaryResult {
                 dictation_id: active.id.clone(),
                 result: Box::new(result),
+                rewrite_review: review,
                 incomplete_reason: reason.map(str::to_owned),
             });
         }
+        let (stage, reason) = if review.is_some() {
+            (
+                Some(DictationStage::AwaitingRewrite),
+                reason.or(Some("review_rewrite")),
+            )
+        } else {
+            (stage, reason)
+        };
         let entry = DictationEntry {
             schema_version: DictationEntry::SCHEMA_VERSION,
             id: active.id.clone(),
@@ -1124,6 +1140,7 @@ impl Manager {
             stage,
             audio_file: None,
             audio_expires_at: None,
+            rewrite_review: review,
             audio_sha256: None,
             outcome: DictationDeliveryRecord::SavedOnly {
                 reason: reason.map(str::to_owned),
@@ -1348,7 +1365,14 @@ impl Manager {
                             });
                         }
                     }
-                    WorkerReply::Finished { result, .. } => {
+                    reply @ (WorkerReply::Finished { .. } | WorkerReply::ReviewRewrite { .. }) => {
+                        let Some(result) =
+                            active.as_mut().expect("fenced dictation").final_text(reply)
+                        else {
+                            drop(state);
+                            self.end(End::Failed("invalid_input"));
+                            return;
+                        };
                         if let Some(replay) = active.as_ref().and_then(|a| a.replay.clone()) {
                             // Keep the session visible to reserve_meeting and
                             // disconnect while the history lock may block.
@@ -1652,6 +1676,24 @@ impl Active {
         self.meeting_pending || self.disconnected || self.events.is_closed()
     }
 
+    fn final_text(&mut self, reply: WorkerReply) -> Option<DictationText> {
+        match reply {
+            WorkerReply::Finished { result, .. } => Some(result),
+            WorkerReply::ReviewRewrite { review, .. } => {
+                // A partial or untranslated input cannot stand in for the
+                // fenced input immediately preceding this rewrite.
+                let (input, Some(DictationStage::AwaitingRewrite)) = self.recognized.as_ref()?
+                else {
+                    return None;
+                };
+                review.validate_for(&input.text).ok()?;
+                self.rewrite_review = Some(review);
+                Some(self.recognized.take()?.0)
+            }
+            _ => None,
+        }
+    }
+
     // Both live polling and the final drain must advance through the same
     // stages. A duplicate or out-of-order reply cannot undo a translation.
     fn note_progress(&mut self, reply: WorkerReply) {
@@ -1944,6 +1986,7 @@ impl Worker {
                 Some(Pending::Finish(fence)),
                 WorkerReply::Recognized { .. }
                 | WorkerReply::TransformInput { .. }
+                | WorkerReply::ReviewRewrite { .. }
                 | WorkerReply::Finished { .. }
                 | WorkerReply::Failed { .. },
             ) => fence,
@@ -2554,6 +2597,7 @@ mod tests {
                     dictation_id,
                     result,
                     incomplete_reason,
+                    ..
                 } = event
                 else {
                     panic!("expected a private result")
@@ -2635,6 +2679,89 @@ mod tests {
             &lock(&fixture.requests)[1..],
             [WorkerRequest::Cancel, WorkerRequest::Shutdown]
         ));
+    }
+
+    #[test]
+    fn held_rewrites_preserve_the_translation_and_respect_temporary_capture() {
+        for temporary in [false, true] {
+            let fixture = Fixture::new(false, CAPTURE_LIMIT);
+            let manager = &fixture.manager;
+            let (send, mut events) = async_mpsc::channel(32);
+            let id = manager
+                .start(
+                    manager.reserve(Some(OWNER)).unwrap(),
+                    OWNER,
+                    send,
+                    DictationStart {
+                        translate_to: Some("fr".into()),
+                        ai_rewrite: true,
+                        ..Default::default()
+                    },
+                    temporary,
+                    || false,
+                )
+                .unwrap()
+                .dictation_id;
+            let fence = fixture.finish(&id);
+            assert!(matches!(
+                events.try_recv(),
+                Ok(DictationEvent::Processing { .. })
+            ));
+            for (text, target) in [("Only 15.", None), ("Seulement 15.", Some("fr"))] {
+                fixture
+                    .replies
+                    .send(WorkerReply::TransformInput {
+                        fence: fence.clone(),
+                        result: DictationText {
+                            text: text.into(),
+                            original_text: Some("Um, only 15.".into()),
+                            source_language: Some("en".into()),
+                            target_language: target.map(str::to_owned),
+                            ai_rewritten: false,
+                        },
+                    })
+                    .unwrap();
+                manager.tick();
+            }
+            let review = RewriteReview {
+                warning: broscribe_core::dictation::RewriteWarning::Numbers,
+                suggestion: "Seulement 50.".into(),
+            };
+            fixture
+                .replies
+                .send(WorkerReply::ReviewRewrite {
+                    fence,
+                    review: review.clone(),
+                })
+                .unwrap();
+            manager.tick();
+            match events.try_recv().unwrap() {
+                DictationEvent::TemporaryResult {
+                    result,
+                    rewrite_review,
+                    incomplete_reason: None,
+                    ..
+                } if temporary => {
+                    assert_eq!(result.text, "Seulement 15.");
+                    assert_eq!(rewrite_review, Some(review));
+                    assert!(manager.store.get(&id).unwrap().is_none());
+                }
+                DictationEvent::Completed { entry, .. } if !temporary => {
+                    assert_eq!(manager.store.retry_input(&id).unwrap(), *entry);
+                    assert_eq!(entry.text, "Seulement 15.");
+                    assert_eq!(entry.original_text.as_deref(), Some("Um, only 15."));
+                    assert_eq!(entry.rewrite_review, Some(review));
+                    assert_eq!(
+                        entry.outcome,
+                        DictationDeliveryRecord::SavedOnly {
+                            reason: Some("review_rewrite".into())
+                        }
+                    );
+                    assert!(manager.store.last_delivered().unwrap().is_none());
+                }
+                event => panic!("unexpected event {event:?}"),
+            }
+        }
     }
 
     #[test]
@@ -3230,6 +3357,7 @@ mod tests {
             stage: None,
             audio_file: None,
             audio_expires_at: None,
+            rewrite_review: None,
             audio_sha256: None,
             outcome: DictationDeliveryRecord::SavedOnly { reason: None },
         }

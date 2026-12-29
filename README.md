@@ -213,6 +213,14 @@ dictations and results that were only saved. Wayland shortcuts cannot
 identify the target app, so the command may print a result from an earlier
 session. If the menu selection changed, reopen the menu and choose again.
 
+If an AI rewrite appears to change a number, reverse a statement, answer
+your question or repeat model instructions, BroScribe pauses delivery.
+Open **Dictation → Recent → Review rewrite** to compare the saved text
+with the suggestion on this device. You can copy the saved text or replace
+it and then copy the result. Reviewing sends nothing to a provider and
+never pastes or presses Enter. The checks can miss changes, so double-check
+important details.
+
 For an interrupted translation or rewrite, open **Dictation → Recent**.
 Retrying sends the saved text to an approved provider. Compare the preview
 with the saved version, then keep or replace it. If both steps were pending,

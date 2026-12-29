@@ -785,6 +785,7 @@ pub(crate) fn failure_key(failure: Failure) -> Key {
         Failure::Meeting => Key::DictationPopupMeeting,
         Failure::MeetingStopped => Key::DictationPopupMeetingStopped,
         Failure::Delivery => Key::DictationDeliveryFailed,
+        Failure::ReviewRewrite => Key::DictationPopupReviewRewrite,
         Failure::KeptInRecent => Key::DictationPopupKept,
         Failure::Failed => Key::DictationPopupFailed,
     }

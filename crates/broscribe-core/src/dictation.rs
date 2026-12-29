@@ -22,7 +22,9 @@ use crate::dictation_config::{DictationAudioRetention, DictationConfig};
 use crate::{Error, Result, fsutil};
 
 mod recording;
+mod rewrite;
 pub use recording::{DictationRecognition, DictationRecording, MAX_CAPTURE_SECONDS};
+pub use rewrite::{RewriteReview, RewriteWarning, rewrite_warning};
 
 const RECENTS: &str = "recents.json";
 const AUDIO: &str = "audio";
@@ -136,6 +138,10 @@ pub struct DictationEntry {
     pub source_language: Option<String>,
     pub target_language: Option<String>,
     pub ai_rewritten: bool,
+    /// A completed provider call held for local review. The primary text
+    /// stays at the input to the rewrite until the user applies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_review: Option<RewriteReview>,
     /// Absent for older entries. Never infer a stage from the delivery reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<DictationStage>,
@@ -213,6 +219,14 @@ impl DictationEntry {
             )));
         }
         validate_dictation_text(&self.text, self.original_text.as_deref())?;
+        if let Some(review) = &self.rewrite_review {
+            review.validate_for(&self.text)?;
+            if self.stage != Some(DictationStage::AwaitingRewrite) {
+                return Err(Error::InvalidInput(
+                    "Invalid dictation rewrite review".into(),
+                ));
+            }
+        }
         if let Some(stage) = &self.stage {
             let saved = matches!(
                 self.outcome,
@@ -432,6 +446,13 @@ impl DictationStore {
     }
 
     fn proposal(&self, input: &DictationEntry, text: &str) -> Result<DictationRetryPreview> {
+        if input
+            .rewrite_review
+            .as_ref()
+            .is_some_and(|r| r.suggestion != text)
+        {
+            return Err(confirmation::changed());
+        }
         validate_dictation_text(text, None)?;
         if text.trim().is_empty() {
             return Err(Error::InvalidInput(
@@ -500,6 +521,7 @@ impl DictationStore {
                     rewrite_after
                 }
                 Some(DictationStage::AwaitingRewrite) => {
+                    entry.rewrite_review = None;
                     entry.ai_rewritten = true;
                     false
                 }
@@ -1354,6 +1376,7 @@ mod tests {
             stage: None,
             audio_file: None,
             audio_expires_at: None,
+            rewrite_review: None,
             audio_sha256: None,
             outcome: DictationDeliveryRecord::Pasted,
         }

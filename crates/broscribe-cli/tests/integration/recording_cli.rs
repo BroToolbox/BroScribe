@@ -544,6 +544,7 @@ fn retranscription_returns_a_private_preview_only_while_the_source_exists() {
                 target_language: None,
                 source_language: None,
                 audio_file: None,
+                rewrite_review: None,
                 audio_sha256: None,
                 audio_expires_at: None,
                 outcome: DictationDeliveryRecord::Pasted,
@@ -581,6 +582,7 @@ fn retranscription_returns_a_private_preview_only_while_the_source_exists() {
                     DictationEvent::TemporaryResult {
                         dictation_id,
                         incomplete_reason: None,
+                        rewrite_review: None,
                         result: Box::new(DictationText {
                             text: "New text.".into(),
                             original_text: None,

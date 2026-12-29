@@ -102,6 +102,11 @@ impl DictationView {
         let replay = !input.can_retry_text();
         let flag = cancelled.clone();
         let work = cx.background_spawn(async move {
+            if let Some(review) = &input.rewrite_review {
+                return store
+                    .preview_retry(&input, &review.suggestion)
+                    .map_err(|error| failure(false, error.code()));
+            }
             let args = [
                 "dictate".into(),
                 "recents".into(),
@@ -257,7 +262,12 @@ impl DictationView {
                 *rewrite_after,
             ),
             Some(DictationStage::AwaitingRewrite) => {
-                (i18n::t_in(locale, Key::DictationRetryRewrite).into(), false)
+                let key = if entry.rewrite_review.is_some() {
+                    Key::DictationReviewRewrite
+                } else {
+                    Key::DictationRetryRewrite
+                };
+                (i18n::t_in(locale, key).into(), false)
             }
             _ if self
                 .controller(cx)
@@ -302,7 +312,9 @@ impl DictationView {
                                 ("dictation-retry-send", index),
                                 Role::Label,
                                 i18n::t(
-                                    if replay {
+                                    if let Some(review) = &entry.rewrite_review {
+                                        warning_key(review.warning)
+                                    } else if replay {
                                         Key::DictationReplayLocal
                                     } else {
                                         Key::DictationRetrySend
@@ -356,6 +368,14 @@ impl DictationView {
                         .whitespace_normal()
                         .text_role(TextRole::Body),
                     );
+                if let Some(review) = &entry.rewrite_review {
+                    area = area.child(kit::status_line(
+                        status,
+                        StatusKind::Attention,
+                        i18n::t(warning_key(review.warning), cx),
+                        cx,
+                    ));
+                }
                 if rewrite_next {
                     area = area.child(kit::status_line(
                         status,

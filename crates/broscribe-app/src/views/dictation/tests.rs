@@ -299,6 +299,7 @@ fn temporary_result(dictation_id: DictationId, interrupted: bool) -> LinkEvent {
             target_language: Some("en".into()),
             ai_rewritten: false,
         }),
+        rewrite_review: None,
         incomplete_reason: interrupted.then(|| "meeting_started".into()),
     })
 }
@@ -483,6 +484,43 @@ fn a_press_on_one_revision_cannot_act_on_a_replacement(cx: &mut TestAppContext) 
         assert!(vcx.update(|_, cx| cx.read_from_clipboard().is_none()));
         assert!(store.get(&entry.id).unwrap().is_some());
     }
+}
+
+#[gpui::test]
+fn held_rewrite_can_be_compared_and_saved_without_sending_or_pasting(cx: &mut TestAppContext) {
+    use broscribe_core::dictation::{DictationStage, RewriteReview, RewriteWarning};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    let store = DictationStore::new(&data);
+    let mut entry = crate::test_support::recent_entry("Only 15.", None, None);
+    entry.stage = Some(DictationStage::AwaitingRewrite);
+    entry.original_text = Some(entry.text.clone());
+    entry.outcome = DictationDeliveryRecord::SavedOnly {
+        reason: Some("review_rewrite".into()),
+    };
+    entry.rewrite_review = Some(RewriteReview {
+        warning: RewriteWarning::Numbers,
+        suggestion: "Only 50.".into(),
+    });
+    let entry = store
+        .append(entry, None, chrono::Local::now().fixed_offset())
+        .unwrap();
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let vcx = mount(&state, cx);
+    assert_eq!(text(vcx, "dictation-retry-0"), "Review rewrite");
+    assert!(text(vcx, "dictation-retry-send-0").contains("number"));
+    click_id(vcx, "dictation-retry-0");
+    assert_eq!(text(vcx, "dictation-recent-text-0"), "Only 15.");
+    assert_eq!(text(vcx, "dictation-retry-after-0"), "Only 50.");
+    assert_eq!(store.get(&entry.id).unwrap().as_ref(), Some(&entry));
+    click_id(vcx, "dictation-retry-apply-0");
+    assert_eq!(text(vcx, "dictation-recent-text-0"), "Only 50.");
+    click_id(vcx, "dictation-recent-toggle-original-0");
+    assert_eq!(text(vcx, "dictation-recent-original-0"), "Only 15.");
+    assert!(!has(vcx, "dictation-retry-0"));
+    assert!(vcx.update(|_, cx| cx.read_from_clipboard().is_none()));
+    assert!(fakes.output.take_deliveries().is_empty());
 }
 
 #[gpui::test]
