@@ -5411,8 +5411,12 @@ mod recording_args_tests {
 pub(crate) enum DictateCmd {
     /// Show capture state, warm worker state and dictation diagnostics.
     Status,
-    /// Capture one dictation and print its saved text.
+    /// Capture one dictation and print the text.
     Start {
+        /// Skip Recents and retained audio. A working WAV, terminal output and
+        /// configured text providers can still be involved.
+        #[arg(long)]
+        temporary: bool,
         /// Keep the raw recognition, skipping cleanup, corrections, translation and AI rewrite.
         #[arg(long, conflicts_with_all = ["ai", "translate"])]
         literal: bool,

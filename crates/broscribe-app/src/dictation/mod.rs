@@ -1011,6 +1011,11 @@ impl DictationController {
                 self.complete(serial, *entry, cx);
                 return;
             }
+            LinkEvent::Dictation(DictationEvent::TemporaryResult { .. }) => {
+                // A regular session must never deliver a temporary result.
+                self.fail(Failure::Failed, cx);
+                return;
+            }
             LinkEvent::Dictation(DictationEvent::Failed { code, .. }) => {
                 let failure = match code.as_str() {
                     "dictation_no_input" | "dictation_zero_input" | "dictation_no_speech"

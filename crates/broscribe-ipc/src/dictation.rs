@@ -86,6 +86,13 @@ pub enum DictationEvent {
         dictation_id: DictationId,
         entry: Box<DictationEntry>,
     },
+    /// Only on the connection that requested temporary capture. Recovered
+    /// results are for manual use and must never trigger automatic paste.
+    TemporaryResult {
+        dictation_id: DictationId,
+        result: Box<DictationText>,
+        incomplete_reason: Option<String>,
+    },
     Failed {
         dictation_id: DictationId,
         code: String,
@@ -237,7 +244,7 @@ impl WorkerReply {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DictationText {
     pub text: String,
     pub original_text: Option<String>,
@@ -258,6 +265,7 @@ mod tests {
     fn dictation_start_and_history_cursor_round_trip() {
         let id = DictationId::generate();
         for call in [
+            Call::DictationStartTemporary(DictationStart::default()),
             Call::DictationStart(DictationStart {
                 mode: DictationMode::Literal,
                 ..Default::default()

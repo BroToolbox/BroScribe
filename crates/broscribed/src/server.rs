@@ -571,6 +571,7 @@ mod tests {
             let id = broscribe_core::dictation::DictationId::generate();
             let calls = [
                 Call::DictationStart(Default::default()),
+                Call::DictationStartTemporary(Default::default()),
                 Call::DictationFinish {
                     dictation_id: id.clone(),
                 },

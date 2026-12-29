@@ -5,9 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use broscribe_core::dictation::{
-    DictationDeliveryRecord, DictationEntry, DictationId, DictationStore,
-};
+use broscribe_core::dictation::{DictationDeliveryRecord, DictationId, DictationStore};
 use broscribe_core::{Error, Result};
 use broscribe_ipc::Call;
 use broscribe_ipc::dictation::{
@@ -15,7 +13,7 @@ use broscribe_ipc::dictation::{
     DictationStatus, DictationWorkerState, MAX_CAPTURE_SECONDS, RECOGNITION_TIMEOUT,
     TRANSFORMS_TIMEOUT, WORKER_TIMEOUT,
 };
-use broscribe_platform_native::ipc::{CallError, CancelToken, Client, Endpoint};
+use broscribe_platform_native::ipc::{ANSWER_TIMEOUT, CallError, CancelToken, Client, Endpoint};
 use serde_json::Value;
 
 use crate::Ctx;
@@ -26,6 +24,7 @@ use super::daemon::{call_error, connect};
 pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
     let call = match action {
         DictateCmd::Start {
+            temporary,
             literal,
             ai,
             translate,
@@ -41,21 +40,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
                 translate_to: translate,
                 ..DictationStart::default()
             };
-            let (entry, input) = start(ctx, &mut open(ctx)?, params, duration)?;
-            if let DictationDeliveryRecord::SavedOnly {
-                reason: Some(reason),
-            } = &entry.outcome
-            {
-                ctx.note(format!(
-                    "Dictation incomplete. Recovered text was saved. {reason}"
-                ));
-                ctx.exit_code = Some(1);
-            }
-            let mut result = value(&entry)?;
-            if let Some(input) = input {
-                result["input"] = input;
-            }
-            return ctx.emit(result, |out| writeln!(out, "{}", entry.text));
+            return start(ctx, &mut open(ctx)?, params, temporary, duration);
         }
         DictateCmd::Status => Call::DictationStatus,
         DictateCmd::Warmup => Call::DictationWarmup,
@@ -178,31 +163,44 @@ fn request_unload(data_dir: &std::path::Path) -> Result<Option<DictationStatus>>
         &CancelToken::new(),
     ) {
         Ok(reply) => from_value(reply).map(Some),
-        Err(CallError::Remote(error)) if unload_unsupported(&error) => Ok(None),
+        Err(CallError::Remote(error)) if missing_method(&error, "dictation.unload") => Ok(None),
         Err(error) => Err(call_error(error)),
     }
 }
 
-fn unload_unsupported(error: &broscribe_ipc::IpcError) -> bool {
+fn missing_method(error: &broscribe_ipc::IpcError, method: &str) -> bool {
     matches!(error.code.as_str(), "unknown_method" | "unsupported_method")
         || (error.code == broscribe_ipc::IpcError::INVALID_REQUEST
             && error
                 .message
-                .starts_with("unknown variant `dictation.unload`"))
+                .starts_with(&format!("unknown variant `{method}`")))
 }
 
 fn start(
     ctx: &mut Ctx<'_>,
     client: &mut Client,
     params: DictationStart,
+    temporary: bool,
     duration: Option<u64>,
-) -> Result<(DictationEntry, Option<Value>)> {
+) -> Result<()> {
+    const EVENT_POLL: Duration = Duration::from_millis(100);
     let triggered = Instant::now();
-    let started: DictationStarted = from_value(
-        client
-            .call(Call::DictationStart(params))
-            .map_err(call_error)?,
-    )?;
+    let call = if temporary {
+        Call::DictationStartTemporary(params)
+    } else {
+        Call::DictationStart(params)
+    };
+    let method = call.method();
+    let started: DictationStarted = match client.call(call) {
+        Ok(reply) => from_value(reply)?,
+        Err(CallError::Remote(error)) if temporary && missing_method(&error, method) => {
+            return Err(service(
+                "helper_outdated",
+                "Update and restart BroScribe Agent to use temporary dictation.",
+            ));
+        }
+        Err(error) => return Err(call_error(error)),
+    };
     let enter = Arc::new(AtomicBool::new(false));
     if duration.is_none() && std::io::stdin().is_terminal() {
         ctx.note("Preparing the microphone. Press Enter to finish or Ctrl+C to cancel.");
@@ -222,9 +220,10 @@ fn start(
     // and then translation or rewrite. Leave room for the IPC transitions.
     let processing_budget =
         WORKER_TIMEOUT + RECOGNITION_TIMEOUT + TRANSFORMS_TIMEOUT + Duration::from_secs(20);
-    let deadline =
+    let mut deadline =
         began + Duration::from_secs(duration.unwrap_or(MAX_CAPTURE_SECONDS)) + processing_budget;
     let mut processing = false;
+    let mut finish_error = None;
     let mut input = None;
     let mut noted_device = false;
     loop {
@@ -243,15 +242,30 @@ fn start(
             ctx.check_request_cancelled()?;
         }
         if !processing && finish_requested(now) {
-            client
-                .call(Call::DictationFinish {
-                    dictation_id: started.dictation_id.clone(),
-                })
-                .map_err(call_error)?;
+            match client.call(Call::DictationFinish {
+                dictation_id: started.dictation_id.clone(),
+            }) {
+                Ok(_) => {}
+                // A meeting can preempt capture just before Finish. Drain the
+                // private result, which may be the only copy of the text.
+                Err(CallError::Remote(e)) if temporary && e.code == "dictation_not_owned" => {
+                    deadline = Instant::now() + ANSWER_TIMEOUT;
+                }
+                // A failed Finish write can leave the result in the socket.
+                // Allow one poll interval for all queued frames. Never retry.
+                Err(error @ CallError::NotSent(_)) if temporary => {
+                    finish_error = Some((error, Instant::now() + EVENT_POLL));
+                }
+                Err(error) => return Err(call_error(error)),
+            }
             processing = true;
         }
-        let event = match client.next_dictation_before(now + Duration::from_millis(100)) {
+        let read_until = finish_error
+            .as_ref()
+            .map_or(now + EVENT_POLL, |(_, until)| *until);
+        let event = match client.next_dictation_before(read_until) {
             Ok(Some(event)) => event,
+            _ if let Some((error, _)) = finish_error.take() => return Err(call_error(error)),
             Ok(None) => return Err(unavailable()),
             Err(error) if error.kind() == ErrorKind::TimedOut => continue,
             Err(error) => return Err(error.into()),
@@ -296,7 +310,42 @@ fn start(
             DictationEvent::Completed {
                 dictation_id,
                 entry,
-            } if dictation_id == started.dictation_id => return Ok((*entry, input)),
+            } if dictation_id == started.dictation_id && !temporary => {
+                if let DictationDeliveryRecord::SavedOnly {
+                    reason: Some(reason),
+                } = &entry.outcome
+                {
+                    ctx.note(format!(
+                        "Dictation incomplete. Recovered text was saved. {reason}"
+                    ));
+                    ctx.exit_code = Some(1);
+                }
+                return emit_text(ctx, &entry.text, value(&entry)?, input);
+            }
+            DictationEvent::TemporaryResult {
+                dictation_id,
+                result,
+                incomplete_reason,
+            } if dictation_id == started.dictation_id && temporary => {
+                ctx.check_request_cancelled()?;
+                let mut payload = value(&result)?;
+                payload["temporary"] = Value::Bool(true);
+                payload["id"] = Value::String(dictation_id.into());
+                if let Some(reason) = incomplete_reason {
+                    ctx.note(format!(
+                        "Dictation incomplete. Recovered text was not saved. {reason}"
+                    ));
+                    ctx.exit_code = Some(1);
+                    payload["incomplete_reason"] = Value::String(reason);
+                }
+                return emit_text(ctx, &result.text, payload, input);
+            }
+            DictationEvent::Completed { dictation_id, .. }
+            | DictationEvent::TemporaryResult { dictation_id, .. }
+                if dictation_id == started.dictation_id =>
+            {
+                return Err(Error::Internal("Unexpected dictation result type.".into()));
+            }
             DictationEvent::Processing { dictation_id } if dictation_id == started.dictation_id => {
                 processing = true
             }
@@ -349,8 +398,20 @@ fn service(code: &'static str, message: &str) -> Error {
     }
 }
 
-fn value(entry: &DictationEntry) -> Result<Value> {
-    serde_json::to_value(entry).map_err(|error| Error::Internal(error.to_string()))
+fn emit_text(
+    ctx: &mut Ctx<'_>,
+    text: &str,
+    mut payload: Value,
+    input: Option<Value>,
+) -> Result<()> {
+    if let Some(input) = input {
+        payload["input"] = input;
+    }
+    ctx.emit(payload, |out| writeln!(out, "{text}"))
+}
+
+fn value(result: &impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(result).map_err(|error| Error::Internal(error.to_string()))
 }
 
 fn from_value<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
@@ -364,6 +425,7 @@ mod tests {
 
     #[test]
     fn unload_accepts_only_old_agents_that_lack_the_method() {
+        let unload_unsupported = |error: &IpcError| missing_method(error, "dictation.unload");
         for error in [
             IpcError::new("unknown_method", "unsupported"),
             IpcError::new("unsupported_method", "unsupported"),

@@ -268,6 +268,10 @@ pub fn sample_channel_peaks(reply: &Value) -> Vec<f32> {
 pub enum Call {
     #[serde(rename = "dictation.start")]
     DictationStart(crate::dictation::DictationStart),
+    /// Old agents ignore extra start parameters. They must reject this request
+    /// before capture rather than create a Recent.
+    #[serde(rename = "dictation.start_temporary")]
+    DictationStartTemporary(crate::dictation::DictationStart),
     #[serde(rename = "dictation.finish")]
     DictationFinish {
         dictation_id: broscribe_core::dictation::DictationId,
@@ -640,6 +644,7 @@ impl Call {
     pub fn method(&self) -> &'static str {
         match self {
             Call::DictationStart(_) => "dictation.start",
+            Call::DictationStartTemporary(_) => "dictation.start_temporary",
             Call::DictationFinish { .. } => "dictation.finish",
             Call::DictationCancel { .. } => "dictation.cancel",
             Call::DictationSetTranslate { .. } => "dictation.translate",
@@ -713,6 +718,7 @@ impl Call {
         matches!(
             self,
             Call::DictationStart(_)
+                | Call::DictationStartTemporary(_)
                 | Call::DictationFinish { .. }
                 | Call::DictationCancel { .. }
                 | Call::DictationSetTranslate { .. }
