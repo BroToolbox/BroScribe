@@ -120,9 +120,20 @@ impl Client {
     /// A read-only call (or one the caller does not need to reconcile);
     /// transport failures are [`CallError::NotSent`].
     pub fn call(&mut self, call: Call) -> Result<Value, CallError> {
+        self.call_with_cancel(call, None)
+    }
+
+    /// Like [`Self::call`], but the caller can abandon the wait on a private
+    /// connection. Drop the client on interruption: the request may already
+    /// be running and its reply may still arrive. Never retry a mutation here.
+    pub fn call_with_cancel(
+        &mut self,
+        call: Call,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Value, CallError> {
         let deadline = Instant::now() + self.timeout;
         let response = self
-            .call_by(call, deadline, None)
+            .call_by(call, deadline, cancel)
             .map_err(CallError::NotSent)?;
         response.outcome.map_err(CallError::Remote)
     }

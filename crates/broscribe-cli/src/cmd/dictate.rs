@@ -66,6 +66,45 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
             );
         }
         DictateCmd::Recents {
+            action:
+                DictateRecentsCmd::Draft {
+                    id,
+                    meeting,
+                    action,
+                },
+        } => {
+            let lib = ctx.library_existing(&ctx.config()?)?;
+            let (target, entry) = DictationStore::new(ctx.data_dir()).meeting_draft(
+                &lib,
+                &meeting,
+                &DictationId::parse(&id)?,
+                None,
+            )?;
+            let mut draft = serde_json::json!({"meeting_id": meeting, "title": target.title});
+            if action {
+                draft["action"] = value(&entry.action_draft(meeting))?;
+                if !ctx.json {
+                    ctx.note(format!("Authorized tools can read saved actions. Review the meeting, owner and due date. Keep the text on one line, up to {} characters. To create a separate action, pass the action object to actions add --spec-stdin. It can outlive the meeting.", broscribe_core::manual_actions::MAX_TEXT));
+                }
+            } else {
+                let revision = broscribe_core::ops::notes_body_revision(&target);
+                let notes = broscribe_core::ops::append_note_draft(
+                    target.notes_body.as_deref().unwrap_or_default(),
+                    &entry.text,
+                );
+                let notes = broscribe_core::ops::normalize_notes_body(&notes)?;
+                draft["notes"] = Value::String(notes.unwrap_or_default());
+                if !ctx.json {
+                    ctx.note(format!("Authorized tools can read saved notes. Review the text. To save, pass the notes text to meeting notes {meeting} --stdin --expect {revision}."));
+                }
+                draft["notes_revision"] = Value::String(revision);
+            }
+            return ctx.emit(draft.clone(), |out| {
+                serde_json::to_writer_pretty(&mut *out, &draft)?;
+                writeln!(out)
+            });
+        }
+        DictateCmd::Recents {
             action: DictateRecentsCmd::List,
         } => {
             // From the profile's files, as the app: it works without the agent.

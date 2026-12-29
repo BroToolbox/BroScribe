@@ -1,5 +1,6 @@
 //! The meeting document and the user's saved, free-form notes.
 use super::*;
+use crate::dictation::{Origin, Phase, TemporaryText};
 use crate::ui::kit::Textarea;
 use gpui::component::input::TextareaState;
 
@@ -10,6 +11,53 @@ pub(crate) struct NotesDraft {
     text: String,
     baseline: String,
     revision: String,
+    /// Byte offset of a pending append, for a single Undo in the reopened editor.
+    append_from: Option<usize>,
+}
+
+impl NotesDraft {
+    /// Keep the original write fence even if another editor has since saved.
+    pub(crate) fn append(
+        state: &mut AppState,
+        meeting: &Meeting,
+        words: &str,
+        cx: &mut Context<AppState>,
+    ) -> std::result::Result<(), Key> {
+        let id = &meeting.id;
+        if state.has_meeting_editor(id) {
+            return Err(Key::DictationDraftEditing);
+        }
+        let mut place = state
+            .meeting_place(id)
+            .unwrap_or(crate::state::MeetingPlace {
+                tab: MeetingTab::Notes,
+                notes_draft: None,
+                playback_s: 0.,
+                transcript: Default::default(),
+                overview: Default::default(),
+            });
+        let root = state.library().root();
+        let draft = place.notes_draft.get_or_insert_with(|| {
+            let baseline = meeting.notes_body.clone().unwrap_or_default();
+            Self {
+                root: root.to_owned(),
+                text: baseline.clone(),
+                baseline,
+                revision: ops::notes_body_revision(meeting),
+                append_from: None,
+            }
+        });
+        if draft.root != root {
+            return Err(Key::DictationDraftFailed);
+        }
+        draft.append_from = Some(draft.text.len());
+        draft.text = ops::append_note_draft(&draft.text, words);
+        ops::normalize_notes_body(&draft.text).map_err(|_| Key::DictationDraftInvalid)?;
+        place.tab = MeetingTab::Notes;
+        state.remember_meeting_place(id.clone(), place);
+        state.open_meeting(id.clone(), cx);
+        Ok(())
+    }
 }
 
 // Keep weak handles only. A closed main window leaves its drafts in AppState.
@@ -158,7 +206,9 @@ pub(crate) fn confirm_pending_notes(id: MeetingId, window: &mut Window, cx: &mut
 
 pub(super) struct Notes {
     pub(super) input: Entity<TextareaState>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
+    /// Keep a finished dictation while the input method commits a word.
+    pending: Option<String>,
     baseline: String,
     revision: String,
 }
@@ -178,8 +228,17 @@ impl MeetingView {
     }
 }
 
+fn recording_busy(daemon: &crate::daemon::DaemonClient) -> bool {
+    daemon.record_start_pending() || daemon.panel.recording.is_some()
+}
+
 impl Notes {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<MeetingView>) -> Self {
+    pub(super) fn new(
+        state: &Entity<AppState>,
+        token: u64,
+        window: &mut Window,
+        cx: &mut Context<MeetingView>,
+    ) -> Self {
         let input = cx.new(|cx| TextareaState::new(window, cx));
         let subscription = cx.subscribe(&input, |view, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -187,9 +246,83 @@ impl Notes {
                 cx.notify();
             }
         });
+        let mut subscriptions = vec![subscription];
+        if let Some(controller) = state.read(cx).dictation().cloned() {
+            let owner = cx.entity_id();
+            subscriptions.push(cx.on_release(move |view, cx| view.cancel_note(owner, cx)));
+            // The local capture indicator lives in Notes, with no floating popup.
+            subscriptions.push(
+                cx.observe_window_activation(window, move |view, window, cx| {
+                    if !window.is_window_active()
+                        && view
+                            .note_session(cx)
+                            .is_some_and(|s| matches!(s.phase, Phase::Arming | Phase::Listening))
+                    {
+                        view.interrupt_note(cx);
+                    }
+                }),
+            );
+            if let Some(daemon) = state.read(cx).daemon().cloned() {
+                let mut recording = recording_busy(daemon.read(cx));
+                subscriptions.push(cx.observe(&daemon, move |view, _, cx| {
+                    let current = view.recording(cx);
+                    if recording != current {
+                        recording = current;
+                        if view.notes_visible() {
+                            cx.notify();
+                        }
+                    }
+                }));
+            }
+            let mut last_failure = None;
+            subscriptions.push(cx.observe(&controller, move |view, ctl, cx| {
+                if view.notes_visible() {
+                    if let Some(session) = ctl.read(cx).session()
+                        && session.origin == Origin::Temporary(owner)
+                        && let Phase::Failed(error) = session.phase
+                        && last_failure != Some(session.serial)
+                        && error != crate::dictation::Failure::TemporaryIncomplete
+                    {
+                        last_failure = Some(session.serial);
+                        let key = crate::views::dictation::popup::failure_key(error);
+                        view.edit_status
+                            .insert(EditTarget::Notes, Notice::Failure(key));
+                    }
+                    cx.notify();
+                }
+            }));
+            subscriptions.push(cx.observe_in(&input, window, move |view, _, window, cx| {
+                if view.notes.pending.is_some() && view.state.read(cx).meeting_view_active(token) {
+                    view.append_pending_note(window, cx);
+                }
+            }));
+            subscriptions.push(cx.subscribe_in(
+                &controller,
+                window,
+                move |view, _, result: &TemporaryText, window, cx| {
+                    if result.owner != owner
+                        || !view.notes_visible()
+                        || !view.state.read(cx).meeting_view_active(token)
+                    {
+                        return;
+                    }
+                    if result.incomplete || result.text.trim().is_empty() || view.data.is_none() {
+                        view.edit_status.insert(
+                            EditTarget::Notes,
+                            Notice::Attention(Key::MeetingNotesInterrupted),
+                        );
+                        cx.notify();
+                    } else {
+                        view.notes.pending = Some(result.text.clone());
+                        view.append_pending_note(window, cx);
+                    }
+                },
+            ));
+        }
         Self {
             input,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
+            pending: None,
             baseline: String::new(),
             revision: String::new(),
         }
@@ -201,22 +334,32 @@ impl Notes {
             text: self.input.read(cx).value().to_string(),
             baseline: self.baseline.clone(),
             revision: self.revision.clone(),
+            append_from: None,
         })
     }
 
     pub(super) fn restore(
         &mut self,
-        draft: NotesDraft,
+        mut draft: NotesDraft,
         root: PathBuf,
         window: &mut Window,
         cx: &mut Context<MeetingView>,
-    ) {
+    ) -> bool {
         if draft.root == root {
             self.baseline = draft.baseline;
             self.revision = draft.revision;
-            self.input
-                .update(cx, |input, cx| input.set_value(draft.text, window, cx));
+            self.input.update(cx, |input, cx| {
+                let suffix = draft.append_from.map(|end| draft.text.split_off(end));
+                input.set_value(draft.text, window, cx);
+                if let Some(suffix) = suffix {
+                    let end = input.value().len();
+                    input.set_selected_range(end..end, cx);
+                    input.insert(suffix, window, cx);
+                }
+            });
+            return draft.append_from.is_some();
         }
+        false
     }
 
     pub(super) fn initialized(&self) -> bool {
@@ -343,13 +486,181 @@ impl MeetingView {
             )
     }
 
+    fn append_pending_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notes.input.read(cx).is_composing() {
+            return;
+        }
+        let Some(words) = self.notes.pending.take() else {
+            return;
+        };
+        let current = self.notes.input.read(cx).value();
+        let end = current.len();
+        let mut text = ops::append_note_draft(current.as_str(), &words);
+        // Unlike a Recent entry, this result has no other copy. Keep even
+        // oversized text editable and enforce the limit when saving.
+        let notice = if ops::normalize_notes_body(&text).is_ok() {
+            Notice::Done(Key::MeetingNotesDictated)
+        } else {
+            Notice::Attention(Key::MeetingNotesInvalid)
+        };
+        self.notes.input.update(cx, |input, cx| {
+            let previous = input.selections();
+            input.set_selected_range(end..end, cx);
+            input.insert(text.split_off(end), window, cx);
+            if previous.len() > 1
+                || previous
+                    .first()
+                    .is_some_and(|(range, _)| *range != (end..end))
+            {
+                input.set_selections(previous, cx);
+            }
+        });
+        // The input's Change event clears old notices.
+        cx.defer_in(window, move |view, _, cx| {
+            view.edit_status.insert(EditTarget::Notes, notice);
+            cx.notify();
+        });
+    }
+
+    fn note_session<'a>(&self, cx: &'a Context<Self>) -> Option<&'a crate::dictation::Session> {
+        self.state
+            .read(cx)
+            .dictation()?
+            .read(cx)
+            .session()
+            .filter(|s| s.is_active() && s.origin == Origin::Temporary(cx.entity_id()))
+    }
+
+    pub(super) fn note_serial(&self, cx: &Context<Self>) -> Option<u64> {
+        self.note_session(cx).map(|s| s.serial)
+    }
+
+    pub(crate) fn interrupt_note(&mut self, cx: &mut Context<Self>) {
+        let interrupted = self.note_serial(cx).is_some() || self.notes.pending.is_some();
+        self.cancel_note(cx.entity_id(), cx);
+        if interrupted {
+            self.edit_status.insert(
+                EditTarget::Notes,
+                Notice::Attention(Key::MeetingNotesInterrupted),
+            );
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_note(&mut self, owner: gpui::EntityId, cx: &mut App) {
+        self.notes.pending = None;
+        if let Some(ctl) = self.state.read(cx).dictation().cloned()
+            && ctl
+                .read(cx)
+                .session()
+                .is_some_and(|s| s.origin == Origin::Temporary(owner))
+        {
+            ctl.update(cx, |ctl, cx| ctl.cancel(cx));
+        }
+    }
+
+    fn recording(&self, cx: &App) -> bool {
+        self.state
+            .read(cx)
+            .daemon()
+            .is_some_and(|daemon| recording_busy(daemon.read(cx)))
+    }
+
+    fn note_controls(&self, cx: &Context<Self>) -> Option<Div> {
+        let controller = self.state.read(cx).dictation()?.read(cx);
+        let active = self.note_session(cx);
+        let serial = active.map(|s| s.serial);
+        let recording = self.recording(cx);
+        let enabled = active.map_or(
+            !recording
+                && !controller.is_active()
+                && self.busy.is_none()
+                && self.notes.pending.is_none(),
+            |s| s.phase != Phase::Writing,
+        );
+        let label = if active.is_some() {
+            Key::DictationStop
+        } else {
+            Key::MeetingNotesDictate
+        };
+        let owner = cx.entity_id();
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(kit::SPACE_2)
+                .child(
+                    button(
+                        "meeting-notes-dictate",
+                        i18n::t(label, cx),
+                        enabled,
+                        cx,
+                        move |view, window, cx| {
+                            if !view.notes_visible() || view.note_serial(cx) != serial {
+                                return;
+                            }
+                            let Some(ctl) = view.state.read(cx).dictation().cloned() else {
+                                return;
+                            };
+                            if serial.is_some() {
+                                ctl.update(cx, |ctl, cx| ctl.finish(cx));
+                            } else if view.data.is_some()
+                                && view.busy.is_none()
+                                && view.notes.pending.is_none()
+                                && !view.recording(cx)
+                                && !ctl.read(cx).is_active()
+                            {
+                                view.edit_status.remove(&EditTarget::Notes);
+                                view.notes.input.read(cx).focus_handle(cx).focus(window, cx);
+                                ctl.update(cx, |ctl, cx| ctl.start_note(owner, cx));
+                            }
+                        },
+                    )
+                    .small(),
+                )
+                .when_some(active, |row, session| {
+                    row.child(
+                        button(
+                            "meeting-notes-cancel",
+                            i18n::t(Key::CommonCancel, cx),
+                            true,
+                            cx,
+                            move |view, window, cx| {
+                                if view.note_serial(cx) == serial {
+                                    view.cancel_note(owner, cx);
+                                    view.notes.input.read(cx).focus_handle(cx).focus(window, cx);
+                                }
+                            },
+                        )
+                        .small()
+                        .ghost(),
+                    )
+                    .child(crate::views::dictation::live_status(session, cx))
+                })
+                .when(recording && active.is_none(), |row| {
+                    row.child(kit::status_line(
+                        "meeting-notes-wait",
+                        StatusKind::Info,
+                        i18n::t(Key::MeetingNotesWait, cx),
+                        cx,
+                    ))
+                }),
+        )
+    }
+
     pub(super) fn save_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.note_serial(cx).is_some() || self.notes.pending.is_some() {
             return;
         }
         let Some(saving) = self.notes.draft(self.state.read(cx).library().root(), cx) else {
             return;
         };
+        if ops::normalize_notes_body(&saving.text).is_err() {
+            self.edit_status
+                .insert(EditTarget::Notes, Notice::Failure(Key::MeetingNotesInvalid));
+            cx.notify();
+            return;
+        }
         let sent = saving.text.clone();
         // A released editor has already stashed its draft in AppState. Only
         // the exact draft we committed may be cleared by a late completion.
@@ -409,6 +720,7 @@ impl MeetingView {
 
     pub(super) fn notes_card(&self, cx: &Context<Self>) -> Stateful<Div> {
         let saving = matches!(self.busy, Some((EditTarget::Notes, _)));
+        let dictating = self.note_serial(cx).is_some() || self.notes.pending.is_some();
         let dirty = self.notes.dirty(cx);
         let conflict = self.data.as_ref().is_some_and(|data| {
             self.notes.baseline != data.meeting.notes_body.as_deref().unwrap_or_default()
@@ -465,11 +777,11 @@ impl MeetingView {
                         )
                     })
                     .when(self.data.is_some(), |row| {
-                        row.child(
+                        row.children(self.note_controls(cx)).child(
                             button(
                                 "meeting-notes-save",
                                 i18n::t(Key::MeetingNotesSave, cx),
-                                dirty && !conflict && self.busy.is_none(),
+                                dirty && !conflict && self.busy.is_none() && !dictating,
                                 cx,
                                 Self::save_notes,
                             )
@@ -487,7 +799,7 @@ impl MeetingView {
                                 },
                                 cx,
                             ),
-                            (dirty || conflict) && !saving,
+                            (dirty || conflict) && !saving && !dictating,
                             cx,
                             |this, window, cx| {
                                 if let Some(data) = &this.data {
@@ -515,6 +827,233 @@ mod tests {
     use super::super::tests::type_in_line;
     use super::*;
     use broscribe_core::config::{ReadingSize, ThemeChoice};
+
+    #[gpui::test]
+    fn meeting_drafts_keep_typed_notes_and_local_capture_out_of_history(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::dictation::link::{LinkCommand, LinkEvent};
+        use crate::test_support::{
+            FakeOverlay, attach_dictation, click_id, dictation_state, recent_entry,
+        };
+        use broscribe_core::dictation::{DictationId, DictationStage, DictationStore};
+        use broscribe_ipc::dictation::{DictationEvent, DictationMode, DictationText};
+        let dir = tempfile::tempdir().unwrap();
+        let app = dictation_state(cx, dir.path(), |c| {
+            c.dictation.sound_enabled = false;
+            c.dictation.translate =
+                broscribe_core::dictation_config::DictationTranslateMode::Language("fr".into());
+        });
+        let (lib, store) = app.read_with(cx, |s, _| {
+            (
+                s.library().clone(),
+                DictationStore::new(&s.paths().data_dir),
+            )
+        });
+        let id = crate::views::person_picker::fixtures::seed(&lib).meeting;
+        let mut entry = recent_entry("Check the draft.", None, None);
+        entry.stage = Some(DictationStage::Finished);
+        store
+            .append(entry, None, broscribe_core::schema::now())
+            .unwrap();
+        let fakes = attach_dictation(&app, std::rc::Rc::new(FakeOverlay::default()), cx);
+        app.update(cx, |s, cx| s.open_meeting(id.clone(), cx));
+        let (main, v) = crate::ui::u56_tests::root_shell(&app, cx);
+        kit::resize(v, 1440., 1100.);
+        main.read_with(v, |m, _| m.meeting_view().unwrap().clone())
+            .update_in(v, |view, w, cx| {
+                view.set_tab(MeetingTab::Notes, cx);
+                view.set_notes_for_test("Typed.", w, cx);
+            });
+        app.update(v, |s, cx| s.navigate(Route::Dictation, cx));
+        v.run_until_parked();
+        click_id(v, "dictation-draft-0");
+        let trigger = v.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.path()
+                        .last()
+                        .is_some_and(|id| id.to_string() == "input")
+                        && node
+                            .path()
+                            .iter()
+                            .any(|id| id.to_string() == "dictation-meeting-0")
+                })
+                .expect("meeting picker")
+                .bounds()
+                .center()
+        });
+        v.simulate_click(trigger, Default::default());
+        v.run_until_parked();
+        v.simulate_input("Synthetic sync");
+        v.run_until_parked();
+        v.simulate_keystrokes("down enter");
+        v.run_until_parked();
+        click_id(v, "dictation-draft-notes-0");
+        let view = main.read_with(v, |m, _| m.meeting_view().unwrap().clone());
+        view.update_in(v, |view, window, cx| {
+            assert!(
+                view.notes
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert_eq!(view.tab(), MeetingTab::Notes);
+            assert_eq!(
+                view.notes.input.read(cx).value().as_str(),
+                "Typed.\nCheck the draft."
+            );
+        });
+        click_id(v, "meeting-notes-dictate");
+        assert!(!fakes.monitor.emit(broscribe_platform::HotkeyAction::Cancel));
+        let start = fakes.link.starts.lock().unwrap()[0].clone();
+        assert_eq!(start.mode, DictationMode::Literal);
+        assert!(!start.emit_partials);
+        assert!(start.target_app.is_none() && start.translate_to.is_none() && !start.ai_rewrite);
+        assert!(
+            fakes
+                .link
+                .temporary
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        let dictation_id = DictationId::generate();
+        let (sender, _) = fakes.link.session();
+        sender
+            .unbounded_send(LinkEvent::Started(dictation_id.clone()))
+            .unwrap();
+        v.run_until_parked();
+        click_id(v, "meeting-notes-dictate");
+        view.update_in(v, |view, window, cx| {
+            view.notes.input.update(cx, |input, cx| {
+                input.focus_handle(cx).focus(window, cx);
+                input.set_selected_range(2..2, cx);
+            });
+        });
+        // Leaving after Stop must not throw away the only copy of the result.
+        v.deactivate_window();
+        assert!(!fakes.monitor.emit(broscribe_platform::HotkeyAction::Cancel));
+        sender
+            .unbounded_send(LinkEvent::Dictation(DictationEvent::TemporaryResult {
+                dictation_id,
+                result: Box::new(DictationText {
+                    text: "Local words.".into(),
+                    original_text: None,
+                    source_language: None,
+                    target_language: None,
+                    ai_rewritten: false,
+                }),
+                rewrite_review: None,
+                incomplete_reason: None,
+            }))
+            .unwrap();
+        v.run_until_parked();
+        view.read_with(v, |view, cx| {
+            assert_eq!(view.notes.input.read(cx).selected_range(), 2..2);
+            assert!(matches!(
+                view.edit_status.get(&EditTarget::Notes),
+                Some(Notice::Done(Key::MeetingNotesDictated))
+            ));
+            assert_eq!(
+                view.notes.input.read(cx).value().as_str(),
+                "Typed.\nCheck the draft.\nLocal words."
+            )
+        });
+        v.update(|window, _| window.activate_window());
+        v.run_until_parked();
+        for expected in ["Typed.\nCheck the draft.", "Typed."] {
+            v.dispatch_action(gpui::component::input::Undo);
+            v.run_until_parked();
+            view.read_with(v, |view, cx| {
+                assert_eq!(view.notes.input.read(cx).value().as_str(), expected)
+            });
+        }
+        // A result cannot replace the marked word or disappear during composition.
+        use gpui::EntityInputHandler as _;
+        let input = view.read_with(v, |view, _| view.notes.input.clone());
+        input.update_in(v, |input, window, cx| {
+            input.set_selected_range(0..0, cx);
+            input.replace_and_mark_text_in_range(None, "e", None, window, cx);
+        });
+        fakes.controller.update(v, |_, cx| {
+            cx.emit(TemporaryText {
+                owner: view.entity_id(),
+                id: DictationId::generate(),
+                text: "After.".into(),
+                original: None,
+                incomplete: false,
+            })
+        });
+        v.run_until_parked();
+        input.update_in(v, |input, window, cx| {
+            assert!(input.is_composing());
+            input.replace_text_in_range(None, "é", window, cx);
+        });
+        v.run_until_parked();
+        input.read_with(v, |input, _| {
+            assert_eq!(input.value().as_str(), "éTyped.\nAfter.")
+        });
+        view.update_in(v, |view, window, cx| {
+            let typed = input.read(cx).value().to_string();
+            view.notes.pending = Some("x".repeat(ops::NOTES_BODY_MAX_BYTES));
+            view.append_pending_note(window, cx);
+            assert!(input.read(cx).value().len() > ops::NOTES_BODY_MAX_BYTES);
+            view.save_notes(window, cx);
+            assert!(matches!(
+                view.edit_status.get(&EditTarget::Notes),
+                Some(Notice::Failure(Key::MeetingNotesInvalid))
+            ));
+            view.set_notes_for_test(&typed, window, cx);
+        });
+        // The speakers rail can be selected while Notes is still visible.
+        view.update(v, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+        v.run_until_parked();
+        click_id(v, "meeting-notes-dictate");
+        let capturing = |v: &mut gpui::VisualTestContext| {
+            fakes.controller.read_with(v, |ctl, _| ctl.is_active())
+        };
+        assert!(capturing(v));
+        v.simulate_keystrokes("escape");
+        v.run_until_parked();
+        assert!(!capturing(v));
+        v.update(|window, cx| assert!(input.read(cx).focus_handle(cx).is_focused(window)));
+        click_id(v, "meeting-notes-dictate");
+        assert!(capturing(v));
+        v.deactivate_window();
+        assert!(!capturing(v));
+        v.update(|window, _| window.activate_window());
+        v.run_until_parked();
+        // Stop while the connection is still opening must withdraw the start.
+        click_id(v, "meeting-notes-dictate");
+        click_id(v, "meeting-notes-dictate");
+        assert_eq!(fakes.link.session().1, [LinkCommand::Cancel]);
+        assert!(!capturing(v));
+        click_id(v, "meeting-notes-dictate");
+        click_id(v, "meeting-notes-cancel");
+        v.update(|window, cx| assert!(input.read(cx).focus_handle(cx).is_focused(window)));
+        click_id(v, "meeting-notes-dictate");
+        assert!(capturing(v));
+        main.update_in(v, |main, window, cx| {
+            main.open_settings_with_follow_up(
+                Some(crate::state::SettingsPage::General),
+                true,
+                crate::views::settings::SettingsPageFollowUp::None,
+                window,
+                cx,
+            );
+        });
+        v.run_until_parked();
+        assert!(!capturing(v));
+        view.read_with(v, |view, _| {
+            assert!(matches!(
+                view.edit_status.get(&EditTarget::Notes),
+                Some(Notice::Attention(Key::MeetingNotesInterrupted))
+            ));
+        });
+        assert!(lib.load_meeting(&id).unwrap().notes_body.is_none());
+    }
 
     #[gpui::test]
     fn unsaved_notes_block_exit_and_outlive_recent_positions(cx: &mut gpui::TestAppContext) {

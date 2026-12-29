@@ -1136,10 +1136,19 @@ impl Render for MeetingView {
                 .text_color(theme.foreground);
         self.prepare_render(window, cx);
         let Some(data) = self.data.as_ref() else {
-            return root
+            let root = root
                 .child(self.load_status(cx))
-                .children(self.line_draft_rows(cx))
-                .when(self.notes.dirty(cx), |root| root.child(self.notes_card(cx)));
+                .children(self.line_draft_rows(cx));
+            return if self.notes.dirty(cx) {
+                root.child(self.notes_card(cx))
+            } else if matches!(
+                self.edit_status.get(&EditTarget::Notes),
+                Some(Notice::Attention(Key::MeetingNotesInterrupted))
+            ) {
+                root.children(self.edit_line(&EditTarget::Notes, "meeting-notes-status", cx))
+            } else {
+                root
+            };
         };
         let rail_only = self.stacked && self.tab == MeetingTab::Speakers;
         if self.stacked && !rail_only && self.primary_tab == MeetingTab::Transcript {

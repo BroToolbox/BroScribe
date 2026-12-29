@@ -5445,6 +5445,15 @@ pub(crate) enum DictateRecentsCmd {
     List,
     /// Print just the last completed shortcut text delivered to a known app.
     Last,
+    /// Preview a finished dictation appended to meeting notes or as a manual action. Saves nothing.
+    Draft {
+        id: String,
+        #[arg(long)]
+        meeting: broscribe_core::MeetingId,
+        /// Prepare an action for review instead of appending to the saved notes.
+        #[arg(long)]
+        action: bool,
+    },
     /// Review a held rewrite locally or send an interrupted step to an approved provider.
     Retry {
         id: String,

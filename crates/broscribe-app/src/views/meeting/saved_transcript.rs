@@ -648,6 +648,9 @@ impl MeetingView {
         }
         if stacked {
             self.keep_one_pane(window, cx);
+            if !self.notes_visible() {
+                self.interrupt_note(cx);
+            }
         }
         self.sync_about_visibility(cx);
     }
@@ -2840,9 +2843,9 @@ impl MeetingView {
             .filter(|words| words.chars().count() <= broscribe_core::manual_actions::MAX_TEXT);
         let event = crate::state::AppEvent::NewMeetingAction {
             meeting: data.meeting.id.clone(),
-            line: Some(crate::state::SpokenLine {
+            line: Some(crate::state::ActionDraft {
                 text: words.unwrap_or_default().to_owned(),
-                start: line.start,
+                start: Some(line.start),
             }),
         };
         self.state.update(cx, |_, cx| cx.emit(event));

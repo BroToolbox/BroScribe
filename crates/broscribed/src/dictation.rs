@@ -435,12 +435,16 @@ impl Manager {
         closed: impl Fn() -> bool,
     ) -> Result<DictationStarted, IpcError> {
         let config = self.refresh()?;
-        if closed() || events.is_closed() || events.capacity() < 2 {
-            return Err(IpcError::new(
-                "dictation_connection_closed",
-                "the starting connection is closed or has not drained prior dictation events",
-            ));
-        }
+        let check_client = || {
+            if closed() || events.is_closed() || events.capacity() < 2 {
+                return Err(IpcError::new(
+                    "dictation_connection_closed",
+                    "the starting connection is closed or has not drained prior dictation events",
+                ));
+            }
+            Ok(())
+        };
+        check_client()?;
         if params
             .target_app
             .as_ref()
@@ -476,6 +480,9 @@ impl Manager {
             self.mic.as_ref(),
             config.dictation.mic.as_deref(),
         );
+        // Device enumeration can block while the owner cancels or a meeting starts.
+        self.check_start(id)?;
+        check_client()?;
         let capture = self
             .mic
             .start_with_options(

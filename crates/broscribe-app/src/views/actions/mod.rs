@@ -21,7 +21,7 @@ use gpui::{
 
 use self::data::{Catalog, Due, Edit, Filters, Key, Results, Source, Status};
 use crate::i18n::{self, Key as CopyKey, PluralKey};
-use crate::state::{AppEvent, AppState, Route, SpokenLine, SummarySettingsSection};
+use crate::state::{ActionDraft, AppEvent, AppState, Route, SummarySettingsSection};
 use crate::ui::{MainWindow, kit};
 use editor::Editor;
 
@@ -63,7 +63,7 @@ impl Surface {
     pub(crate) fn begin(
         &self,
         meeting: Option<MeetingId>,
-        line: Option<SpokenLine>,
+        line: Option<ActionDraft>,
         window: &mut Window,
         cx: &mut Context<MainWindow>,
     ) {

@@ -10601,6 +10601,81 @@ fn pending_rewrite(f: &Fixture) -> broscribe_core::dictation::DictationEntry {
 }
 
 #[test]
+fn meeting_drafts_are_read_only_and_use_the_existing_confirmed_writes() {
+    use broscribe_core::dictation::*;
+    let f = Fixture::new();
+    let meeting = copied_meeting(&f);
+    let id = meeting.as_str();
+    let lib = f.library();
+    let store = DictationStore::new(&f.data_dir());
+    let mut entry = pending_rewrite(&f);
+    let args = [
+        "dictate",
+        "recents",
+        "draft",
+        entry.id.as_str(),
+        "--meeting",
+        id,
+    ];
+    assert_ne!(f.run(&args).0, 0);
+    entry.id = DictationId::generate();
+    entry.stage = Some(DictationStage::Finished);
+    entry.text = "Send the report.\r\nCheck the sample.".into();
+    let entry = store
+        .append(entry, None, broscribe_core::schema::now())
+        .unwrap();
+    let args = [
+        "dictate",
+        "recents",
+        "draft",
+        entry.id.as_str(),
+        "--meeting",
+        id,
+    ];
+    f.json_stdin(&["meeting", "notes", id, "--stdin"], "Original");
+    let file = lib.meeting_dir(&meeting).unwrap().join("meeting.json");
+    let before = std::fs::read(&file).unwrap();
+    let draft = f.json(&args);
+    assert_eq!(
+        draft["notes"],
+        "Original\nSend the report.\nCheck the sample."
+    );
+    let action = f.json(&[&args[..], &["--action"]].concat())["action"].clone();
+    assert_eq!(
+        action,
+        serde_json::json!({"text":"Send the report. Check the sample.","meeting_id":id,"at_s":null,"owner":null,"due":null})
+    );
+    assert_eq!(std::fs::read(file).unwrap(), before);
+    assert!(
+        broscribe_core::manual_actions::load(&lib)
+            .unwrap()
+            .is_empty()
+    );
+
+    let save = [
+        "meeting",
+        "notes",
+        id,
+        "--stdin",
+        "--expect",
+        draft["notes_revision"].as_str().unwrap(),
+    ];
+    f.json_stdin(&save, "Concurrent edit");
+    assert_ne!(f.run_stdin(&save, draft["notes"].as_str().unwrap()).0, 0);
+    assert_eq!(
+        lib.load_meeting(&meeting).unwrap().notes_body.as_deref(),
+        Some("Concurrent edit")
+    );
+    f.json_stdin(&["actions", "add", "--spec-stdin"], &action.to_string());
+    let actions = broscribe_core::manual_actions::load(&lib).unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].meeting_id.as_ref(), Some(&meeting));
+    assert!(actions[0].at_s.is_none());
+    store.remove(&entry.id).unwrap();
+    assert_ne!(f.run(&args).0, 0);
+}
+
+#[test]
 fn last_dictation_prints_only_delivered_text_or_fails_without_output() {
     use broscribe_core::dictation::*;
     let f = Fixture::new();

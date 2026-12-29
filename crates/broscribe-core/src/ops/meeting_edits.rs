@@ -380,6 +380,17 @@ pub fn notes_body_revision(meeting: &Meeting) -> String {
     crate::schema::hex(&hash.finalize())
 }
 
+/// Preserve unsaved edits. Validate with `normalize_notes_body` before
+/// handing off or saving. A local recording has no other copy to recover.
+pub fn append_note_draft(current: &str, words: &str) -> String {
+    let separator = if current.is_empty() || current.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    format!("{current}{separator}{}", words.trim())
+}
+
 /// Validates and normalises a Saved Notes body: line endings become `\n`,
 /// surrounding whitespace is trimmed, and an empty result is `None`. Control
 /// characters other than newline and tab, and bodies over

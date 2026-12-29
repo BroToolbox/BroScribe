@@ -414,6 +414,40 @@ fn a_silent_daemon_cannot_outlast_the_total_deadline() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+#[tokio::test]
+async fn cancelling_a_temporary_start_closes_the_socket_before_the_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut listener = Listener::bind(dir.path()).unwrap();
+    let endpoint = listener.endpoint().clone();
+    let cancel = CancelToken::new();
+    let pending = cancel.clone();
+    let peer = tokio::task::spawn_blocking(move || {
+        let mut client = Client::connect_daemon(&endpoint, DEFAULT_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        client.call_with_cancel(
+            Call::DictationStartTemporary(Default::default()),
+            Some(&pending),
+        )
+    });
+    let (mut reader, _writer) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .into_split();
+    let request = Request::parse(&reader.read_line().await.unwrap().unwrap()).unwrap();
+    assert!(matches!(request.call, Call::DictationStartTemporary(_)));
+    // Admission is still pending. The server cannot take a second command.
+    cancel.cancel();
+    let end = tokio::time::timeout(Duration::from_secs(3), reader.read_line())
+        .await
+        .expect("client kept the microphone request alive while waiting for a reply");
+    assert!(end.unwrap().is_none());
+    assert!(
+        matches!(peer.await.unwrap(), Err(CallError::NotSent(e)) if e.kind() == std::io::ErrorKind::Interrupted)
+    );
+}
+
 #[test]
 fn cancellation_before_sending_is_not_sent_and_after_sending_is_uncertain() {
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();

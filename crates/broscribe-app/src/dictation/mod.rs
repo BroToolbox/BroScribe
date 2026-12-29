@@ -78,7 +78,7 @@ impl DictationPlatform {
 pub enum Origin {
     /// Try it, from the Dictation tab or Settings › Dictation.
     Test,
-    /// One capture for a specific Dictation tab, with manual copy only.
+    /// One temporary capture for a specific editor, with no external delivery.
     Temporary(gpui::EntityId),
     Shortcut(HotkeyKind),
 }
@@ -149,6 +149,8 @@ pub struct Session {
     pub origin: Origin,
     /// Resolved before the start chime, independent of later settings edits.
     pub literal: bool,
+    /// Notes own their controls and handle Escape inside the meeting window.
+    note: bool,
     target: Option<TargetApp>,
     pub phase: Phase,
     /// The latest preview of what was said.
@@ -171,7 +173,7 @@ pub struct Session {
     pub languages_open: bool,
     /// The popup's language search holds the keyboard, so Esc is the list's.
     pub picker_has_focus: bool,
-    commands: Option<mpsc::UnboundedSender<LinkCommand>>,
+    commands: Option<link::LinkCommands>,
     triggered: Instant,
     started: Option<DictationId>,
     pub first_signal_ms: Option<u64>,
@@ -203,6 +205,10 @@ impl Session {
         self.is_active() && !self.delivering
     }
 
+    fn uses_global_escape(&self) -> bool {
+        !self.note && self.can_cancel() && !(self.languages_open && self.picker_has_focus)
+    }
+
     fn writing(&mut self) {
         self.phase = Phase::Writing;
         self.level = 0;
@@ -212,7 +218,7 @@ impl Session {
 
     fn send(&self, command: LinkCommand) {
         if let Some(commands) = &self.commands {
-            let _ = commands.unbounded_send(command);
+            commands.send(command);
         }
     }
 }
@@ -622,14 +628,13 @@ impl DictationController {
         cx.notify();
     }
 
-    /// Arms the global Escape shortcut while any dictation (including Arming)
-    /// can still be cancelled and Esc is not the language search's.
+    /// Use the same rule for registration and for events already in the queue.
     fn sync_cancel_hotkey(&mut self) {
         let arm = !self.recording_shortcut
             && self
                 .session
                 .as_ref()
-                .is_some_and(|s| s.can_cancel() && !(s.languages_open && s.picker_has_focus));
+                .is_some_and(Session::uses_global_escape);
         let Some(hotkeys) = &self.hotkeys else {
             self.cancel_armed = false;
             return;
@@ -771,7 +776,14 @@ impl DictationController {
             // During a hold the Fn monitor reports another key as Cancel and
             // forgets the hold, so no release follows: cancel outright.
             (HotkeyAction::Cancel, Some(origin)) if origin == hold => self.cancel(cx),
-            (HotkeyAction::Cancel, Some(_)) => self.escape(cx),
+            (HotkeyAction::Cancel, Some(_))
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(Session::uses_global_escape) =>
+            {
+                self.escape(cx);
+            }
             _ => {}
         }
     }
@@ -795,6 +807,22 @@ impl DictationController {
     }
 
     fn start_at(&mut self, origin: Origin, triggered: Instant, cx: &mut Context<Self>) {
+        self.start_capture(origin, triggered, false, cx);
+    }
+
+    /// Notes are always a local, literal, temporary session. In particular,
+    /// never inherit a translation target or show a provider picker.
+    pub(crate) fn start_note(&mut self, owner: gpui::EntityId, cx: &mut Context<Self>) {
+        self.start_capture(Origin::Temporary(owner), Instant::now(), true, cx);
+    }
+
+    fn start_capture(
+        &mut self,
+        origin: Origin,
+        triggered: Instant,
+        note: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_active() {
             return;
         }
@@ -812,6 +840,7 @@ impl DictationController {
         };
         let config = self.config(cx).clone();
         let mode = match origin {
+            Origin::Temporary(_) if note => DictationMode::Literal,
             Origin::Shortcut(HotkeyKind::Hold) if config.hold_literal => DictationMode::Literal,
             Origin::Shortcut(HotkeyKind::Toggle) if config.toggle_literal => DictationMode::Literal,
             Origin::Shortcut(HotkeyKind::Hold) => DictationMode::Hold,
@@ -842,6 +871,7 @@ impl DictationController {
             serial,
             origin,
             literal,
+            note,
             target,
             phase: Phase::Arming,
             partial: String::new(),
@@ -868,7 +898,7 @@ impl DictationController {
         self.sync_cancel_hotkey();
         self.close_permission_bar(cx);
         self.close_popup(cx);
-        if config.popup != DictationPopupMode::None && self.popup_supported() {
+        if !note && config.popup != DictationPopupMode::None && self.popup_supported() {
             self.open_popup_later(serial, cx);
         }
         // The start chime plays before the agent mutes system audio.
@@ -880,7 +910,7 @@ impl DictationController {
         let params = DictationStart {
             mode,
             target_app: target_app.filter(|app| !app.trim().is_empty() && app.len() <= 512),
-            emit_partials: config.popup == DictationPopupMode::WithText,
+            emit_partials: !note && config.popup == DictationPopupMode::WithText,
             ai_rewrite: mode == DictationMode::Ai,
             // Taken from the session when the agent is asked, so a pick made
             // during the chime counts.
@@ -1190,9 +1220,10 @@ impl DictationController {
         session.finish_requested = true;
         if session.started.is_some() {
             session.send(LinkCommand::Finish);
-        } else if session.commands.is_none() {
-            // Still in the start chime: nothing was captured.
-            self.end(cx);
+        } else if session.note || session.commands.is_none() {
+            // Nothing has started during the chime. In Notes also withdraw a
+            // pending start so the microphone cannot open after leaving the view.
+            self.cancel(cx);
             return;
         }
         // Stop inviting speech as soon as the user releases the shortcut.

@@ -339,11 +339,11 @@ pub(crate) fn verified_daemon_library(
     verify_library_paths(open, reported)
 }
 
-/// The words of a transcript line and the second it starts at.
+/// Editable action text. Only a transcript line has a start time.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SpokenLine {
+pub struct ActionDraft {
     pub text: String,
-    pub start: f64,
+    pub start: Option<f64>,
 }
 
 /// Emitted by [`AppState`] for listeners outside the view tree (the status item).
@@ -381,7 +381,7 @@ pub enum AppEvent {
     /// A new action for a meeting, from one of its transcript lines or not.
     NewMeetingAction {
         meeting: MeetingId,
-        line: Option<SpokenLine>,
+        line: Option<ActionDraft>,
     },
     OpenTodayActions {
         due_today: bool,
@@ -2570,6 +2570,10 @@ impl AppState {
             covered_by_settings: false,
         });
         token
+    }
+
+    pub(crate) fn has_meeting_editor(&self, id: &MeetingId) -> bool {
+        self.shown_meetings.iter().any(|shown| &shown.id == id)
     }
 
     pub(crate) fn meeting_view_active(&self, token: u64) -> bool {

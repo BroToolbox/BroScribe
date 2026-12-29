@@ -99,6 +99,36 @@ pub(in crate::views) fn meeting_title(title: Option<&str>, locale: Locale) -> &s
         .unwrap_or_else(|| i18n::t_in(locale, CopyKey::CommonUntitledMeeting))
 }
 
+pub(in crate::views) fn meeting_options(
+    index: &Index,
+    locale: Locale,
+) -> Result<Arc<[OptionItem]>> {
+    let hits = index.action_meetings(false)?;
+    let mut titles = HashMap::new();
+    for hit in &hits {
+        *titles
+            .entry(meeting_title(hit.title.as_deref(), locale))
+            .or_insert(0) += 1;
+    }
+    let meetings = hits
+        .iter()
+        .map(|hit| {
+            let title = meeting_title(hit.title.as_deref(), locale);
+            let label = if titles[title] > 1 {
+                format!(
+                    "{title} · {} · {}",
+                    crate::ui::format::local_date_time_in(locale, &hit.started_at),
+                    hit.meeting_id
+                )
+            } else {
+                title.into()
+            };
+            OptionItem::new(hit.meeting_id.as_str(), label)
+        })
+        .collect();
+    Ok(meetings)
+}
+
 /// Unfiltered data supplies stable filter options, even after a choice
 /// returns no rows. Refresh it when the library changes, not on every keystroke
 /// or visit.
@@ -179,29 +209,7 @@ impl Catalog {
             .filter(|item| item.source == ActionSource::Manual)
             .count();
         // New actions may belong to a meeting with no summary or actions yet.
-        let hits = index.action_meetings(false)?;
-        let mut titles = HashMap::new();
-        for hit in &hits {
-            *titles
-                .entry(meeting_title(hit.title.as_deref(), locale))
-                .or_insert(0) += 1;
-        }
-        let meetings = hits
-            .iter()
-            .map(|hit| {
-                let title = meeting_title(hit.title.as_deref(), locale);
-                let label = if titles[title] > 1 {
-                    format!(
-                        "{title} · {} · {}",
-                        crate::ui::format::local_date_time_in(locale, &hit.started_at),
-                        hit.meeting_id
-                    )
-                } else {
-                    title.into()
-                };
-                OptionItem::new(hit.meeting_id.as_str(), label)
-            })
-            .collect();
+        let meetings = meeting_options(index, locale)?;
         let topics = decisions
             .iter()
             .flat_map(|decision| decision.topics.iter().cloned())
