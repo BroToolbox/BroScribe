@@ -63,6 +63,13 @@ observed on a real system stays open here and *verify* in the design document.
   reject a different dictation field and reject an invalid crop. Ending
   access invalidates the open list. Literal dictation and protected or
   unidentified fields cannot open a document picker.
+- [x] In a synthetic GPUI window, the [chooser tests](../crates/broscribe-app/src/visual_session/tests.rs)
+  select the second window of one app, correct an out-of-bounds area,
+  choose the whole window and opt into local image recognition separately.
+  The selected area reaches a separate consent prompt. Tab reaches each
+  field at standard and largest text sizes. Escape and the platform cancel
+  shortcut return focus to the opener. Ending the session or changing
+  settings during the metadata check cancels the choice.
 - [ ] *Verify* native lists with two synthetic windows per app on macOS,
   Windows and X11. Check owner spelling against exclusions and the original
   shortcut target. Confirm that shared ApplicationFrameHost frames and X11

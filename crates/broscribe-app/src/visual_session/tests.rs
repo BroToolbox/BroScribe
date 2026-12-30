@@ -541,3 +541,189 @@ fn ending_capture_clears_the_preview_and_invalidates_the_picker(cx: &mut TestApp
     offer(&view, &current, visual);
     assert_inactive(&view, live(fresh), visual);
 }
+
+struct ChooserHost(FocusHandle, Entity<VisualChooser>);
+
+impl Render for ChooserHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().track_focus(&self.0).child(self.1.clone())
+    }
+}
+
+fn chooser(
+    cx: &mut TestAppContext,
+    expire_during_check: bool,
+) -> (
+    CaptureOwner,
+    FocusHandle,
+    std::sync::mpsc::Receiver<Option<Rc<VisualSelection>>>,
+    &mut VisualTestContext,
+) {
+    let mut owner = None;
+    let (host, visual) = focus_harness::root_window(cx, 540., 500., |window, cx| {
+        let opener = cx.focus_handle();
+        opener.focus(window, cx);
+        let session = CaptureOwner::new(Purpose::Meeting, cx);
+        // Model the preferences watcher expiring the worker token while
+        // its corresponding GPUI entity is still alive.
+        let expiry = expire_during_check.then(|| Arc::new(()));
+        let picker = VisualPicker::new(
+            session.handle(),
+            Arc::downgrade(expiry.as_ref().unwrap_or(&session.lifetime)),
+            session.end.downgrade(),
+            ENABLED.clone(),
+        );
+        let list = picker.filter_windows(vec![
+            candidate("Example.Slides", target().pid, 17),
+            candidate("Example.Slides", target().pid, 18),
+        ]);
+        owner = Some(session);
+        let view = cx.new(|cx| {
+            VisualChooser::new(
+                list,
+                move |row| {
+                    drop(expiry);
+                    Some(Target {
+                        window_id: row.window_id,
+                        region: None,
+                        ..target()
+                    })
+                },
+                window,
+                cx,
+            )
+        });
+        cx.new(|_| ChooserHost(opener, view))
+    });
+    let (opener, view) = host.read_with(visual, |host, _| (host.0.clone(), host.1.clone()));
+    let (send, events) = std::sync::mpsc::channel();
+    visual.update(|_, cx| {
+        cx.subscribe(&view, move |_, event, _| {
+            let choice = match event {
+                ChooserEvent::Review(selection) => Some(selection.clone()),
+                ChooserEvent::Cancelled => None,
+            };
+            send.send(choice).unwrap();
+        })
+        .detach();
+    });
+    assert!(kit::tab_to(visual, "Window 18 · Example.Slides"));
+    focus_harness::press(visual, "enter");
+    dialog_gate::draw(visual);
+    (owner.unwrap(), opener, events, visual)
+}
+
+#[gpui::test]
+fn chooser_cannot_widen_bad_input_and_reviews_only_the_displayed_window(cx: &mut TestAppContext) {
+    let (_owner, _, events, visual) = chooser(cx, false);
+    // A second press from the row must not widen the area or opt into OCR.
+    for (id, role) in [
+        ("visual-whole", Role::RadioButton),
+        ("visual-ocr", Role::CheckBox),
+    ] {
+        let position = dialog_gate::center(visual, id, role);
+        visual.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            click_count: 2,
+            modifiers: gpui::Modifiers::none(),
+            first_mouse: false,
+        });
+        visual.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            click_count: 2,
+            modifiers: gpui::Modifiers::none(),
+        });
+    }
+    assert!(kit::tab_to(visual, "Left (px)"));
+    visual.simulate_input("2");
+    assert!(kit::tab_to(visual, "Top (px)"));
+    visual.simulate_input("3");
+    assert!(kit::tab_to(visual, "Width (px)"));
+    visual.simulate_input("801");
+    assert!(kit::tab_to(visual, "Height (px)"));
+    visual.simulate_input("200");
+    dialog_gate::click(visual, "visual-review", Role::Button);
+    assert!(events.try_recv().is_err());
+    assert!(kit::tab_to(visual, "Width (px)"));
+    visual.simulate_keystrokes("secondary-a");
+    visual.simulate_input("400");
+    dialog_gate::click(visual, "visual-ocr", Role::CheckBox);
+    dialog_gate::click(visual, "visual-review", Role::Button);
+    let choice = events.try_recv().unwrap().unwrap();
+    assert!(choice.scope().allow_local_ocr);
+    assert!(
+        choice.scope().target
+            == Target {
+                window_id: 18,
+                region: Some(Region {
+                    x: 2,
+                    y: 3,
+                    width: 400,
+                    height: 200
+                }),
+                ..target()
+            }
+    );
+    // The host can still offer the exact selection after its event callback
+    // returns. No preview starts until the separate consent step.
+    let (panel, visual) = controls(cx);
+    let cancel = offer(&panel, &choice, visual);
+    assert!(visual.update(|window, _| cancel.is_focused(window)));
+    assert_inactive(&panel, live(choice.scope()), visual);
+}
+
+#[gpui::test]
+fn chooser_requires_explicit_whole_window_and_expires_with_the_session(cx: &mut TestAppContext) {
+    for cancel in [false, true] {
+        let (owner, _, events, visual) = chooser(cx, false);
+        assert!(kit::tab_to(visual, "Custom area"));
+        visual.simulate_keystrokes("right");
+        assert!(kit::tab_to(visual, "Review request"));
+        if cancel {
+            drop(owner);
+            visual.run_until_parked();
+            focus_harness::press(visual, "enter");
+            assert!(events.try_recv().unwrap().is_none());
+        } else {
+            focus_harness::press(visual, "enter");
+            let choice = events.try_recv().unwrap().unwrap();
+            let scope = choice.scope();
+            assert!(scope.target.region.is_none() && !scope.allow_local_ocr);
+        }
+        assert!(events.try_recv().is_err());
+    }
+    let (_owner, _, events, _) = chooser(cx, true);
+    assert!(events.try_recv().unwrap().is_none());
+}
+
+#[gpui::test]
+fn chooser_reveals_each_area_control_by_keyboard(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.bind_keys(crate::menu::key_bindings(cx)));
+    let (_owner, opener, events, visual) = chooser(cx, false);
+    kit::assert_tab_region_at_both_sizes(
+        visual,
+        "Document area",
+        "visual-choices",
+        &[
+            "Custom area",
+            "Left (px)",
+            "Top (px)",
+            "Width (px)",
+            "Height (px)",
+            "Use local image recognition",
+            "Cancel",
+            "Review request",
+        ],
+    );
+    assert!(kit::tab_to(visual, "Width (px)"));
+    visual.simulate_keystrokes("escape");
+    assert!(events.try_recv().unwrap().is_none());
+    assert!(visual.update(|window, _| opener.is_focused(window)));
+    let (_owner, opener, events, visual) = chooser(cx, false);
+    assert!(kit::tab_to(visual, "Top (px)"));
+    visual.simulate_keystrokes("secondary-.");
+    assert!(events.try_recv().unwrap().is_none());
+    assert!(visual.update(|window, _| opener.is_focused(window)));
+}
