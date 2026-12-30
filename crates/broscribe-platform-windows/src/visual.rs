@@ -23,7 +23,6 @@ use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SelectObject,
@@ -119,16 +118,7 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     // Skip DWM-cloaked windows (e.g. windows on another virtual desktop or
     // suspended UWP frames) so we never capture an off-screen window.
-    let mut cloaked = 0u32;
-    let cloak_res = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast::<c_void>(),
-            size_of::<u32>() as u32,
-        )
-    };
-    if cloak_res.is_ok() && cloaked != 0 {
+    if crate::ui::cloaked(hwnd) == Some(true) {
         return BOOL(1);
     }
     let mut rect = RECT::default();

@@ -11,11 +11,13 @@ use std::collections::HashMap;
 use broscribe_platform::visual_context::WindowCandidate;
 use broscribe_platform::{Result, WindowInfo, WindowInspector};
 use objc2::rc::autoreleasepool;
-use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
+};
 use objc2_core_graphics::{
     CGPreflightScreenCaptureAccess, CGWindowListCopyWindowInfo, CGWindowListOption,
-    kCGNullWindowID, kCGWindowLayer, kCGWindowName, kCGWindowNumber, kCGWindowOwnerName,
-    kCGWindowOwnerPID,
+    kCGNullWindowID, kCGWindowAlpha, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName,
+    kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
 
 use crate::mic_usage::bundle_id_for_pid;
@@ -32,10 +34,17 @@ impl MacWindowInspector {
 
 type WindowDict = CFDictionary<CFString, CFType>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    Detection,
+    Exclusions,
+    Documents,
+}
+
 impl WindowInspector for MacWindowInspector {
     fn windows(&self) -> Result<Vec<WindowInfo>> {
         Ok(self
-            .enumerate(true)?
+            .enumerate(Listing::Detection)?
             .into_iter()
             .map(|(win, _)| win)
             .collect())
@@ -43,7 +52,7 @@ impl WindowInspector for MacWindowInspector {
 
     fn document_windows(&self) -> Result<Vec<WindowCandidate>> {
         Ok(self
-            .enumerate(false)?
+            .enumerate(Listing::Documents)?
             .into_iter()
             .filter_map(|(win, id)| {
                 Some(WindowCandidate {
@@ -57,7 +66,7 @@ impl WindowInspector for MacWindowInspector {
 
     fn window_app_ids(&self) -> Result<Vec<String>> {
         Ok(self
-            .enumerate(false)?
+            .enumerate(Listing::Exclusions)?
             .into_iter()
             .filter_map(|(win, _)| win.bundle_id)
             .collect())
@@ -65,8 +74,13 @@ impl WindowInspector for MacWindowInspector {
 }
 
 impl MacWindowInspector {
-    fn enumerate(&self, include_titles: bool) -> Result<Vec<(WindowInfo, Option<u64>)>> {
-        let options = CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements;
+    fn enumerate(&self, listing: Listing) -> Result<Vec<(WindowInfo, Option<u64>)>> {
+        let include_titles = listing == Listing::Detection;
+        let options = CGWindowListOption::ExcludeDesktopElements
+            | match listing {
+                Listing::Documents => CGWindowListOption::OptionOnScreenOnly,
+                Listing::Detection | Listing::Exclusions => CGWindowListOption::OptionAll,
+            };
         let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
             if !include_titles {
                 return Err(broscribe_platform::Error::Unsupported(
@@ -94,13 +108,20 @@ impl MacWindowInspector {
             for dict in list.iter() {
                 // Normal application windows only (menus, overlays and the
                 // menu bar sit on other layers).
-                if number(&dict, k_layer).unwrap_or(0) != 0 {
+                let layer = number(&dict, k_layer);
+                if layer.unwrap_or(0) != 0
+                    || (listing == Listing::Documents && (layer.is_none() || !on_screen(&dict)))
+                {
                     continue;
                 }
                 let Some(pid) = number(&dict, k_pid).and_then(|p| u32::try_from(p).ok()) else {
                     continue;
                 };
-                let app = string(&dict, k_owner).unwrap_or_default();
+                let app = if include_titles {
+                    string(&dict, k_owner).unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 let bundle_id = bundles
                     .entry(pid)
                     .or_insert_with(|| bundle_id_for_pid(pid))
@@ -128,6 +149,20 @@ impl MacWindowInspector {
     }
 }
 
+// A covered window may still qualify. The reader needs separate proof
+// that the selected area is unobscured before acquiring any content.
+fn on_screen(dict: &WindowDict) -> bool {
+    // SAFETY: immutable Core Graphics keys.
+    let (shown, alpha) = unsafe { (kCGWindowIsOnscreen, kCGWindowAlpha) };
+    value(dict, shown)
+        .and_then(CFType::downcast_ref::<CFBoolean>)
+        .is_some_and(CFBoolean::as_bool)
+        && value(dict, alpha)
+            .and_then(CFType::downcast_ref::<CFNumber>)
+            .and_then(CFNumber::as_f64)
+            .is_some_and(|a| a > 0.0 && a <= 1.0)
+}
+
 fn value<'a>(dict: &'a WindowDict, key: &CFString) -> Option<&'a CFType> {
     // SAFETY: the dictionary is immutable (a copy owned by us).
     unsafe { dict.get_unchecked(key) }
@@ -144,6 +179,27 @@ fn string(dict: &WindowDict, key: &CFString) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_list_requires_on_screen_and_nonzero_opacity() {
+        // SAFETY: immutable Core Graphics keys, with synthetic values only.
+        let keys = unsafe { [kCGWindowIsOnscreen, kCGWindowAlpha] };
+        let alpha = CFNumber::new_f64(0.75);
+        let zero = CFNumber::new_f64(0.);
+        let visible: [&CFType; 2] = [CFBoolean::new(true), &alpha];
+        assert!(on_screen(&WindowDict::from_slices(&keys, &visible)));
+        assert!(!on_screen(&WindowDict::from_slices(
+            &keys[..1],
+            &visible[..1]
+        )));
+        for values in [
+            [CFBoolean::new(false) as &CFType, &*alpha as &CFType],
+            [visible[0], &zero],
+            [visible[1], visible[0]],
+        ] {
+            assert!(!on_screen(&WindowDict::from_slices(&keys, &values)));
+        }
+    }
 
     /// Prints counts only (no app names or titles), per the privacy rules.
     #[test]

@@ -3,7 +3,7 @@ use broscribe_platform::{Error, Result, WindowInfo, WindowInspector};
 use x11rb::connection::Connection;
 use x11rb::cookie::Cookie;
 use x11rb::protocol::res;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, GetPropertyReply};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, GetPropertyReply, MapState, WindowClass};
 use x11rb::rust_connection::RustConnection;
 
 #[derive(Default)]
@@ -88,9 +88,22 @@ pub(crate) fn local_pid(conn: &RustConnection, root: u32, window: u32) -> Option
     read_pid(request_pid(conn, root, window)?)
 }
 
-// Exclusions need only the class. The document picker also needs the
-// client ID and the PID from XRes. Neither path requests any titles.
-fn client_apps(with_pid: bool) -> Result<Vec<(u32, String, Option<u32>)>> {
+// A mapped client may have no state flags. Never interpret a partial or
+// malformed list as evidence that the hidden flag is absent.
+fn not_hidden(state: &GetPropertyReply, hidden: u32) -> bool {
+    if state.type_ == x11rb::NONE {
+        return state.format == 0 && state.bytes_after == 0 && state.value.is_empty();
+    }
+    state.type_ == u32::from(AtomEnum::ATOM)
+        && state.bytes_after == 0
+        && state
+            .value32()
+            .is_some_and(|mut flags| !flags.any(|flag| flag == hidden))
+}
+
+// Exclusions need only the class. The document picker also needs visibility
+// and the PID from XRes. Neither path requests any titles.
+fn client_apps(documents: bool) -> Result<Vec<(u32, String, Option<u32>)>> {
     if is_wayland() || !has_x11_display() {
         return Err(Error::Unsupported(
             "Listing open applications requires an X11 session".into(),
@@ -98,12 +111,27 @@ fn client_apps(with_pid: bool) -> Result<Vec<(u32, String, Option<u32>)>> {
     }
     let (connection, screen) =
         x11rb::connect(None).map_err(|e| crate::platform_error("connecting to X11", e))?;
-    let clients = connection
-        .intern_atom(false, b"_NET_CLIENT_LIST")
-        .map_err(|e| crate::platform_error("interning X11 atom", e))?
+    let atom = |name: &[u8]| {
+        connection
+            .intern_atom(false, name)
+            .map_err(|e| crate::platform_error("interning X11 atom", e))
+    };
+    let clients = atom(b"_NET_CLIENT_LIST")?;
+    let state = documents.then(|| atom(b"_NET_WM_STATE")).transpose()?;
+    let hidden = documents
+        .then(|| atom(b"_NET_WM_STATE_HIDDEN"))
+        .transpose()?;
+    let clients = clients
         .reply()
         .map_err(|e| crate::platform_error("reading X11 atom", e))?
         .atom;
+    let state = state
+        .zip(hidden)
+        .map(|(state, hidden)| {
+            Ok::<_, x11rb::errors::ReplyError>((state.reply()?.atom, hidden.reply()?.atom))
+        })
+        .transpose()
+        .map_err(|e| crate::platform_error("reading X11 state atoms", e))?;
     let list = client_list(&connection, screen, clients)?;
     // A missing root property is not an empty desktop.
     let windows = list
@@ -113,20 +141,25 @@ fn client_apps(with_pid: bool) -> Result<Vec<(u32, String, Option<u32>)>> {
     let root = connection.setup().roots[screen].root;
     let requests: Vec<_> = windows
         .filter_map(|window| {
-            let class = connection
-                .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 4096)
-                .ok()?;
-            let pid = if with_pid {
-                request_pid(&connection, root, window)
+            let check = if let Some((state, hidden)) = state {
+                let pid = request_pid(&connection, root, window)?;
+                let attrs = connection.get_window_attributes(window).ok()?;
+                let flags = connection
+                    .get_property(false, window, state, AtomEnum::ATOM, 0, 64)
+                    .ok()?;
+                Some((attrs, flags, hidden, pid))
             } else {
                 None
             };
-            Some((window, class, pid))
+            let class = connection
+                .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 4096)
+                .ok()?;
+            Some((window, class, check))
         })
         .collect();
     Ok(requests
         .into_iter()
-        .filter_map(|(window, class, pid)| {
+        .filter_map(|(window, class, check)| {
             let reply = class.reply().ok()?;
             if reply.bytes_after != 0
                 || reply.format != 8
@@ -135,7 +168,18 @@ fn client_apps(with_pid: bool) -> Result<Vec<(u32, String, Option<u32>)>> {
                 return None;
             }
             let app = owner_class(&reply.value)?;
-            let pid = pid.and_then(read_pid);
+            let pid = if let Some((attrs, flags, hidden, pid)) = check {
+                let attrs = attrs.reply().ok()?;
+                if attrs.map_state != MapState::VIEWABLE
+                    || attrs.class != WindowClass::INPUT_OUTPUT
+                    || !not_hidden(&flags.reply().ok()?, hidden)
+                {
+                    return None;
+                }
+                Some(read_pid(pid)?)
+            } else {
+                None
+            };
             Some((window, app, pid))
         })
         .collect())
@@ -279,6 +323,26 @@ impl WindowInspector for LinuxWindowInspector {
         }
         Ok(windows)
     }
+}
+
+#[test]
+fn document_list_distinguishes_absent_hidden_and_incomplete_state() {
+    let hidden = 17u32;
+    let mut state = GetPropertyReply::default();
+    assert!(not_hidden(&state, hidden));
+    state.type_ = AtomEnum::ATOM.into();
+    state.format = 32;
+    state.value = 12u32.to_ne_bytes().to_vec();
+    state.value_len = 1;
+    assert!(not_hidden(&state, hidden));
+    state.bytes_after = 4;
+    assert!(!not_hidden(&state, hidden));
+    state.bytes_after = 0;
+    state.value.extend(hidden.to_ne_bytes());
+    state.value_len = 2;
+    assert!(!not_hidden(&state, hidden));
+    state.format = 8;
+    assert!(!not_hidden(&state, hidden));
 }
 
 #[test]

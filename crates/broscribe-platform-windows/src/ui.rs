@@ -2,7 +2,8 @@ use broscribe_platform::visual_context::WindowCandidate;
 use broscribe_platform::{Result, WindowInfo, WindowInspector};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM},
+        Foundation::{HWND, LPARAM, RECT},
+        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         UI::WindowsAndMessaging::*,
     },
     core::BOOL,
@@ -15,6 +16,39 @@ pub use ax::WinAppUiReader;
 pub use status::WinStatusItem;
 
 pub struct WinWindowInspector;
+
+pub(crate) fn cloaked(hwnd: HWND) -> Option<bool> {
+    let mut flags = 0u32;
+    // SAFETY: DWMWA_CLOAKED writes a DWORD to the supplied buffer.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            std::ptr::from_mut(&mut flags).cast(),
+            size_of::<u32>() as u32,
+        )
+    }
+    .ok()?;
+    Some(flags != 0)
+}
+
+fn document_window(hwnd: HWND, pid: u32) -> bool {
+    let mut rect = RECT::default();
+    let mut owner = 0;
+    // SAFETY: the output buffers live through each call. Check the owner
+    // again after looking up the app, since a window can disappear mid-list.
+    unsafe {
+        IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && cloaked(hwnd) == Some(false)
+            && GetWindowRect(hwnd, &mut rect).is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+            && GetWindowThreadProcessId(hwnd, Some(&mut owner)) != 0
+            && owner == pid
+    }
+}
+
 pub(crate) fn top_windows(pid: Option<u32>) -> Result<Vec<(HWND, u32)>> {
     unsafe extern "system" fn collect(hwnd: HWND, param: LPARAM) -> BOOL {
         let windows = unsafe { &mut *(param.0 as *mut Vec<(HWND, u32)>) };
@@ -58,7 +92,9 @@ impl WindowInspector for WinWindowInspector {
                     .clone()?;
                 // The focused app can have a different PID and its own
                 // exclusion. Never offer its frame under the shared host.
-                if app_id.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+                if app_id.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+                    || !document_window(hwnd, pid)
+                {
                     return None;
                 }
                 Some(WindowCandidate {

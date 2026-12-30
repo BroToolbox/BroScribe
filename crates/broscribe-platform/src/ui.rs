@@ -161,8 +161,10 @@ pub struct WindowInfo {
 pub trait WindowInspector: Send + Sync {
     fn windows(&self) -> Result<Vec<WindowInfo>>;
 
-    /// Metadata for a user-initiated document picker. Never read a title,
-    /// ask for permission, or fetch accessibility text or pixels here.
+    /// Fresh metadata for a user-initiated document picker. Omit hidden
+    /// and minimized windows. A row is not proof of unobscured content or
+    /// document identity. Never read a title, ask for permission, or fetch
+    /// accessibility text or pixels here.
     fn document_windows(&self) -> Result<Vec<crate::visual_context::WindowCandidate>> {
         Err(Error::Unsupported(
             "Document windows are unavailable".into(),
