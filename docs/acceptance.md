@@ -77,15 +77,17 @@ observed on a real system stays open here and *verify* in the design document.
   overlapping window behind the target and then one pixel across the
   selected edge. Try a menu, a clipped window, two displays, a scale
   change and a workspace switch. On X11 try panning, a logical monitor
-  without an output, an unplugged display and a shaped window. On Windows
+  without an output, an unplugged display, a shaped window and a second
+  output translated over the first despite disjoint origins. On Windows
   check the worker's DPI awareness, maximized and snapped windows and an
   empty window above the target. Try a transparent overlay on each system.
-  On macOS also check a rotated display and a zero-size window.
-  The Mac probe with two isolated test windows at 2× accepted touching
-  edges and rejected a one-pixel overlap.
-  With the full stack on the same Mac, the Dock reported a window over
-  the entire main display even on an ordinary desktop. Resolve that
-  refusal and repeat both cases without filtering before enabling access.
+  On macOS also check a rotated display, a zero-size window, Dock
+  magnification and auto-hide, a side Dock and Mission Control. Check
+  that the full-display Dock exception fails without a reserved edge.
+  On the 2× Mac with the full window stack, both main and worker probes
+  accepted touching edges and rejected a one-pixel overlap from a window
+  that ignored clicks. A window crossing the bottom Dock strip failed
+  whole-window review. Its crop above the strip passed.
 - [ ] *Verify* native lists with two synthetic windows per app on macOS,
   Windows and X11. Check owner spelling against exclusions and the original
   shortcut target. Confirm that shared ApplicationFrameHost frames and X11

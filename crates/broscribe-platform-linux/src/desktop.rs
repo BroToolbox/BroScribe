@@ -249,29 +249,39 @@ fn in_parent(frame: AxRect, client: Option<AxRect>) -> Option<AxRect> {
 // A logical RandR monitor can have no output, span several displays,
 // or describe the whole panning area. Check the active scanout instead.
 // Only accept an untransformed viewport at the same configuration.
-fn fixed_viewport(
+fn connected_output(
     id: randr::Crtc,
     info: &randr::GetCrtcInfoReply,
     output: &randr::GetOutputInfoReply,
-    pan: &randr::GetPanningReply,
-    transform: x11rb::protocol::render::Transform,
 ) -> bool {
-    const ONE: i32 = 1 << 16; // Render uses signed 16.16 fixed point.
-    let m = transform;
     info.mode != x11rb::NONE
         && info.outputs.len() == 1
         && output.status == randr::SetConfig::SUCCESS
         && output.timestamp == info.timestamp
         && output.crtc == id
         && output.connection == randr::Connection::CONNECTED
-        && pan.status == randr::SetConfig::SUCCESS
+}
+
+fn fixed_bounds(
+    info: &randr::GetCrtcInfoReply,
+    pan: &randr::GetPanningReply,
+    m: x11rb::protocol::render::Transform,
+) -> Option<AxRect> {
+    const ONE: i32 = 1 << 16; // Render uses signed 16.16 fixed point.
+    (pan.status == randr::SetConfig::SUCCESS
         && pan.timestamp == info.timestamp
         && pan.width == 0
         && pan.height == 0
         && [m.matrix11, m.matrix22, m.matrix33] == [ONE; 3]
         && [
             m.matrix12, m.matrix13, m.matrix21, m.matrix23, m.matrix31, m.matrix32,
-        ] == [0; 6]
+        ] == [0; 6])
+        .then_some(AxRect {
+            x: f64::from(info.x),
+            y: f64::from(info.y),
+            width: f64::from(info.width),
+            height: f64::from(info.height),
+        })
 }
 
 fn on_display(conn: &RustConnection, root: u32, rect: AxRect) -> Option<()> {
@@ -295,13 +305,19 @@ fn on_display(conn: &RustConnection, root: u32, rect: AxRect) -> Option<()> {
         if c.status != randr::SetConfig::SUCCESS || c.timestamp != screen.timestamp {
             return None;
         }
-        let bounds = AxRect {
-            x: f64::from(c.x),
-            y: f64::from(c.y),
-            width: f64::from(c.width),
-            height: f64::from(c.height),
-        };
-        if c.mode == x11rb::NONE || bounds.disjoint(rect) {
+        if c.mode == x11rb::NONE {
+            continue;
+        }
+        // A translated secondary output can sample this window even if
+        // its reported origin places it on the other side of the desktop.
+        let pan = randr::get_panning(conn, id).ok()?;
+        let transform = randr::get_crtc_transform(conn, id).ok()?;
+        let bounds = fixed_bounds(
+            &c,
+            &pan.reply().ok()?,
+            transform.reply().ok()?.current_transform,
+        )?;
+        if bounds.disjoint(rect) {
             continue;
         }
         if selected.is_some() || !bounds.contains_rect(rect) {
@@ -311,17 +327,11 @@ fn on_display(conn: &RustConnection, root: u32, rect: AxRect) -> Option<()> {
     }
     let (id, c) = selected?;
     // An unplugged display can retain its mode and assignment.
-    let output = randr::get_output_info(conn, *c.outputs.first()?, screen.config_timestamp).ok()?;
-    let pan = randr::get_panning(conn, id).ok()?;
-    let transform = randr::get_crtc_transform(conn, id).ok()?;
-    fixed_viewport(
-        id,
-        &c,
-        &output.reply().ok()?,
-        &pan.reply().ok()?,
-        transform.reply().ok()?.current_transform,
-    )
-    .then_some(())
+    let &[output] = c.outputs.as_slice() else {
+        return None;
+    };
+    let output = randr::get_output_info(conn, output, screen.config_timestamp).ok()?;
+    connected_output(id, &c, &output.reply().ok()?).then_some(())
 }
 
 fn clear_area(window: &WindowCandidate, area: DocumentArea) -> Option<()> {
@@ -539,6 +549,9 @@ impl WindowInspector for LinuxWindowInspector {
 fn logical_screen_extent_is_not_a_visible_viewport() {
     let mut info = randr::GetCrtcInfoReply {
         mode: 1,
+        x: 1920,
+        width: 1920,
+        height: 1080,
         outputs: vec![2],
         ..Default::default()
     };
@@ -554,21 +567,26 @@ fn logical_screen_extent_is_not_a_visible_viewport() {
         connection: randr::Connection::CONNECTED,
         ..Default::default()
     };
-    assert!(fixed_viewport(3, &info, &output, &pan, identity));
-    assert!(!fixed_viewport(
-        3,
-        &info,
-        &output,
-        &randr::GetPanningReply { width: 2048, ..pan },
-        identity
-    ));
+    assert!(connected_output(3, &info, &output));
+    assert_eq!(fixed_bounds(&info, &pan, identity).unwrap().x, 1920.);
+    let mut translated = identity;
+    translated.matrix13 = -1920 * (1 << 16);
+    assert!(fixed_bounds(&info, &pan, translated).is_none());
+    assert!(
+        fixed_bounds(
+            &info,
+            &randr::GetPanningReply { width: 2048, ..pan },
+            identity
+        )
+        .is_none()
+    );
     output.connection = randr::Connection::DISCONNECTED;
-    assert!(!fixed_viewport(3, &info, &output, &pan, identity));
+    assert!(!connected_output(3, &info, &output));
     output.connection = randr::Connection::CONNECTED;
     info.outputs.push(4);
-    assert!(!fixed_viewport(3, &info, &output, &pan, identity));
+    assert!(!connected_output(3, &info, &output));
     info.outputs.clear();
-    assert!(!fixed_viewport(3, &info, &output, &pan, identity));
+    assert!(!connected_output(3, &info, &output));
 }
 
 #[test]
