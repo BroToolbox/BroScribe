@@ -90,6 +90,12 @@ impl VisualSelection {
 #[derive(Clone, Default)]
 pub(super) struct Probes(Arc<futures::lock::Mutex<()>>);
 
+impl Probes {
+    pub(super) fn acquire(&self) -> Option<impl Send + use<>> {
+        self.0.try_lock_owned()
+    }
+}
+
 const PROBE_LIMIT: Duration = Duration::from_secs(3);
 
 impl VisualPicker {
@@ -101,7 +107,7 @@ impl VisualPicker {
         if !self.active() {
             return Box::pin(std::future::ready(None));
         }
-        let Some(slot) = self.probes.0.try_lock_owned() else {
+        let Some(slot) = self.probes.acquire() else {
             return Box::pin(std::future::ready(None));
         };
         let session = self.session.clone();
@@ -113,7 +119,11 @@ impl VisualPicker {
         let work = cx.background_spawn(async move {
             let _slot = slot;
             let current = || worker_session.active() && worker_clock.now() < deadline;
-            current().then(|| inspect(&current))
+            if !current() || !worker_session.settings_current() || !current() {
+                return None;
+            }
+            let result = inspect(&current);
+            (current() && worker_session.settings_current() && current()).then_some(result)
         });
         // Check the deadline in the consuming task. A separate foreground
         // task can finish in time but leave its result queued behind UI work.

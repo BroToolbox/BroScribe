@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError, Weak},
 };
 
+use broscribe_core::config::VisualSettingsSnapshot;
 use broscribe_platform::visual_context::{DesktopInterruptions, DesktopSubscription};
 use futures::{
     channel::oneshot,
@@ -42,6 +43,7 @@ struct Watch {
 
 pub(super) struct Binding {
     pub token: Weak<()>,
+    pub expire: Arc<dyn Fn() + Send + Sync>,
     pub end: gpui::WeakEntity<()>,
     pub lease: Rc<Subscription>,
     pub probes: super::picker::Probes,
@@ -101,6 +103,7 @@ impl VisualPolicy {
         let lease = Rc::new(Subscription::new(move || cancel()));
         let (ready, listening) = oneshot::channel();
         let observer = desktop.subscribe(interrupt.clone(), ready)?;
+        let expire = interrupt.clone();
         let end = cx.new(|_| ());
         let marker = end.downgrade();
         let id = end.entity_id();
@@ -121,6 +124,7 @@ impl VisualPolicy {
         Some((
             Binding {
                 token,
+                expire,
                 end: marker,
                 lease,
                 probes: self.probes.clone(),
@@ -182,26 +186,49 @@ impl AppState {
         let Some((binding, listening)) = self.visual_policy.arm(&capture, cx) else {
             return Task::ready(None);
         };
+        let data_dir = self.paths().data_dir.clone();
         cx.spawn(async move |this, cx| {
             // Connecting to the system bus must not block GPUI. A delayed
             // acknowledgement cannot start I/O for a replaced capture.
-            if !matches!(select(listening, limit).await, Either::Left((Ok(()), _)))
-                || clock.now() >= deadline
-                || !capture.active()
-                || binding.token.strong_count() == 0
-            {
+            let Either::Left((Ok(()), limit)) = select(listening, limit).await else {
+                return None;
+            };
+            if clock.now() >= deadline || !capture.active() || binding.token.strong_count() == 0 {
                 return None;
             }
-            let disk = this
-                .update(cx, |state, cx| state.read_config_after_revocation(cx))
-                .ok()?;
-            let config = disk.await.ok()?;
-            this.read_with(cx, |state, _| {
-                (capture.active()
-                    && binding.token.strong_count() != 0
-                    && state.settings_library_mismatch().is_none()
-                    && &config == state.config())
-                .then(|| VisualPicker::new(capture, binding, config.visual_context))
+            // Share the chooser's slot and the original deadline. Do not
+            // keep the lease on a worker that may be stuck in the filesystem.
+            let slot = binding.probes.acquire()?;
+            let disk = cx.background_spawn(async move {
+                let _slot = slot;
+                VisualSettingsSnapshot::load(&data_dir)
+            });
+            let Either::Left((Some((snapshot, config)), _)) = select(disk, limit).await else {
+                return None;
+            };
+            this.update(cx, |state, cx| {
+                if clock.now() >= deadline
+                    || !capture.active()
+                    || binding.token.strong_count() == 0
+                    || state.settings_library_mismatch().is_some()
+                {
+                    return None;
+                }
+                if &config != state.config() {
+                    // A missed file event must not keep rejecting every
+                    // subsequent attempt. Only the normal serialized loader
+                    // can adopt changes. Never resume this request.
+                    if config.revision() >= state.config().revision() {
+                        state.schedule_config_reload(cx);
+                    }
+                    return None;
+                }
+                Some(VisualPicker::new(
+                    capture,
+                    binding,
+                    config.visual_context,
+                    move || snapshot.current(),
+                ))
             })
             .ok()?
         })

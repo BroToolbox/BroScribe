@@ -644,6 +644,55 @@ pub struct VisualContextRequests {
     pub excluded_apps: BTreeSet<VisualAppId>,
 }
 
+/// Extra veto for a pending document request while file notifications are
+/// delayed. Keep neither the settings nor any document data in the worker.
+pub struct VisualSettingsSnapshot {
+    data_dir: PathBuf,
+    version: crate::cleanup::FileVersion,
+    content: crate::ledger::Mark,
+}
+
+impl VisualSettingsSnapshot {
+    // Only the optional document path imposes this budget. A profile too
+    // large to check repeatedly can still be opened and used for recording.
+    const LIMIT: usize = 4 * 1024 * 1024;
+
+    /// Worker only. Parse the same bytes whose version we will recheck.
+    pub fn load(data_dir: &Path) -> Option<(Self, Config)> {
+        let store = crate::cleanup::StoreRoot::open(data_dir).ok()??;
+        let (version, bytes) = store
+            .read_versioned_file(&Config::path(data_dir), Self::LIMIT)
+            .ok()??;
+        let models = store
+            .read_versioned_file(&data_dir.join("models.toml"), Self::LIMIT)
+            .ok()?;
+        let (config, _) = Config::load_effective_from_bytes(
+            data_dir,
+            Some(&bytes),
+            Some(models.as_ref().map(|(_, bytes)| bytes.as_slice())),
+        )
+        .ok()?;
+        let snapshot = Self {
+            data_dir: data_dir.to_owned(),
+            version,
+            content: crate::ledger::full_bytes_mark(&bytes),
+        };
+        snapshot.current().then_some((snapshot, config))
+    }
+
+    /// Reopen through the current profile path. A replacement with the same
+    /// bytes must expire the selection too. A content check also catches
+    /// in-place edits on volumes with coarse timestamps.
+    pub fn current(&self) -> bool {
+        let Ok(Some(store)) = crate::cleanup::StoreRoot::open(&self.data_dir) else {
+            return false;
+        };
+        let path = Config::path(&self.data_dir);
+        matches!(store.read_versioned_file(&path, Self::LIMIT),
+            Ok(Some((version, bytes))) if version == self.version && self.content.matches_bytes(&bytes))
+    }
+}
+
 // Derived struct deserialization also accepts positional arrays. Require
 // a table of named preferences, ignoring future keys on rollback.
 impl TryFrom<toml::Table> for VisualContextRequests {
@@ -2678,6 +2727,29 @@ impl Drop for ConfigLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_settings_require_the_same_complete_file_even_at_the_same_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Config::path(dir.path());
+        let load = || VisualSettingsSnapshot::load(dir.path());
+        let enabled = b"[visual_context]\nmeetings = true\n";
+        std::fs::write(&path, enabled).unwrap();
+        let (original, config) = load().unwrap();
+        assert!(config.visual_context.meetings && original.current());
+        std::fs::rename(&path, dir.path().join("old")).unwrap();
+        std::fs::write(&path, enabled).unwrap();
+        assert!(!original.current());
+        let (copy, _) = load().unwrap();
+        std::fs::write(&path, b"[visual_context]\nmeetings= false\n").unwrap();
+        assert!(!copy.current());
+        // A valid TOML prefix within the budget must not authorize the
+        // selection if the rest of the file cannot be checked.
+        let mut oversized = enabled.to_vec();
+        oversized.resize(VisualSettingsSnapshot::LIMIT + 1, b' ');
+        std::fs::write(&path, oversized).unwrap();
+        assert!(load().is_none());
+    }
 
     #[test]
     fn speaker_grouping_persists_per_model_and_survives_calibration() {

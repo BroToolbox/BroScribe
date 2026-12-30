@@ -3242,6 +3242,7 @@ impl StoreRoot {
     /// following links or blocking on special files (`Ok(None)` when absent).
     pub(crate) fn read_regular_file_optional(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         self.read_regular_file_bounded(path, None)
+            .map(|entry| entry.map(|(_, bytes)| bytes))
     }
 
     /// Reads at most `max_bytes` from a regular, non-symlink, single-link file
@@ -3253,13 +3254,36 @@ impl StoreRoot {
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>> {
         self.read_regular_file_bounded(path, Some(max_bytes))
+            .map(|entry| entry.map(|(_, bytes)| bytes))
+    }
+
+    /// Return the complete file only if the same version is still present
+    /// after reading. Keep the stamp from the handle that supplied the bytes.
+    pub(crate) fn read_versioned_file(
+        &self,
+        path: &Path,
+        limit: usize,
+    ) -> Result<Option<(FileVersion, Vec<u8>)>> {
+        let Some((version, bytes)) =
+            self.read_regular_file_bounded(path, Some(limit.saturating_add(1)))?
+        else {
+            return Ok(None);
+        };
+        let stamp = FileVersion::from_stamp(version);
+        if bytes.len() > limit
+            || bytes.len() as u64 != version.len()
+            || self.file_version(path) != Some(stamp)
+        {
+            return Err(super::unproven(path, "oversized or changed while reading"));
+        }
+        Ok(Some((stamp, bytes)))
     }
 
     fn read_regular_file_bounded(
         &self,
         path: &Path,
         max_bytes: Option<usize>,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<(Stamp, Vec<u8>)>> {
         use std::io::Read as _;
 
         let checked = match self.recheck(path, fs::Metadata::is_file) {
@@ -3281,13 +3305,14 @@ impl StoreRoot {
         if links > 1 {
             return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
         }
-        let mut bytes = Vec::with_capacity(max_bytes.unwrap_or(0));
+        let mut bytes =
+            Vec::with_capacity((max_bytes.unwrap_or(0) as u64).min(version.len()) as usize);
         match max_bytes {
             Some(limit) => file.take(limit as u64).read_to_end(&mut bytes),
             None => file.read_to_end(&mut bytes),
         }
         .map_err(|e| Error::io_at(path, e))?;
-        Ok(Some(bytes))
+        Ok(Some((version, bytes)))
     }
 
     /// Verifies a regular, single-link file inside this store against its

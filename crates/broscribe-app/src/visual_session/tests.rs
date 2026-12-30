@@ -42,6 +42,7 @@ static ENABLED: VisualContextRequests = VisualContextRequests {
 fn binding(owner: &CaptureOwner, lifetime: &Arc<()>) -> policy::Binding {
     policy::Binding {
         token: Arc::downgrade(lifetime),
+        expire: Arc::new(|| {}),
         end: owner.end.downgrade(),
         lease: Rc::new(Subscription::new(|| {})),
         probes: Default::default(),
@@ -53,6 +54,7 @@ fn picker(owner: &CaptureOwner, policy: &CaptureOwner) -> VisualPicker {
         owner.handle(),
         binding(policy, &policy.lifetime),
         ENABLED.clone(),
+        || true,
     )
 }
 
@@ -340,6 +342,7 @@ fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut Te
             owner.handle().for_editor(&editor).unwrap(),
             binding(&owner, &owner.lifetime),
             ENABLED.clone(),
+            || true,
         )
         .filter_windows(vec![
             candidate("org.example.notes", editor.pid, 7),
@@ -406,7 +409,13 @@ fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut Te
     assert!(view.read_with(visual, |v, _| v.panel.is_some()));
     visual.update(|window, cx| view.update(cx, |this, cx| this.advance(&stale, window, cx)));
     assert_inactive(&view, live(scope), visual);
+    let mut different = ENABLED.clone();
+    different.meetings = false;
     for invalid in [
+        Live {
+            requests: &different,
+            ..live(scope)
+        },
         Live {
             current: None,
             ..live(scope)
@@ -520,7 +529,7 @@ fn desktop_interruption_expires_a_live_preview_and_stale_probes(cx: &mut TestApp
         let (binding, mut listening) =
             state.update(visual, |s, cx| s.visual_policy.arm(&handle, cx).unwrap());
         assert_eq!(listening.try_recv(), Ok(Some(())));
-        VisualPicker::new(handle, binding, ENABLED.clone())
+        VisualPicker::new(handle, binding, ENABLED.clone(), || true)
     };
     let choice = select_region(request(visual));
     let scope = choice.scope().clone();
@@ -574,6 +583,28 @@ fn desktop_interruption_expires_a_live_preview_and_stale_probes(cx: &mut TestApp
     assert_eq!(error.code(), "window_list_unavailable");
     visual.run_until_parked();
     assert!(desktop.callback().is_none());
+
+    // Keep the selection alive across a failed worker check. Restoring the
+    // settings must not revive it, even before GPUI handles the expiry.
+    let handle = owner.handle();
+    let (binding, mut listening) =
+        state.update(visual, |s, cx| s.visual_policy.arm(&handle, cx).unwrap());
+    assert_eq!(listening.try_recv(), Ok(Some(())));
+    let valid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let check = valid.clone();
+    let held = select_region(VisualPicker::new(
+        handle,
+        binding,
+        ENABLED.clone(),
+        move || check.load(std::sync::atomic::Ordering::SeqCst),
+    ));
+    let session = held.scope().session.clone();
+    assert!(session.active());
+    assert!(!session.settings_current());
+    valid.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(!session.settings_current());
+    assert!(!held.picker.active());
+    assert!(owner.handle().active());
 }
 
 #[gpui::test]
@@ -697,6 +728,7 @@ fn chooser(
             session.handle(),
             binding(&session, expiry.as_ref().unwrap_or(&session.lifetime)),
             ENABLED.clone(),
+            || true,
         );
         let source = Arc::new(Windows {
             cover_left_edge: scenario == Scenario::CoveredEdge,
