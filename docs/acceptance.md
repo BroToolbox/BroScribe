@@ -40,6 +40,21 @@ observed on a real system stays open here and *verify* in the design document.
 - [ ] With AT-SPI or XRes unavailable, a read-only field or an editor owned
   by another user, check that X11 offers manual paste for unprotected input.
 
+## Local document context
+
+- [x] The [synthetic reader tests](../crates/broscribe-platform/src/visual_context/tests.rs)
+  cover scope and indicator changes, revocation, protected fields, local OCR
+  consent, stalled reads, expired replies and refresh limits. No native
+  document reader is active in the app.
+- [ ] Before enabling each native adapter, *verify* isolation with synthetic
+  windows on macOS, Windows, X11 and Wayland. Switch tabs, move between
+  displays with different scales, obscure the selection and minimize the
+  window. Reject uncertain targets without reading a larger area.
+- [ ] *Verify* that pause, exclusion, screen lock, permission loss and closing
+  the accessible indicator clear the preview and invalidate pending work.
+  Return to the same window and require fresh consent. Stall the reader
+  during recording and check that both audio tracks continue.
+
 ## Release 0.1.0 (published 2026-11-28)
 
 - [x] Every [CI lane](release.md#continuous-integration) passed on the release commit (`c3e2147`).
