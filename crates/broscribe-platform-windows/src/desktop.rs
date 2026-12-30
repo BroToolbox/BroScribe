@@ -11,8 +11,11 @@ use std::{
 use broscribe_platform::visual_context::{DesktopInterruptions, DesktopReady, DesktopSubscription};
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{
+            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+        },
         System::{
+            LibraryLoader::GetModuleHandleW,
             Power::{
                 HPOWERNOTIFY, RegisterPowerSettingNotification, RegisterSuspendResumeNotification,
                 UnregisterPowerSettingNotification, UnregisterSuspendResumeNotification,
@@ -23,10 +26,7 @@ use windows::{
             },
             SystemServices::GUID_SESSION_DISPLAY_STATUS,
         },
-        UI::{
-            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-            WindowsAndMessaging::*,
-        },
+        UI::WindowsAndMessaging::*,
     },
     core::{PCWSTR, w},
 };
@@ -56,11 +56,25 @@ impl DesktopSubscription for Subscription {}
 
 impl Observer {
     fn install(interrupt: Arc<dyn Fn() + Send + Sync>) -> Option<Rc<Self>> {
-        // SAFETY: the predefined class needs no parameters or parent.
+        // Own the window procedure without depending on a common-controls
+        // manifest. The class lives in this executable until process exit.
+        let class = w!("BroScribe.Platform.DesktopInterruptions");
+        // SAFETY: the class name and callback are static. Creation uses
+        // the same module as registration and passes no application data.
         let hwnd = unsafe {
+            let module = GetModuleHandleW(None).ok()?;
+            let window_class = WNDCLASSW {
+                hInstance: module.into(),
+                lpszClassName: class,
+                lpfnWndProc: Some(on_message),
+                ..Default::default()
+            };
+            if RegisterClassW(&window_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return None;
+            }
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                w!("STATIC"),
+                class,
                 PCWSTR::null(),
                 WS_POPUP,
                 0,
@@ -69,7 +83,7 @@ impl Observer {
                 0,
                 None,
                 None,
-                None,
+                Some(module.into()),
                 None,
             )
         }
@@ -88,10 +102,7 @@ impl Observer {
                     .insert(hwnd.0 as usize, Rc::downgrade(&observer))
             })
             .ok()?;
-        // SAFETY: the window and its subclass live on this thread.
-        unsafe { SetWindowSubclass(hwnd, Some(on_message), 1, 0) }
-            .as_bool()
-            .then_some(observer)
+        Some(observer)
     }
 
     fn detach(&self, window_lost: bool) -> Option<HWND> {
@@ -171,16 +182,9 @@ unsafe extern "system" fn on_message(
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
-    id: usize,
-    _: usize,
 ) -> LRESULT {
     // No unwinding across Win32. Both edges cancel and neither grants access.
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if message == WM_NCDESTROY {
-            // SAFETY: this subclass belongs to the window being destroyed.
-            // Normal teardown already removed the observer from the map.
-            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(on_message), id) };
-        }
         let Some(observer) = OBSERVERS
             .try_with(|map| map.borrow().get(&(hwnd.0 as usize)).and_then(Weak::upgrade))
             .ok()
@@ -205,11 +209,11 @@ unsafe extern "system" fn on_message(
             }
             WM_POWERBROADCAST
                 if matches!(
-                    wparam.0 as u32,
-                    PBT_APMSUSPEND
+                    u32::try_from(wparam.0),
+                    Ok(PBT_APMSUSPEND
                         | PBT_APMRESUMEAUTOMATIC
                         | PBT_APMRESUMESUSPEND
-                        | PBT_APMRESUMECRITICAL
+                        | PBT_APMRESUMECRITICAL)
                 ) => {}
             _ => return,
         }
@@ -219,16 +223,45 @@ unsafe extern "system" fn on_message(
         return LRESULT(1);
     }
     // SAFETY: forward the original message to preserve shutdown handling.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows::Win32::System::SystemServices::{
+        MONITOR_DISPLAY_STATE, PowerMonitorOff, PowerMonitorOn,
+    };
+
+    fn send_display_status(hwnd: HWND, state: MONITOR_DISPLAY_STATE) {
+        // POWERBROADCAST_SETTING with the full DWORD for this setting.
+        // The binding's variable-length Data field has only one byte.
+        #[repr(C)]
+        struct DisplayStatus {
+            setting: windows::core::GUID,
+            length: u32,
+            data: MONITOR_DISPLAY_STATE,
+        }
+        let report = DisplayStatus {
+            setting: GUID_SESSION_DISPLAY_STATUS,
+            length: size_of::<MONITOR_DISPLAY_STATE>() as u32,
+            data: state,
+        };
+        // SAFETY: the same-thread send is synchronous. The entire report
+        // stays live until the window procedure returns.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_POWERBROADCAST,
+                Some(WPARAM(PBT_POWERSETTINGCHANGE as usize)),
+                Some(LPARAM(std::ptr::from_ref(&report) as isize)),
+            );
+        }
+    }
 
     #[test]
-    fn only_the_affected_observer_expires_and_losing_its_window_revokes() {
+    fn display_changes_and_window_loss_revoke_without_affecting_the_replacement() {
         let count = Arc::new(AtomicUsize::new(0));
         let calls = count.clone();
         let watch = Observer::install(Arc::new(move || {
@@ -238,14 +271,13 @@ mod tests {
         let hwnd = watch.hwnd.get().unwrap();
         let (ready, mut listening) = futures::channel::oneshot::channel();
         watch.initial_display.set(Some(ready));
+        send_display_status(hwnd, PowerMonitorOn);
+        assert_eq!(listening.try_recv(), Ok(Some(())));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        send_display_status(hwnd, PowerMonitorOff);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
         // SAFETY: synthetic messages to a private, same-thread window.
         unsafe {
-            let display = Some(WPARAM(PBT_POWERSETTINGCHANGE as usize));
-            SendMessageW(hwnd, WM_POWERBROADCAST, display, None);
-            assert_eq!(listening.try_recv(), Ok(Some(())));
-            assert_eq!(count.load(Ordering::SeqCst), 0);
-            SendMessageW(hwnd, WM_POWERBROADCAST, display, None);
-            assert_eq!(count.load(Ordering::SeqCst), 1);
             for (message, code) in [
                 (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK),
                 (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK),
