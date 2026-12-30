@@ -69,12 +69,16 @@ observed on a real system stays open here and *verify* in the design document.
   The selected area reaches a separate consent prompt. Tab reaches each
   field at standard and largest text sizes. Escape and the platform cancel
   shortcut return focus to the opener. Ending the session or changing
-  settings during the metadata check cancels the choice.
+  settings during the metadata check cancels the choice. Review also
+  refuses a changed document, a resize, a missing window and a duplicate
+  window number in the final list.
 - [ ] *Verify* native lists with two synthetic windows per app on macOS,
   Windows and X11. Check owner spelling against exclusions and the original
   shortcut target. Confirm that shared ApplicationFrameHost frames and X11
   clients without a local XRes PID are skipped, and that excluding an X11
-  app by class still works without XRes.
+  app by class still works without XRes. Minimize or hide a window during
+  area selection. Check that Review refuses it and that the exclusion list
+  keeps the app. Repeat on another Space or virtual desktop where supported.
   Close and reopen a window while choosing an area. Check that the chooser
   requires fresh document evidence even if the system reuses a window ID.
 - [x] With synthetic events, the [recording client](../crates/broscribe-app/src/daemon.rs)

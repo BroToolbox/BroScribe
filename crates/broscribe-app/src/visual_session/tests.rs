@@ -56,7 +56,13 @@ fn picker(owner: &CaptureOwner, policy: &CaptureOwner) -> VisualPicker {
     )
 }
 
-struct Windows(Vec<WindowCandidate>);
+struct Windows(std::sync::Mutex<Vec<WindowCandidate>>);
+
+impl VisualPicker {
+    fn filter_windows(self, rows: Vec<WindowCandidate>) -> WindowList {
+        self.test_windows(Arc::new(Windows(rows.into())))
+    }
+}
 
 impl broscribe_platform::WindowInspector for Windows {
     fn windows(&self) -> broscribe_platform::Result<Vec<broscribe_platform::WindowInfo>> {
@@ -64,7 +70,7 @@ impl broscribe_platform::WindowInspector for Windows {
     }
 
     fn document_windows(&self) -> broscribe_platform::Result<Vec<WindowCandidate>> {
-        Ok(self.0.clone())
+        Ok(self.0.lock().unwrap().clone())
     }
 }
 
@@ -182,16 +188,19 @@ fn window_choice_is_an_exact_unexpired_row_and_never_widens_a_crop(cx: &mut Test
             .excluded_apps
             .insert("example.private".to_owned().try_into().unwrap());
         let pid = target().pid;
-        let inspector = Windows(vec![
-            candidate("Example.Slides", pid, 18),
-            candidate("Example.Slides", pid, 17),
-            candidate("Example.Private", 37, 19),
-            candidate("Example.Slides", pid, 20),
-            candidate("Example.Private", 37, 20),
-            candidate("Example.Other", std::process::id(), 21),
-            candidate("bad/id", 81, 22),
-            candidate("Example.Other", 0, 23),
-        ]);
+        let inspector = Windows(
+            vec![
+                candidate("Example.Slides", pid, 18),
+                candidate("Example.Slides", pid, 17),
+                candidate("Example.Private", 37, 19),
+                candidate("Example.Slides", pid, 20),
+                candidate("Example.Private", 37, 20),
+                candidate("Example.Other", std::process::id(), 21),
+                candidate("bad/id", 81, 22),
+                candidate("Example.Other", 0, 23),
+            ]
+            .into(),
+        );
         let task = visual.update(|_, cx| picker.windows(Box::new(inspector), cx));
         let clock = visual.update(|_, cx| cx.background_executor().clone());
         while clock.tick() {}
@@ -516,22 +525,22 @@ fn desktop_interruption_expires_a_live_preview_and_stale_probes(cx: &mut TestApp
     assert!(view.read_with(visual, |v, _| v.panel.is_none() && !v.started));
 
     let old = request(visual);
-    let pending = visual.update(|_, cx| old.probe(cx, || panic!("stale probe ran")));
+    let pending = visual.update(|_, cx| old.probe(cx, |_| panic!("stale probe ran")));
     state.update(visual, |s, _| s.visual_policy.revoke());
     let next = request(visual);
-    let busy = visual.update(|_, cx| next.probe(cx, || panic!("overlapping probe ran")));
+    let busy = visual.update(|_, cx| next.probe(cx, |_| panic!("overlapping probe ran")));
     visual.run_until_parked();
     assert_eq!(futures::executor::block_on(pending), None::<()>);
     assert_eq!(futures::executor::block_on(busy), None::<()>);
-    let stale = visual.update(|_, cx| old.probe(cx, || panic!("expired probe ran")));
-    let retry = visual.update(|_, cx| next.probe(cx, || 1));
+    let stale = visual.update(|_, cx| old.probe(cx, |_| panic!("expired probe ran")));
+    let retry = visual.update(|_, cx| next.probe(cx, |_| 1));
     let clock = visual.update(|_, cx| cx.background_executor().clone());
     while clock.tick() {}
     assert_eq!(futures::executor::block_on(stale), None::<()>);
     assert_eq!(futures::executor::block_on(retry), Some(1));
     // Let enumeration finish, then withhold the list from its caller
     // until the deadline. The list must not arrive with selectable rows.
-    let rows = Windows(vec![candidate("Example.Slides", target().pid, 17)]);
+    let rows = Windows(vec![candidate("Example.Slides", target().pid, 17)].into());
     let delayed = visual.update(|_, cx| next.windows(Box::new(rows), cx));
     while clock.tick() {}
     clock.advance_clock(Duration::from_secs(3));
@@ -629,9 +638,20 @@ impl Render for ChooserHost {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Stable,
+    ExpireOnOpen,
+    ExpireOnReview,
+    SwitchDocument,
+    Resize,
+    Hide,
+    DuplicateId,
+}
+
 fn chooser(
     cx: &mut TestAppContext,
-    expire_during_check: bool,
+    scenario: Scenario,
 ) -> (
     CaptureOwner,
     FocusHandle,
@@ -645,27 +665,51 @@ fn chooser(
         let session = CaptureOwner::new(Purpose::Meeting, cx);
         // Model the preferences watcher expiring the worker token while
         // its corresponding GPUI entity is still alive.
-        let expiry = expire_during_check.then(|| Arc::new(()));
+        let mut expiry = matches!(scenario, Scenario::ExpireOnOpen | Scenario::ExpireOnReview)
+            .then(|| Arc::new(()));
         let picker = VisualPicker::new(
             session.handle(),
             binding(&session, expiry.as_ref().unwrap_or(&session.lifetime)),
             ENABLED.clone(),
         );
-        let list = picker.filter_windows(vec![
-            candidate("Example.Slides", target().pid, 17),
-            candidate("Example.Slides", target().pid, 18),
-        ]);
+        let rows = Arc::new(Windows(
+            vec![
+                candidate("Example.Slides", target().pid, 17),
+                candidate("Example.Slides", target().pid, 18),
+            ]
+            .into(),
+        ));
+        let list = picker.test_windows(rows.clone());
+        let mut opened = false;
         owner = Some(session);
         let view = cx.new(|cx| {
             VisualChooser::new(
                 list,
                 move |row| {
-                    drop(expiry);
-                    Some(Target {
+                    let mut observed = Target {
                         window_id: row.window_id,
                         region: None,
                         ..target()
-                    })
+                    };
+                    if opened {
+                        match scenario {
+                            Scenario::SwitchDocument => observed.incarnation += 1,
+                            Scenario::Resize => observed.width += 1,
+                            Scenario::Hide => rows.0.lock().unwrap().clear(),
+                            Scenario::DuplicateId => {
+                                rows.0
+                                    .lock()
+                                    .unwrap()
+                                    .push(candidate("Other", 82, row.window_id))
+                            }
+                            Scenario::ExpireOnReview => drop(expiry.take()),
+                            _ => {}
+                        }
+                    } else if scenario == Scenario::ExpireOnOpen {
+                        drop(expiry.take());
+                    }
+                    opened = true;
+                    Some(observed)
                 },
                 window,
                 cx,
@@ -691,28 +735,64 @@ fn chooser(
     (owner.unwrap(), opener, events, visual)
 }
 
+fn second_press(visual: &mut VisualTestContext, id: &str, role: Role) {
+    let position = dialog_gate::center(visual, id, role);
+    visual.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position,
+        click_count: 2,
+        modifiers: gpui::Modifiers::none(),
+        first_mouse: false,
+    });
+    visual.simulate_event(gpui::MouseUpEvent {
+        button: gpui::MouseButton::Left,
+        position,
+        click_count: 2,
+        modifiers: gpui::Modifiers::none(),
+    });
+}
+
+#[gpui::test]
+fn chooser_rechecks_the_document_and_list_before_sending_a_review(cx: &mut TestAppContext) {
+    for scenario in [
+        Scenario::SwitchDocument,
+        Scenario::Resize,
+        Scenario::Hide,
+        Scenario::DuplicateId,
+        Scenario::ExpireOnReview,
+    ] {
+        let (_owner, opener, events, visual) = chooser(cx, scenario);
+        assert!(kit::tab_to(visual, "Custom area"));
+        visual.simulate_keystrokes("right");
+        dialog_gate::click(visual, "visual-review", Role::Button);
+        if scenario != Scenario::ExpireOnReview {
+            // The second press on Review can land on Close after a fast failure.
+            second_press(visual, "visual-back", Role::Button);
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("visual-step")),
+                    ("Status", i18n::t(Key::VisualUnavailable, cx)),
+                );
+            });
+            assert!(events.try_recv().is_err());
+            dialog_gate::click(visual, "visual-back", Role::Button);
+        }
+        assert!(events.try_recv().unwrap().is_none());
+        assert!(events.try_recv().is_err());
+        assert!(visual.update(|window, _| opener.is_focused(window)));
+    }
+}
+
 #[gpui::test]
 fn chooser_cannot_widen_bad_input_and_reviews_only_the_displayed_window(cx: &mut TestAppContext) {
-    let (_owner, _, events, visual) = chooser(cx, false);
+    let (_owner, _, events, visual) = chooser(cx, Scenario::Stable);
     // A second press from the row must not widen the area or opt into OCR.
     for (id, role) in [
         ("visual-whole", Role::RadioButton),
         ("visual-ocr", Role::CheckBox),
     ] {
-        let position = dialog_gate::center(visual, id, role);
-        visual.simulate_event(gpui::MouseDownEvent {
-            button: gpui::MouseButton::Left,
-            position,
-            click_count: 2,
-            modifiers: gpui::Modifiers::none(),
-            first_mouse: false,
-        });
-        visual.simulate_event(gpui::MouseUpEvent {
-            button: gpui::MouseButton::Left,
-            position,
-            click_count: 2,
-            modifiers: gpui::Modifiers::none(),
-        });
+        second_press(visual, id, role);
     }
     assert!(kit::tab_to(visual, "Left (px)"));
     visual.simulate_input("2");
@@ -755,7 +835,7 @@ fn chooser_cannot_widen_bad_input_and_reviews_only_the_displayed_window(cx: &mut
 #[gpui::test]
 fn chooser_requires_explicit_whole_window_and_expires_with_the_session(cx: &mut TestAppContext) {
     for cancel in [false, true] {
-        let (owner, _, events, visual) = chooser(cx, false);
+        let (owner, _, events, visual) = chooser(cx, Scenario::Stable);
         assert!(kit::tab_to(visual, "Custom area"));
         visual.simulate_keystrokes("right");
         assert!(kit::tab_to(visual, "Review request"));
@@ -772,14 +852,14 @@ fn chooser_requires_explicit_whole_window_and_expires_with_the_session(cx: &mut 
         }
         assert!(events.try_recv().is_err());
     }
-    let (_owner, _, events, _) = chooser(cx, true);
+    let (_owner, _, events, _) = chooser(cx, Scenario::ExpireOnOpen);
     assert!(events.try_recv().unwrap().is_none());
 }
 
 #[gpui::test]
 fn chooser_reveals_each_area_control_by_keyboard(cx: &mut TestAppContext) {
     cx.update(|cx| cx.bind_keys(crate::menu::key_bindings(cx)));
-    let (_owner, opener, events, visual) = chooser(cx, false);
+    let (_owner, opener, events, visual) = chooser(cx, Scenario::Stable);
     kit::assert_tab_region_at_both_sizes(
         visual,
         "Document area",
@@ -799,7 +879,7 @@ fn chooser_reveals_each_area_control_by_keyboard(cx: &mut TestAppContext) {
     visual.simulate_keystrokes("escape");
     assert!(events.try_recv().unwrap().is_none());
     assert!(visual.update(|window, _| opener.is_focused(window)));
-    let (_owner, opener, events, visual) = chooser(cx, false);
+    let (_owner, opener, events, visual) = chooser(cx, Scenario::Stable);
     assert!(kit::tab_to(visual, "Top (px)"));
     visual.simulate_keystrokes("secondary-.");
     assert!(events.try_recv().unwrap().is_none());

@@ -54,6 +54,7 @@ impl VisualCapture {
 /// callbacks for the previous list even if the same row number is reused.
 pub struct WindowList {
     pub(super) picker: VisualPicker,
+    pub(super) inspector: Arc<dyn WindowInspector>,
     windows: Vec<WindowCandidate>,
 }
 
@@ -65,7 +66,7 @@ pub enum Area {
 
 /// Only this row survives the metadata check. No area has been chosen yet.
 pub(super) struct BoundWindow {
-    picker: VisualPicker,
+    pub(super) picker: VisualPicker,
     pub(super) target: Target,
 }
 
@@ -93,7 +94,7 @@ impl VisualPicker {
     pub(super) fn probe<T: Send + Unpin + 'static>(
         &self,
         cx: &App,
-        inspect: impl FnOnce() -> T + Send + 'static,
+        inspect: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
     ) -> LocalBoxFuture<'static, Option<T>> {
         if !self.active() {
             return Box::pin(std::future::ready(None));
@@ -109,7 +110,8 @@ impl VisualPicker {
         let limit = clock.timer(PROBE_LIMIT);
         let work = cx.background_spawn(async move {
             let _slot = slot;
-            (worker_session.active() && worker_clock.now() < deadline).then(inspect)
+            let current = || worker_session.active() && worker_clock.now() < deadline;
+            current().then(|| inspect(&current))
         });
         // Check the deadline in the consuming task. A separate foreground
         // task can finish in time but leave its result queued behind UI work.
@@ -130,8 +132,10 @@ impl VisualPicker {
     ) -> LocalBoxFuture<'static, broscribe_platform::Result<WindowList>> {
         let filter = self.filter();
         let unavailable = crate::i18n::t(crate::i18n::Key::VisualListUnavailable, cx);
-        let work = self.probe(cx, move || {
-            inspector.document_windows().map(|rows| filter.apply(rows))
+        let inspector = Arc::<dyn WindowInspector>::from(inspector);
+        let source = inspector.clone();
+        let work = self.probe(cx, move |_| {
+            source.document_windows().map(|rows| filter.apply(rows))
         });
         Box::pin(async move {
             let windows = work
@@ -142,6 +146,7 @@ impl VisualPicker {
                 })??;
             Ok(WindowList {
                 picker: self,
+                inspector,
                 windows,
             })
         })
@@ -156,10 +161,11 @@ impl VisualPicker {
     }
 
     #[cfg(test)]
-    pub(super) fn filter_windows(self, rows: Vec<WindowCandidate>) -> WindowList {
-        let windows = self.filter().apply(rows);
+    pub(super) fn test_windows(self, inspector: Arc<dyn WindowInspector>) -> WindowList {
+        let windows = self.filter().apply(inspector.document_windows().unwrap());
         WindowList {
             picker: self,
+            inspector,
             windows,
         }
     }

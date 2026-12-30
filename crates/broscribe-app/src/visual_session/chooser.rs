@@ -1,15 +1,20 @@
 //! One view per picker request. Checking a row may query metadata only.
 //! A completed choice still needs fresh host evidence and separate consent.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use super::{
-    Area, VisualSelection, WindowList, picker::BoundWindow, purpose_label, single_activation,
+    Area, VisualPicker, VisualSelection, WindowList, picker::BoundWindow, purpose_label,
+    single_activation,
 };
 use crate::i18n::{self, Key};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{kit, text_line};
-use broscribe_platform::visual_context::{Purpose, Region, SessionId, Target, WindowCandidate};
+use broscribe_platform::{
+    WindowInspector,
+    visual_context::{Purpose, Region, SessionId, Target, WindowCandidate},
+};
+use futures::future::LocalBoxFuture;
 use gpui::component::input::{InputEvent, InputState};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
@@ -25,7 +30,44 @@ pub enum ChooserEvent {
     Review(Rc<VisualSelection>),
 }
 
-type Inspect = Box<dyn FnOnce(WindowCandidate) -> Option<Target> + Send>;
+type Inspect = Box<dyn FnMut(WindowCandidate) -> Option<Target> + Send>;
+
+// Keep the same metadata source for both checks. A window number can
+// outlive the document or editor that the user chose.
+struct Check {
+    row: WindowCandidate,
+    windows: Arc<dyn WindowInspector>,
+    inspect: Inspect,
+}
+
+impl Check {
+    fn listed(&self) -> bool {
+        let Ok(rows) = self.windows.document_windows() else {
+            return false;
+        };
+        let mut matches = rows
+            .iter()
+            .filter(|row| row.window_id == self.row.window_id);
+        matches.next() == Some(&self.row) && matches.next().is_none()
+    }
+
+    fn run(
+        mut self,
+        picker: &VisualPicker,
+        cx: &App,
+    ) -> LocalBoxFuture<'static, Option<(Self, Target)>> {
+        // Bracket the document probe with fresh, title-free window lists.
+        // All three calls share one slot and a single deadline.
+        let work = picker.probe(cx, move |current| {
+            if !self.listed() || !current() {
+                return None;
+            }
+            let target = (self.inspect)(self.row.clone())?;
+            (current() && self.listed()).then_some((self, target))
+        });
+        Box::pin(async move { work.await.flatten() })
+    }
+}
 
 enum Step {
     Windows(Box<WindowList>, Inspect),
@@ -52,12 +94,13 @@ pub struct VisualChooser {
 impl EventEmitter<ChooserEvent> for VisualChooser {}
 
 impl VisualChooser {
-    /// The inspector runs off the UI loop once, for the selected row only.
+    /// Inspect only the selected row, off the UI loop, on selection and
+    /// again on Review. Each call must independently observe the document.
     /// Return None unless the identity, dimensions and coordinate system are
     /// known. Never acquire document text or pixels to populate this form.
     pub fn new(
         list: WindowList,
-        inspect: impl FnOnce(WindowCandidate) -> Option<Target> + Send + 'static,
+        inspect: impl FnMut(WindowCandidate) -> Option<Target> + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -153,12 +196,16 @@ impl VisualChooser {
             return self.cancel(window, cx);
         };
         self.lease = Some(list.picker.lease.clone());
-        let check = list.picker.probe(cx, move || inspect(row));
+        let check = Check {
+            row,
+            windows: list.inspector.clone(),
+            inspect,
+        }
+        .run(&list.picker, cx);
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = check
                 .await
-                .flatten()
-                .and_then(|target| list.bind(index, target));
+                .and_then(|(check, target)| list.bind(index, target).map(|bound| (bound, check)));
             let _ = this.update_in(cx, |this, window, cx| {
                 if !matches!(this.step, Step::Checking { .. }) {
                     return;
@@ -167,7 +214,9 @@ impl VisualChooser {
                     return this.cancel(window, cx);
                 }
                 this.step = match result {
-                    Some(bound) => Step::Edit(Box::new(Form::new(bound, window, cx))),
+                    Some((bound, check)) => {
+                        Step::Edit(Box::new(Form::new(bound, check, window, cx)))
+                    }
                     None => Step::Failed,
                 };
                 cx.notify();
@@ -189,18 +238,39 @@ impl VisualChooser {
         let Step::Edit(form) = std::mem::replace(&mut self.step, Step::Failed) else {
             unreachable!()
         };
-        let event = form
-            .bound
-            .select(shown.0, shown.1)
-            .map_or(ChooserEvent::Cancelled, |choice| {
-                ChooserEvent::Review(Rc::new(choice))
+        self.safe.focus(window, cx);
+        let Form { bound, check, .. } = *form;
+        let work = check.run(&bound.picker, cx);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !matches!(this.step, Step::Checking { .. }) {
+                    return;
+                }
+                if !this.current(window) {
+                    return this.cancel(window, cx);
+                }
+                // Compare the entire original target before applying the
+                // displayed crop. Never adapt coordinates to a new document.
+                if !result.is_some_and(|(_, current)| current == bound.target) {
+                    this.step = Step::Failed;
+                    cx.notify();
+                    return;
+                }
+                let Some(choice) = bound.select(shown.0, shown.1) else {
+                    return this.cancel(window, cx);
+                };
+                this.finish(ChooserEvent::Review(Rc::new(choice)), window, cx);
             });
-        self.finish(event, window, cx);
+        });
+        self.step = Step::Checking { _task: task };
+        cx.notify();
     }
 }
 
 struct Form {
     bound: BoundWindow,
+    check: Check,
     whole: bool,
     ocr: bool,
     fields: [Entity<InputState>; 4],
@@ -208,7 +278,12 @@ struct Form {
 }
 
 impl Form {
-    fn new(bound: BoundWindow, window: &mut Window, cx: &mut Context<VisualChooser>) -> Self {
+    fn new(
+        bound: BoundWindow,
+        check: Check,
+        window: &mut Window,
+        cx: &mut Context<VisualChooser>,
+    ) -> Self {
         let fields = ["0", "0", "", ""].map(|initial| {
             cx.new(|cx| {
                 let mut field = InputState::new(window, cx).default_value(initial);
@@ -225,6 +300,7 @@ impl Form {
         });
         Self {
             bound,
+            check,
             whole: false,
             ocr: false,
             fields,
@@ -361,8 +437,8 @@ impl Form {
     }
 }
 
-// A fast metadata check can put this control under the second press of
-// a double-click on a window. Leave double-click selection in fields alone.
+// A double-click can land on a new control when a row opens the form
+// or Review gives way to Cancel or Close. Keep text selection in fields.
 fn single_press(control: impl IntoElement) -> impl IntoElement {
     div()
         .w_full()
@@ -480,7 +556,7 @@ impl Render for VisualChooser {
                             .child(body),
                     ),
             )
-            .child(footer)
+            .child(single_press(footer))
             .into_any_element()
     }
 }
