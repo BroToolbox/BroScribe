@@ -152,11 +152,21 @@ fn visible(request: &Request, _: Method) -> Option<Observation> {
     })
 }
 
-fn ready(reader: &mut ContextReader, scope: &Scope) {
+fn expect_preview(reader: &mut ContextReader, scope: &Scope, expected: Option<(Method, &str)>) {
     let end = Instant::now() + MAX_AGE;
-    while matches!(reader.preview(live(scope)), Preview::Pending) {
-        assert!(Instant::now() < end);
-        std::thread::sleep(Duration::from_millis(1));
+    loop {
+        let actual = match reader.preview(live(scope)) {
+            Preview::Pending => {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            Preview::Ready(method, value) => Some((method, value)),
+            Preview::Inactive => None,
+            Preview::Empty => panic!("unexpected empty preview"),
+        };
+        assert_eq!(actual, expected);
+        return;
     }
 }
 
@@ -224,11 +234,7 @@ fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
     ] {
         assert!(!reader.start(&scope, denied, probe(&scope)));
         assert!(reader.start(&scope, allowed, probe(&scope)));
-        ready(&mut reader, &scope);
-        assert!(matches!(
-            reader.preview(allowed),
-            Preview::Ready(Accessibility, "slide")
-        ));
+        expect_preview(&mut reader, &scope, Some((Accessibility, "slide")));
         assert!(matches!(reader.preview(denied), Preview::Inactive));
         assert!(matches!(reader.preview(allowed), Preview::Inactive));
     }
@@ -287,8 +293,7 @@ fn owner_ids_block_both_purposes_and_revoke_the_preview_until_fresh_consent() {
         };
         assert!(!reader.start(&scope, denied, probe(&scope)));
         assert!(reader.start(&scope, allowed, probe(&scope)));
-        ready(&mut reader, &scope);
-        assert!(matches!(reader.preview(allowed), Preview::Ready(..)));
+        expect_preview(&mut reader, &scope, Some((Accessibility, "slide")));
         assert!(matches!(reader.preview(denied), Preview::Inactive));
         assert!(matches!(reader.preview(allowed), Preview::Inactive));
         let mut other = scope;
@@ -369,8 +374,7 @@ fn a_covered_crop_stops_each_method_even_when_the_reader_reports_success() {
         })
         .unwrap();
         assert!(reader.start(&scope, live(&scope), clear_for(&scope, clear_checks)));
-        ready(&mut reader, &scope);
-        assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
+        expect_preview(&mut reader, &scope, None);
         // The cover arrives before or after accessibility, then before
         // or after local OCR. No fallback or result may survive it.
         assert_eq!(
@@ -378,6 +382,90 @@ fn a_covered_crop_stops_each_method_even_when_the_reader_reports_success() {
             [Accessibility, LocalOcr][..clear_checks.div_ceil(2)]
         );
     }
+}
+
+#[test]
+fn a_cover_after_acquisition_blocks_the_queued_preview_without_reading_again() {
+    let owner = Arc::new(());
+    let scope = selection(&owner);
+    for (method, checks) in [(Accessibility, 2), (LocalOcr, 4)] {
+        let (sent, reads) = mpsc::channel();
+        let mut reader = ContextReader::new(FakeLocalTextReader {
+            inspect: visible,
+            read: move |_: &Request, attempt| {
+                sent.send(attempt).unwrap();
+                Some(if attempt == method { "slide" } else { "" }.into())
+            },
+        })
+        .unwrap();
+        // All the checks bracketing the actual reads succeed. The next
+        // check sees a covered crop, despite unchanged host evidence.
+        assert!(reader.start(&scope, live(&scope), clear_for(&scope, checks)));
+        expect_preview(&mut reader, &scope, None);
+        assert_eq!(
+            reads.try_iter().collect::<Vec<_>>(),
+            [Accessibility, LocalOcr][..checks / 2]
+        );
+    }
+}
+
+#[test]
+fn protected_content_detected_only_at_ocr_delivery_ends_the_grant() {
+    let owner = Arc::new(());
+    let scope = selection(&owner);
+    let mut checks = 0;
+    let (sent, inspected) = mpsc::channel();
+    let mut reader = ContextReader::new(FakeLocalTextReader {
+        inspect: move |request: &Request, method| {
+            sent.send(method).unwrap();
+            let mut observed = visible(request, method)?;
+            if method == LocalOcr {
+                checks += 1;
+                observed.protected = checks > 2;
+            }
+            Some(observed)
+        },
+        read: |_: &Request, method| Some(if method == Accessibility { "" } else { "slide" }.into()),
+    })
+    .unwrap();
+    assert!(reader.start(&scope, live(&scope), probe(&scope)));
+    expect_preview(&mut reader, &scope, None);
+    assert_eq!(
+        inspected.try_iter().collect::<Vec<_>>(),
+        [Accessibility, Accessibility, LocalOcr, LocalOcr, LocalOcr]
+    );
+}
+
+#[test]
+fn showing_a_dictation_preview_again_checks_for_missed_edits_without_another_read() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let owner = Arc::new(());
+    let mut scope = selection(&owner);
+    scope.purpose = Purpose::Dictation;
+    scope.target.editor = Some(crate::FocusedControl::new(1u32));
+    let valid = Arc::new(AtomicBool::new(true));
+    let current = valid.clone();
+    scope.session = SessionId::new(Arc::downgrade(&owner), Arc::downgrade(&owner), move || {
+        current.load(Ordering::SeqCst)
+    });
+    let (sent, reads) = mpsc::channel();
+    let mut reader = ContextReader::new(FakeLocalTextReader {
+        inspect: visible,
+        read: move |_: &Request, method| {
+            sent.send(method).unwrap();
+            Some("word".into())
+        },
+    })
+    .unwrap();
+    assert!(reader.start(&scope, live(&scope), probe(&scope)));
+    expect_preview(&mut reader, &scope, Some((Accessibility, "word")));
+    expect_preview(&mut reader, &scope, Some((Accessibility, "word")));
+    valid.store(false, Ordering::SeqCst);
+    expect_preview(&mut reader, &scope, None);
+    valid.store(true, Ordering::SeqCst);
+    assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
+    assert_eq!(reads.try_iter().collect::<Vec<_>>(), [Accessibility]);
 }
 
 #[test]
@@ -466,11 +554,7 @@ fn stalled_reader_cannot_reuse_a_grant_or_accumulate_observations() {
     assert!(reader.start(&scope, live(&scope), probe(&scope)));
     assert!(matches!(reader.preview(live(&scope)), Preview::Pending));
     resume.send(()).unwrap();
-    ready(&mut reader, &scope);
-    assert!(matches!(
-        reader.preview(live(&scope)),
-        Preview::Ready(Accessibility, "new")
-    ));
+    expect_preview(&mut reader, &scope, Some((Accessibility, "new")));
     assert_eq!(
         calls.try_iter().collect::<Vec<_>>(),
         [("test".into(), Accessibility)]
@@ -501,11 +585,16 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
         };
         assert!(!reader.start(&scope, other_only, probe(&scope)));
         assert!(reader.start(&scope, live(&scope), probe(&scope)));
-        ready(&mut reader, &scope);
+        expect_preview(&mut reader, &scope, Some((Accessibility, "word")));
         assert!(!reader.refresh(live(&scope)));
+        let Read::Complete(_, first) = reader.active.as_ref().unwrap().read else {
+            panic!()
+        };
+        expect_preview(&mut reader, &scope, Some((Accessibility, "word")));
         let Read::Complete(_, at) = &mut reader.active.as_mut().unwrap().read else {
             panic!()
         };
+        assert_eq!(first, *at);
         *at -= MIN_INTERVAL;
         assert_eq!(reader.refresh(live(&scope)), purpose == Purpose::Meeting);
     }
@@ -522,6 +611,45 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
         reader.preview(live(&selection(&owner))),
         Preview::Inactive
     ));
+}
+
+#[test]
+fn a_timely_read_does_not_extend_the_deadline_or_make_a_late_approval_valid() {
+    let owner = Arc::new(());
+    let scope = selection(&owner);
+    let mut reader = ContextReader::new(FakeLocalTextReader {
+        inspect: visible,
+        read: |_: &Request, _| Some("slide".into()),
+    })
+    .unwrap();
+    for late_approval in [true, false] {
+        assert!(reader.start(&scope, live(&scope), probe(&scope)));
+        // Simulate a reply that spent a second waiting for the UI.
+        let (reply, result) = mpsc::sync_channel(1);
+        reply
+            .send(Some(Text {
+                method: Accessibility,
+                value: "slide".into(),
+            }))
+            .unwrap();
+        let deadline = Instant::now() + MAX_AGE - Duration::from_secs(1);
+        reader.active.as_mut().unwrap().read = Read::Pending(result, deadline);
+        assert!(matches!(reader.preview(live(&scope)), Preview::Pending));
+        let Read::Checking(p) = &mut reader.active.as_mut().unwrap().read else {
+            panic!("queued text needs a new check");
+        };
+        assert_eq!(p.deadline, deadline);
+        let (approval, checked) = mpsc::sync_channel(1);
+        p.checked = checked;
+        let now = Instant::now();
+        if late_approval {
+            approval.send(now - MAX_HANDOFF).unwrap();
+        } else {
+            p.deadline = now;
+            approval.send(now).unwrap();
+        }
+        assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
+    }
 }
 
 #[test]
@@ -557,8 +685,7 @@ fn a_settings_edit_during_inspection_or_acquisition_prevents_reads_and_replies()
             })
             .unwrap();
             assert!(reader.start(&scope, live(&scope), probe(&scope)));
-            ready(&mut reader, &scope);
-            assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
+            expect_preview(&mut reader, &scope, None);
             let count = usize::from(changed == LocalOcr) + usize::from(!before);
             assert_eq!(
                 calls.try_iter().collect::<Vec<_>>(),
@@ -605,4 +732,49 @@ fn ending_capture_or_policy_during_a_read_prevents_ocr_before_ui_cleanup() {
         assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
         assert!(!reader.start(&scope, live(&scope), probe(&scope)));
     }
+}
+
+#[test]
+fn denying_host_evidence_invalidates_the_worker_before_discarding_its_job() {
+    // Observe the generation exactly when revoke clears the queued request.
+    struct AtDiscard(Weak<()>, mpsc::Sender<usize>);
+    impl Drop for AtDiscard {
+        fn drop(&mut self) {
+            let _ = self.1.send(self.0.strong_count());
+        }
+    }
+
+    let owner = Arc::new(());
+    let scope = selection(&owner);
+    let (observed, counts) = mpsc::channel();
+    for refresh in [true, false] {
+        let queue = Arc::new(Mutex::new(None));
+        let (wake, _pending) = mpsc::sync_channel(1);
+        let mut reader = ContextReader {
+            active: None,
+            next: Arc::downgrade(&queue),
+            wake,
+        };
+        assert!(reader.start(&scope, live(&scope), probe(&scope)));
+        {
+            let mut slot = queue.lock().unwrap();
+            let request = &mut slot.as_mut().unwrap().request;
+            let order = AtDiscard(request.grant.clone(), observed.clone());
+            request.scope.session.settings = Arc::new(move || {
+                let _ = &order;
+                true
+            });
+        }
+        let denied = Live {
+            paused: true,
+            ..live(&scope)
+        };
+        if refresh {
+            assert!(!reader.refresh(denied));
+        } else {
+            assert!(matches!(reader.preview(denied), Preview::Inactive));
+        }
+        assert!(queue.lock().unwrap().is_none());
+    }
+    assert_eq!(counts.try_iter().collect::<Vec<_>>(), [0, 0]);
 }

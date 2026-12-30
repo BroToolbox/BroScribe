@@ -494,6 +494,13 @@ fn losing_the_indicator_ends_access_even_if_it_returns(cx: &mut TestAppContext) 
         offer(&view, &handle, visual);
         dialog_gate::click(visual, "visual-change", Role::Button);
         expect_text(&view, scope, visual);
+        // Start another presentation. Neither the old text nor a queued
+        // approval may reappear when visibility returns.
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(matches!(v.poll(live(scope), window, cx), Preview::Pending));
+            })
+        });
         match loss {
             "minimize" => {
                 visual.simulate_visibility_change(WindowVisibility::Hidden);
