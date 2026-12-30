@@ -83,6 +83,8 @@ impl VisualCapture {
 pub struct VisualPicker {
     session: SessionId,
     ends: [gpui::WeakEntity<()>; 2],
+    lease: Rc<Subscription>,
+    probes: picker::Probes,
     profile: String,
     purpose: Purpose,
     editor: Option<picker::Editor>,
@@ -92,13 +94,14 @@ pub struct VisualPicker {
 impl VisualPicker {
     fn new(
         capture: VisualCapture,
-        policy: Weak<()>,
-        end: gpui::WeakEntity<()>,
+        binding: policy::Binding,
         requests: VisualContextRequests,
     ) -> Self {
         Self {
-            session: SessionId::new(capture.lifetime, policy),
-            ends: [capture.end, end],
+            session: SessionId::new(capture.lifetime, binding.token),
+            ends: [capture.end, binding.end],
+            lease: binding.lease,
+            probes: binding.probes,
             profile: capture.profile,
             purpose: capture.purpose,
             editor: capture.editor,
@@ -193,7 +196,7 @@ pub struct VisualSession {
     reader: ContextReader,
     owner: WindowId,
     panel: Option<Panel>,
-    ends: Option<[Subscription; 2]>,
+    ends: Option<([Subscription; 2], Rc<Subscription>)>,
     started: bool,
     _visibility: Subscription,
     _closed: Subscription,
@@ -249,18 +252,21 @@ impl VisualSession {
         else {
             return false;
         };
-        self.ends = Some([capture, policy].map(|end| {
-            let session = picker.session.clone();
-            cx.observe_release_in(&end, window, move |this, _, window, cx| {
-                if this
-                    .panel
-                    .as_ref()
-                    .is_some_and(|p| p.scope.session == session)
-                {
-                    this.revoke(window, cx);
-                }
-            })
-        }));
+        self.ends = Some((
+            [capture, policy].map(|end| {
+                let session = picker.session.clone();
+                cx.observe_release_in(&end, window, move |this, _, window, cx| {
+                    if this
+                        .panel
+                        .as_ref()
+                        .is_some_and(|p| p.scope.session == session)
+                    {
+                        this.revoke(window, cx);
+                    }
+                })
+            }),
+            picker.lease.clone(),
+        ));
         self.show(selected.clone(), Phase::Asking, window, cx);
         true
     }

@@ -43,6 +43,9 @@ pub struct VisualChooser {
     root: FocusHandle,
     safe: FocusHandle,
     step: Step,
+    // Preserve the unavailable message when a failed check consumes the
+    // list. Closing the chooser still releases this request.
+    lease: Option<Rc<Subscription>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -99,6 +102,7 @@ impl VisualChooser {
             root: cx.focus_handle(),
             safe,
             step,
+            lease: None,
             _subscriptions: subscriptions,
         }
     }
@@ -129,6 +133,7 @@ impl VisualChooser {
     fn close(&mut self, event: ChooserEvent, cx: &mut Context<Self>) {
         if !matches!(self.step, Step::Closed) {
             self.step = Step::Closed;
+            self.lease = None;
             cx.emit(event);
             cx.notify();
         }
@@ -144,12 +149,16 @@ impl VisualChooser {
             return;
         };
         self.safe.focus(window, cx);
-        let check = cx.background_spawn(async move {
-            let row = list.entries().get(index)?.clone();
-            list.bind(index, inspect(row)?)
-        });
+        let Some(row) = list.entries().get(index).cloned() else {
+            return self.cancel(window, cx);
+        };
+        self.lease = Some(list.picker.lease.clone());
+        let check = list.picker.probe(cx, move || inspect(row));
         let task = cx.spawn_in(window, async move |this, cx| {
-            let result = check.await;
+            let result = check
+                .await
+                .flatten()
+                .and_then(|target| list.bind(index, target));
             let _ = this.update_in(cx, |this, window, cx| {
                 if !matches!(this.step, Step::Checking { .. }) {
                     return;

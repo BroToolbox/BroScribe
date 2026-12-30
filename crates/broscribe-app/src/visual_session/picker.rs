@@ -1,20 +1,30 @@
 //! Window choices are hints only. The host must independently observe the
 //! chosen window and document before consent and on every subsequent read.
 
-use broscribe_core::config::VisualAppId;
+use std::{sync::Arc, time::Duration};
+
+use broscribe_core::config::{VisualAppId, VisualContextRequests};
 use broscribe_platform::{
     FocusedControl, TargetApp, WindowInspector,
     visual_context::{Region, WindowCandidate},
 };
-use gpui::{App, AppContext as _, Task};
+use futures::future::{Either, LocalBoxFuture, select};
+use gpui::{App, AppContext as _};
 
 use super::{Purpose, Scope, Target, VisualCapture, VisualPicker};
 
 pub(super) struct Editor {
+    window: EditorWindow,
+    control: FocusedControl,
+}
+
+// Enumeration needs the window identity only. Keep the native control
+// handle with the picker even if a platform call never returns.
+#[derive(Clone)]
+struct EditorWindow {
     pid: u32,
     window_id: u64,
     bundle_id: Option<String>,
-    control: FocusedControl,
 }
 
 impl VisualCapture {
@@ -29,9 +39,11 @@ impl VisualCapture {
             return None;
         }
         self.editor = Some(Editor {
-            pid: target.pid,
-            window_id: target.window_id.filter(|id| *id != 0)?,
-            bundle_id: target.bundle_id.clone(),
+            window: EditorWindow {
+                pid: target.pid,
+                window_id: target.window_id.filter(|id| *id != 0)?,
+                bundle_id: target.bundle_id.clone(),
+            },
             control: target.control.clone()?,
         });
         Some(self)
@@ -70,7 +82,97 @@ impl VisualSelection {
     }
 }
 
+/// A replacement request shares the same slot. Dropping its task cannot
+/// free a slot still held by a blocking platform call.
+#[derive(Clone, Default)]
+pub(super) struct Probes(Arc<futures::lock::Mutex<()>>);
+
+const PROBE_LIMIT: Duration = Duration::from_secs(3);
+
 impl VisualPicker {
+    pub(super) fn probe<T: Send + Unpin + 'static>(
+        &self,
+        cx: &App,
+        inspect: impl FnOnce() -> T + Send + 'static,
+    ) -> LocalBoxFuture<'static, Option<T>> {
+        if !self.active() {
+            return Box::pin(std::future::ready(None));
+        }
+        let Some(slot) = self.probes.0.try_lock_owned() else {
+            return Box::pin(std::future::ready(None));
+        };
+        let session = self.session.clone();
+        let worker_session = session.clone();
+        let clock = cx.background_executor().clone();
+        let worker_clock = clock.clone();
+        let deadline = clock.now() + PROBE_LIMIT;
+        let limit = clock.timer(PROBE_LIMIT);
+        let work = cx.background_spawn(async move {
+            let _slot = slot;
+            (worker_session.active() && worker_clock.now() < deadline).then(inspect)
+        });
+        // Check the deadline in the consuming task. A separate foreground
+        // task can finish in time but leave its result queued behind UI work.
+        Box::pin(async move {
+            match select(work, limit).await {
+                Either::Left((result, _)) if session.active() && clock.now() < deadline => result,
+                _ => None,
+            }
+        })
+    }
+
+    /// Enumerate off the UI thread after the session and settings checks.
+    /// No fallback to meeting detection, which may collect titles.
+    pub fn windows(
+        self,
+        inspector: Box<dyn WindowInspector>,
+        cx: &App,
+    ) -> LocalBoxFuture<'static, broscribe_platform::Result<WindowList>> {
+        let filter = self.filter();
+        let unavailable = crate::i18n::t(crate::i18n::Key::VisualListUnavailable, cx);
+        let work = self.probe(cx, move || {
+            inspector.document_windows().map(|rows| filter.apply(rows))
+        });
+        Box::pin(async move {
+            let windows = work
+                .await
+                .ok_or_else(|| broscribe_platform::Error::Service {
+                    code: "window_list_unavailable",
+                    message: unavailable.into(),
+                })??;
+            Ok(WindowList {
+                picker: self,
+                windows,
+            })
+        })
+    }
+
+    fn filter(&self) -> Filter {
+        Filter {
+            purpose: self.purpose,
+            requests: self.requests.clone(),
+            editor: self.editor.as_ref().map(|editor| editor.window.clone()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn filter_windows(self, rows: Vec<WindowCandidate>) -> WindowList {
+        let windows = self.filter().apply(rows);
+        WindowList {
+            picker: self,
+            windows,
+        }
+    }
+}
+
+// Keep the lease on the UI loop. A hung inspector must never retain it.
+struct Filter {
+    purpose: Purpose,
+    requests: VisualContextRequests,
+    editor: Option<EditorWindow>,
+}
+
+impl Filter {
     fn accepts(&self, window: &WindowCandidate) -> bool {
         if window.pid == 0
             || window.pid == std::process::id()
@@ -95,24 +197,7 @@ impl VisualPicker {
         }
     }
 
-    /// Enumerate off the UI thread after the session and settings checks.
-    /// No fallback to meeting detection, which may collect titles.
-    pub fn windows(
-        self,
-        inspector: Box<dyn WindowInspector>,
-        cx: &App,
-    ) -> Task<broscribe_platform::Result<WindowList>> {
-        cx.background_spawn(async move {
-            let windows = if self.active() {
-                inspector.document_windows()?
-            } else {
-                Vec::new()
-            };
-            Ok(self.filter_windows(windows))
-        })
-    }
-
-    pub(super) fn filter_windows(self, mut windows: Vec<WindowCandidate>) -> WindowList {
+    fn apply(&self, mut windows: Vec<WindowCandidate>) -> Vec<WindowCandidate> {
         // An ambiguous native ID cannot distinguish two rows. Reject both,
         // including a disagreement about an excluded owner.
         windows.sort_unstable_by_key(|w| w.window_id);
@@ -125,10 +210,7 @@ impl VisualPicker {
             }
         }
         unique.sort_by(|a, b| a.app_id.cmp(&b.app_id));
-        WindowList {
-            picker: self,
-            windows: unique,
-        }
+        unique
     }
 }
 

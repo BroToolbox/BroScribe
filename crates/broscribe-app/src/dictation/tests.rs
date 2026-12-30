@@ -788,7 +788,12 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
         config.dictation.hold_literal = true;
     });
     let watcher = broscribe_platform::fakes::FakeLibraryWatcher::default();
-    state.update(cx, |s, cx| s.attach_watcher(&watcher, cx).unwrap());
+    state.update(cx, |s, cx| {
+        s.attach_watcher(&watcher, cx).unwrap();
+        s.visual_policy.set_desktop(Some(Box::new(
+            broscribe_platform::fakes::FakeDesktopInterruptions::default(),
+        )));
+    });
     let ctl = &fakes.controller;
     let capture = |cx: &mut TestAppContext| {
         ctl.read_with(cx, |c, _| c.session().and_then(Session::visual_capture))

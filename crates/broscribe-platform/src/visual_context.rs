@@ -10,6 +10,20 @@ const MAX_AGE: Duration = Duration::from_secs(3);
 const MIN_INTERVAL: Duration = Duration::from_secs(2);
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 
+/// Cancellation hints only. Receiving no notification never proves the
+/// desktop is unlocked, the target visible or the session still current.
+pub trait DesktopInterruptions {
+    /// Subscribe on the UI loop. The callback can run on any thread,
+    /// including during registration or after removal.
+    fn subscribe(
+        &self,
+        interrupt: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn DesktopSubscription>>;
+}
+
+/// Drop on the UI loop to stop observing the desktop.
+pub trait DesktopSubscription {}
+
 /// Only for the user-initiated exclusion picker. This list cannot establish
 /// the identity of a document or grant permission to read one.
 pub fn open_app_ids(

@@ -42,6 +42,15 @@ pub use instance::NativeInstanceChannel;
 pub struct NativePlatform;
 
 impl NativePlatform {
+    /// No notification source means the document picker stays unavailable.
+    pub fn desktop_interruptions()
+    -> Option<Box<dyn broscribe_platform::visual_context::DesktopInterruptions>> {
+        #[cfg(target_os = "macos")]
+        return Some(Box::new(imp::MacDesktopInterruptions));
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
     /// Selects the platform's title style for fixed notification copy.
     pub fn notification_title(mac: &str, other: &str) -> String {
         if Self::host_platform() == HostPlatform::MacOs {
