@@ -663,7 +663,11 @@ pub(crate) struct DictationFakes {
 /// A synthetic app in front, as a shortcut would find it.
 pub(crate) fn fake_target() -> broscribe_platform::TargetApp {
     broscribe_platform::TargetApp {
-        pid: 4242,
+        pid: if std::process::id() == 4242 {
+            4243
+        } else {
+            4242
+        },
         bundle_id: Some("org.example.notes".into()),
         window_id: Some(7),
         control: Some(broscribe_platform::FocusedControl::new(1_u32)),

@@ -11,11 +11,11 @@ use broscribe_platform::{
 use futures::{FutureExt, executor::block_on};
 use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
-use x11rb::protocol::{Event, res, xtest};
+use x11rb::protocol::{Event, xtest};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::desktop::{has_x11_display, is_wayland};
+use crate::desktop::{has_x11_display, is_wayland, local_pid};
 use crate::dictation_policy::{
     CONTROL_L, Field, Focus, MAX_CLIPBOARD_BYTES, RETURN, TransferTiming, delivery_state, latin1,
 };
@@ -103,32 +103,6 @@ fn input_focus(conn: &RustConnection) -> Result<u32> {
         .reply()
         .map_err(error)?
         .focus)
-}
-
-// Key delivery and selection receipts need the server's local client PID.
-// A client-supplied property is only a hint for password detection.
-fn local_pid(conn: &RustConnection, root: u32, window: u32) -> Option<u32> {
-    if window <= 1 || window == root {
-        return None;
-    }
-    let mask = res::ClientIdMask::LOCAL_CLIENT_PID;
-    let reply = res::query_client_ids(
-        conn,
-        &[res::ClientIdSpec {
-            client: window,
-            mask,
-        }],
-    )
-    .ok()?
-    .reply()
-    .ok()?;
-    reply.ids.iter().find_map(|id| {
-        id.spec
-            .mask
-            .contains(mask)
-            .then(|| id.value.first().copied().filter(|&pid| pid != 0))
-            .flatten()
-    })
 }
 
 fn declared_pid(conn: &RustConnection, at: Atoms, root: u32, mut window: u32) -> Option<u32> {

@@ -785,6 +785,7 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
         quiet(config);
         config.library = Some(dir.path().join("lib"));
         config.visual_context.dictation = true;
+        config.dictation.hold_literal = true;
     });
     let watcher = broscribe_platform::fakes::FakeLibraryWatcher::default();
     state.update(cx, |s, cx| s.attach_watcher(&watcher, cx).unwrap());
@@ -816,12 +817,25 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
     for (origin, signal) in [
         (Origin::Test, Some(0)),
         (Origin::Temporary(state.entity_id()), Some(0)),
+        (Origin::Shortcut(HotkeyKind::Hold), Some(0)),
         (shortcut, None),
         (shortcut, Some(u64::MAX)),
     ] {
         begin(origin, signal, cx);
         assert!(capture(cx).is_none());
         ctl.update(cx, |c, cx| c.cancel(cx));
+    }
+    for invalidate in [
+        (|app: &mut TargetApp| app.secure_input = true) as fn(&mut TargetApp),
+        |app| app.pid = std::process::id(),
+        |app| app.window_id = None,
+        |app| app.control = None,
+    ] {
+        invalidate(&mut fakes.output.target.lock().unwrap());
+        begin(shortcut, Some(0), cx);
+        assert!(capture(cx).is_none());
+        ctl.update(cx, |c, cx| c.cancel(cx));
+        *fakes.output.target.lock().unwrap() = crate::test_support::fake_target();
     }
     for end in ["finish", "cancel", "processing", "disconnect"] {
         let id = begin(shortcut, Some(0), cx);

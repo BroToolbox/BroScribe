@@ -28,6 +28,15 @@ pub enum Purpose {
     Meeting,
 }
 
+/// A window to show in a picker. Never sufficient evidence for reading.
+/// Neither native window numbers nor process IDs identify an incarnation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WindowCandidate {
+    pub app_id: String,
+    pub pid: u32,
+    pub window_id: u64,
+}
+
 /// Window-relative native pixels. No coordinates on the desktop.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Region {
@@ -46,6 +55,8 @@ pub struct Target {
     pub app_id: String,
     pub pid: u32,
     pub window_id: u64,
+    /// Only for dictation. Re-observe the original field at each check.
+    pub editor: Option<crate::FocusedControl>,
     pub incarnation: u64,
     pub width: u32,
     pub height: u32,
@@ -91,10 +102,13 @@ pub struct Scope {
 }
 
 impl Scope {
-    fn valid(&self) -> bool {
+    /// Structural checks only. Still require live consent, permissions and
+    /// independent native observations before reading or using a preview.
+    pub fn valid(&self) -> bool {
         let t = &self.target;
         self.session.active()
             && !self.profile.trim().is_empty()
+            && (self.purpose == Purpose::Dictation) == t.editor.is_some()
             && t.pid != 0
             && t.window_id != 0
             && t.incarnation != 0

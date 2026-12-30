@@ -12,6 +12,7 @@ fn selection(owner: &Arc<()>) -> Scope {
             app_id: "Example.Slides".into(),
             pid: 7,
             window_id: 11,
+            editor: None,
             incarnation: 1,
             width: 800,
             height: 600,
@@ -176,10 +177,10 @@ fn owner_ids_block_both_purposes_and_revoke_the_preview_until_fresh_consent() {
     })
     .unwrap();
     for purpose in [Purpose::Dictation, Purpose::Meeting] {
-        let scope = Scope {
-            purpose,
-            ..selection(&owner)
-        };
+        let mut scope = selection(&owner);
+        scope.purpose = purpose;
+        scope.target.editor =
+            (purpose == Purpose::Dictation).then(|| crate::FocusedControl::new(1u32));
         let allowed = live(&scope);
         let denied = Live {
             requests: &blocked,
@@ -222,6 +223,7 @@ fn recheck_before_and_after_each_method_never_widen_or_overread() {
         |s| s.isolated = false,
         |s| s.protected = true,
         |s| s.target.incarnation += 1,
+        |s| s.target.editor = Some(crate::FocusedControl::new(2u32)),
         |s| s.target.app_id.make_ascii_lowercase(),
         |s| s.target.window_id += 1,
         |s| s.target.region = None,
@@ -354,10 +356,10 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
     })
     .unwrap();
     for purpose in [Purpose::Dictation, Purpose::Meeting] {
-        let scope = Scope {
-            purpose,
-            ..selection(&owner)
-        };
+        let mut scope = selection(&owner);
+        scope.purpose = purpose;
+        scope.target.editor =
+            (purpose == Purpose::Dictation).then(|| crate::FocusedControl::new(1u32));
         let other_requests = VisualContextRequests {
             dictation: purpose == Purpose::Meeting,
             meetings: purpose == Purpose::Dictation,
