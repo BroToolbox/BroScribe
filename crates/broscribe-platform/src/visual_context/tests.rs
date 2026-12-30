@@ -2,12 +2,12 @@ use super::*;
 use crate::fakes::FakeLocalTextReader;
 use Method::{Accessibility, LocalOcr};
 
-fn selection() -> Scope {
+fn selection(owner: &Arc<()>) -> Scope {
     Scope {
         purpose: Purpose::Meeting,
         allow_local_ocr: true,
         profile: "test".into(),
-        session: "session-a".into(),
+        session: SessionId::new(owner),
         target: Target {
             app_id: "Example.Slides".into(),
             pid: 7,
@@ -62,9 +62,11 @@ fn ready(reader: &mut ContextReader, scope: &Scope) {
 
 #[test]
 fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
-    let scope = selection();
+    let owner = Arc::new(());
+    let scope = selection(&owner);
+    let other = Arc::new(());
     let changed = Scope {
-        session: "session-b".into(),
+        session: SessionId::new(&other),
         ..scope.clone()
     };
     let allowed = live(&scope);
@@ -132,10 +134,10 @@ fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
     }
     let ax_only = Scope {
         allow_local_ocr: false,
-        ..selection()
+        ..selection(&owner)
     };
     assert!(reader.start(&ax_only, live(&ax_only)));
-    let mut bad = selection();
+    let mut bad = selection(&owner);
     for x in [201, u32::MAX] {
         bad.target.region.as_mut().unwrap().x = x;
         assert!(!reader.start(&bad, live(&bad)));
@@ -144,6 +146,7 @@ fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
 
 #[test]
 fn owner_ids_block_both_purposes_and_revoke_the_preview_until_fresh_consent() {
+    let owner = Arc::new(());
     use crate::{WindowInfo, fakes::FakeWindowInspector};
     let inspector = FakeWindowInspector {
         windows: [
@@ -175,7 +178,7 @@ fn owner_ids_block_both_purposes_and_revoke_the_preview_until_fresh_consent() {
     for purpose in [Purpose::Dictation, Purpose::Meeting] {
         let scope = Scope {
             purpose,
-            ..selection()
+            ..selection(&owner)
         };
         let allowed = live(&scope);
         let denied = Live {
@@ -204,9 +207,10 @@ fn owner_ids_block_both_purposes_and_revoke_the_preview_until_fresh_consent() {
 
 #[test]
 fn recheck_before_and_after_each_method_never_widen_or_overread() {
+    let owner = Arc::new(());
     let generation = Arc::new(());
     let request = Request {
-        scope: selection(),
+        scope: selection(&owner),
         deadline: Instant::now() + MAX_AGE,
         grant: Arc::downgrade(&generation),
     };
@@ -248,9 +252,10 @@ fn recheck_before_and_after_each_method_never_widen_or_overread() {
 
 #[test]
 fn ocr_requires_consent_and_a_successful_empty_read() {
+    let owner = Arc::new(());
     let generation = Arc::new(());
     let mut request = Request {
-        scope: selection(),
+        scope: selection(&owner),
         deadline: Instant::now() + MAX_AGE,
         grant: Arc::downgrade(&generation),
     };
@@ -298,6 +303,7 @@ fn ocr_requires_consent_and_a_successful_empty_read() {
 
 #[test]
 fn stalled_reader_cannot_reuse_a_grant_or_accumulate_observations() {
+    let owner = Arc::new(());
     let (entered, calls) = mpsc::channel();
     let (resume, wait) = mpsc::channel();
     let mut first = true;
@@ -313,7 +319,7 @@ fn stalled_reader_cannot_reuse_a_grant_or_accumulate_observations() {
         },
     })
     .unwrap();
-    let scope = selection();
+    let scope = selection(&owner);
     assert!(reader.start(&scope, live(&scope)));
     assert_eq!(
         calls.recv_timeout(MAX_AGE).unwrap(),
@@ -341,6 +347,7 @@ fn stalled_reader_cannot_reuse_a_grant_or_accumulate_observations() {
 
 #[test]
 fn one_shot_dictation_throttled_meetings_and_late_results() {
+    let owner = Arc::new(());
     let mut reader = ContextReader::new(FakeLocalTextReader {
         inspect: visible,
         read: |_: &Request, _| Some("word".into()),
@@ -349,7 +356,7 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
     for purpose in [Purpose::Dictation, Purpose::Meeting] {
         let scope = Scope {
             purpose,
-            ..selection()
+            ..selection(&owner)
         };
         let other_requests = VisualContextRequests {
             dictation: purpose == Purpose::Meeting,
@@ -380,7 +387,37 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
         .unwrap();
     reader.active.as_mut().unwrap().read = Read::Pending(result, Instant::now());
     assert!(matches!(
-        reader.preview(live(&selection())),
+        reader.preview(live(&selection(&owner))),
         Preview::Inactive
     ));
+}
+
+#[test]
+fn ending_capture_during_a_read_prevents_ocr_and_reuse_before_ui_cleanup() {
+    let owner = Arc::new(());
+    let scope = selection(&owner);
+    let mut capture = Some(owner);
+    let (observed, calls) = mpsc::channel();
+    let mut reader = ContextReader::new(FakeLocalTextReader {
+        inspect: visible,
+        read: move |request: &Request, method| {
+            drop(capture.take());
+            observed.send((method, request.current())).unwrap();
+            Some(String::new())
+        },
+    })
+    .unwrap();
+    assert!(reader.start(&scope, live(&scope)));
+    // Let the worker finish before polling. A UI poll would independently
+    // revoke the grant and could hide an unwanted second read.
+    let Read::Pending(result, _) = &reader.active.as_ref().unwrap().read else {
+        panic!("expected an outstanding read")
+    };
+    assert!(result.recv_timeout(MAX_AGE).unwrap().is_none());
+    assert_eq!(
+        calls.try_iter().collect::<Vec<_>>(),
+        [(Accessibility, false)]
+    );
+    assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
+    assert!(!reader.start(&scope, live(&scope)));
 }

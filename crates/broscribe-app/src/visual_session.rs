@@ -1,18 +1,78 @@
 //! Consent and controls for a single on-screen selection. No native document
 //! adapter is installed yet. Participant readers never enter this path.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
-use broscribe_platform::visual_context::{ContextReader, Live, Preview, Purpose, Scope};
+use broscribe_platform::visual_context::{
+    ContextReader, Live, Preview, Purpose, Scope, SessionId, Target,
+};
 use gpui::base::ElementExt as _;
 use gpui::{
-    App, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Render, Role, Styled as _, Subscription, Window, WindowId, div,
+    App, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, Role, Styled as _, Subscription, Window,
+    WindowId, div,
 };
 
 use crate::i18n::{self, Key};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{kit, text_line};
+
+/// Owned only by the recording or dictation controller. Dropping this
+/// invalidates worker requests immediately, even before GPUI delivers the
+/// release callback that clears the panel and returns keyboard focus.
+pub(crate) struct CaptureOwner {
+    lifetime: Arc<()>,
+    end: Entity<()>,
+    profile: gpui::EntityId,
+    purpose: Purpose,
+}
+
+impl CaptureOwner {
+    pub(crate) fn new<T: 'static>(purpose: Purpose, cx: &mut Context<T>) -> Self {
+        Self {
+            lifetime: Arc::new(()),
+            end: cx.new(|_| ()),
+            // Each controller is tied to one app profile. Do not send a
+            // data directory or a recording ID to a document adapter.
+            profile: cx.entity_id(),
+            purpose,
+        }
+    }
+
+    pub(crate) fn handle(&self) -> VisualCapture {
+        VisualCapture {
+            session: SessionId::new(&self.lifetime),
+            end: self.end.downgrade(),
+            profile: self.profile.to_string(),
+            purpose: self.purpose,
+        }
+    }
+}
+
+/// Obtain this weak handle when opening the picker. Keep it through the
+/// selection, so a delayed result cannot move to a new capture.
+pub struct VisualCapture {
+    session: SessionId,
+    end: gpui::WeakEntity<()>,
+    profile: String,
+    purpose: Purpose,
+}
+
+impl VisualCapture {
+    pub fn active(&self) -> bool {
+        self.session.active()
+    }
+
+    pub fn select(&self, target: Target, allow_local_ocr: bool) -> Scope {
+        Scope {
+            session: self.session.clone(),
+            profile: self.profile.clone(),
+            purpose: self.purpose,
+            target,
+            allow_local_ocr,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -76,6 +136,7 @@ pub struct VisualSession {
     reader: ContextReader,
     owner: WindowId,
     panel: Option<Panel>,
+    capture_end: Option<Subscription>,
     started: bool,
     _visibility: Subscription,
     _closed: Subscription,
@@ -91,6 +152,7 @@ impl VisualSession {
             reader,
             owner,
             panel: None,
+            capture_end: None,
             started: false,
             _visibility: cx.observe_window_visibility(window, |this, visibility, window, cx| {
                 if !visibility.is_visible() {
@@ -108,6 +170,7 @@ impl VisualSession {
     /// The selection comes from the user's picker. Never start a read here.
     pub fn offer(
         &mut self,
+        capture: &VisualCapture,
         selected: &Scope,
         live: Live<'_>,
         window: &mut Window,
@@ -116,10 +179,28 @@ impl VisualSession {
         self.revoke(window, cx);
         if window.window_handle().window_id() != self.owner
             || !window.is_visible()
+            || capture.session != selected.session
+            || capture.profile != selected.profile
+            || capture.purpose != selected.purpose
             || !live.may_offer(selected)
         {
             return false;
         }
+        let Some(end) = capture.end.upgrade() else {
+            return false;
+        };
+        let session = capture.session.clone();
+        self.capture_end = Some(
+            cx.observe_release_in(&end, window, move |this, _, window, cx| {
+                if this
+                    .panel
+                    .as_ref()
+                    .is_some_and(|p| p.scope.session == session)
+                {
+                    this.revoke(window, cx);
+                }
+            }),
+        );
         self.show(selected.clone(), Phase::Asking, window, cx);
         true
     }
@@ -153,6 +234,7 @@ impl VisualSession {
 
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.reader.revoke();
+        self.capture_end = None;
         self.started = false;
         if self.panel.take().is_some() {
             cx.notify();
@@ -170,7 +252,10 @@ impl VisualSession {
         if &panel.safe != presented {
             return;
         }
-        if window.window_handle().window_id() != self.owner || !panel.shown(window) {
+        if !panel.scope.session.active()
+            || window.window_handle().window_id() != self.owner
+            || !panel.shown(window)
+        {
             self.revoke(window, cx);
             return;
         }
@@ -217,6 +302,7 @@ impl VisualSession {
             panel.restore(window, cx);
             self.started = false;
             self.panel = None;
+            self.capture_end = None;
             cx.notify();
         }
         preview
@@ -352,20 +438,24 @@ impl Render for VisualSession {
                     .text_role(TextRole::Body),
             )
             .on_children_prepainted(move |bounds, window, cx| lines(&bounds, window, cx));
+        let escape_id = panel.safe.clone();
+        let cancel_id = panel.safe.clone();
         kit::card(&panel.safe, cx)
             .key_context("VisualSession")
             .w_full()
             .min_w_0()
             .flex_none()
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                    this.revoke(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                        this.dismiss(&escape_id, window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_action(
-                cx.listener(|this, _: &gpui::base::actions::Cancel, window, cx| {
-                    this.revoke(window, cx);
+                cx.listener(move |this, _: &gpui::base::actions::Cancel, window, cx| {
+                    this.dismiss(&cancel_id, window, cx);
                     cx.stop_propagation();
                 }),
             )

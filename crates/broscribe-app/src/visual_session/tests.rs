@@ -5,30 +5,32 @@ use broscribe_platform::{
     fakes::FakeLocalTextReader,
     visual_context::{Method, Observation, Region, Request, Target},
 };
-use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, WindowVisibility};
+use gpui::{TestAppContext, VisualTestContext, WindowVisibility};
 use std::time::{Duration, Instant};
 
-fn selection() -> Scope {
-    Scope {
-        session: "synthetic-session".into(),
-        profile: "synthetic-profile".into(),
-        purpose: Purpose::Meeting,
-        allow_local_ocr: true,
-        target: Target {
-            app_id: "Example.Slides".into(),
-            pid: 73,
-            window_id: 17,
-            incarnation: 2,
-            width: 800,
-            height: 600,
-            region: Some(Region {
-                x: 20,
-                y: 30,
-                width: 400,
-                height: 300,
-            }),
-        },
+fn target() -> Target {
+    Target {
+        app_id: "Example.Slides".into(),
+        pid: 73,
+        window_id: 17,
+        incarnation: 2,
+        width: 800,
+        height: 600,
+        region: Some(Region {
+            x: 20,
+            y: 30,
+            width: 400,
+            height: 300,
+        }),
     }
+}
+
+fn capture(
+    view: &Entity<VisualSession>,
+    purpose: Purpose,
+    visual: &mut VisualTestContext,
+) -> CaptureOwner {
+    view.update(visual, |_, cx| CaptureOwner::new(purpose, cx))
 }
 
 fn live(scope: &Scope) -> Live<'_> {
@@ -69,12 +71,14 @@ fn controls(cx: &mut TestAppContext) -> (Entity<VisualSession>, &mut VisualTestC
 
 fn offer(
     view: &Entity<VisualSession>,
+    capture: &VisualCapture,
     scope: &Scope,
     visual: &mut VisualTestContext,
 ) -> FocusHandle {
     let handle = visual.update(|window, cx| {
         view.update(cx, |this, cx| {
             assert!(this.offer(
+                capture,
                 scope,
                 Live {
                     indicator: None,
@@ -116,8 +120,10 @@ fn expect_text(view: &Entity<VisualSession>, scope: &Scope, visual: &mut VisualT
 #[gpui::test]
 fn keyboard_consent_pause_and_revoke_show_the_exact_selection(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
-    let scope = selection();
-    let cancel = offer(&view, &scope, visual);
+    let owner = capture(&view, Purpose::Meeting, visual);
+    let handle = owner.handle();
+    let scope = handle.select(target(), true);
+    let cancel = offer(&view, &handle, &scope, visual);
     assert_inactive(&view, live(&scope), visual);
     visual.update(|window, cx| {
         assert!(cancel.is_focused(window));
@@ -128,7 +134,7 @@ fn keyboard_consent_pause_and_revoke_show_the_exact_selection(cx: &mut TestAppCo
         ));
         assert!(labels.contains(&i18n::t(Key::VisualMeeting, cx)));
         assert!(labels.contains(&i18n::t(Key::VisualOcr, cx)));
-        assert!(labels.iter().all(|s| !s.contains("synthetic-")));
+        assert!(labels.iter().all(|s| !s.contains(scope.profile.as_str())));
     });
     assert!(kit::tab_to(visual, "Allow access"));
     focus_harness::press(visual, "enter");
@@ -146,12 +152,12 @@ fn keyboard_consent_pause_and_revoke_show_the_exact_selection(cx: &mut TestAppCo
     let modifiers = gpui::Modifiers::none();
     use gpui::MouseButton::{Left, Right};
     // macOS may report a Control-modified release as a single right click.
-    for (button, click_count) in [(Left, 2), (Right, 1), (Left, 1)] {
+    for (down, button, click_count) in [(2, Left, 2), (1, Right, 1), (2, Left, 1), (1, Left, 2)] {
         visual.simulate_event(gpui::MouseDownEvent {
             button: Left,
             position,
             modifiers,
-            click_count: 2,
+            click_count: down,
             first_mouse: false,
         });
         visual.simulate_event(gpui::MouseUpEvent {
@@ -172,13 +178,19 @@ fn keyboard_consent_pause_and_revoke_show_the_exact_selection(cx: &mut TestAppCo
 #[gpui::test]
 fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
-    let mut scope = selection();
-    scope.purpose = Purpose::Dictation;
-    scope.target.region = None;
-    scope.allow_local_ocr = false;
+    let owner = capture(&view, Purpose::Dictation, visual);
+    let handle = owner.handle();
+    let scope = handle.select(
+        Target {
+            region: None,
+            ..target()
+        },
+        false,
+    );
     visual.update(|window, cx| {
         view.update(cx, |v, cx| {
             assert!(!v.offer(
+                &handle,
                 &scope,
                 Live {
                     excluded: true,
@@ -190,15 +202,16 @@ fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut Te
             assert!(v.panel.is_none());
         })
     });
-    let stale = offer(&view, &scope, visual);
+    let stale = offer(&view, &handle, &scope, visual);
     let position = dialog_gate::center(visual, "visual-stop", Role::Button);
     let modifiers = gpui::Modifiers::none();
     let button = gpui::MouseButton::Left;
     visual.simulate_mouse_down(position, button, modifiers);
     visual.update(|window, cx| {
         view.update(cx, |v, cx| {
-            assert!(v.offer(&scope, live(&scope), window, cx))
+            assert!(v.offer(&handle, &scope, live(&scope), window, cx))
         });
+        stale.dispatch_action(&gpui::base::actions::Cancel, window, cx);
         // Release over the old Cancel button before GPUI draws its replacement.
         window.dispatch_event(
             gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
@@ -224,7 +237,7 @@ fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut Te
             ..live(&scope)
         },
     ] {
-        offer(&view, &scope, visual);
+        offer(&view, &handle, &scope, visual);
         dialog_gate::click(visual, "visual-change", Role::Button);
         assert_inactive(&view, invalid, visual);
         assert_inactive(&view, live(&scope), visual);
@@ -235,11 +248,13 @@ fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut Te
 fn cancel_shortcuts_return_focus_to_the_opener(cx: &mut TestAppContext) {
     cx.update(|cx| cx.bind_keys(crate::menu::key_bindings(cx)));
     let (view, visual) = controls(cx);
-    let scope = selection();
+    let owner = capture(&view, Purpose::Meeting, visual);
+    let handle = owner.handle();
+    let scope = handle.select(target(), true);
     assert!(kit::tab_to(visual, focus_harness::OUTSIDE));
     let opener = visual.update(|window, cx| window.focused(cx).unwrap());
     for key in ["secondary-.", "escape"] {
-        offer(&view, &scope, visual);
+        offer(&view, &handle, &scope, visual);
         dialog_gate::click(visual, "visual-change", Role::Button);
         expect_text(&view, &scope, visual);
         visual.simulate_keystrokes(key);
@@ -255,8 +270,10 @@ fn cancel_shortcuts_return_focus_to_the_opener(cx: &mut TestAppContext) {
 #[gpui::test]
 fn polling_before_paint_waits_for_the_indicator(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
-    let scope = selection();
-    let presented = offer(&view, &scope, visual);
+    let owner = capture(&view, Purpose::Meeting, visual);
+    let handle = owner.handle();
+    let scope = handle.select(target(), true);
+    let presented = offer(&view, &handle, &scope, visual);
     visual.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.advance(&presented, window, cx);
@@ -281,10 +298,12 @@ fn polling_before_paint_waits_for_the_indicator(cx: &mut TestAppContext) {
 #[gpui::test]
 fn losing_the_indicator_ends_access_even_if_it_returns(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
-    let scope = selection();
+    let owner = capture(&view, Purpose::Meeting, visual);
+    let handle = owner.handle();
+    let scope = handle.select(target(), true);
     visual.simulate_scale_factor_change(1.5);
     for loss in ["minimize", "clip", "close"] {
-        offer(&view, &scope, visual);
+        offer(&view, &handle, &scope, visual);
         dialog_gate::click(visual, "visual-change", Role::Button);
         expect_text(&view, &scope, visual);
         match loss {
@@ -306,4 +325,52 @@ fn losing_the_indicator_ends_access_even_if_it_returns(cx: &mut TestAppContext) 
             "{loss}"
         );
     }
+}
+
+#[gpui::test]
+fn ending_capture_clears_the_preview_and_invalidates_the_picker(cx: &mut TestAppContext) {
+    let (view, visual) = controls(cx);
+    let owner = capture(&view, Purpose::Meeting, visual);
+    let handle = owner.handle();
+    let scope = handle.select(target(), true);
+    assert!(kit::tab_to(visual, focus_harness::OUTSIDE));
+    let opener = visual.update(|window, cx| window.focused(cx).unwrap());
+    offer(&view, &handle, &scope, visual);
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    expect_text(&view, &scope, visual);
+    // Controller transitions take place in a GPUI update. The weak
+    // session expires even before GPUI can deliver the release callback.
+    visual.update(|_, _| {
+        drop(owner);
+        assert!(!handle.active());
+    });
+    assert!(view.read_with(visual, |v, _| v.panel.is_none() && !v.started));
+    assert!(visual.update(|window, _| opener.is_focused(window)));
+
+    let resumed = capture(&view, Purpose::Meeting, visual);
+    let current = resumed.handle();
+    let fresh = current.select(target(), true);
+    let another = capture(&view, Purpose::Meeting, visual);
+    visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            assert!(!v.offer(&handle, &scope, live(&scope), window, cx));
+            // Same profile and purpose, both still active. Only their
+            // capture identities distinguish these two requests.
+            assert!(!v.offer(&another.handle(), &fresh, live(&fresh), window, cx));
+            for other in [
+                Scope {
+                    purpose: Purpose::Dictation,
+                    ..fresh.clone()
+                },
+                Scope {
+                    profile: "other".into(),
+                    ..fresh.clone()
+                },
+            ] {
+                assert!(!v.offer(&current, &other, live(&other), window, cx));
+            }
+        })
+    });
+    offer(&view, &current, &fresh, visual);
+    assert_inactive(&view, live(&fresh), visual);
 }

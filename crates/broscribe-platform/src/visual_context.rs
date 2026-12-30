@@ -53,20 +53,44 @@ pub struct Target {
     pub region: Option<Region>,
 }
 
+/// A capture owner holds the only strong reference for one uninterrupted
+/// recording interval. Neither the UI nor a stalled adapter can extend it.
+/// A resumed capture gets a different identity even with the same IPC ID.
+#[derive(Clone)]
+pub struct SessionId(Weak<()>);
+
+impl SessionId {
+    pub fn new(owner: &Arc<()>) -> Self {
+        Self(Arc::downgrade(owner))
+    }
+
+    pub fn active(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+impl PartialEq for SessionId {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for SessionId {}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Scope {
     pub purpose: Purpose,
     /// Include in the consent and indicator. False forbids pixel access.
     pub allow_local_ocr: bool,
     pub profile: String,
-    pub session: String,
+    pub session: SessionId,
     pub target: Target,
 }
 
 impl Scope {
     fn valid(&self) -> bool {
         let t = &self.target;
-        !self.session.trim().is_empty()
+        self.session.active()
             && !self.profile.trim().is_empty()
             && t.pid != 0
             && t.window_id != 0
@@ -153,7 +177,9 @@ impl Request {
     }
 
     pub fn current(&self) -> bool {
-        self.grant.strong_count() != 0 && Instant::now() < self.deadline
+        self.scope.session.active()
+            && self.grant.strong_count() != 0
+            && Instant::now() < self.deadline
     }
 }
 
