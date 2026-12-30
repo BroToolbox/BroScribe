@@ -101,8 +101,11 @@ pub struct Live<'a> {
 }
 
 impl Live<'_> {
-    fn allows(self, scope: &Scope) -> bool {
-        self.accessibility_permission
+    /// A consent prompt may precede the active indicator. This check alone
+    /// never authorizes reading, including when a prompt was shown earlier.
+    pub fn may_offer(self, scope: &Scope) -> bool {
+        scope.valid()
+            && self.accessibility_permission
             && (!scope.allow_local_ocr || self.local_ocr_permission)
             && !self.excluded
             && VisualAppId::parse(&scope.target.app_id)
@@ -113,7 +116,10 @@ impl Live<'_> {
                 Purpose::Meeting => self.requests.meetings,
             }
             && self.current == Some(scope)
-            && self.indicator == Some(scope)
+    }
+
+    fn allows(self, scope: &Scope) -> bool {
+        self.may_offer(scope) && self.indicator == Some(scope)
     }
 }
 
@@ -265,7 +271,7 @@ impl ContextReader {
     /// An explicit user action. A failed replacement also revokes the old grant.
     pub fn start(&mut self, selected: &Scope, live: Live<'_>) -> bool {
         self.revoke();
-        if !selected.valid() || !live.allows(selected) {
+        if !live.allows(selected) {
             return false;
         }
         let generation = Arc::new(());

@@ -54,6 +54,10 @@ observed on a real system stays open here and *verify* in the design document.
   cover scope and indicator changes, app exclusions, revocation, protected fields, local OCR
   consent, stalled reads, expired replies and refresh limits. No native
   document reader is active in the app.
+- [x] [GPUI session tests](../crates/broscribe-app/src/visual_session/tests.rs)
+  exercise the consent panel with synthetic selections. Check the accessible
+  scope, keyboard and pointer actions, fresh consent after pause, stale
+  actions and loss of the indicator. Native session wiring remains pending.
 - [ ] *Verify* open-app identifiers with synthetic windows on macOS, Windows
   and X11. Check that the picker skips titles, that two windows with the
   same identifier have one entry and that saved exclusions are editable

@@ -1,0 +1,383 @@
+//! Consent and controls for a single on-screen selection. No native document
+//! adapter is installed yet. Participant readers never enter this path.
+
+use std::{cell::Cell, rc::Rc};
+
+use broscribe_platform::visual_context::{ContextReader, Live, Preview, Purpose, Scope};
+use gpui::base::ElementExt as _;
+use gpui::{
+    App, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Render, Role, Styled as _, Subscription, Window, WindowId, div,
+};
+
+use crate::i18n::{self, Key};
+use crate::ui::type_scale::{TextRole, TextRoleExt as _};
+use crate::ui::{kit, text_line};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Asking,
+    Allowed,
+    Paused,
+}
+
+// A double tap on Review can finish over the new Allow button. On macOS,
+// pressing Control mid-click can also change the button and reset the count
+// on release. Check both events before accepting a new permission.
+fn single_activation(event: &gpui::ClickEvent) -> bool {
+    event.standard_click()
+        && event.click_count() == 1
+        && !matches!(event, gpui::ClickEvent::Mouse(click) if click.down.click_count != 1)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Waiting,
+    Visible,
+    Clipped,
+}
+
+struct Panel {
+    scope: Scope,
+    phase: Phase,
+    // Each presentation gets its own focus handle and element namespace.
+    // Replacing a request with an identical one invalidates old button events.
+    safe: FocusHandle,
+    action: FocusHandle,
+    opener: Option<gpui::WeakFocusHandle>,
+    layout: Rc<Cell<Layout>>,
+}
+
+impl Panel {
+    fn shown(&self, window: &Window) -> bool {
+        window.is_visible()
+            && self.layout.get() == Layout::Visible
+            && self.safe.is_rendered(window)
+            && self.action.is_rendered(window)
+    }
+
+    fn restore(&self, window: &mut Window, cx: &mut App) {
+        if (self.safe.is_focused(window) || self.action.is_focused(window))
+            && let Some(opener) = self
+                .opener
+                .as_ref()
+                .and_then(gpui::WeakFocusHandle::upgrade)
+            && opener.is_rendered(window)
+        {
+            opener.focus(window, cx);
+        }
+    }
+}
+
+/// Keep one reader across requests. The host must revoke synchronously on
+/// unmount, session, focus, permission, document or policy changes, even if
+/// the original target returns before the next poll.
+pub struct VisualSession {
+    reader: ContextReader,
+    owner: WindowId,
+    panel: Option<Panel>,
+    started: bool,
+    _visibility: Subscription,
+    _closed: Subscription,
+}
+
+impl VisualSession {
+    pub fn new(mut reader: ContextReader, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // A transferred worker must never bring a grant with it.
+        reader.revoke();
+        let owner = window.window_handle().window_id();
+        let weak = cx.weak_entity();
+        Self {
+            reader,
+            owner,
+            panel: None,
+            started: false,
+            _visibility: cx.observe_window_visibility(window, |this, visibility, window, cx| {
+                if !visibility.is_visible() {
+                    this.revoke(window, cx);
+                }
+            }),
+            _closed: cx.on_window_closed(move |cx, id| {
+                if id == owner {
+                    let _ = weak.update(cx, |this, cx| this.clear(cx));
+                }
+            }),
+        }
+    }
+
+    /// The selection comes from the user's picker. Never start a read here.
+    pub fn offer(
+        &mut self,
+        selected: &Scope,
+        live: Live<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.revoke(window, cx);
+        if window.window_handle().window_id() != self.owner
+            || !window.is_visible()
+            || !live.may_offer(selected)
+        {
+            return false;
+        }
+        self.show(selected.clone(), Phase::Asking, window, cx);
+        true
+    }
+
+    fn show(&mut self, scope: Scope, phase: Phase, window: &mut Window, cx: &mut Context<Self>) {
+        let opener = match self.panel.take() {
+            Some(panel) => panel.opener,
+            None => window.focused(cx).map(|handle| handle.downgrade()),
+        };
+        let safe = cx.focus_handle().tab_stop(true);
+        safe.focus(window, cx);
+        self.panel = Some(Panel {
+            scope,
+            phase,
+            safe,
+            action: cx.focus_handle().tab_stop(true),
+            opener,
+            layout: Rc::new(Cell::new(Layout::Waiting)),
+        });
+        cx.notify();
+    }
+
+    pub fn revoke(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = &self.panel
+            && window.window_handle().window_id() == self.owner
+        {
+            panel.restore(window, cx);
+        }
+        self.clear(cx);
+    }
+
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.reader.revoke();
+        self.started = false;
+        if self.panel.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn dismiss(&mut self, presented: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.as_ref().is_some_and(|p| &p.safe == presented) {
+            self.revoke(window, cx);
+        }
+    }
+
+    fn advance(&mut self, presented: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &self.panel else { return };
+        if &panel.safe != presented {
+            return;
+        }
+        if window.window_handle().window_id() != self.owner || !panel.shown(window) {
+            self.revoke(window, cx);
+            return;
+        }
+        let next = match panel.phase {
+            Phase::Asking => Phase::Allowed,
+            Phase::Allowed => Phase::Paused,
+            Phase::Paused => Phase::Asking,
+        };
+        self.reader.revoke();
+        self.started = false;
+        self.show(panel.scope.clone(), next, window, cx);
+    }
+
+    /// Call on the owner loop with newly sampled evidence. Before first paint
+    /// no read is possible. Losing an already presented indicator ends access.
+    /// The host must independently verify accessibility and lack of occlusion.
+    pub fn poll(
+        &mut self,
+        live: Live<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Preview<'_> {
+        let Some(panel) = &self.panel else {
+            return Preview::Inactive;
+        };
+        if window.window_handle().window_id() != self.owner
+            || !window.is_visible()
+            || !live.may_offer(&panel.scope)
+            || (panel.layout.get() != Layout::Waiting && !panel.shown(window))
+        {
+            self.revoke(window, cx);
+            return Preview::Inactive;
+        }
+        if panel.layout.get() == Layout::Waiting || panel.phase != Phase::Allowed {
+            return Preview::Inactive;
+        }
+        if !self.started {
+            self.started = self.reader.start(&panel.scope, live);
+        } else if panel.scope.purpose == Purpose::Meeting {
+            self.reader.refresh(live);
+        }
+        let preview = self.reader.preview(live);
+        if matches!(preview, Preview::Inactive) {
+            panel.restore(window, cx);
+            self.started = false;
+            self.panel = None;
+            cx.notify();
+        }
+        preview
+    }
+}
+
+impl Render for VisualSession {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(panel) = &self.panel else {
+            return div().into_any_element();
+        };
+        if window.window_handle().window_id() != self.owner {
+            return div().into_any_element();
+        }
+        let scope = &panel.scope;
+        let target = &scope.target;
+        let area = if let Some(region) = target.region {
+            i18n::fmt(
+                Key::VisualRegion,
+                &[
+                    ("x", &region.x.to_string()),
+                    ("y", &region.y.to_string()),
+                    ("width", &region.width.to_string()),
+                    ("height", &region.height.to_string()),
+                ],
+                cx,
+            )
+        } else {
+            i18n::t(Key::VisualWholeWindow, cx).to_owned()
+        };
+        let source = i18n::fmt(
+            Key::VisualSource,
+            &[
+                ("app", &target.app_id),
+                ("window", &target.window_id.to_string()),
+                ("area", &area),
+            ],
+            cx,
+        );
+        let purpose = match scope.purpose {
+            Purpose::Dictation => Key::VisualDictation,
+            Purpose::Meeting => Key::VisualMeeting,
+        };
+        let method = if scope.allow_local_ocr {
+            Key::VisualOcr
+        } else {
+            Key::VisualAccessibility
+        };
+        let (status, safe, action) = match panel.phase {
+            Phase::Asking => (Key::VisualAsk, Key::CommonCancel, Key::VisualAllow),
+            Phase::Allowed => (Key::VisualAllowed, Key::VisualRevoke, Key::VisualPause),
+            Phase::Paused => (Key::VisualPaused, Key::CommonClose, Key::VisualReview),
+        };
+        let stop = panel.safe.clone();
+        let cancel = kit::button(
+            "visual-stop",
+            i18n::t(safe, cx),
+            true,
+            cx,
+            move |this, window, cx| {
+                this.dismiss(&stop, window, cx);
+            },
+        )
+        .track_focus(&panel.safe);
+        let presented = panel.safe.clone();
+        let asking = panel.phase == Phase::Asking;
+        let change = kit::Button::new("visual-change")
+            .label(i18n::t(action, cx))
+            .track_focus(&panel.action)
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    if !asking || single_activation(event) {
+                        this.advance(&presented, window, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            );
+        let layout = panel.layout.clone();
+        let weak = cx.weak_entity();
+        let id = panel.safe.clone();
+        // Compare edges directly. Reconstructing widths from the intersection
+        // loses precision at fractional scales. Latch even transient clipping.
+        let check = move |bounds: &[Bounds<Pixels>], window: &Window, cx: &mut App| {
+            if layout.get() == Layout::Clipped {
+                return;
+            }
+            let visible = window
+                .fully_visible_bounds()
+                .intersect(&window.content_mask().bounds);
+            if bounds.iter().all(|b| {
+                !b.is_empty()
+                    && b.left() >= visible.left()
+                    && b.right() <= visible.right()
+                    && b.top() >= visible.top()
+                    && b.bottom() <= visible.bottom()
+            }) {
+                layout.set(Layout::Visible);
+                return;
+            }
+            layout.set(Layout::Clipped);
+            let weak = weak.clone();
+            let id = id.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| this.dismiss(&id, window, cx));
+            });
+        };
+        let buttons = check.clone();
+        let lines = check.clone();
+        let disclosure = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .flex_none()
+            .gap_2()
+            .child(
+                text_line("visual-status", Role::Status, i18n::t(status, cx))
+                    .min_w_0()
+                    .text_role(TextRole::Label),
+            )
+            .child(
+                text_line("visual-purpose", Role::Label, i18n::t(purpose, cx))
+                    .min_w_0()
+                    .text_role(TextRole::Body),
+            )
+            .child(
+                text_line("visual-source", Role::Label, source)
+                    .min_w_0()
+                    .text_role(TextRole::Body),
+            )
+            .child(
+                text_line("visual-method", Role::Label, i18n::t(method, cx))
+                    .min_w_0()
+                    .text_role(TextRole::Body),
+            )
+            .on_children_prepainted(move |bounds, window, cx| lines(&bounds, window, cx));
+        kit::card(&panel.safe, cx)
+            .key_context("VisualSession")
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    this.revoke(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &gpui::base::actions::Cancel, window, cx| {
+                    this.revoke(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(disclosure)
+            .child(
+                kit::confirm_actions(cancel, change, cx)
+                    .on_children_prepainted(move |bounds, window, cx| buttons(&bounds, window, cx)),
+            )
+            .on_prepaint(move |bounds, window, cx| check(&[bounds], window, cx))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests;

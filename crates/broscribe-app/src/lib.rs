@@ -26,4 +26,5 @@ pub(crate) mod test_support;
 pub mod ui;
 pub mod ui_state;
 pub mod views;
+pub mod visual_session;
 pub mod watch;
