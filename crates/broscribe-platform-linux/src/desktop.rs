@@ -1,9 +1,9 @@
-use broscribe_platform::visual_context::WindowCandidate;
-use broscribe_platform::{Error, Result, WindowInfo, WindowInspector};
+use broscribe_platform::visual_context::{DocumentArea, WindowCandidate};
+use broscribe_platform::{AxRect, Error, Result, WindowInfo, WindowInspector};
 use x11rb::connection::Connection;
 use x11rb::cookie::Cookie;
-use x11rb::protocol::res;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, GetPropertyReply, MapState, WindowClass};
+use x11rb::protocol::{randr, res};
 use x11rb::rust_connection::RustConnection;
 
 #[derive(Default)]
@@ -185,7 +185,217 @@ fn client_apps(documents: bool) -> Result<Vec<(u32, String, Option<u32>)>> {
         .collect())
 }
 
+fn desktop(conn: &RustConnection, window: u32, name: &[u8]) -> Option<u32> {
+    let atom = conn.intern_atom(true, name).ok()?.reply().ok()?.atom;
+    if atom == x11rb::NONE {
+        return None;
+    }
+    let reply = conn
+        .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.type_ != u32::from(AtomEnum::CARDINAL) || reply.bytes_after != 0 {
+        return None;
+    }
+    reply.value32()?.next()
+}
+
+// Inspect siblings, including override-redirect popups missing from the
+// window manager's client list. Bounds here are relative to the parent.
+fn siblings_clear(conn: &RustConnection, above: &[u32], crop: AxRect) -> Option<()> {
+    let requests = above
+        .iter()
+        .map(|&id| {
+            Some((
+                conn.get_window_attributes(id).ok()?,
+                conn.get_geometry(id).ok()?,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    for (attributes, bounds) in requests {
+        let attrs = attributes.reply().ok()?;
+        if attrs.map_state != MapState::VIEWABLE || attrs.class == WindowClass::INPUT_ONLY {
+            continue;
+        }
+        let g = bounds.reply().ok()?;
+        let border = f64::from(g.border_width);
+        if !crop.disjoint(AxRect {
+            x: f64::from(g.x),
+            y: f64::from(g.y),
+            width: f64::from(g.width) + 2. * border,
+            height: f64::from(g.height) + 2. * border,
+        }) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+// Translate the client to the parent's coordinates. If an ancestor
+// clips any edge, it isn't safe to assume the client is fully displayed.
+fn in_parent(frame: AxRect, client: Option<AxRect>) -> Option<AxRect> {
+    let rect = match client {
+        Some(r) => AxRect {
+            x: frame.x + r.x,
+            y: frame.y + r.y,
+            ..r
+        },
+        None => frame,
+    };
+    frame.contains_rect(rect).then_some(rect)
+}
+
+// A logical RandR monitor can have no output, span several displays,
+// or describe the whole panning area. Check the active scanout instead.
+// Only accept an untransformed viewport at the same configuration.
+fn fixed_viewport(
+    id: randr::Crtc,
+    info: &randr::GetCrtcInfoReply,
+    output: &randr::GetOutputInfoReply,
+    pan: &randr::GetPanningReply,
+    transform: x11rb::protocol::render::Transform,
+) -> bool {
+    const ONE: i32 = 1 << 16; // Render uses signed 16.16 fixed point.
+    let m = transform;
+    info.mode != x11rb::NONE
+        && info.outputs.len() == 1
+        && output.status == randr::SetConfig::SUCCESS
+        && output.timestamp == info.timestamp
+        && output.crtc == id
+        && output.connection == randr::Connection::CONNECTED
+        && pan.status == randr::SetConfig::SUCCESS
+        && pan.timestamp == info.timestamp
+        && pan.width == 0
+        && pan.height == 0
+        && [m.matrix11, m.matrix22, m.matrix33] == [ONE; 3]
+        && [
+            m.matrix12, m.matrix13, m.matrix21, m.matrix23, m.matrix31, m.matrix32,
+        ] == [0; 6]
+}
+
+fn on_display(conn: &RustConnection, root: u32, rect: AxRect) -> Option<()> {
+    let v = randr::query_version(conn, 1, 3).ok()?.reply().ok()?;
+    if (v.major_version, v.minor_version) < (1, 3) {
+        return None;
+    }
+    let screen = randr::get_screen_resources_current(conn, root)
+        .ok()?
+        .reply()
+        .ok()?;
+    if screen.crtcs.len() > 64 {
+        return None;
+    }
+    let mut selected = None;
+    for id in screen.crtcs {
+        let c = randr::get_crtc_info(conn, id, screen.config_timestamp)
+            .ok()?
+            .reply()
+            .ok()?;
+        if c.status != randr::SetConfig::SUCCESS || c.timestamp != screen.timestamp {
+            return None;
+        }
+        let bounds = AxRect {
+            x: f64::from(c.x),
+            y: f64::from(c.y),
+            width: f64::from(c.width),
+            height: f64::from(c.height),
+        };
+        if c.mode == x11rb::NONE || bounds.disjoint(rect) {
+            continue;
+        }
+        if selected.is_some() || !bounds.contains_rect(rect) {
+            return None;
+        }
+        selected = Some((id, c));
+    }
+    let (id, c) = selected?;
+    // An unplugged display can retain its mode and assignment.
+    let output = randr::get_output_info(conn, *c.outputs.first()?, screen.config_timestamp).ok()?;
+    let pan = randr::get_panning(conn, id).ok()?;
+    let transform = randr::get_crtc_transform(conn, id).ok()?;
+    fixed_viewport(
+        id,
+        &c,
+        &output.reply().ok()?,
+        &pan.reply().ok()?,
+        transform.reply().ok()?.current_transform,
+    )
+    .then_some(())
+}
+
+fn clear_area(window: &WindowCandidate, area: DocumentArea) -> Option<()> {
+    if is_wayland() || !has_x11_display() {
+        return None;
+    }
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots[screen].root;
+    let id = u32::try_from(window.window_id).ok()?;
+    if local_pid(&conn, root, id)? != window.pid {
+        return None;
+    }
+    let state = conn.intern_atom(false, b"_NET_WM_STATE").ok()?;
+    let hidden = conn.intern_atom(false, b"_NET_WM_STATE_HIDDEN").ok()?;
+    let flags = conn
+        .get_property(false, id, state.reply().ok()?.atom, AtomEnum::ATOM, 0, 64)
+        .ok()?;
+    if !not_hidden(&flags.reply().ok()?, hidden.reply().ok()?.atom) {
+        return None;
+    }
+    let active = desktop(&conn, root, b"_NET_CURRENT_DESKTOP")?;
+    let assigned = desktop(&conn, id, b"_NET_WM_DESKTOP")?;
+    if active == u32::MAX || (assigned != active && assigned != u32::MAX) {
+        return None;
+    }
+
+    // A window manager can wrap a client in one or more decoration
+    // windows. Climb the actual tree, checking clipping and stacking at
+    // every level. Avoid 16-bit screen-coordinate translation on large roots.
+    let mut child = id;
+    let mut tree = conn.query_tree(child).ok()?.reply().ok()?;
+    let mut client: Option<AxRect> = None;
+    let mut budget = 4096_usize;
+    for _ in 0..16 {
+        let parent = tree.parent;
+        let attrs = conn.get_window_attributes(child).ok()?;
+        let geometry = conn.get_geometry(child).ok()?;
+        let siblings = conn.query_tree(parent).ok()?;
+        let attrs = attrs.reply().ok()?;
+        let g = geometry.reply().ok()?;
+        if g.root != root
+            || attrs.class != WindowClass::INPUT_OUTPUT
+            || attrs.map_state != MapState::VIEWABLE
+        {
+            return None;
+        }
+        let frame = AxRect {
+            x: f64::from(g.x) + f64::from(g.border_width),
+            y: f64::from(g.y) + f64::from(g.border_width),
+            width: f64::from(g.width),
+            height: f64::from(g.height),
+        };
+        let rect = in_parent(frame, client)?;
+        client = Some(rect);
+        tree = siblings.reply().ok()?;
+        // QueryTree returns children from bottom to top.
+        let pos = tree.children.iter().position(|&w| w == child)?;
+        let above = &tree.children[pos + 1..];
+        budget = budget.checked_sub(above.len())?;
+        siblings_clear(&conn, above, area.project(rect, 1)?)?;
+        if parent == root {
+            on_display(&conn, root, rect)?;
+            return (local_pid(&conn, root, id)? == window.pid).then_some(());
+        }
+        child = parent;
+    }
+    None
+}
+
 impl WindowInspector for LinuxWindowInspector {
+    fn document_area_clear(&self, window: &WindowCandidate, area: DocumentArea) -> bool {
+        clear_area(window, area).is_some()
+    }
+
     fn window_app_ids(&self) -> Result<Vec<String>> {
         Ok(client_apps(false)?
             .into_iter()
@@ -323,6 +533,77 @@ impl WindowInspector for LinuxWindowInspector {
         }
         Ok(windows)
     }
+}
+
+#[test]
+fn logical_screen_extent_is_not_a_visible_viewport() {
+    let mut info = randr::GetCrtcInfoReply {
+        mode: 1,
+        outputs: vec![2],
+        ..Default::default()
+    };
+    let pan = randr::GetPanningReply::default();
+    let identity = x11rb::protocol::render::Transform {
+        matrix11: 1 << 16,
+        matrix22: 1 << 16,
+        matrix33: 1 << 16,
+        ..Default::default()
+    };
+    let mut output = randr::GetOutputInfoReply {
+        crtc: 3,
+        connection: randr::Connection::CONNECTED,
+        ..Default::default()
+    };
+    assert!(fixed_viewport(3, &info, &output, &pan, identity));
+    assert!(!fixed_viewport(
+        3,
+        &info,
+        &output,
+        &randr::GetPanningReply { width: 2048, ..pan },
+        identity
+    ));
+    output.connection = randr::Connection::DISCONNECTED;
+    assert!(!fixed_viewport(3, &info, &output, &pan, identity));
+    output.connection = randr::Connection::CONNECTED;
+    info.outputs.push(4);
+    assert!(!fixed_viewport(3, &info, &output, &pan, identity));
+    info.outputs.clear();
+    assert!(!fixed_viewport(3, &info, &output, &pan, identity));
+}
+
+#[test]
+fn nested_client_keeps_its_size_and_must_fit_each_frame() {
+    let inner = AxRect {
+        x: 4.,
+        y: 22.,
+        width: 640.,
+        height: 480.,
+    };
+    let frame = AxRect {
+        x: 32766.,
+        y: -4.,
+        width: 648.,
+        height: 502.,
+    };
+    let client = in_parent(inner, None);
+    assert_eq!(
+        in_parent(frame, client),
+        Some(AxRect {
+            x: 32770.,
+            y: 18.,
+            ..inner
+        })
+    );
+    assert!(
+        in_parent(
+            AxRect {
+                height: 501.,
+                ..frame
+            },
+            client
+        )
+        .is_none()
+    );
 }
 
 #[test]

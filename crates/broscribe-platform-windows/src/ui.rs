@@ -1,9 +1,14 @@
-use broscribe_platform::visual_context::WindowCandidate;
-use broscribe_platform::{Result, WindowInfo, WindowInspector};
+use broscribe_platform::visual_context::{DocumentArea, WindowCandidate};
+use broscribe_platform::{AxRect, Result, WindowInfo, WindowInspector};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, RECT},
-        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect},
+        UI::HiDpi::{
+            DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext,
+            GetThreadDpiAwarenessContext,
+        },
         UI::WindowsAndMessaging::*,
     },
     core::BOOL,
@@ -49,6 +54,83 @@ fn document_window(hwnd: HWND, pid: u32) -> bool {
     }
 }
 
+fn rect(r: RECT) -> AxRect {
+    AxRect {
+        x: f64::from(r.left),
+        y: f64::from(r.top),
+        width: f64::from(r.right) - f64::from(r.left),
+        height: f64::from(r.bottom) - f64::from(r.top),
+    }
+}
+
+fn frame(hwnd: HWND) -> Option<RECT> {
+    // DWM reports physical pixels without the invisible resize margins.
+    let mut bounds = RECT::default();
+    // SAFETY: the buffer matches DWMWA_EXTENDED_FRAME_BOUNDS.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            std::ptr::from_mut(&mut bounds).cast(),
+            size_of::<RECT>() as u32,
+        )
+    }
+    .ok()?;
+    Some(bounds)
+}
+
+fn clear_area(window: &WindowCandidate, area: DocumentArea) -> Option<()> {
+    let hwnd = HWND(usize::try_from(window.window_id).ok()? as *mut _);
+    if !document_window(hwnd, window.pid) {
+        return None;
+    }
+    let bounds = frame(hwnd)?;
+    let crop = area.project(rect(bounds), 1)?;
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: these calls borrow the local rectangles and monitor info.
+    // Never mix virtualized monitor or window coordinates with DWM pixels.
+    unsafe {
+        if GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())
+            != DPI_AWARENESS_PER_MONITOR_AWARE
+        {
+            return None;
+        }
+        let display = MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL);
+        if !GetMonitorInfoW(display, &mut monitor).as_bool()
+            || !rect(monitor.rcMonitor).contains_rect(rect(bounds))
+        {
+            return None;
+        }
+        // Walk from the top until we actually reach the selected window.
+        // A disappearing handle, loop or overlong list cannot give clearance.
+        let mut current = GetTopWindow(None).ok()?;
+        for _ in 0..4096 {
+            if current == hwnd {
+                return (document_window(hwnd, window.pid) && frame(hwnd)? == bounds).then_some(());
+            }
+            if IsWindowVisible(current).as_bool()
+                && !IsIconic(current).as_bool()
+                && !cloaked(current)?
+            {
+                let mut other = RECT::default();
+                GetWindowRect(current, &mut other).ok()?;
+                // A successfully queried empty window covers no pixels.
+                // Inverted coordinates and query errors still block Review.
+                let empty = (other.left == other.right && other.top <= other.bottom)
+                    || (other.top == other.bottom && other.left <= other.right);
+                if !empty && !crop.disjoint(rect(other)) {
+                    return None;
+                }
+            }
+            current = GetWindow(current, GW_HWNDNEXT).ok()?;
+        }
+    }
+    None
+}
+
 pub(crate) fn top_windows(pid: Option<u32>) -> Result<Vec<(HWND, u32)>> {
     unsafe extern "system" fn collect(hwnd: HWND, param: LPARAM) -> BOOL {
         let windows = unsafe { &mut *(param.0 as *mut Vec<(HWND, u32)>) };
@@ -77,6 +159,10 @@ pub(crate) fn top_windows(pid: Option<u32>) -> Result<Vec<(HWND, u32)>> {
     Ok(windows)
 }
 impl WindowInspector for WinWindowInspector {
+    fn document_area_clear(&self, window: &WindowCandidate, area: DocumentArea) -> bool {
+        clear_area(window, area).is_some()
+    }
+
     fn document_windows(&self) -> Result<Vec<WindowCandidate>> {
         let mut apps = std::collections::HashMap::new();
         Ok(top_windows(None)?

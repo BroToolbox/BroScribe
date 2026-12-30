@@ -1,5 +1,5 @@
-//! Application windows from `CGWindowListCopyWindowInfo`, including those on
-//! other Spaces or minimized (a Meet tab often sits in a background window).
+//! Application windows from `CGWindowListCopyWindowInfo`. Detection and
+//! exclusions include minimized windows and windows on other Spaces.
 //!
 //! Owners (pid, app name, bundle id) are always available; titles only when
 //! the user has granted Screen Recording. BroScribe never requests that
@@ -8,16 +8,18 @@
 
 use std::collections::HashMap;
 
-use broscribe_platform::visual_context::WindowCandidate;
-use broscribe_platform::{Result, WindowInfo, WindowInspector};
+use broscribe_platform::visual_context::{DocumentArea, WindowCandidate};
+use broscribe_platform::{AxRect, Result, WindowInfo, WindowInspector};
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect,
 };
 use objc2_core_graphics::{
-    CGPreflightScreenCaptureAccess, CGWindowListCopyWindowInfo, CGWindowListOption,
-    kCGNullWindowID, kCGWindowAlpha, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName,
-    kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
+    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGGetActiveDisplayList,
+    CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
+    CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowAlpha,
+    kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName, kCGWindowNumber,
+    kCGWindowOwnerName, kCGWindowOwnerPID,
 };
 
 use crate::mic_usage::bundle_id_for_pid;
@@ -64,6 +66,10 @@ impl WindowInspector for MacWindowInspector {
             .collect())
     }
 
+    fn document_area_clear(&self, window: &WindowCandidate, area: DocumentArea) -> bool {
+        clear_area(window, area).is_some()
+    }
+
     fn window_app_ids(&self) -> Result<Vec<String>> {
         Ok(self
             .enumerate(Listing::Exclusions)?
@@ -71,6 +77,89 @@ impl WindowInspector for MacWindowInspector {
             .filter_map(|(win, _)| win.bundle_id)
             .collect())
     }
+}
+
+fn rect(bounds: CGRect) -> AxRect {
+    AxRect {
+        x: bounds.origin.x,
+        y: bounds.origin.y,
+        width: bounds.size.width,
+        height: bounds.size.height,
+    }
+}
+
+fn bounds(dict: &WindowDict) -> Option<AxRect> {
+    // SAFETY: immutable Core Graphics key. Only pass the window server's
+    // bounds dictionary and a writable rectangle to the converter.
+    unsafe {
+        let value = value(dict, kCGWindowBounds)?.downcast_ref::<CFDictionary>()?;
+        let mut frame = CGRect::default();
+        CGRectMakeWithDictionaryRepresentation(Some(value), &mut frame).then(|| rect(frame))
+    }
+}
+
+fn backing_scale(frame: AxRect) -> Option<u32> {
+    // Keep a spare slot to detect a truncated list. Reject ambiguity
+    // instead of choosing a scale for a window spanning displays.
+    let mut displays = [0; 33];
+    let mut count = 0;
+    // SAFETY: the buffer holds exactly the advertised number of IDs.
+    let status =
+        unsafe { CGGetActiveDisplayList(displays.len() as u32, displays.as_mut_ptr(), &mut count) };
+    if status != CGError::Success || count as usize >= displays.len() {
+        return None;
+    }
+    let mut scale = None;
+    for &id in &displays[..count as usize] {
+        let screen = rect(CGDisplayBounds(id));
+        if screen.disjoint(frame) {
+            continue;
+        }
+        if scale.is_some() || !screen.contains_rect(frame) {
+            return None;
+        }
+        let mode = CGDisplayCopyDisplayMode(id)?;
+        let width = CGDisplayMode::pixel_width(Some(&mode));
+        let height = CGDisplayMode::pixel_height(Some(&mode));
+        scale = Some([1, 2].into_iter().find(|&factor| {
+            screen.width * f64::from(factor) == width as f64
+                && screen.height * f64::from(factor) == height as f64
+        })?);
+    }
+    scale
+}
+
+fn clear_area(window: &WindowCandidate, area: DocumentArea) -> Option<()> {
+    // The on-screen list is front to back. Unlike the picker, keep every
+    // layer and every owner, including menus and our own chooser.
+    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID)?;
+    // SAFETY: as in enumerate, the list contains immutable dictionaries
+    // keyed by the Core Graphics window constants.
+    let list: CFRetained<CFArray<WindowDict>> = unsafe { CFRetained::cast_unchecked(list) };
+    let (id, pid, layer) = unsafe { (kCGWindowNumber, kCGWindowOwnerPID, kCGWindowLayer) };
+    let mut above = Vec::new();
+    for dict in list.iter() {
+        if u64::try_from(number(&dict, id)?).ok()? == window.window_id {
+            if number(&dict, pid)? != i64::from(window.pid)
+                || number(&dict, layer)? != 0
+                || !on_screen(&dict)
+            {
+                return None;
+            }
+            let frame = bounds(&dict)?;
+            let crop = area.project(frame, backing_scale(frame)?)?;
+            return above
+                .into_iter()
+                .all(|other| crop.disjoint(other))
+                .then_some(());
+        }
+        // WindowServer can keep fully transparent overlays on screen.
+        // An unknown opacity cannot prove that a window is invisible.
+        if opacity(&dict) != Some(0.0) {
+            above.push(bounds(&dict)?);
+        }
+    }
+    None
 }
 
 impl MacWindowInspector {
@@ -152,15 +241,18 @@ impl MacWindowInspector {
 // A covered window may still qualify. The reader needs separate proof
 // that the selected area is unobscured before acquiring any content.
 fn on_screen(dict: &WindowDict) -> bool {
-    // SAFETY: immutable Core Graphics keys.
-    let (shown, alpha) = unsafe { (kCGWindowIsOnscreen, kCGWindowAlpha) };
-    value(dict, shown)
+    // SAFETY: immutable Core Graphics key.
+    value(dict, unsafe { kCGWindowIsOnscreen })
         .and_then(CFType::downcast_ref::<CFBoolean>)
         .is_some_and(CFBoolean::as_bool)
-        && value(dict, alpha)
-            .and_then(CFType::downcast_ref::<CFNumber>)
-            .and_then(CFNumber::as_f64)
-            .is_some_and(|a| a > 0.0 && a <= 1.0)
+        && opacity(dict).is_some_and(|a| a > 0.0 && a <= 1.0)
+}
+
+fn opacity(dict: &WindowDict) -> Option<f64> {
+    // SAFETY: immutable Core Graphics key.
+    value(dict, unsafe { kCGWindowAlpha })?
+        .downcast_ref::<CFNumber>()?
+        .as_f64()
 }
 
 fn value<'a>(dict: &'a WindowDict, key: &CFString) -> Option<&'a CFType> {

@@ -71,7 +71,21 @@ observed on a real system stays open here and *verify* in the design document.
   shortcut return focus to the opener. Ending the session or changing
   settings during the metadata check cancels the choice. Review also
   refuses a changed document, a resize, a missing window and a duplicate
-  window number in the final list.
+  window number in the final list. A covered edge blocks whole-window
+  review while a crop outside the obstruction reaches consent.
+- [ ] *Verify* native area checks on macOS, Windows and X11. Move an
+  overlapping window behind the target and then one pixel across the
+  selected edge. Try a menu, a clipped window, two displays, a scale
+  change and a workspace switch. On X11 try panning, a logical monitor
+  without an output, an unplugged display and a shaped window. On Windows
+  check the worker's DPI awareness, maximized and snapped windows and an
+  empty window above the target. Try a transparent overlay on each system.
+  On macOS also check a rotated display and a zero-size window.
+  The Mac probe with two isolated test windows at 2× accepted touching
+  edges and rejected a one-pixel overlap.
+  With the full stack on the same Mac, the Dock reported a window over
+  the entire main display even on an ordinary desktop. Resolve that
+  refusal and repeat both cases without filtering before enabling access.
 - [ ] *Verify* native lists with two synthetic windows per app on macOS,
   Windows and X11. Check owner spelling against exclusions and the original
   shortcut target. Confirm that shared ApplicationFrameHost frames and X11

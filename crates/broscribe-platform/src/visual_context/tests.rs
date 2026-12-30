@@ -2,6 +2,59 @@ use super::*;
 use crate::fakes::FakeLocalTextReader;
 use Method::{Accessibility, LocalOcr};
 
+#[test]
+fn projection_keeps_exact_pixel_edges_and_rejects_uncertain_geometry() {
+    let mut target = selection(&Arc::new(())).target;
+    let window = AxRect {
+        x: -420.0,
+        y: 30.0,
+        width: 400.0,
+        height: 300.0,
+    };
+    target.region = Some(Region {
+        x: 201,
+        y: 1,
+        width: 599,
+        height: 599,
+    });
+    let crop = target.area().unwrap();
+    assert!(crop.project(window, 1).is_none());
+    let area = crop.project(window, 2).unwrap();
+    assert_eq!(
+        area,
+        AxRect {
+            x: -319.5,
+            y: 30.5,
+            width: 299.5,
+            height: 299.5
+        }
+    );
+    let adjacent = AxRect {
+        width: 100.5,
+        ..window
+    };
+    assert!(area.disjoint(adjacent));
+    assert!(!area.disjoint(AxRect {
+        width: 101.0,
+        ..adjacent
+    }));
+    assert!(!area.disjoint(AxRect {
+        y: f64::NAN,
+        ..adjacent
+    }));
+    assert!(
+        !AxRect {
+            height: 299.5,
+            ..window
+        }
+        .contains_rect(area)
+    );
+    target.region = None;
+    let whole = target.area().unwrap().project(window, 2).unwrap();
+    assert_eq!(whole, window);
+    assert!(!whole.disjoint(adjacent));
+}
+
 fn selection(owner: &Arc<()>) -> Scope {
     Scope {
         purpose: Purpose::Meeting,

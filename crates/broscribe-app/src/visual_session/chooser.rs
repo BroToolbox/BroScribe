@@ -12,7 +12,7 @@ use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{kit, text_line};
 use broscribe_platform::{
     WindowInspector,
-    visual_context::{Purpose, Region, SessionId, Target, WindowCandidate},
+    visual_context::{DocumentArea, Purpose, Region, SessionId, Target, WindowCandidate},
 };
 use futures::future::LocalBoxFuture;
 use gpui::component::input::{InputEvent, InputState};
@@ -54,15 +54,22 @@ impl Check {
     fn run(
         mut self,
         picker: &VisualPicker,
+        area: Option<DocumentArea>,
         cx: &App,
     ) -> LocalBoxFuture<'static, Option<(Self, Target)>> {
         // Bracket the document probe with fresh, title-free window lists.
-        // All three calls share one slot and a single deadline.
+        // Check overlap only on Review, once the user has chosen the area.
+        // All calls share one slot and a single deadline.
         let work = picker.probe(cx, move |current| {
             if !self.listed() || !current() {
                 return None;
             }
             let target = (self.inspect)(self.row.clone())?;
+            if let Some(area) = area
+                && (!current() || !self.windows.document_area_clear(&self.row, area))
+            {
+                return None;
+            }
             (current() && self.listed()).then_some((self, target))
         });
         Box::pin(async move { work.await.flatten() })
@@ -201,7 +208,7 @@ impl VisualChooser {
             windows: list.inspector.clone(),
             inspect,
         }
-        .run(&list.picker, cx);
+        .run(&list.picker, None, cx);
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = check
                 .await
@@ -240,7 +247,10 @@ impl VisualChooser {
         };
         self.safe.focus(window, cx);
         let Form { bound, check, .. } = *form;
-        let work = check.run(&bound.picker, cx);
+        let Some(area) = bound.scope(shown.0, shown.1).target.area() else {
+            return self.cancel(window, cx);
+        };
+        let work = check.run(&bound.picker, Some(area), cx);
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
