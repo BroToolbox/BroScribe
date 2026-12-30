@@ -4887,7 +4887,7 @@
   "visual.no_windows": "Aucune fenêtre disponible pour cette demande.",
   "visual.list_unavailable": "Impossible de lister les fenêtres ouvertes. Réessayez.",
   "visual.checking": "Vérification de la fenêtre sélectionnée…",
-  "visual.unavailable": "Impossible de vérifier cette fenêtre. Fermez et choisissez à nouveau.",
+  "visual.unavailable": "Impossible de vérifier cette fenêtre. Assurez-vous que rien ne masque la zone souhaitée, puis choisissez à nouveau.",
   "visual.choose_area": "Choisir ce que BroScribe peut lire",
   "visual.dimensions": "Fenêtre {window} · {app} · {width} par {height} px",
   "visual.crop": "Zone personnalisée",

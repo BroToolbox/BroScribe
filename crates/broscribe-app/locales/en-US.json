@@ -5094,7 +5094,7 @@
   "visual.no_windows": "No eligible windows are available.",
   "visual.list_unavailable": "Couldn’t list open windows. Try again.",
   "visual.checking": "Checking the selected window…",
-  "visual.unavailable": "Couldn’t verify this window. Close and choose again.",
+  "visual.unavailable": "Couldn’t verify this window. Make sure nothing covers the area you want, then choose again.",
   "visual.choose_area": "Choose what BroScribe can read",
   "visual.dimensions": "Window {window} · {app} · {width} by {height} px",
   "visual.crop": "Custom area",

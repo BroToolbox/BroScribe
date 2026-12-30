@@ -1,6 +1,7 @@
 //! Ephemeral, local-only document text. Participant tiles have a different
 //! purpose, admission policy and cache. Nothing here accepts tile settings.
 
+use crate::AxRect;
 use broscribe_core::config::{VisualAppId, VisualContextRequests};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -84,6 +85,57 @@ pub struct Target {
     pub region: Option<Region>,
 }
 
+/// Just the dimensions and crop for a window stack check. The worker does
+/// not need to keep an editor handle or learn the user's profile.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DocumentArea {
+    width: u32,
+    height: u32,
+    pixels: Region,
+}
+
+impl Target {
+    pub fn area(&self) -> Option<DocumentArea> {
+        let pixels = self.region.unwrap_or(Region {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        });
+        (pixels.width > 0
+            && pixels.height > 0
+            && pixels.x.checked_add(pixels.width)? <= self.width
+            && pixels.y.checked_add(pixels.height)? <= self.height)
+            .then_some(DocumentArea {
+                width: self.width,
+                height: self.height,
+                pixels,
+            })
+    }
+}
+
+impl DocumentArea {
+    /// Project once into the same desktop coordinates as the other windows.
+    /// Reject a resize or unknown backing scale. Keep partial points at
+    /// Retina crop edges, where rounding could hide a one-pixel overlap.
+    pub fn project(self, window: AxRect, scale: u32) -> Option<AxRect> {
+        let scale = f64::from(scale);
+        if !window.is_valid()
+            || window.width * scale != f64::from(self.width)
+            || window.height * scale != f64::from(self.height)
+        {
+            return None;
+        }
+        let area = AxRect {
+            x: window.x + f64::from(self.pixels.x) / scale,
+            y: window.y + f64::from(self.pixels.y) / scale,
+            width: f64::from(self.pixels.width) / scale,
+            height: f64::from(self.pixels.height) / scale,
+        };
+        window.contains_rect(area).then_some(area)
+    }
+}
+
 /// A selection expires when either the recording interval or the checked
 /// privacy settings change. Neither a picker nor a stalled adapter can
 /// keep either lifetime alive.
@@ -132,14 +184,7 @@ impl Scope {
             && t.pid != 0
             && t.window_id != 0
             && t.incarnation != 0
-            && t.width > 0
-            && t.height > 0
-            && t.region.is_none_or(|r| {
-                r.width > 0
-                    && r.height > 0
-                    && r.x.checked_add(r.width).is_some_and(|x| x <= t.width)
-                    && r.y.checked_add(r.height).is_some_and(|y| y <= t.height)
-            })
+            && t.area().is_some()
     }
 }
 

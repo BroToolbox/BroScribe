@@ -2,7 +2,7 @@ use super::*;
 use crate::ui::kit::{dialog_gate, focus_harness};
 use broscribe_platform::{
     fakes::FakeLocalTextReader,
-    visual_context::{Method, Observation, Region, Request, Target, WindowCandidate},
+    visual_context::{DocumentArea, Method, Observation, Region, Request, Target, WindowCandidate},
 };
 use gpui::{TestAppContext, VisualTestContext, WindowVisibility};
 use std::time::{Duration, Instant};
@@ -56,11 +56,17 @@ fn picker(owner: &CaptureOwner, policy: &CaptureOwner) -> VisualPicker {
     )
 }
 
-struct Windows(std::sync::Mutex<Vec<WindowCandidate>>);
+struct Windows {
+    rows: std::sync::Mutex<Vec<WindowCandidate>>,
+    cover_left_edge: bool,
+}
 
 impl VisualPicker {
     fn filter_windows(self, rows: Vec<WindowCandidate>) -> WindowList {
-        self.test_windows(Arc::new(Windows(rows.into())))
+        self.test_windows(Arc::new(Windows {
+            rows: rows.into(),
+            cover_left_edge: false,
+        }))
     }
 }
 
@@ -70,7 +76,19 @@ impl broscribe_platform::WindowInspector for Windows {
     }
 
     fn document_windows(&self) -> broscribe_platform::Result<Vec<WindowCandidate>> {
-        Ok(self.0.lock().unwrap().clone())
+        Ok(self.rows.lock().unwrap().clone())
+    }
+
+    fn document_area_clear(&self, window: &WindowCandidate, area: DocumentArea) -> bool {
+        assert_eq!(window.window_id, 18);
+        let frame = broscribe_platform::AxRect {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        };
+        let projected = area.project(frame, 1).unwrap();
+        !self.cover_left_edge
+            || projected.disjoint(broscribe_platform::AxRect { width: 2., ..frame })
     }
 }
 
@@ -188,8 +206,9 @@ fn window_choice_is_an_exact_unexpired_row_and_never_widens_a_crop(cx: &mut Test
             .excluded_apps
             .insert("example.private".to_owned().try_into().unwrap());
         let pid = target().pid;
-        let inspector = Windows(
-            vec![
+        let inspector = Windows {
+            cover_left_edge: false,
+            rows: vec![
                 candidate("Example.Slides", pid, 18),
                 candidate("Example.Slides", pid, 17),
                 candidate("Example.Private", 37, 19),
@@ -200,7 +219,7 @@ fn window_choice_is_an_exact_unexpired_row_and_never_widens_a_crop(cx: &mut Test
                 candidate("Example.Other", 0, 23),
             ]
             .into(),
-        );
+        };
         let task = visual.update(|_, cx| picker.windows(Box::new(inspector), cx));
         let clock = visual.update(|_, cx| cx.background_executor().clone());
         while clock.tick() {}
@@ -540,7 +559,10 @@ fn desktop_interruption_expires_a_live_preview_and_stale_probes(cx: &mut TestApp
     assert_eq!(futures::executor::block_on(retry), Some(1));
     // Let enumeration finish, then withhold the list from its caller
     // until the deadline. The list must not arrive with selectable rows.
-    let rows = Windows(vec![candidate("Example.Slides", target().pid, 17)].into());
+    let rows = Windows {
+        rows: vec![candidate("Example.Slides", target().pid, 17)].into(),
+        cover_left_edge: false,
+    };
     let delayed = visual.update(|_, cx| next.windows(Box::new(rows), cx));
     while clock.tick() {}
     clock.advance_clock(Duration::from_secs(3));
@@ -647,6 +669,7 @@ enum Scenario {
     Resize,
     Hide,
     DuplicateId,
+    CoveredEdge,
 }
 
 fn chooser(
@@ -672,14 +695,15 @@ fn chooser(
             binding(&session, expiry.as_ref().unwrap_or(&session.lifetime)),
             ENABLED.clone(),
         );
-        let rows = Arc::new(Windows(
-            vec![
+        let source = Arc::new(Windows {
+            cover_left_edge: scenario == Scenario::CoveredEdge,
+            rows: vec![
                 candidate("Example.Slides", target().pid, 17),
                 candidate("Example.Slides", target().pid, 18),
             ]
             .into(),
-        ));
-        let list = picker.test_windows(rows.clone());
+        });
+        let list = picker.test_windows(source.clone());
         let mut opened = false;
         owner = Some(session);
         let view = cx.new(|cx| {
@@ -695,13 +719,12 @@ fn chooser(
                         match scenario {
                             Scenario::SwitchDocument => observed.incarnation += 1,
                             Scenario::Resize => observed.width += 1,
-                            Scenario::Hide => rows.0.lock().unwrap().clear(),
-                            Scenario::DuplicateId => {
-                                rows.0
-                                    .lock()
-                                    .unwrap()
-                                    .push(candidate("Other", 82, row.window_id))
-                            }
+                            Scenario::Hide => source.rows.lock().unwrap().clear(),
+                            Scenario::DuplicateId => source.rows.lock().unwrap().push(candidate(
+                                "Other",
+                                82,
+                                row.window_id,
+                            )),
                             Scenario::ExpireOnReview => drop(expiry.take()),
                             _ => {}
                         }
@@ -759,6 +782,7 @@ fn chooser_rechecks_the_document_and_list_before_sending_a_review(cx: &mut TestA
         Scenario::Resize,
         Scenario::Hide,
         Scenario::DuplicateId,
+        Scenario::CoveredEdge,
         Scenario::ExpireOnReview,
     ] {
         let (_owner, opener, events, visual) = chooser(cx, scenario);
@@ -786,7 +810,8 @@ fn chooser_rechecks_the_document_and_list_before_sending_a_review(cx: &mut TestA
 
 #[gpui::test]
 fn chooser_cannot_widen_bad_input_and_reviews_only_the_displayed_window(cx: &mut TestAppContext) {
-    let (_owner, _, events, visual) = chooser(cx, Scenario::Stable);
+    // The leftmost two pixels are covered, outside the chosen crop.
+    let (_owner, _, events, visual) = chooser(cx, Scenario::CoveredEdge);
     // A second press from the row must not widen the area or opt into OCR.
     for (id, role) in [
         ("visual-whole", Role::RadioButton),

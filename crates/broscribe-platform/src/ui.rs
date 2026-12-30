@@ -171,6 +171,17 @@ pub trait WindowInspector: Send + Sync {
         ))
     }
 
+    /// Metadata only. Require a single display and no overlapping window
+    /// above the chosen area. A snapshot can refuse Review, never grant
+    /// access. A reader must independently check again at acquisition.
+    fn document_area_clear(
+        &self,
+        _window: &crate::visual_context::WindowCandidate,
+        _area: crate::visual_context::DocumentArea,
+    ) -> bool {
+        false
+    }
+
     /// Application identifiers only. Never read a window title or request access to
     /// screen contents for this operation.
     fn window_app_ids(&self) -> Result<Vec<String>> {
@@ -245,6 +256,33 @@ impl AxRect {
 
     pub fn max_y(&self) -> f64 {
         self.y + self.height
+    }
+
+    fn bounded(self) -> bool {
+        self.is_valid()
+            && self.max_x().is_finite()
+            && self.max_y().is_finite()
+            && self.max_x() > self.x
+            && self.max_y() > self.y
+    }
+
+    pub fn contains_rect(self, other: Self) -> bool {
+        self.bounded()
+            && other.bounded()
+            && self.x <= other.x
+            && self.y <= other.y
+            && self.max_x() >= other.max_x()
+            && self.max_y() >= other.max_y()
+    }
+
+    /// Invalid bounds cannot prove separation. Touching edges are fine.
+    pub fn disjoint(self, other: Self) -> bool {
+        self.bounded()
+            && other.bounded()
+            && (self.max_x() <= other.x
+                || other.max_x() <= self.x
+                || self.max_y() <= other.y
+                || other.max_y() <= self.y)
     }
 }
 
