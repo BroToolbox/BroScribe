@@ -779,6 +779,64 @@ fn mic_readiness_is_bound_to_the_open_session_and_stops_at_release(cx: &mut Test
 }
 
 #[gpui::test]
+fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), quiet);
+    let ctl = &fakes.controller;
+    let capture = |cx: &mut TestAppContext| {
+        ctl.read_with(cx, |c, _| c.session().and_then(Session::visual_capture))
+    };
+    let begin = |origin, signal: Option<u64>, cx: &mut TestAppContext| {
+        ctl.update(cx, |c, cx| c.start(origin, cx));
+        let id = started(&fakes, cx);
+        assert!(capture(cx).is_none());
+        send(
+            &fakes,
+            LinkEvent::Dictation(DictationEvent::Level {
+                dictation_id: id.clone(),
+                level: 0.8,
+                input: signal.map(|age| broscribe_ipc::dictation::DictationInput {
+                    mic_fallback: false,
+                    channel_fallback: false,
+                    first_signal_age_ms: Some(age),
+                }),
+            }),
+            cx,
+        );
+        assert_eq!(phase(&fakes, cx), Some(Phase::Listening));
+        id
+    };
+    let shortcut = Origin::Shortcut(HotkeyKind::Toggle);
+    for (origin, signal) in [
+        (Origin::Test, Some(0)),
+        (Origin::Temporary(state.entity_id()), Some(0)),
+        (shortcut, None),
+        (shortcut, Some(u64::MAX)),
+    ] {
+        begin(origin, signal, cx);
+        assert!(capture(cx).is_none());
+        ctl.update(cx, |c, cx| c.cancel(cx));
+    }
+    for end in ["finish", "cancel", "processing", "disconnect"] {
+        let id = begin(shortcut, Some(0), cx);
+        let prior = capture(cx).unwrap();
+        assert!(prior.active());
+        match end {
+            "finish" => ctl.update(cx, |c, cx| c.finish(cx)),
+            "cancel" => ctl.update(cx, |c, cx| c.cancel(cx)),
+            "processing" => send(
+                &fakes,
+                LinkEvent::Dictation(DictationEvent::Processing { dictation_id: id }),
+                cx,
+            ),
+            _ => send(&fakes, LinkEvent::Closed(None), cx),
+        }
+        assert!(!prior.active() && capture(cx).is_none(), "{end}");
+        ctl.update(cx, |c, cx| c.cancel(cx));
+    }
+}
+
+#[gpui::test]
 fn levels_repaint_only_when_their_step_changes(cx: &mut TestAppContext) {
     assert_eq!(quantize(0.0), 0);
     assert_eq!(quantize(0.01), 0);

@@ -39,6 +39,7 @@ use self::chime::Cue;
 use self::link::{DictationLink, LinkCommand, LinkEvent, LinkSession};
 use crate::state::AppState;
 use crate::views::dictation::permissions::PermissionBar;
+use crate::visual_session::{CaptureOwner, VisualCapture};
 
 pub use broscribe_core::dictation::{INTERNAL_TARGET, TEST_TARGET};
 /// Audio level steps the popup draws; levels between steps repaint nothing.
@@ -179,6 +180,7 @@ pub struct Session {
     commands: Option<link::LinkCommands>,
     triggered: Instant,
     started: Option<DictationId>,
+    visual_capture: Option<CaptureOwner>,
     pub first_signal_ms: Option<u64>,
     pub mic_fallback: bool,
     pub channel_fallback: bool,
@@ -192,6 +194,12 @@ pub struct Session {
 }
 
 impl Session {
+    /// Only a live shortcut dictation with confirmed microphone input
+    /// can be the source of a request to read document text.
+    pub fn visual_capture(&self) -> Option<VisualCapture> {
+        self.visual_capture.as_ref().map(CaptureOwner::handle)
+    }
+
     pub fn is_active(&self) -> bool {
         matches!(
             self.phase,
@@ -213,6 +221,7 @@ impl Session {
     }
 
     fn writing(&mut self) {
+        self.visual_capture = None;
         self.phase = Phase::Writing;
         self.level = 0;
         self.languages_open = false;
@@ -904,6 +913,7 @@ impl DictationController {
             commands: None,
             triggered,
             started: None,
+            visual_capture: None,
             first_signal_ms: None,
             mic_fallback: false,
             channel_fallback: false,
@@ -1030,9 +1040,11 @@ impl DictationController {
                 return;
             }
             session.ipc_ended = true;
+            session.visual_capture = None;
         }
         match event {
             LinkEvent::Started(id) => {
+                session.visual_capture = None;
                 session.started = Some(id);
                 let remember = session.translate_remember_on_start.take();
                 if std::mem::take(&mut session.translate_clear_on_start) {
@@ -1064,13 +1076,26 @@ impl DictationController {
                             || session.channel_fallback != input.channel_fallback;
                         session.mic_fallback = input.mic_fallback;
                         session.channel_fallback = input.channel_fallback;
+                        let elapsed = at.checked_duration_since(session.triggered);
                         session.first_signal_ms =
-                            input.first_signal_ms(at.saturating_duration_since(session.triggered));
+                            input.first_signal_ms(elapsed.unwrap_or_default());
                         if session.first_signal_ms.is_none() {
                             if changed {
                                 cx.notify();
                             }
                             return;
+                        }
+                        // The timing label saturates at zero. For visual
+                        // context the signal must belong to this capture.
+                        if matches!(session.origin, Origin::Shortcut(_))
+                            && !session.embedded
+                            && let Some(age) = input.first_signal_age_ms
+                            && elapsed.is_some_and(|time| Duration::from_millis(age) <= time)
+                        {
+                            session.visual_capture = Some(CaptureOwner::new(
+                                broscribe_platform::visual_context::Purpose::Dictation,
+                                cx,
+                            ));
                         }
                     }
                     // Legacy agents have no signal evidence. Give them a
@@ -1520,9 +1545,7 @@ impl DictationController {
     ) {
         if let Some(session) = self.session.as_mut() {
             session.delivering = true;
-            session.phase = Phase::Writing;
-            session.languages_open = false;
-            session.picker_has_focus = false;
+            session.writing();
         }
         self.sync_cancel_hotkey();
         let store = self.store();
@@ -1573,6 +1596,7 @@ impl DictationController {
             return;
         };
         session.phase = phase;
+        session.visual_capture = None;
         session.delivering = false;
         session.languages_open = false;
         session.picker_has_focus = false;

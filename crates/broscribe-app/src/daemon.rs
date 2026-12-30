@@ -22,6 +22,7 @@ use serde_json::Value;
 use crate::i18n::{self, Key, Locale};
 use crate::readers::AppReaders;
 use crate::views::panel::PanelModel;
+use crate::visual_session::{CaptureOwner, VisualCapture};
 
 /// Outcome of a bounded event-stream wait.
 pub enum EventPoll {
@@ -698,6 +699,9 @@ pub struct DaemonClient {
     this: WeakEntity<Self>,
     transport: Arc<dyn Transport>,
     readers: Option<Entity<AppReaders>>,
+    // Independent of participant readers. Even a shared request() can
+    // synchronously drop the lifetime on a local pause, stop or discard.
+    visual_capture: RefCell<Option<(u32, CaptureOwner)>>,
     admission: Option<Arc<ModeLease>>,
     /// Set on `Event::Lagged` until the replacement subscription delivers its
     /// first `Event::State`, so `record.live` recovery runs only once the new
@@ -891,6 +895,7 @@ impl DaemonClient {
             this: cx.weak_entity(),
             transport,
             readers,
+            visual_capture: RefCell::default(),
             admission,
             awaiting_resync_state: false,
             _pump: pump,
@@ -933,8 +938,57 @@ impl DaemonClient {
     /// now on and for the state already received. Until this is called a
     /// reported library counts as [`AgentLibrary::Elsewhere`].
     pub fn compare_agent_library_with(&mut self, open: PathBuf) {
+        if self.open_library.as_ref() != Some(&open) {
+            self.visual_capture.get_mut().take();
+        }
         self.open_library = Some(open);
         self.publish_agent_library();
+    }
+
+    /// Bounds a potential picker to the current recording. No consent,
+    /// device access or permission to read follows from recording alone.
+    pub fn visual_capture(&self) -> Option<VisualCapture> {
+        self.visual_capture
+            .borrow()
+            .as_ref()
+            .map(|(_, owner)| owner.handle())
+    }
+
+    fn sync_visual_capture(&mut self, state: &broscribe_ipc::DaemonState, cx: &mut Context<Self>) {
+        let current = self.visual_capture.get_mut();
+        let Some(next) = state.recording.as_ref().filter(|r| {
+            self.agent_library.get() == AgentLibrary::Open
+                && state.pid != 0
+                && !state.startup_pending
+                && state.install.is_none()
+                && r.status == RecordingStatus::Recording
+                && broscribe_core::lifecycle::is_session_id(&r.session_id)
+                && r.elapsed_s.is_finite()
+                && r.elapsed_s >= 0.0
+                // The agent snapshots the active capture and the completed
+                // recordings separately. A concurrent stop can put it in both.
+                && !state.stopped.iter().any(|s| s.session_id == r.session_id)
+                && !state.saved.iter().any(|s| s.session_id == r.session_id)
+                && !state.journal_issues.iter().any(|s| s.session_id == r.session_id)
+                && !state.discard_receipts.contains_key(&r.session_id)
+                && !state.discard_left_in_place.contains_key(&r.session_id)
+        }) else {
+            *current = None;
+            return;
+        };
+        if current.as_ref().is_some_and(|(pid, _)| *pid == state.pid)
+            && self.panel.recording.as_ref().is_some_and(|previous| {
+                previous.session_id == next.session_id
+                    && previous.started_at == next.started_at
+                    && previous.elapsed_s <= next.elapsed_s
+            })
+        {
+            return;
+        }
+        *current = Some((
+            state.pid,
+            CaptureOwner::new(broscribe_platform::visual_context::Purpose::Meeting, cx),
+        ));
     }
 
     /// Compares here, when a state arrives or the stream ends, so whoever
@@ -997,6 +1051,7 @@ impl DaemonClient {
             let first_state = self.reported_library.is_none();
             self.reported_library = Some(PathBuf::from(&state.library));
             self.publish_agent_library();
+            self.sync_visual_capture(state, cx);
             if first_state || self.install != state.install {
                 self.install = state.install;
                 crate::views::update::admission_changed(self.install.is_some(), cx);
@@ -1039,6 +1094,7 @@ impl DaemonClient {
         // first `Event::State` before calling `record.live` so turns published
         // during resubscription cannot fall in the gap.
         if matches!(event, Event::Lagged { .. }) {
+            self.visual_capture.get_mut().take();
             self.awaiting_resync_state = true;
         } else if matches!(event, Event::State(_)) {
             self.awaiting_resync_state = false;
@@ -1096,6 +1152,7 @@ impl DaemonClient {
     /// a failure is shown in words ([`agent_error_text_in`]) and logged by its
     /// code.
     pub fn lost(&mut self, error: Option<IpcError>, cx: &mut Context<Self>) {
+        self.visual_capture.get_mut().take();
         let incompatible = error
             .as_ref()
             .filter(|error| error.code == IpcError::UNSUPPORTED_VERSION)
@@ -1216,6 +1273,17 @@ impl DaemonClient {
         report: fn(&IpcError) -> bool,
         cx: &App,
     ) -> Task<Result<Value, IpcError>> {
+        if let Call::RecordPause { session_id }
+        | Call::RecordStop { session_id }
+        | Call::RecordDiscard { session_id, .. } = &call
+            && self
+                .panel
+                .recording
+                .as_ref()
+                .is_some_and(|r| &r.session_id == session_id)
+        {
+            self.visual_capture.borrow_mut().take();
+        }
         let method = call.method();
         let ticket = self.tickets.issue(Origin::of(&call));
         let starting = matches!(call, Call::RecordStart(_));
@@ -2184,6 +2252,151 @@ mod tests {
         // Release the blocked reader and verify clean stream teardown.
         drop(release_tx);
         drop(daemon);
+    }
+
+    #[gpui::test]
+    fn visual_capture_is_bound_to_uninterrupted_agent_state(cx: &mut gpui::TestAppContext) {
+        let open = std::env::temp_dir().join("synthetic-library");
+        let daemon = cx.update(|cx| DaemonClient::detached(scripted(all_ok), cx));
+        let Event::State(mut state) = recording_state("a") else {
+            unreachable!()
+        };
+        state.library = open.to_string_lossy().into_owned();
+        daemon.update(cx, |d, cx| {
+            d.received(Event::State(state.clone()), cx);
+            assert!(d.visual_capture().is_none());
+            d.compare_agent_library_with(open.clone());
+            let sync = |d: &mut DaemonClient, cx: &mut Context<DaemonClient>| {
+                d.received(Event::State(state.clone()), cx);
+                d.visual_capture().unwrap()
+            };
+            let first = sync(d, cx);
+            d.received(
+                Event::StopReader {
+                    session_id: "a".into(),
+                },
+                cx,
+            );
+            d.received(
+                Event::StartReader {
+                    session_id: "a".into(),
+                    app_id: "Example".into(),
+                    pid: 44,
+                    elapsed_s: 6.0,
+                    reader_generation: 1,
+                },
+                cx,
+            );
+            sync(d, cx);
+            assert!(first.active());
+
+            let mut paused = state.clone();
+            paused.recording.as_mut().unwrap().status = RecordingStatus::Paused;
+            let mut stopped = state.clone();
+            stopped.recording = None;
+            let mut other = state.clone();
+            other.library = open.join("elsewhere").to_string_lossy().into_owned();
+            for event in [
+                Event::State(paused),
+                Event::State(stopped),
+                Event::State(other),
+                Event::Lagged { dropped: 1 },
+            ] {
+                let prior = sync(d, cx);
+                d.received(event, cx);
+                assert!(d.visual_capture().is_none());
+                sync(d, cx);
+                assert!(!prior.active());
+            }
+
+            let mut restarted = state.clone();
+            restarted.pid += 1;
+            let mut later = state.clone();
+            later.recording.as_mut().unwrap().started_at += chrono::Duration::seconds(1);
+            let mut replacement = state.clone();
+            replacement.recording.as_mut().unwrap().session_id = "b".into();
+            let mut backwards = state.clone();
+            backwards.recording.as_mut().unwrap().elapsed_s -= 1.0;
+            for next in [restarted, later, replacement, backwards] {
+                let prior = sync(d, cx);
+                d.received(Event::State(next), cx);
+                assert!(!prior.active() && d.visual_capture().is_some());
+            }
+
+            let discard = |id: &str| Call::RecordDiscard {
+                session_id: id.into(),
+                request_id: broscribe_ipc::RequestId::random(),
+            };
+            let prior = sync(d, cx);
+            d.request(discard("older"), cx).detach();
+            assert!(prior.active());
+            for call in [
+                stop("a"),
+                discard("a"),
+                Call::RecordPause {
+                    session_id: "a".into(),
+                },
+            ] {
+                let prior = sync(d, cx);
+                d.request(call, cx).detach();
+                assert!(!prior.active() && d.visual_capture().is_none());
+            }
+            let prior = sync(d, cx);
+            d.lost(None, cx);
+            sync(d, cx);
+            assert!(!prior.active());
+            let prior = d.visual_capture().unwrap();
+            d.compare_agent_library_with(open.join("changed"));
+            assert!(!prior.active());
+        });
+    }
+
+    #[gpui::test]
+    fn visual_capture_rejects_contradictory_snapshots(cx: &mut gpui::TestAppContext) {
+        let open = std::env::temp_dir().join("synthetic-library");
+        let daemon = cx.update(|cx| DaemonClient::detached(scripted(all_ok), cx));
+        let Event::State(mut state) = recording_state("a") else {
+            unreachable!()
+        };
+        state.library = open.to_string_lossy().into_owned();
+        let mut stopped = state.clone();
+        stopped.stopped.push(
+            serde_json::from_value(serde_json::json!({
+                "session_id":"a", "stopped_at":"2026-11-14T11:00:00Z", "state":{"phase":"running"}
+            }))
+            .unwrap(),
+        );
+        let mut saved = state.clone();
+        saved.saved.push(
+            serde_json::from_value(serde_json::json!({
+                "session_id":"a", "meeting_id":"synthetic", "saved_at":"2026-11-14T11:01:00Z"
+            }))
+            .unwrap(),
+        );
+        let mut invalid = state.clone();
+        invalid.recording.as_mut().unwrap().session_id = "bad id".into();
+        let mut startup = state.clone();
+        startup.startup_pending = true;
+        let mut held = state.clone();
+        held.install = Some(broscribe_ipc::InstallHold {
+            fence: 1,
+            durable: false,
+        });
+        let mut issue = state.clone();
+        issue.journal_issues.push(broscribe_ipc::JournalIssue {
+            session_id: "a".into(),
+            code: "synthetic".into(),
+            corrupt: true,
+        });
+        daemon.update(cx, |d, cx| {
+            d.compare_agent_library_with(open);
+            for snapshot in [stopped, saved, invalid, startup, held, issue] {
+                d.received(Event::State(state.clone()), cx);
+                let prior = d.visual_capture().unwrap();
+                d.received(Event::State(snapshot), cx);
+                assert!(!prior.active() && d.visual_capture().is_none());
+            }
+        });
     }
 
     fn recording_state(session_id: &str) -> Event {

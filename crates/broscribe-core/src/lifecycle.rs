@@ -251,7 +251,7 @@ fn check_session_id(session_id: &str) -> Result<()> {
 }
 
 /// Whether `s` is a valid recording session ID (`[A-Za-z0-9_-]+`).
-pub(crate) fn is_session_id(s: &str) -> bool {
+pub fn is_session_id(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
