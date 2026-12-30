@@ -7,20 +7,25 @@
 //! mic usage and app identity.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use broscribe_platform::visual_context::{DocumentArea, WindowCandidate};
 use broscribe_platform::{AxRect, Result, WindowInfo, WindowInspector};
+use dispatch2::DispatchQueue;
+use objc2::MainThreadMarker;
 use objc2::rc::autoreleasepool;
+use objc2_app_kit::{NSRunningApplication, NSScreen, NSWindow};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect,
 };
 use objc2_core_graphics::{
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGGetActiveDisplayList,
-    CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
-    CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowAlpha,
-    kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName, kCGWindowNumber,
-    kCGWindowOwnerName, kCGWindowOwnerPID,
+    CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation, CGWindowLevelForKey,
+    CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
+    kCGWindowAlpha, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName,
+    kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
+use objc2_foundation::NSPoint;
 
 use crate::mic_usage::bundle_id_for_pid;
 
@@ -98,7 +103,7 @@ fn bounds(dict: &WindowDict) -> Option<AxRect> {
     }
 }
 
-fn backing_scale(frame: AxRect) -> Option<u32> {
+fn display_for(frame: AxRect) -> Option<(AxRect, u32)> {
     // Keep a spare slot to detect a truncated list. Reject ambiguity
     // instead of choosing a scale for a window spanning displays.
     let mut displays = [0; 33];
@@ -109,24 +114,110 @@ fn backing_scale(frame: AxRect) -> Option<u32> {
     if status != CGError::Success || count as usize >= displays.len() {
         return None;
     }
-    let mut scale = None;
+    let mut display = None;
     for &id in &displays[..count as usize] {
         let screen = rect(CGDisplayBounds(id));
         if screen.disjoint(frame) {
             continue;
         }
-        if scale.is_some() || !screen.contains_rect(frame) {
+        if display.is_some() || !screen.contains_rect(frame) {
             return None;
         }
         let mode = CGDisplayCopyDisplayMode(id)?;
         let width = CGDisplayMode::pixel_width(Some(&mode));
         let height = CGDisplayMode::pixel_height(Some(&mode));
-        scale = Some([1, 2].into_iter().find(|&factor| {
+        let scale = [1, 2].into_iter().find(|&factor| {
             screen.width * f64::from(factor) == width as f64
                 && screen.height * f64::from(factor) == height as f64
-        })?);
+        })?;
+        display = Some((screen, scale));
     }
-    scale
+    display
+}
+
+fn system_dock(pid: i32) -> Option<()> {
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+    let url = app.executableURL()?;
+    (url.isFileURL()
+        && url.path()?.to_string() == "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"
+        && app.bundleIdentifier()?.to_string() == "com.apple.dock"
+        && app.isFinishedLaunching()
+        && !app.isTerminated()
+        && !app.isActive())
+    .then_some(())
+}
+
+// AppKit's origin is at the bottom left of the primary screen. Secondary
+// displays may have either negative or positive coordinates on both axes.
+fn appkit_rect(r: AxRect, primary_height: f64) -> AxRect {
+    AxRect {
+        y: primary_height - r.max_y(),
+        ..r
+    }
+}
+
+fn in_work_area(frame: AxRect, visible: AxRect, crop: AxRect) -> bool {
+    // The menu bar alone is insufficient. Require reserved space on a
+    // possible Dock edge (left, bottom or right) on this display.
+    frame.contains_rect(visible)
+        && (visible.x > frame.x || visible.y > frame.y || visible.max_x() < frame.max_x())
+        && visible.contains_rect(crop)
+}
+
+fn dock_clear(pid: i32, screen: AxRect, scale: u32, crop: AxRect, target: u64) -> Option<()> {
+    // The Dock can own a screen-sized surface even when only its strip is
+    // visible. Require the system work area and ask which window would
+    // receive a mouse-down. No events are sent. Hit tests supplement the
+    // stack check, never replace it (click-through overlays can be visible).
+    let inspect = move |mtm: MainThreadMarker| {
+        system_dock(pid)?;
+        let screens = NSScreen::screens(mtm);
+        let height = screens.firstObject()?.frame().size.height;
+        let frame = appkit_rect(screen, height);
+        let crop = appkit_rect(crop, height);
+        let mut matches = screens.iter().filter(|s| rect(s.frame()) == frame);
+        let display = matches.next()?;
+        let visible = rect(display.visibleFrame());
+        if matches.next().is_some()
+            || display.backingScaleFactor() != f64::from(scale)
+            || !in_work_area(frame, visible, crop)
+        {
+            return None;
+        }
+        let x = crop.x + crop.width / 2.;
+        let y = crop.y + crop.height / 2.;
+        let inset = 0.5 / f64::from(scale);
+        for (x, y) in [
+            (x, y),
+            (crop.x + inset, y),
+            (crop.max_x() - inset, y),
+            (x, crop.y + inset),
+            (x, crop.max_y() - inset),
+        ] {
+            let hit = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+                NSPoint::new(x, y),
+                0,
+                mtm,
+            );
+            if u64::try_from(hit).ok()? != target {
+                return None;
+            }
+        }
+        Some(())
+    };
+    if let Some(mtm) = MainThreadMarker::new() {
+        return inspect(mtm);
+    }
+    // Bound the worker's wait even if there is no running AppKit loop.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let limit = Duration::from_millis(500);
+    let start = Instant::now();
+    DispatchQueue::main().exec_async(move || {
+        if start.elapsed() < limit {
+            let _ = tx.send(MainThreadMarker::new().and_then(inspect));
+        }
+    });
+    rx.recv_timeout(limit).ok()?
 }
 
 fn clear_area(window: &WindowCandidate, area: DocumentArea) -> Option<()> {
@@ -137,8 +228,7 @@ fn clear_area(window: &WindowCandidate, area: DocumentArea) -> Option<()> {
     // keyed by the Core Graphics window constants.
     let list: CFRetained<CFArray<WindowDict>> = unsafe { CFRetained::cast_unchecked(list) };
     let (id, pid, layer) = unsafe { (kCGWindowNumber, kCGWindowOwnerPID, kCGWindowLayer) };
-    let mut above = Vec::new();
-    for dict in list.iter() {
+    for (index, dict) in list.iter().enumerate() {
         if u64::try_from(number(&dict, id)?).ok()? == window.window_id {
             if number(&dict, pid)? != i64::from(window.pid)
                 || number(&dict, layer)? != 0
@@ -147,16 +237,34 @@ fn clear_area(window: &WindowCandidate, area: DocumentArea) -> Option<()> {
                 return None;
             }
             let frame = bounds(&dict)?;
-            let crop = area.project(frame, backing_scale(frame)?)?;
-            return above
-                .into_iter()
-                .all(|other| crop.disjoint(other))
-                .then_some(());
-        }
-        // WindowServer can keep fully transparent overlays on screen.
-        // An unknown opacity cannot prove that a window is invisible.
-        if opacity(&dict) != Some(0.0) {
-            above.push(bounds(&dict)?);
+            let (screen, scale) = display_for(frame)?;
+            let crop = area.project(frame, scale)?;
+            let mut dock = None;
+            for other in list.iter().take(index) {
+                if opacity(&other) == Some(0.0) {
+                    continue;
+                }
+                let obstacle = bounds(&other)?;
+                if crop.disjoint(obstacle) {
+                    continue;
+                }
+                // Only one exact Dock surface qualifies. Menus, smaller
+                // Dock windows and any other intersecting owner still block.
+                if dock.is_some()
+                    || obstacle != screen
+                    || number(&other, layer)?
+                        != i64::from(CGWindowLevelForKey(CGWindowLevelKey::DockWindowLevelKey))
+                    || opacity(&other) != Some(1.0)
+                    || !on_screen(&other)
+                {
+                    return None;
+                }
+                dock = Some(i32::try_from(number(&other, pid)?).ok()?);
+            }
+            if let Some(pid) = dock {
+                dock_clear(pid, screen, scale, crop, window.window_id)?;
+            }
+            return Some(());
         }
     }
     None
@@ -271,6 +379,43 @@ fn string(dict: &WindowDict, key: &CFString) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_strip_uses_the_selected_display_and_keeps_half_points() {
+        // A second screen above and to the left of the primary.
+        let frame = appkit_rect(
+            AxRect {
+                x: -600.,
+                y: -400.,
+                width: 600.,
+                height: 400.,
+            },
+            800.,
+        );
+        assert_eq!(frame.y, 800.);
+        let menu_only = AxRect {
+            height: 375.,
+            ..frame
+        };
+        let usable = AxRect {
+            y: 850.,
+            height: 325.,
+            ..frame
+        };
+        let mut crop = appkit_rect(
+            AxRect {
+                x: -300.,
+                y: -150.,
+                width: 120.,
+                height: 100.,
+            },
+            800.,
+        );
+        assert!(!in_work_area(frame, menu_only, crop));
+        assert!(in_work_area(frame, usable, crop));
+        crop.y -= 0.5;
+        assert!(!in_work_area(frame, usable, crop));
+    }
 
     #[test]
     fn document_list_requires_on_screen_and_nonzero_opacity() {
