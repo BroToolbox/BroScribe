@@ -2,7 +2,7 @@ use super::*;
 use crate::ui::kit::{dialog_gate, focus_harness};
 use broscribe_platform::{
     fakes::FakeLocalTextReader,
-    visual_context::{Method, Observation, Region, Request, Target},
+    visual_context::{Method, Observation, Region, Request, Target, WindowCandidate},
 };
 use gpui::{TestAppContext, VisualTestContext, WindowVisibility};
 use std::time::{Duration, Instant};
@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 fn target() -> Target {
     Target {
         app_id: "Example.Slides".into(),
-        pid: 73,
+        pid: if std::process::id() == 73 { 74 } else { 73 },
         window_id: 17,
+        editor: None,
         incarnation: 2,
         width: 800,
         height: 600,
@@ -47,6 +48,39 @@ fn picker(owner: &CaptureOwner, policy: &CaptureOwner) -> VisualPicker {
     )
 }
 
+struct Windows(Vec<WindowCandidate>);
+
+impl broscribe_platform::WindowInspector for Windows {
+    fn windows(&self) -> broscribe_platform::Result<Vec<broscribe_platform::WindowInfo>> {
+        panic!("a document picker must not ask for titles")
+    }
+
+    fn document_windows(&self) -> broscribe_platform::Result<Vec<WindowCandidate>> {
+        Ok(self.0.clone())
+    }
+}
+
+fn candidate(app: &str, pid: u32, window_id: u64) -> WindowCandidate {
+    WindowCandidate {
+        app_id: app.into(),
+        pid,
+        window_id,
+    }
+}
+
+fn selection(owner: &CaptureOwner, policy: &CaptureOwner) -> VisualSelection {
+    let mut window = target();
+    let area = Area::Region(window.region.take().unwrap());
+    picker(owner, policy)
+        .filter_windows(vec![candidate(
+            &window.app_id,
+            window.pid,
+            window.window_id,
+        )])
+        .select(0, window, area, true)
+        .unwrap()
+}
+
 fn live(scope: &Scope) -> Live<'_> {
     Live {
         current: Some(scope),
@@ -80,18 +114,16 @@ fn controls(cx: &mut TestAppContext) -> (Entity<VisualSession>, &mut VisualTestC
 
 fn offer(
     view: &Entity<VisualSession>,
-    capture: &VisualPicker,
-    scope: &Scope,
+    selection: &VisualSelection,
     visual: &mut VisualTestContext,
 ) -> FocusHandle {
     let handle = visual.update(|window, cx| {
         view.update(cx, |this, cx| {
             assert!(this.offer(
-                capture,
-                scope,
+                selection,
                 Live {
                     indicator: None,
-                    ..live(scope)
+                    ..live(selection.scope())
                 },
                 window,
                 cx
@@ -127,13 +159,83 @@ fn expect_text(view: &Entity<VisualSession>, scope: &Scope, visual: &mut VisualT
 }
 
 #[gpui::test]
+fn window_choice_is_an_exact_unexpired_row_and_never_widens_a_crop(cx: &mut TestAppContext) {
+    let (view, visual) = controls(cx);
+    let owner = capture(&view, Purpose::Meeting, visual);
+    let policy = capture(&view, Purpose::Meeting, visual);
+    let list = |visual: &mut VisualTestContext| {
+        let mut picker = picker(&owner, &policy);
+        picker
+            .requests
+            .excluded_apps
+            .insert("example.private".to_owned().try_into().unwrap());
+        let pid = target().pid;
+        let inspector = Windows(vec![
+            candidate("Example.Slides", pid, 18),
+            candidate("Example.Slides", pid, 17),
+            candidate("Example.Private", 37, 19),
+            candidate("Example.Slides", pid, 20),
+            candidate("Example.Private", 37, 20),
+            candidate("Example.Other", std::process::id(), 21),
+            candidate("bad/id", 81, 22),
+            candidate("Example.Other", 0, 23),
+        ]);
+        let task = visual.update(|_, cx| picker.windows(Box::new(inspector), cx));
+        visual.run_until_parked();
+        futures::executor::block_on(task).unwrap()
+    };
+    let choices = list(visual);
+    let mut window = target();
+    let region = window.region.take().unwrap();
+    assert_eq!(
+        choices
+            .entries()
+            .iter()
+            .map(|w| w.window_id)
+            .collect::<Vec<_>>(),
+        [17, 18]
+    );
+    assert!(
+        choices
+            .select(1, window.clone(), Area::WholeWindow, false)
+            .is_none()
+    );
+    assert!(
+        list(visual)
+            .select(
+                0,
+                window.clone(),
+                Area::Region(Region {
+                    x: u32::MAX,
+                    ..region
+                }),
+                false
+            )
+            .is_none()
+    );
+    assert!(
+        list(visual)
+            .select(0, target(), Area::WholeWindow, false)
+            .is_none()
+    );
+    let chosen = list(visual)
+        .select(0, window.clone(), Area::Region(region), false)
+        .unwrap();
+    assert!(chosen.scope().target == target() && !chosen.scope().allow_local_ocr);
+    let stale = list(visual);
+    drop(policy);
+    assert!(stale.entries().is_empty());
+    assert!(stale.select(0, window, Area::WholeWindow, false).is_none());
+}
+
+#[gpui::test]
 fn keyboard_consent_pause_and_revoke_show_the_exact_selection(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
-    let handle = picker(&owner, &owner);
-    let scope = handle.select(target(), true);
-    let cancel = offer(&view, &handle, &scope, visual);
-    assert_inactive(&view, live(&scope), visual);
+    let handle = selection(&owner, &owner);
+    let scope = handle.scope();
+    let cancel = offer(&view, &handle, visual);
+    assert_inactive(&view, live(scope), visual);
     visual.update(|window, cx| {
         assert!(cancel.is_focused(window));
         let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -149,11 +251,11 @@ fn keyboard_consent_pause_and_revoke_show_the_exact_selection(cx: &mut TestAppCo
     focus_harness::press(visual, "enter");
     dialog_gate::draw(visual);
     assert!(!view.read_with(visual, |v, _| v.started));
-    expect_text(&view, &scope, visual);
+    expect_text(&view, scope, visual);
     assert!(kit::tab_to(visual, "Pause access"));
     focus_harness::press(visual, "enter");
     dialog_gate::draw(visual);
-    assert_inactive(&view, live(&scope), visual);
+    assert_inactive(&view, live(scope), visual);
     // The second press of a double click on Review may land on the newly
     // rendered Allow button, with a perfectly current callback.
     let position = dialog_gate::center(visual, "visual-change", Role::Button);
@@ -176,34 +278,60 @@ fn keyboard_consent_pause_and_revoke_show_the_exact_selection(cx: &mut TestAppCo
             click_count,
         });
         dialog_gate::draw(visual);
-        assert_inactive(&view, live(&scope), visual);
+        assert_inactive(&view, live(scope), visual);
     }
     dialog_gate::click(visual, "visual-change", Role::Button);
-    expect_text(&view, &scope, visual);
+    expect_text(&view, scope, visual);
     dialog_gate::click(visual, "visual-stop", Role::Button);
-    assert_inactive(&view, live(&scope), visual);
+    assert_inactive(&view, live(scope), visual);
 }
 
 #[gpui::test]
 fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Dictation, visual);
-    let handle = picker(&owner, &owner);
-    let scope = handle.select(
-        Target {
-            region: None,
-            ..target()
-        },
-        false,
+    let editor = crate::test_support::fake_target();
+    let pid = target().pid;
+    let windows = || {
+        VisualPicker::new(
+            owner.handle().for_editor(&editor).unwrap(),
+            Arc::downgrade(&owner.lifetime),
+            owner.end.downgrade(),
+            ENABLED.clone(),
+        )
+        .filter_windows(vec![
+            candidate("org.example.notes", editor.pid, 7),
+            candidate("org.example.notes", editor.pid, 8),
+            candidate("Example.Slides", pid, 17),
+        ])
+    };
+    let current = Target {
+        app_id: "org.example.notes".into(),
+        pid: editor.pid,
+        window_id: 7,
+        editor: editor.control.clone(),
+        region: None,
+        ..target()
+    };
+    assert_eq!(windows().entries().len(), 1);
+    let mut changed = current.clone();
+    changed.editor = Some(broscribe_platform::FocusedControl::new(2u32));
+    assert!(
+        windows()
+            .select(0, changed, Area::WholeWindow, false)
+            .is_none()
     );
+    let handle = windows()
+        .select(0, current, Area::WholeWindow, false)
+        .unwrap();
+    let scope = handle.scope();
     visual.update(|window, cx| {
         view.update(cx, |v, cx| {
             assert!(!v.offer(
                 &handle,
-                &scope,
                 Live {
                     excluded: true,
-                    ..live(&scope)
+                    ..live(scope)
                 },
                 window,
                 cx
@@ -211,14 +339,14 @@ fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut Te
             assert!(v.panel.is_none());
         })
     });
-    let stale = offer(&view, &handle, &scope, visual);
+    let stale = offer(&view, &handle, visual);
     let position = dialog_gate::center(visual, "visual-stop", Role::Button);
     let modifiers = gpui::Modifiers::none();
     let button = gpui::MouseButton::Left;
     visual.simulate_mouse_down(position, button, modifiers);
     visual.update(|window, cx| {
         view.update(cx, |v, cx| {
-            assert!(v.offer(&handle, &scope, live(&scope), window, cx))
+            assert!(v.offer(&handle, live(scope), window, cx))
         });
         stale.dispatch_action(&gpui::base::actions::Cancel, window, cx);
         // Release over the old Cancel button before GPUI draws its replacement.
@@ -235,21 +363,21 @@ fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut Te
     dialog_gate::draw(visual);
     assert!(view.read_with(visual, |v, _| v.panel.is_some()));
     visual.update(|window, cx| view.update(cx, |this, cx| this.advance(&stale, window, cx)));
-    assert_inactive(&view, live(&scope), visual);
+    assert_inactive(&view, live(scope), visual);
     for invalid in [
         Live {
             current: None,
-            ..live(&scope)
+            ..live(scope)
         },
         Live {
             indicator: None,
-            ..live(&scope)
+            ..live(scope)
         },
     ] {
-        offer(&view, &handle, &scope, visual);
+        offer(&view, &handle, visual);
         dialog_gate::click(visual, "visual-change", Role::Button);
         assert_inactive(&view, invalid, visual);
-        assert_inactive(&view, live(&scope), visual);
+        assert_inactive(&view, live(scope), visual);
     }
 }
 
@@ -258,14 +386,14 @@ fn cancel_shortcuts_return_focus_to_the_opener(cx: &mut TestAppContext) {
     cx.update(|cx| cx.bind_keys(crate::menu::key_bindings(cx)));
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
-    let handle = picker(&owner, &owner);
-    let scope = handle.select(target(), true);
+    let handle = selection(&owner, &owner);
+    let scope = handle.scope();
     assert!(kit::tab_to(visual, focus_harness::OUTSIDE));
     let opener = visual.update(|window, cx| window.focused(cx).unwrap());
     for key in ["secondary-.", "escape"] {
-        offer(&view, &handle, &scope, visual);
+        offer(&view, &handle, visual);
         dialog_gate::click(visual, "visual-change", Role::Button);
-        expect_text(&view, &scope, visual);
+        expect_text(&view, scope, visual);
         visual.simulate_keystrokes(key);
         dialog_gate::draw(visual);
         assert!(view.read_with(visual, |v, _| v.panel.is_none()), "{key}");
@@ -280,9 +408,9 @@ fn cancel_shortcuts_return_focus_to_the_opener(cx: &mut TestAppContext) {
 fn polling_before_paint_waits_for_the_indicator(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
-    let handle = picker(&owner, &owner);
-    let scope = handle.select(target(), true);
-    let presented = offer(&view, &handle, &scope, visual);
+    let handle = selection(&owner, &owner);
+    let scope = handle.scope();
+    let presented = offer(&view, &handle, visual);
     visual.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.advance(&presented, window, cx);
@@ -290,7 +418,7 @@ fn polling_before_paint_waits_for_the_indicator(cx: &mut TestAppContext) {
                 v.poll(
                     Live {
                         indicator: None,
-                        ..live(&scope)
+                        ..live(scope)
                     },
                     window,
                     cx
@@ -301,20 +429,20 @@ fn polling_before_paint_waits_for_the_indicator(cx: &mut TestAppContext) {
         })
     });
     dialog_gate::draw(visual);
-    expect_text(&view, &scope, visual);
+    expect_text(&view, scope, visual);
 }
 
 #[gpui::test]
 fn losing_the_indicator_ends_access_even_if_it_returns(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
-    let handle = picker(&owner, &owner);
-    let scope = handle.select(target(), true);
+    let handle = selection(&owner, &owner);
+    let scope = handle.scope();
     visual.simulate_scale_factor_change(1.5);
     for loss in ["minimize", "clip", "close"] {
-        offer(&view, &handle, &scope, visual);
+        offer(&view, &handle, visual);
         dialog_gate::click(visual, "visual-change", Role::Button);
-        expect_text(&view, &scope, visual);
+        expect_text(&view, scope, visual);
         match loss {
             "minimize" => {
                 visual.simulate_visibility_change(WindowVisibility::Hidden);
@@ -341,27 +469,27 @@ fn policy_expiry_clears_the_preview_without_ending_the_capture(cx: &mut TestAppC
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
     let policy = capture(&view, Purpose::Meeting, visual);
-    let first = picker(&owner, &policy);
-    let scope = first.select(target(), true);
-    offer(&view, &first, &scope, visual);
+    let first = selection(&owner, &policy);
+    let scope = first.scope();
+    offer(&view, &first, visual);
     dialog_gate::click(visual, "visual-change", Role::Button);
-    expect_text(&view, &scope, visual);
+    expect_text(&view, scope, visual);
     visual.update(|_, _| drop(policy));
-    assert!(owner.handle().active() && !first.active());
+    assert!(owner.handle().active() && !first.picker.active());
     assert!(view.read_with(visual, |v, _| v.panel.is_none() && !v.started));
 
     let policy = capture(&view, Purpose::Meeting, visual);
-    let mut current = picker(&owner, &policy);
-    let fresh = current.select(target(), true);
+    let mut current = selection(&owner, &policy);
     visual.update(|window, cx| {
         view.update(cx, |v, cx| {
-            assert!(!v.offer(&current, &scope, live(&scope), window, cx));
+            assert!(!v.offer(&current, live(scope), window, cx));
             // An out-of-date host must not omit an exclusion checked on disk.
             current
+                .picker
                 .requests
                 .excluded_apps
                 .insert(broscribe_core::config::VisualAppId::parse("example.slides").unwrap());
-            assert!(!v.offer(&current, &fresh, live(&fresh), window, cx));
+            assert!(!v.offer(&current, live(current.scope()), window, cx));
         })
     });
 }
@@ -370,38 +498,32 @@ fn policy_expiry_clears_the_preview_without_ending_the_capture(cx: &mut TestAppC
 fn ending_capture_clears_the_preview_and_invalidates_the_picker(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
-    let handle = picker(&owner, &owner);
-    let scope = handle.select(target(), true);
+    let handle = selection(&owner, &owner);
+    let scope = handle.scope();
     assert!(kit::tab_to(visual, focus_harness::OUTSIDE));
     let opener = visual.update(|window, cx| window.focused(cx).unwrap());
-    offer(&view, &handle, &scope, visual);
+    offer(&view, &handle, visual);
     dialog_gate::click(visual, "visual-change", Role::Button);
-    expect_text(&view, &scope, visual);
+    expect_text(&view, scope, visual);
     // Controller transitions take place in a GPUI update. The weak
     // session expires even before GPUI can deliver the release callback.
     visual.update(|_, _| {
         drop(owner);
-        assert!(!handle.active());
+        assert!(!handle.picker.active());
     });
     assert!(view.read_with(visual, |v, _| v.panel.is_none() && !v.started));
     assert!(visual.update(|window, _| opener.is_focused(window)));
 
     let resumed = capture(&view, Purpose::Meeting, visual);
-    let current = picker(&resumed, &resumed);
-    let fresh = current.select(target(), true);
+    let current = selection(&resumed, &resumed);
+    let fresh = current.scope();
     let another = capture(&view, Purpose::Meeting, visual);
     visual.update(|window, cx| {
         view.update(cx, |v, cx| {
-            assert!(!v.offer(&handle, &scope, live(&scope), window, cx));
+            assert!(!v.offer(&handle, live(scope), window, cx));
             // Same profile and purpose, both still active. Only their
             // capture identities distinguish these two requests.
-            assert!(!v.offer(
-                &picker(&another, &resumed),
-                &fresh,
-                live(&fresh),
-                window,
-                cx
-            ));
+            assert!(!v.offer(&selection(&another, &resumed), live(fresh), window, cx));
             for other in [
                 Scope {
                     purpose: Purpose::Dictation,
@@ -412,10 +534,10 @@ fn ending_capture_clears_the_preview_and_invalidates_the_picker(cx: &mut TestApp
                     ..fresh.clone()
                 },
             ] {
-                assert!(!v.offer(&current, &other, live(&other), window, cx));
+                assert!(!v.offer(&current, live(&other), window, cx));
             }
         })
     });
-    offer(&view, &current, &fresh, visual);
-    assert_inactive(&view, live(&fresh), visual);
+    offer(&view, &current, visual);
+    assert_inactive(&view, live(fresh), visual);
 }

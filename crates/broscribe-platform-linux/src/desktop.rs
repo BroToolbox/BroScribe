@@ -1,6 +1,10 @@
+use broscribe_platform::visual_context::WindowCandidate;
 use broscribe_platform::{Error, Result, WindowInfo, WindowInspector};
 use x11rb::connection::Connection;
+use x11rb::cookie::Cookie;
+use x11rb::protocol::res;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, GetPropertyReply};
+use x11rb::rust_connection::RustConnection;
 
 #[derive(Default)]
 pub struct LinuxWindowInspector;
@@ -49,44 +53,112 @@ fn owner_class(value: &[u8]) -> Option<String> {
     std::str::from_utf8(class).ok().map(str::to_owned)
 }
 
+// Document selection, key delivery and selection receipts all require the
+// server's local client PID. A client-supplied property is only a hint for
+// password detection. Split request from reply to pipeline the picker.
+type PidRequest<'a> = Cookie<'a, RustConnection, res::QueryClientIdsReply>;
+
+fn request_pid(conn: &RustConnection, root: u32, window: u32) -> Option<PidRequest<'_>> {
+    if window <= 1 || window == root {
+        return None;
+    }
+    res::query_client_ids(
+        conn,
+        &[res::ClientIdSpec {
+            client: window,
+            mask: res::ClientIdMask::LOCAL_CLIENT_PID,
+        }],
+    )
+    .ok()
+}
+
+fn read_pid(request: PidRequest<'_>) -> Option<u32> {
+    let reply = request.reply().ok()?;
+    let mask = res::ClientIdMask::LOCAL_CLIENT_PID;
+    reply.ids.iter().find_map(|id| {
+        id.spec
+            .mask
+            .contains(mask)
+            .then(|| id.value.first().copied().filter(|&pid| pid != 0))
+            .flatten()
+    })
+}
+
+pub(crate) fn local_pid(conn: &RustConnection, root: u32, window: u32) -> Option<u32> {
+    read_pid(request_pid(conn, root, window)?)
+}
+
+// Exclusions need only the class. The document picker also needs the
+// client ID and the PID from XRes. Neither path requests any titles.
+fn client_apps(with_pid: bool) -> Result<Vec<(u32, String, Option<u32>)>> {
+    if is_wayland() || !has_x11_display() {
+        return Err(Error::Unsupported(
+            "Listing open applications requires an X11 session".into(),
+        ));
+    }
+    let (connection, screen) =
+        x11rb::connect(None).map_err(|e| crate::platform_error("connecting to X11", e))?;
+    let clients = connection
+        .intern_atom(false, b"_NET_CLIENT_LIST")
+        .map_err(|e| crate::platform_error("interning X11 atom", e))?
+        .reply()
+        .map_err(|e| crate::platform_error("reading X11 atom", e))?
+        .atom;
+    let list = client_list(&connection, screen, clients)?;
+    // A missing root property is not an empty desktop.
+    let windows = list
+        .value32()
+        .filter(|_| list.bytes_after == 0 && list.type_ == u32::from(AtomEnum::WINDOW))
+        .ok_or_else(|| Error::Unsupported("The X11 window list is unavailable".into()))?;
+    let root = connection.setup().roots[screen].root;
+    let requests: Vec<_> = windows
+        .filter_map(|window| {
+            let class = connection
+                .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 4096)
+                .ok()?;
+            let pid = if with_pid {
+                request_pid(&connection, root, window)
+            } else {
+                None
+            };
+            Some((window, class, pid))
+        })
+        .collect();
+    Ok(requests
+        .into_iter()
+        .filter_map(|(window, class, pid)| {
+            let reply = class.reply().ok()?;
+            if reply.bytes_after != 0
+                || reply.format != 8
+                || reply.type_ != u32::from(AtomEnum::STRING)
+            {
+                return None;
+            }
+            let app = owner_class(&reply.value)?;
+            let pid = pid.and_then(read_pid);
+            Some((window, app, pid))
+        })
+        .collect())
+}
+
 impl WindowInspector for LinuxWindowInspector {
     fn window_app_ids(&self) -> Result<Vec<String>> {
-        if is_wayland() || !has_x11_display() {
-            return Err(Error::Unsupported(
-                "Listing open applications requires an X11 session".into(),
-            ));
-        }
-        let (connection, screen) =
-            x11rb::connect(None).map_err(|e| crate::platform_error("connecting to X11", e))?;
-        let clients = connection
-            .intern_atom(false, b"_NET_CLIENT_LIST")
-            .map_err(|e| crate::platform_error("interning X11 atom", e))?
-            .reply()
-            .map_err(|e| crate::platform_error("reading X11 atom", e))?
-            .atom;
-        let list = client_list(&connection, screen, clients)?;
-        // A missing root property is not an empty desktop.
-        let windows = list
-            .value32()
-            .filter(|_| list.bytes_after == 0 && list.type_ == u32::from(AtomEnum::WINDOW))
-            .ok_or_else(|| Error::Unsupported("The X11 window list is unavailable".into()))?;
-        // Unlike meeting detection, this needs no PID, title or process name.
-        let requests: Vec<_> = windows
-            .filter_map(|window| {
-                connection
-                    .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 4096)
-                    .ok()
-            })
-            .collect();
-        Ok(requests
+        Ok(client_apps(false)?
             .into_iter()
-            .filter_map(|cookie| cookie.reply().ok())
-            .filter(|reply| {
-                reply.bytes_after == 0
-                    && reply.format == 8
-                    && reply.type_ == u32::from(AtomEnum::STRING)
+            .map(|(_, app, _)| app)
+            .collect())
+    }
+
+    fn document_windows(&self) -> Result<Vec<WindowCandidate>> {
+        Ok(client_apps(true)?
+            .into_iter()
+            .filter_map(|(id, app_id, pid)| {
+                Some(WindowCandidate {
+                    app_id,
+                    window_id: u64::from(id),
+                    pid: pid?,
+                })
             })
-            .filter_map(|reply| owner_class(&reply.value))
             .collect())
     }
 

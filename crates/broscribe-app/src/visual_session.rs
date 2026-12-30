@@ -1,6 +1,8 @@
 //! Consent and controls for a single on-screen selection. No native document
 //! adapter is installed yet. Participant readers never enter this path.
 
+mod picker;
+pub use picker::{Area, VisualSelection, WindowList};
 mod policy;
 pub(crate) use policy::VisualPolicy;
 
@@ -54,6 +56,7 @@ impl CaptureOwner {
             end: self.end.downgrade(),
             profile: self.profile.to_string(),
             purpose: self.purpose,
+            editor: None,
         }
     }
 }
@@ -64,6 +67,7 @@ pub(crate) struct VisualCapture {
     end: gpui::WeakEntity<()>,
     profile: String,
     purpose: Purpose,
+    editor: Option<picker::Editor>,
 }
 
 impl VisualCapture {
@@ -79,6 +83,7 @@ pub struct VisualPicker {
     ends: [gpui::WeakEntity<()>; 2],
     profile: String,
     purpose: Purpose,
+    editor: Option<picker::Editor>,
     requests: VisualContextRequests,
 }
 
@@ -94,6 +99,7 @@ impl VisualPicker {
             ends: [capture.end, end],
             profile: capture.profile,
             purpose: capture.purpose,
+            editor: capture.editor,
             requests,
         }
     }
@@ -102,7 +108,7 @@ impl VisualPicker {
         self.session.active()
     }
 
-    pub fn select(&self, target: Target, allow_local_ocr: bool) -> Scope {
+    fn scope(&self, target: Target, allow_local_ocr: bool) -> Scope {
         Scope {
             session: self.session.clone(),
             profile: self.profile.clone(),
@@ -209,12 +215,13 @@ impl VisualSession {
     /// The selection comes from the user's picker. Never start a read here.
     pub fn offer(
         &mut self,
-        picker: &VisualPicker,
-        selected: &Scope,
+        selection: &VisualSelection,
         live: Live<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let picker = &selection.picker;
+        let selected = selection.scope();
         self.revoke(window, cx);
         if window.window_handle().window_id() != self.owner
             || !window.is_visible()

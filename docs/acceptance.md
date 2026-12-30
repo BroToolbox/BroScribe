@@ -58,6 +58,18 @@ observed on a real system stays open here and *verify* in the design document.
   exercise the consent panel with synthetic selections. They cover the
   accessible scope, keyboard and pointer actions, fresh consent after
   pause, stale actions, ending the capture and loss of the indicator.
+- [x] Synthetic [window choices](../crates/broscribe-app/src/visual_session/picker.rs)
+  keep distinct windows of the same app, skip excluded and ambiguous owners,
+  reject a different dictation field and reject an invalid crop. Ending
+  access invalidates the open list. Literal dictation and protected or
+  unidentified fields cannot open a document picker.
+- [ ] *Verify* native lists with two synthetic windows per app on macOS,
+  Windows and X11. Check owner spelling against exclusions and the original
+  shortcut target. Confirm that shared ApplicationFrameHost frames and X11
+  clients without a local XRes PID are skipped, and that excluding an X11
+  app by class still works without XRes.
+  Close and reopen a window while choosing an area. Check that the chooser
+  requires fresh document evidence even if the system reuses a window ID.
 - [x] With synthetic events, the [recording client](../crates/broscribe-app/src/daemon.rs)
   invalidates old selections on pause, stop, active discard, missed updates,
   disconnection, recording replacement, conflicting state or library change. [Dictation tests](../crates/broscribe-app/src/dictation/tests.rs)

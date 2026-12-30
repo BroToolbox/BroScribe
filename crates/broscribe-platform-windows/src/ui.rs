@@ -1,3 +1,4 @@
+use broscribe_platform::visual_context::WindowCandidate;
 use broscribe_platform::{Result, WindowInfo, WindowInspector};
 use windows::{
     Win32::{
@@ -42,6 +43,33 @@ pub(crate) fn top_windows(pid: Option<u32>) -> Result<Vec<(HWND, u32)>> {
     Ok(windows)
 }
 impl WindowInspector for WinWindowInspector {
+    fn document_windows(&self) -> Result<Vec<WindowCandidate>> {
+        let mut apps = std::collections::HashMap::new();
+        Ok(top_windows(None)?
+            .into_iter()
+            .filter_map(|(hwnd, pid)| {
+                let app_id = apps
+                    .entry(pid)
+                    .or_insert_with(|| {
+                        crate::native::process_path(pid)
+                            .as_deref()
+                            .and_then(crate::native::app_identity)
+                    })
+                    .clone()?;
+                // The focused app can have a different PID and its own
+                // exclusion. Never offer its frame under the shared host.
+                if app_id.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+                    return None;
+                }
+                Some(WindowCandidate {
+                    app_id,
+                    pid,
+                    window_id: hwnd.0 as usize as u64,
+                })
+            })
+            .collect())
+    }
+
     fn window_app_ids(&self) -> Result<Vec<String>> {
         let pids: std::collections::BTreeSet<_> =
             top_windows(None)?.into_iter().map(|(_, pid)| pid).collect();

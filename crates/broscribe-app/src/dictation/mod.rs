@@ -197,7 +197,13 @@ impl Session {
     /// Only a live shortcut dictation with confirmed microphone input
     /// can be the source of a request to read document text.
     pub(crate) fn visual_capture(&self) -> Option<VisualCapture> {
-        self.visual_capture.as_ref().map(CaptureOwner::handle)
+        if self.literal {
+            return None;
+        }
+        self.visual_capture
+            .as_ref()?
+            .handle()
+            .for_editor(self.target.as_ref()?)
     }
 
     pub fn is_active(&self) -> bool {

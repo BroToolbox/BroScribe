@@ -8,12 +8,14 @@
 
 use std::collections::HashMap;
 
+use broscribe_platform::visual_context::WindowCandidate;
 use broscribe_platform::{Result, WindowInfo, WindowInspector};
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_graphics::{
     CGPreflightScreenCaptureAccess, CGWindowListCopyWindowInfo, CGWindowListOption,
-    kCGNullWindowID, kCGWindowLayer, kCGWindowName, kCGWindowOwnerName, kCGWindowOwnerPID,
+    kCGNullWindowID, kCGWindowLayer, kCGWindowName, kCGWindowNumber, kCGWindowOwnerName,
+    kCGWindowOwnerPID,
 };
 
 use crate::mic_usage::bundle_id_for_pid;
@@ -32,20 +34,38 @@ type WindowDict = CFDictionary<CFString, CFType>;
 
 impl WindowInspector for MacWindowInspector {
     fn windows(&self) -> Result<Vec<WindowInfo>> {
-        self.enumerate(true)
+        Ok(self
+            .enumerate(true)?
+            .into_iter()
+            .map(|(win, _)| win)
+            .collect())
+    }
+
+    fn document_windows(&self) -> Result<Vec<WindowCandidate>> {
+        Ok(self
+            .enumerate(false)?
+            .into_iter()
+            .filter_map(|(win, id)| {
+                Some(WindowCandidate {
+                    pid: win.pid,
+                    app_id: win.bundle_id?,
+                    window_id: id?,
+                })
+            })
+            .collect())
     }
 
     fn window_app_ids(&self) -> Result<Vec<String>> {
         Ok(self
             .enumerate(false)?
             .into_iter()
-            .filter_map(|win| win.bundle_id)
+            .filter_map(|(win, _)| win.bundle_id)
             .collect())
     }
 }
 
 impl MacWindowInspector {
-    fn enumerate(&self, include_titles: bool) -> Result<Vec<WindowInfo>> {
+    fn enumerate(&self, include_titles: bool) -> Result<Vec<(WindowInfo, Option<u64>)>> {
         let options = CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements;
         let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
             if !include_titles {
@@ -90,12 +110,18 @@ impl MacWindowInspector {
                 } else {
                     None
                 };
-                out.push(WindowInfo {
-                    pid,
-                    app,
-                    bundle_id,
-                    title,
-                });
+                // SAFETY: immutable Core Graphics key, as above.
+                let id =
+                    number(&dict, unsafe { kCGWindowNumber }).and_then(|n| u64::try_from(n).ok());
+                out.push((
+                    WindowInfo {
+                        pid,
+                        app,
+                        bundle_id,
+                        title,
+                    },
+                    id,
+                ));
             }
         });
         Ok(out)
