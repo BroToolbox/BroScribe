@@ -7,7 +7,7 @@ fn selection(owner: &Arc<()>) -> Scope {
         purpose: Purpose::Meeting,
         allow_local_ocr: true,
         profile: "test".into(),
-        session: SessionId::new(owner),
+        session: SessionId::new(Arc::downgrade(owner), Arc::downgrade(owner)),
         target: Target {
             app_id: "Example.Slides".into(),
             pid: 7,
@@ -66,7 +66,7 @@ fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
     let scope = selection(&owner);
     let other = Arc::new(());
     let changed = Scope {
-        session: SessionId::new(&other),
+        session: SessionId::new(Arc::downgrade(&other), Arc::downgrade(&owner)),
         ..scope.clone()
     };
     let allowed = live(&scope);
@@ -393,31 +393,40 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
 }
 
 #[test]
-fn ending_capture_during_a_read_prevents_ocr_and_reuse_before_ui_cleanup() {
-    let owner = Arc::new(());
-    let scope = selection(&owner);
-    let mut capture = Some(owner);
-    let (observed, calls) = mpsc::channel();
-    let mut reader = ContextReader::new(FakeLocalTextReader {
-        inspect: visible,
-        read: move |request: &Request, method| {
-            drop(capture.take());
-            observed.send((method, request.current())).unwrap();
-            Some(String::new())
-        },
-    })
-    .unwrap();
-    assert!(reader.start(&scope, live(&scope)));
-    // Let the worker finish before polling. A UI poll would independently
-    // revoke the grant and could hide an unwanted second read.
-    let Read::Pending(result, _) = &reader.active.as_ref().unwrap().read else {
-        panic!("expected an outstanding read")
-    };
-    assert!(result.recv_timeout(MAX_AGE).unwrap().is_none());
-    assert_eq!(
-        calls.try_iter().collect::<Vec<_>>(),
-        [(Accessibility, false)]
-    );
-    assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
-    assert!(!reader.start(&scope, live(&scope)));
+fn ending_capture_or_policy_during_a_read_prevents_ocr_before_ui_cleanup() {
+    for expire_capture in [true, false] {
+        let owner = Arc::new(());
+        let policy = Arc::new(());
+        let mut scope = selection(&owner);
+        scope.session = SessionId::new(Arc::downgrade(&owner), Arc::downgrade(&policy));
+        let (expire, _keep_alive) = if expire_capture {
+            (owner, policy)
+        } else {
+            (policy, owner)
+        };
+        let mut expired = Some(expire);
+        let (observed, calls) = mpsc::channel();
+        let mut reader = ContextReader::new(FakeLocalTextReader {
+            inspect: visible,
+            read: move |request: &Request, method| {
+                drop(expired.take());
+                observed.send((method, request.current())).unwrap();
+                Some(String::new())
+            },
+        })
+        .unwrap();
+        assert!(reader.start(&scope, live(&scope)));
+        // Let the worker finish before polling. A UI poll would independently
+        // revoke the grant and could hide an unwanted second read.
+        let Read::Pending(result, _) = &reader.active.as_ref().unwrap().read else {
+            panic!("expected an outstanding read")
+        };
+        assert!(result.recv_timeout(MAX_AGE).unwrap().is_none());
+        assert_eq!(
+            calls.try_iter().collect::<Vec<_>>(),
+            [(Accessibility, false)]
+        );
+        assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
+        assert!(!reader.start(&scope, live(&scope)));
+    }
 }

@@ -63,6 +63,14 @@ observed on a real system stays open here and *verify* in the design document.
   disconnection, recording replacement, conflicting state or library change. [Dictation tests](../crates/broscribe-app/src/dictation/tests.rs)
   cover the listening interval for shortcuts and exclude temporary and test
   sessions. Ending capture during a read prevents a follow-up OCR request.
+- [x] The [settings check](../crates/broscribe-app/src/visual_session/policy.rs) binds
+  synthetic selections to a fresh read and a live capture. Tests cover a
+  missing watch, deleted, invalid and older files, overlapping settings
+  edits, a delayed picker and expiry before GPUI handles a file notification.
+  The panel clears on expiry and the worker skips any subsequent OCR read.
+- [ ] *Verify* native preference changes during watcher delays or interruption.
+  Change exclusions from the CLI while a read is pending and confirm that
+  restoring the old file never restores a grant.
 - [ ] *Verify* open-app identifiers with synthetic windows on macOS, Windows
   and X11. Check that the picker skips titles, that two windows with the
   same identifier have one entry and that saved exclusions are editable

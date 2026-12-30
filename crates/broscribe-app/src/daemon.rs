@@ -947,7 +947,7 @@ impl DaemonClient {
 
     /// Bounds a potential picker to the current recording. No consent,
     /// device access or permission to read follows from recording alone.
-    pub fn visual_capture(&self) -> Option<VisualCapture> {
+    pub(crate) fn visual_capture(&self) -> Option<VisualCapture> {
         self.visual_capture
             .borrow()
             .as_ref()
@@ -2252,6 +2252,101 @@ mod tests {
         // Release the blocked reader and verify clean stream teardown.
         drop(release_tx);
         drop(daemon);
+    }
+
+    #[gpui::test]
+    fn visual_picker_requires_current_settings_even_with_a_live_recording(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_platform::{fakes::FakeLibraryWatcher, visual_context::Purpose};
+        let (dir, state) = crate::test_support::activity_state(cx);
+        let data = dir.path().join("data");
+        let file = data.join("config.toml");
+        let daemon = cx.update(|cx| DaemonClient::detached(scripted(all_ok), cx));
+        let Event::State(mut snapshot) = recording_state("a") else {
+            unreachable!()
+        };
+        snapshot.library = dir.path().join("lib").to_string_lossy().into_owned();
+        let mut config = broscribe_core::config::Config::default();
+        config.visual_context.meetings = true;
+        config.save(&data).unwrap();
+        let enabled = std::fs::read(&file).unwrap();
+        state.update(cx, |s, cx| {
+            s.set_config(config, cx);
+            s.attach_daemon(daemon.clone(), cx);
+        });
+        daemon.update(cx, |d, cx| d.received(Event::State(snapshot.clone()), cx));
+        let start = |cx: &mut gpui::TestAppContext| {
+            state.update(cx, |s, cx| s.visual_picker(Purpose::Meeting, cx))
+        };
+        let picker = |cx: &mut gpui::TestAppContext| {
+            let task = start(cx);
+            cx.run_until_parked();
+            futures::executor::block_on(task)
+        };
+        assert!(picker(cx).is_none());
+        let watcher = FakeLibraryWatcher::default();
+        state.update(cx, |s, cx| s.attach_watcher(&watcher, cx).unwrap());
+        let first = picker(cx).unwrap();
+        assert!(first.active());
+        let denied = state.update(cx, |s, cx| s.visual_picker(Purpose::Dictation, cx));
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(denied).is_none());
+        assert!(
+            !first.active(),
+            "an ineligible replacement ends the previous selection"
+        );
+
+        let pending = start(cx);
+        // Interrupt a check whose disk reply has not reached the UI yet.
+        while cx.dispatcher.tick(true) {}
+        assert_eq!(watcher.trigger(&data, vec![file.clone()]), 1);
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(pending).is_none());
+
+        let first = picker(cx).unwrap();
+        assert!(first.active());
+        // A transient edit can be coalesced with the original preferences.
+        // Expire work even before the main loop consumes the notification.
+        assert_eq!(watcher.trigger(&data, vec![file.clone()]), 1);
+        assert!(!first.active());
+        cx.run_until_parked();
+        let next = picker(cx).unwrap();
+        assert!(!first.active() && next.active());
+        let edit = state.update(cx, |s, _| s.visual_policy.begin_edit());
+        assert!(!next.active());
+        let second = state.update(cx, |s, _| s.visual_policy.begin_edit());
+        drop(edit);
+        assert!(picker(cx).is_none());
+        drop(second);
+        let pending = start(cx);
+        let edit = state.update(cx, |s, _| s.visual_policy.begin_edit());
+        drop(edit);
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(pending).is_none());
+
+        // The normal settings view retains its newer revision in every case.
+        std::fs::remove_file(&file).unwrap();
+        assert!(picker(cx).is_none());
+        for text in ["[broken", "[visual_context]\nmeetings = true\n"] {
+            std::fs::write(&file, text).unwrap();
+            assert!(picker(cx).is_none());
+            assert!(state.read_with(cx, |s, _| s.config().visual_context.meetings));
+        }
+        std::fs::write(&file, enabled).unwrap();
+        assert!(picker(cx).unwrap().active());
+        let pending = start(cx);
+        daemon.update(cx, |d, cx| d.lost(None, cx));
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(pending).is_none());
+
+        daemon.update(cx, |d, cx| d.received(Event::State(snapshot), cx));
+        let current = picker(cx).unwrap();
+        assert!(current.active());
+        state.update(cx, |s, _| {
+            let _ = s.on_quit();
+        });
+        assert!(!current.active());
     }
 
     #[gpui::test]

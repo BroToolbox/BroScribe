@@ -2348,9 +2348,18 @@ impl SettingsView {
         if !self.begin_save(control, cx) {
             return;
         }
+        let visual_edit = matches!(
+            control,
+            "visual-dictation" | "visual-meetings" | "visual-exclusions"
+        )
+        .then(|| {
+            self.state
+                .update(cx, |state, _| state.visual_policy.begin_edit())
+        });
         let task = try_update_config_cause(&self.state, edit, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            drop(visual_edit);
             let _ = this.update(cx, |this, cx| this.finish_save_cause(control, result, cx));
         })
         .detach();

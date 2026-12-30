@@ -280,10 +280,14 @@ impl AppState {
         let mut data_dir_watched = false;
         if data_dir.is_dir() {
             let data_paths = DataDirPaths::new(&data_dir);
+            let revoke = self.visual_policy.watcher();
             match watcher.watch(
                 &data_dir,
                 make_callback(&pending, &wake, move |changes, batch| {
-                    data_paths.add_to(changes, batch)
+                    data_paths.add_to(changes, batch);
+                    if changes.config {
+                        revoke();
+                    }
                 }),
             ) {
                 Ok(handle) => {

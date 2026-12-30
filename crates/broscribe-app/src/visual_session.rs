@@ -1,7 +1,16 @@
 //! Consent and controls for a single on-screen selection. No native document
 //! adapter is installed yet. Participant readers never enter this path.
 
-use std::{cell::Cell, rc::Rc, sync::Arc};
+mod policy;
+pub(crate) use policy::VisualPolicy;
+
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Arc, Weak},
+};
+
+use broscribe_core::config::VisualContextRequests;
 
 use broscribe_platform::visual_context::{
     ContextReader, Live, Preview, Purpose, Scope, SessionId, Target,
@@ -41,7 +50,7 @@ impl CaptureOwner {
 
     pub(crate) fn handle(&self) -> VisualCapture {
         VisualCapture {
-            session: SessionId::new(&self.lifetime),
+            lifetime: Arc::downgrade(&self.lifetime),
             end: self.end.downgrade(),
             profile: self.profile.to_string(),
             purpose: self.purpose,
@@ -49,16 +58,46 @@ impl CaptureOwner {
     }
 }
 
-/// Obtain this weak handle when opening the picker. Keep it through the
-/// selection, so a delayed result cannot move to a new capture.
-pub struct VisualCapture {
-    session: SessionId,
+/// Only AppState can bind the controller to checked preferences.
+pub(crate) struct VisualCapture {
+    lifetime: Weak<()>,
     end: gpui::WeakEntity<()>,
     profile: String,
     purpose: Purpose,
 }
 
 impl VisualCapture {
+    pub(crate) fn active(&self) -> bool {
+        self.lifetime.strong_count() != 0
+    }
+}
+
+/// Keep this handle through native selection. A delayed picker result may
+/// not move to a new capture or use different preferences.
+pub struct VisualPicker {
+    session: SessionId,
+    ends: [gpui::WeakEntity<()>; 2],
+    profile: String,
+    purpose: Purpose,
+    requests: VisualContextRequests,
+}
+
+impl VisualPicker {
+    fn new(
+        capture: VisualCapture,
+        policy: Weak<()>,
+        end: gpui::WeakEntity<()>,
+        requests: VisualContextRequests,
+    ) -> Self {
+        Self {
+            session: SessionId::new(capture.lifetime, policy),
+            ends: [capture.end, end],
+            profile: capture.profile,
+            purpose: capture.purpose,
+            requests,
+        }
+    }
+
     pub fn active(&self) -> bool {
         self.session.active()
     }
@@ -136,7 +175,7 @@ pub struct VisualSession {
     reader: ContextReader,
     owner: WindowId,
     panel: Option<Panel>,
-    capture_end: Option<Subscription>,
+    ends: Option<[Subscription; 2]>,
     started: bool,
     _visibility: Subscription,
     _closed: Subscription,
@@ -152,7 +191,7 @@ impl VisualSession {
             reader,
             owner,
             panel: None,
-            capture_end: None,
+            ends: None,
             started: false,
             _visibility: cx.observe_window_visibility(window, |this, visibility, window, cx| {
                 if !visibility.is_visible() {
@@ -170,7 +209,7 @@ impl VisualSession {
     /// The selection comes from the user's picker. Never start a read here.
     pub fn offer(
         &mut self,
-        capture: &VisualCapture,
+        picker: &VisualPicker,
         selected: &Scope,
         live: Live<'_>,
         window: &mut Window,
@@ -179,18 +218,20 @@ impl VisualSession {
         self.revoke(window, cx);
         if window.window_handle().window_id() != self.owner
             || !window.is_visible()
-            || capture.session != selected.session
-            || capture.profile != selected.profile
-            || capture.purpose != selected.purpose
+            || picker.session != selected.session
+            || &picker.requests != live.requests
+            || picker.profile != selected.profile
+            || picker.purpose != selected.purpose
             || !live.may_offer(selected)
         {
             return false;
         }
-        let Some(end) = capture.end.upgrade() else {
+        let [Some(capture), Some(policy)] = picker.ends.each_ref().map(gpui::WeakEntity::upgrade)
+        else {
             return false;
         };
-        let session = capture.session.clone();
-        self.capture_end = Some(
+        self.ends = Some([capture, policy].map(|end| {
+            let session = picker.session.clone();
             cx.observe_release_in(&end, window, move |this, _, window, cx| {
                 if this
                     .panel
@@ -199,8 +240,8 @@ impl VisualSession {
                 {
                     this.revoke(window, cx);
                 }
-            }),
-        );
+            })
+        }));
         self.show(selected.clone(), Phase::Asking, window, cx);
         true
     }
@@ -234,7 +275,7 @@ impl VisualSession {
 
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.reader.revoke();
-        self.capture_end = None;
+        self.ends = None;
         self.started = false;
         if self.panel.take().is_some() {
             cx.notify();
@@ -302,7 +343,7 @@ impl VisualSession {
             panel.restore(window, cx);
             self.started = false;
             self.panel = None;
-            self.capture_end = None;
+            self.ends = None;
             cx.notify();
         }
         preview
