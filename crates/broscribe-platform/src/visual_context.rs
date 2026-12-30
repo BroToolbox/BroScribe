@@ -10,14 +10,20 @@ const MAX_AGE: Duration = Duration::from_secs(3);
 const MIN_INTERVAL: Duration = Duration::from_secs(2);
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 
+/// Send once the native event source is listening. Dropping this sender
+/// without sending declines the request.
+pub type DesktopReady = futures::channel::oneshot::Sender<()>;
+
 /// Cancellation hints only. Receiving no notification never proves the
 /// desktop is unlocked, the target visible or the session still current.
 pub trait DesktopInterruptions {
     /// Subscribe on the UI loop. The callback can run on any thread,
-    /// including during registration or after removal.
+    /// including during registration or after removal. Signal readiness
+    /// only after setup succeeds and interrupt if the source is lost.
     fn subscribe(
         &self,
         interrupt: Arc<dyn Fn() + Send + Sync>,
+        ready: DesktopReady,
     ) -> Option<Box<dyn DesktopSubscription>>;
 }
 

@@ -30,6 +30,8 @@ pub fn status_icon_place() -> broscribe_platform::StatusIconPlace {
 #[cfg(target_os = "windows")]
 mod audio;
 #[cfg(target_os = "windows")]
+mod desktop;
+#[cfg(target_os = "windows")]
 mod devices;
 #[cfg(target_os = "windows")]
 mod display;
@@ -68,6 +70,7 @@ pub use windows_only::*;
 #[cfg(target_os = "windows")]
 mod windows_only {
     pub use crate::audio::{WinMicCapture, WinMicUsageMonitor, WinSystemAudioCapture};
+    pub use crate::desktop::WinDesktopInterruptions;
     pub use crate::devices::WinDeviceInfo;
     pub use crate::dictation::{WinDictationOutput, WinGlobalHotkeyMonitor, WinSystemAudioMuter};
     pub use crate::display::WinDisplayAccessibility;

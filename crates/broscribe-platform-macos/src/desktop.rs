@@ -4,7 +4,7 @@
 use std::{ptr::NonNull, sync::Arc};
 
 use block2::RcBlock;
-use broscribe_platform::visual_context::{DesktopInterruptions, DesktopSubscription};
+use broscribe_platform::visual_context::{DesktopInterruptions, DesktopReady, DesktopSubscription};
 use objc2::MainThreadMarker;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -41,14 +41,17 @@ impl DesktopInterruptions for MacDesktopInterruptions {
     fn subscribe(
         &self,
         interrupt: Arc<dyn Fn() + Send + Sync>,
+        ready: DesktopReady,
     ) -> Option<Box<dyn DesktopSubscription>> {
         let _main = MainThreadMarker::new()?;
-        Some(Box::new(autoreleasepool(|_| {
+        let observers = autoreleasepool(|_| {
             observe(
                 NSWorkspace::sharedWorkspace().notificationCenter(),
                 interrupt,
             )
-        })))
+        });
+        ready.send(()).ok()?;
+        Some(Box::new(observers))
     }
 }
 
