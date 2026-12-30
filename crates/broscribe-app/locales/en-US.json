@@ -5092,6 +5092,7 @@
   "visual.choose_window": "Choose a window",
   "visual.candidate": "Window {window} · {app}",
   "visual.no_windows": "No eligible windows are available.",
+  "visual.list_unavailable": "Couldn’t list open windows. Try again.",
   "visual.checking": "Checking the selected window…",
   "visual.unavailable": "Couldn’t verify this window. Close and choose again.",
   "visual.choose_area": "Choose what BroScribe can read",

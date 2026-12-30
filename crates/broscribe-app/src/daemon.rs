@@ -2284,11 +2284,39 @@ mod tests {
             cx.run_until_parked();
             futures::executor::block_on(task)
         };
-        assert!(picker(cx).is_none());
+        let desktop = broscribe_platform::fakes::FakeDesktopInterruptions::default();
+        state.update(cx, |s, _| {
+            s.visual_policy.set_desktop(Some(Box::new(desktop.clone())))
+        });
+        assert!(
+            picker(cx).is_none(),
+            "a desktop observer alone is insufficient"
+        );
+        assert!(desktop.callback().is_none());
+        state.update(cx, |s, _| s.visual_policy.set_desktop(None));
         let watcher = FakeLibraryWatcher::default();
         state.update(cx, |s, cx| s.attach_watcher(&watcher, cx).unwrap());
+        assert!(
+            picker(cx).is_none(),
+            "a settings watch alone is insufficient"
+        );
+        state.update(cx, |s, _| {
+            s.visual_policy.set_desktop(Some(Box::new(desktop.clone())))
+        });
+        let pending = start(cx);
+        let late = desktop.callback().unwrap();
+        late();
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(pending).is_none());
+        assert!(desktop.callback().is_none());
+
         let first = picker(cx).unwrap();
-        assert!(first.active());
+        late();
+        cx.run_until_parked();
+        assert!(
+            first.active(),
+            "a stale callback must not cancel the new request"
+        );
         let denied = state.update(cx, |s, cx| s.visual_picker(Purpose::Dictation, cx));
         cx.run_until_parked();
         assert!(futures::executor::block_on(denied).is_none());

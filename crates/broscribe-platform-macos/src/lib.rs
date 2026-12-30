@@ -8,6 +8,7 @@ mod ax;
 mod browser;
 mod calendar;
 mod decoder;
+mod desktop;
 mod devices;
 mod dictation;
 mod display;
@@ -49,6 +50,7 @@ pub use calendar::{
     selected_events,
 };
 pub use decoder::MacMediaDecoder;
+pub use desktop::MacDesktopInterruptions;
 pub use devices::MacDeviceInfo;
 pub use dictation::{MacDictationOutput, MacGlobalHotkeyMonitor, MacSystemAudioMuter};
 pub use display::MacDisplayAccessibility;

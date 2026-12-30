@@ -39,11 +39,19 @@ static ENABLED: VisualContextRequests = VisualContextRequests {
     excluded_apps: std::collections::BTreeSet::new(),
 };
 
+fn binding(owner: &CaptureOwner, lifetime: &Arc<()>) -> policy::Binding {
+    policy::Binding {
+        token: Arc::downgrade(lifetime),
+        end: owner.end.downgrade(),
+        lease: Rc::new(Subscription::new(|| {})),
+        probes: Default::default(),
+    }
+}
+
 fn picker(owner: &CaptureOwner, policy: &CaptureOwner) -> VisualPicker {
     VisualPicker::new(
         owner.handle(),
-        Arc::downgrade(&policy.lifetime),
-        policy.end.downgrade(),
+        binding(policy, &policy.lifetime),
         ENABLED.clone(),
     )
 }
@@ -69,9 +77,13 @@ fn candidate(app: &str, pid: u32, window_id: u64) -> WindowCandidate {
 }
 
 fn selection(owner: &CaptureOwner, policy: &CaptureOwner) -> VisualSelection {
+    select_region(picker(owner, policy))
+}
+
+fn select_region(picker: VisualPicker) -> VisualSelection {
     let mut window = target();
     let area = Area::Region(window.region.take().unwrap());
-    picker(owner, policy)
+    picker
         .filter_windows(vec![candidate(
             &window.app_id,
             window.pid,
@@ -181,7 +193,8 @@ fn window_choice_is_an_exact_unexpired_row_and_never_widens_a_crop(cx: &mut Test
             candidate("Example.Other", 0, 23),
         ]);
         let task = visual.update(|_, cx| picker.windows(Box::new(inspector), cx));
-        visual.run_until_parked();
+        let clock = visual.update(|_, cx| cx.background_executor().clone());
+        while clock.tick() {}
         futures::executor::block_on(task).unwrap()
     };
     let choices = list(visual);
@@ -295,8 +308,7 @@ fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut Te
     let windows = || {
         VisualPicker::new(
             owner.handle().for_editor(&editor).unwrap(),
-            Arc::downgrade(&owner.lifetime),
-            owner.end.downgrade(),
+            binding(&owner, &owner.lifetime),
             ENABLED.clone(),
         )
         .filter_windows(vec![
@@ -465,6 +477,71 @@ fn losing_the_indicator_ends_access_even_if_it_returns(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn desktop_interruption_expires_a_live_preview_and_stale_probes(cx: &mut TestAppContext) {
+    let (_dir, state) = crate::test_support::activity_state(cx);
+    let desktop = broscribe_platform::fakes::FakeDesktopInterruptions::default();
+    state.update(cx, |s, _| {
+        s.visual_policy.set_desktop(Some(Box::new(desktop.clone())))
+    });
+    let (view, visual) = controls(cx);
+    let owner = capture(&view, Purpose::Meeting, visual);
+    let request = |visual: &mut VisualTestContext| {
+        let handle = owner.handle();
+        let binding = state.update(visual, |s, cx| s.visual_policy.arm(&handle, cx).unwrap());
+        VisualPicker::new(handle, binding, ENABLED.clone())
+    };
+    let choice = select_region(request(visual));
+    let scope = choice.scope().clone();
+    offer(&view, &choice, visual);
+    drop(choice);
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    expect_text(&view, &scope, visual);
+    let interrupt = desktop.callback().unwrap();
+    let delivery = visual.update(|_, cx| {
+        cx.background_spawn(async move {
+            interrupt();
+            interrupt();
+            assert!(
+                !scope.session.active(),
+                "worker must expire before UI dispatch"
+            );
+        })
+    });
+    visual.run_until_parked();
+    futures::executor::block_on(delivery);
+    assert!(desktop.callback().is_none());
+    assert!(owner.handle().active());
+    assert!(view.read_with(visual, |v, _| v.panel.is_none() && !v.started));
+
+    let old = request(visual);
+    let pending = visual.update(|_, cx| old.probe(cx, || panic!("stale probe ran")));
+    state.update(visual, |s, _| s.visual_policy.revoke());
+    let next = request(visual);
+    let busy = visual.update(|_, cx| next.probe(cx, || panic!("overlapping probe ran")));
+    visual.run_until_parked();
+    assert_eq!(futures::executor::block_on(pending), None::<()>);
+    assert_eq!(futures::executor::block_on(busy), None::<()>);
+    let stale = visual.update(|_, cx| old.probe(cx, || panic!("expired probe ran")));
+    let retry = visual.update(|_, cx| next.probe(cx, || 1));
+    let clock = visual.update(|_, cx| cx.background_executor().clone());
+    while clock.tick() {}
+    assert_eq!(futures::executor::block_on(stale), None::<()>);
+    assert_eq!(futures::executor::block_on(retry), Some(1));
+    // Let enumeration finish, then withhold the list from its caller
+    // until the deadline. The list must not arrive with selectable rows.
+    let rows = Windows(vec![candidate("Example.Slides", target().pid, 17)]);
+    let delayed = visual.update(|_, cx| next.windows(Box::new(rows), cx));
+    while clock.tick() {}
+    clock.advance_clock(Duration::from_secs(3));
+    let Err(error) = futures::executor::block_on(delayed) else {
+        panic!("received a window list after the delivery deadline");
+    };
+    assert_eq!(error.code(), "window_list_unavailable");
+    visual.run_until_parked();
+    assert!(desktop.callback().is_none());
+}
+
+#[gpui::test]
 fn policy_expiry_clears_the_preview_without_ending_the_capture(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
@@ -569,8 +646,7 @@ fn chooser(
         let expiry = expire_during_check.then(|| Arc::new(()));
         let picker = VisualPicker::new(
             session.handle(),
-            Arc::downgrade(expiry.as_ref().unwrap_or(&session.lifetime)),
-            session.end.downgrade(),
+            binding(&session, expiry.as_ref().unwrap_or(&session.lifetime)),
             ENABLED.clone(),
         );
         let list = picker.filter_windows(vec![

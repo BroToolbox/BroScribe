@@ -4885,6 +4885,7 @@
   "visual.choose_window": "Escolha uma janela",
   "visual.candidate": "Janela {window} · {app}",
   "visual.no_windows": "Nenhuma janela disponível para este pedido.",
+  "visual.list_unavailable": "Não foi possível listar as janelas abertas. Tente novamente.",
   "visual.checking": "Verificando a janela selecionada…",
   "visual.unavailable": "Não foi possível verificar esta janela. Feche e escolha de novo.",
   "visual.choose_area": "Escolha o que o BroScribe pode ler",

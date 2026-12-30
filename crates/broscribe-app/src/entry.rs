@@ -747,6 +747,9 @@ fn launched(
     state.update(cx, |state, _| {
         state.set_player(NativePlatform::audio_player());
         state.set_browser(Arc::from(NativePlatform::browser()));
+        state
+            .visual_policy
+            .set_desktop(NativePlatform::desktop_interruptions());
     });
     let deps = SetupDeps {
         mic: Arc::from(NativePlatform::mic_capture()),

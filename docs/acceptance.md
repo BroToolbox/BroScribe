@@ -87,6 +87,17 @@ observed on a real system stays open here and *verify* in the design document.
   missing watch, deleted, invalid and older files, overlapping settings
   edits, a delayed picker and expiry before GPUI handles a file notification.
   The panel clears on expiry and the worker skips any subsequent OCR read.
+- [x] A private [macOS notification center](../crates/broscribe-platform-macos/src/desktop.rs)
+  delivers synthetic sleep, wake, session, Spaces and power notifications
+  only while subscribed. [App tests](../crates/broscribe-app/src/visual_session/tests.rs)
+  interrupt a preview before GPUI processes the event, keep the recording
+  active and reject overlapping window checks. A result waiting for the
+  UI at the three-second deadline is discarded. A late callback cannot
+  end the next selection.
+- [ ] *Verify* on real desktops that locking, sleeping and switching users
+  cancel pending choices and previews. Include delayed notifications,
+  return to the same desktop and a stalled window inspector. Verify an
+  independent check of lock state before any document access.
 - [ ] *Verify* native preference changes during watcher delays or interruption.
   Change exclusions from the CLI while a read is pending and confirm that
   restoring the old file never restores a grant.
