@@ -1,6 +1,6 @@
 use broscribe_platform::{Error, Result, WindowInfo, WindowInspector};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, GetPropertyReply};
 
 #[derive(Default)]
 pub struct LinuxWindowInspector;
@@ -19,7 +19,77 @@ pub(crate) fn has_x11_display() -> bool {
     std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
 }
 
+fn client_list(
+    connection: &impl Connection,
+    screen: usize,
+    clients: u32,
+) -> Result<GetPropertyReply> {
+    connection
+        .get_property(
+            false,
+            connection.setup().roots[screen].root,
+            clients,
+            AtomEnum::WINDOW,
+            0,
+            65536,
+        )
+        .map_err(|e| crate::platform_error("listing X11 windows", e))?
+        .reply()
+        .map_err(|e| crate::platform_error("reading X11 windows", e))
+}
+
+// ICCCM WM_CLASS is instance NUL class NUL. The instance can be private,
+// and it is never an alternative to a missing class.
+fn owner_class(value: &[u8]) -> Option<String> {
+    let mut fields = value.strip_suffix(&[0])?.split(|b| *b == 0);
+    let class = fields.nth(1)?;
+    if class.is_empty() || fields.next().is_some() {
+        return None;
+    }
+    std::str::from_utf8(class).ok().map(str::to_owned)
+}
+
 impl WindowInspector for LinuxWindowInspector {
+    fn window_app_ids(&self) -> Result<Vec<String>> {
+        if is_wayland() || !has_x11_display() {
+            return Err(Error::Unsupported(
+                "Listing open applications requires an X11 session".into(),
+            ));
+        }
+        let (connection, screen) =
+            x11rb::connect(None).map_err(|e| crate::platform_error("connecting to X11", e))?;
+        let clients = connection
+            .intern_atom(false, b"_NET_CLIENT_LIST")
+            .map_err(|e| crate::platform_error("interning X11 atom", e))?
+            .reply()
+            .map_err(|e| crate::platform_error("reading X11 atom", e))?
+            .atom;
+        let list = client_list(&connection, screen, clients)?;
+        // A missing root property is not an empty desktop.
+        let windows = list
+            .value32()
+            .filter(|_| list.bytes_after == 0 && list.type_ == u32::from(AtomEnum::WINDOW))
+            .ok_or_else(|| Error::Unsupported("The X11 window list is unavailable".into()))?;
+        // Unlike meeting detection, this needs no PID, title or process name.
+        let requests: Vec<_> = windows
+            .filter_map(|window| {
+                connection
+                    .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 4096)
+                    .ok()
+            })
+            .collect();
+        Ok(requests
+            .into_iter()
+            .filter_map(|cookie| cookie.reply().ok())
+            .filter(|reply| {
+                reply.bytes_after == 0
+                    && reply.format == 8
+                    && reply.type_ == u32::from(AtomEnum::STRING)
+            })
+            .filter_map(|reply| owner_class(&reply.value))
+            .collect())
+    }
+
     fn windows(&self) -> Result<Vec<WindowInfo>> {
         if is_wayland() {
             return Err(Error::Unsupported("Wayland does not expose other applications' window titles; detection uses microphone usage and app identity".into()));
@@ -63,18 +133,7 @@ impl WindowInspector for LinuxWindowInspector {
             .reply()
             .map_err(|e| crate::platform_error("reading X11 atom", e))?
             .atom;
-        let list = connection
-            .get_property(
-                false,
-                connection.setup().roots[screen].root,
-                clients,
-                AtomEnum::WINDOW,
-                0,
-                65536,
-            )
-            .map_err(|e| crate::platform_error("listing X11 windows", e))?
-            .reply()
-            .map_err(|e| crate::platform_error("reading X11 windows", e))?;
+        let list = client_list(&connection, screen, clients)?;
         // Pipeline all per-window property queries across windows (2 RTTs total
         // instead of 4×N serial RTTs), preserving original client-list order.
         let pid_cookies: Vec<_> = list
@@ -147,5 +206,21 @@ impl WindowInspector for LinuxWindowInspector {
             });
         }
         Ok(windows)
+    }
+}
+
+#[test]
+fn visual_context_only_accepts_a_complete_window_class() {
+    assert_eq!(
+        owner_class(b"instance\0ExampleEditor\0").as_deref(),
+        Some("ExampleEditor")
+    );
+    for bytes in [
+        b"private\0\0".as_slice(),
+        b"private\0",
+        b"private\0partial",
+        b"a\0b\0c\0",
+    ] {
+        assert_eq!(owner_class(bytes), None);
     }
 }

@@ -1581,9 +1581,8 @@ pub fn refusal_text_in(locale: Locale, message: &str) -> String {
 /// input or consent prefix or an absolute path, which would name the user's data
 /// or library folder (design §4.2 Plain failures). The advice stays, the
 /// values go:
-/// - `config.toml` that can't be read (its message starts with the file's
-///   path, then the parser's words, which quote its lines) is
-///   [`SETTINGS_FILE_UNREADABLE`];
+/// - an unreadable `config.toml` is [`SETTINGS_FILE_UNREADABLE`]. Older
+///   clients can include the file's contents after its path.
 /// - any other message about one file ("<path>: <why>", a template file the
 ///   user may fix by hand) names it by its file name only, its case kept;
 /// - any other absolute path in the words is shortened to its file name.
@@ -3022,6 +3021,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "speaker-activity",
             "visual-fallback",
             "visual-context",
+            "visual-exclusions",
             "browser-calls",
             "notifications",
             "calendar",
@@ -3657,10 +3657,8 @@ mod tests {
     }
 
     /// WRT-04: `InvalidInput` and refusals keep their advice, never a value
-    /// naming the user's folders or quoting a file. The real library's
-    /// errors for a malformed `config.toml` (its parser's excerpt) and an
-    /// invalid one start with the file's absolute path: a fixed sentence,
-    /// whoever reports them (the app, the CLI, the agent).
+    /// naming the user's folders or quoting a file. Errors for malformed
+    /// settings use a fixed sentence, including older parser excerpts.
     #[test]
     fn refusals_keep_their_advice_without_a_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -3670,7 +3668,8 @@ mod tests {
         std::fs::write(&config, "[user]\nemails = [\"zq6@example.invalid\"\n").unwrap();
         let malformed = broscribe_core::config::Config::load(&data).unwrap_err();
         assert!(
-            matches!(&malformed, Error::InvalidInput(m) if m.contains("zq6@example.invalid")),
+            matches!(&malformed, Error::InvalidInput(m)
+                if m.contains("line 2, column ") && !m.contains("zq6@example.invalid")),
             "{malformed:?}"
         );
         let private = data.to_string_lossy().into_owned();
@@ -3679,6 +3678,17 @@ mod tests {
             (core_user_text(&malformed), SETTINGS_FILE_UNREADABLE),
             (
                 CliError::answered("invalid_input", malformed.to_string()).user_text(),
+                SETTINGS_FILE_UNREADABLE,
+            ),
+            (
+                CliError::answered(
+                    "invalid_input",
+                    file(
+                        "config.toml",
+                        "TOML parse error at line 2\n2 | emails = [\"zq6@example.invalid\"",
+                    ),
+                )
+                .user_text(),
                 SETTINGS_FILE_UNREADABLE,
             ),
             (

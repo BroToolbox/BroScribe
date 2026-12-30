@@ -9,7 +9,7 @@ fn selection() -> Scope {
         profile: "test".into(),
         session: "session-a".into(),
         target: Target {
-            app_id: "example.slides".into(),
+            app_id: "Example.Slides".into(),
             pid: 7,
             window_id: 11,
             incarnation: 1,
@@ -26,13 +26,15 @@ fn selection() -> Scope {
 }
 
 fn live(scope: &Scope) -> Live<'_> {
+    static ENABLED: VisualContextRequests = VisualContextRequests {
+        dictation: true,
+        meetings: true,
+        excluded_apps: BTreeSet::new(),
+    };
     Live {
         current: Some(scope),
         indicator: Some(scope),
-        requests: VisualContextRequests {
-            dictation: scope.purpose == Purpose::Dictation,
-            meetings: scope.purpose == Purpose::Meeting,
-        },
+        requests: &ENABLED,
         accessibility_permission: true,
         local_ocr_permission: scope.allow_local_ocr,
         excluded: false,
@@ -90,13 +92,14 @@ fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
             ..allowed
         },
         Live {
-            requests: VisualContextRequests::default(),
+            requests: &VisualContextRequests::default(),
             ..allowed
         },
         Live {
-            requests: VisualContextRequests {
+            requests: &VisualContextRequests {
                 dictation: true,
                 meetings: false,
+                ..Default::default()
             },
             ..allowed
         },
@@ -140,6 +143,66 @@ fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
 }
 
 #[test]
+fn owner_ids_block_both_purposes_and_revoke_the_preview_until_fresh_consent() {
+    use crate::{WindowInfo, fakes::FakeWindowInspector};
+    let inspector = FakeWindowInspector {
+        windows: [
+            Some("EXAMPLE.Slides"),
+            Some("example.slides"),
+            None,
+            Some("bad\nID"),
+        ]
+        .into_iter()
+        .map(|id| WindowInfo {
+            app: "Other".into(),
+            bundle_id: id.map(str::to_owned),
+            title: Some("example.notes".into()),
+            ..Default::default()
+        })
+        .collect(),
+    };
+    let blocked = VisualContextRequests {
+        dictation: true,
+        meetings: true,
+        excluded_apps: open_app_ids(&inspector).unwrap(),
+    };
+    assert_eq!(blocked.excluded_apps.len(), 1);
+    let mut reader = ContextReader::new(FakeLocalTextReader {
+        inspect: visible,
+        read: |_: &Request, _| Some("slide".into()),
+    })
+    .unwrap();
+    for purpose in [Purpose::Dictation, Purpose::Meeting] {
+        let scope = Scope {
+            purpose,
+            ..selection()
+        };
+        let allowed = live(&scope);
+        let denied = Live {
+            requests: &blocked,
+            ..allowed
+        };
+        assert!(!reader.start(&scope, denied));
+        assert!(reader.start(&scope, allowed));
+        ready(&mut reader, &scope);
+        assert!(matches!(reader.preview(allowed), Preview::Ready(..)));
+        assert!(matches!(reader.preview(denied), Preview::Inactive));
+        assert!(matches!(reader.preview(allowed), Preview::Inactive));
+        let mut other = scope;
+        other.target.app_id = "bad\nID".into();
+        assert!(!reader.start(&other, live(&other)));
+        other.target.app_id = "example.slides.beta".into();
+        assert!(reader.start(
+            &other,
+            Live {
+                requests: &blocked,
+                ..live(&other)
+            }
+        ));
+    }
+}
+
+#[test]
 fn recheck_before_and_after_each_method_never_widen_or_overread() {
     let generation = Arc::new(());
     let request = Request {
@@ -155,6 +218,7 @@ fn recheck_before_and_after_each_method_never_widen_or_overread() {
         |s| s.isolated = false,
         |s| s.protected = true,
         |s| s.target.incarnation += 1,
+        |s| s.target.app_id.make_ascii_lowercase(),
         |s| s.target.window_id += 1,
         |s| s.target.region = None,
     ] {
@@ -287,10 +351,14 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
             purpose,
             ..selection()
         };
-        let mut other_only = live(&scope);
-        other_only.requests = VisualContextRequests {
+        let other_requests = VisualContextRequests {
             dictation: purpose == Purpose::Meeting,
             meetings: purpose == Purpose::Dictation,
+            ..Default::default()
+        };
+        let other_only = Live {
+            requests: &other_requests,
+            ..live(&scope)
         };
         assert!(!reader.start(&scope, other_only));
         assert!(reader.start(&scope, live(&scope)));

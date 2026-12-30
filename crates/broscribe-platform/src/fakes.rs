@@ -817,6 +817,14 @@ impl WindowInspector for FakeWindowInspector {
     fn windows(&self) -> Result<Vec<WindowInfo>> {
         Ok(self.windows.clone())
     }
+
+    fn window_app_ids(&self) -> Result<Vec<String>> {
+        Ok(self
+            .windows
+            .iter()
+            .filter_map(|w| w.bundle_id.clone())
+            .collect())
+    }
 }
 
 type FakeObserver = (u64, u32, Vec<AxChange>, AxChangeCallback);

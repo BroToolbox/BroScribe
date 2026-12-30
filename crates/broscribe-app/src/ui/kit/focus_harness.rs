@@ -455,7 +455,7 @@ fn is_region(name: &str, scope: &str) -> bool {
 }
 
 /// A key pressed and released, as buttons activate on release.
-pub(super) fn press(visual: &mut VisualTestContext, key: &'static str) {
+pub(crate) fn press(visual: &mut VisualTestContext, key: &'static str) {
     let keystroke = gpui::Keystroke::parse(key).unwrap();
     visual.simulate_event(gpui::KeyDownEvent {
         keystroke: keystroke.clone(),

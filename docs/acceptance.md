@@ -47,10 +47,19 @@ observed on a real system stays open here and *verify* in the design document.
   dictation and meeting request preferences. Old profiles start with both off
   regardless of participant tile settings. [MCP](../crates/broscribe-cli/tests/integration/mcp.rs)
   reports both preferences and the unavailable reader without a write option.
+- [x] The exclusion picker runs only on request, saves a selected identifier
+  for both purposes and forgets the open-app list on leaving Privacy.
+  CLI edits preserve unrelated exclusions. MCP cannot list or change them.
 - [x] The [synthetic reader tests](../crates/broscribe-platform/src/visual_context/tests.rs)
-  cover scope and indicator changes, revocation, protected fields, local OCR
+  cover scope and indicator changes, app exclusions, revocation, protected fields, local OCR
   consent, stalled reads, expired replies and refresh limits. No native
   document reader is active in the app.
+- [ ] *Verify* open-app identifiers with synthetic windows on macOS, Windows
+  and X11. Check that the picker skips titles, that two windows with the
+  same identifier have one entry and that saved exclusions are editable
+  without a running app or a working picker, including on Wayland. Check
+  macOS helpers, shared Windows hosts and X11 windows without a PID.
+  A shared host exclusion should cover all apps with that identifier.
 - [ ] Before enabling each native adapter, *verify* isolation with synthetic
   windows on macOS, Windows, X11 and Wayland. Switch tabs, move between
   displays with different scales, obscure the selection and minimize the

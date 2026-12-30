@@ -598,13 +598,50 @@ impl UiSpeakerNaming {
     }
 }
 
+/// Stable exclusion key, never a path, window title or process ID. Use the
+/// same spelling rules for native targets, the picker and saved preferences.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct VisualAppId(String);
+
+impl VisualAppId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        if value.len() > 255
+            || value.trim() != value
+            || !value.bytes().any(|b| b.is_ascii_alphanumeric())
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-+ ()".contains(&b))
+        {
+            return Err(Error::InvalidInput(
+                "Unsupported application identifier".into(),
+            ));
+        }
+        Ok(Self(value.to_ascii_lowercase()))
+    }
+}
+
+impl TryFrom<String> for VisualAppId {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::parse(&value)
+    }
+}
+
 /// Which sessions may offer to read document text. Neither preference
 /// grants access to a window or permission to save or send anything.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "toml::Table")]
 pub struct VisualContextRequests {
     pub dictation: bool,
     pub meetings: bool,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub excluded_apps: BTreeSet<VisualAppId>,
 }
 
 // Derived struct deserialization also accepts positional arrays. Require
@@ -612,7 +649,7 @@ pub struct VisualContextRequests {
 impl TryFrom<toml::Table> for VisualContextRequests {
     type Error = String;
 
-    fn try_from(values: toml::Table) -> std::result::Result<Self, Self::Error> {
+    fn try_from(mut values: toml::Table) -> std::result::Result<Self, Self::Error> {
         let preference = |key: &str| match values.get(key) {
             None => Ok(false),
             Some(value) => value
@@ -622,6 +659,12 @@ impl TryFrom<toml::Table> for VisualContextRequests {
         Ok(Self {
             dictation: preference("dictation")?,
             meetings: preference("meetings")?,
+            excluded_apps: match values.remove("excluded_apps") {
+                None => BTreeSet::new(),
+                Some(value) => value.try_into().map_err(
+                    |_| "visual_context.excluded_apps must be a list of application identifiers",
+                )?,
+            },
         })
     }
 }
@@ -2054,8 +2097,22 @@ impl Config {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, e),
             )
         })?;
-        let mut config: Self = toml::from_str(text)
-            .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))?;
+        // These errors also reach MCP and logs. Both the TOML excerpt and
+        // the parser's message can contain private values from the profile.
+        let mut config: Self = toml::from_str(text).map_err(|error| {
+            let mut message = format!("{}: invalid configuration", path.display());
+            if let Some(prefix) = error.span().and_then(|span| text.get(..span.start)) {
+                let line = 1 + prefix.bytes().filter(|b| *b == b'\n').count();
+                let column = 1 + prefix
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .count();
+                message.push_str(&format!(" near line {line}, column {column}"));
+            }
+            Error::InvalidInput(message)
+        })?;
         // Older calibration could write a suggestion floor above automatic naming.
         // Preserve legacy grouping, switch known models to their named default and
         // repair the inverted floors of models that still use legacy calibration.

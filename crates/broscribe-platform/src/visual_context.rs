@@ -1,13 +1,26 @@
 //! Ephemeral, local-only document text. Participant tiles have a different
 //! purpose, admission policy and cache. Nothing here accepts tile settings.
 
-use broscribe_core::config::VisualContextRequests;
+use broscribe_core::config::{VisualAppId, VisualContextRequests};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 const MAX_AGE: Duration = Duration::from_secs(3);
 const MIN_INTERVAL: Duration = Duration::from_secs(2);
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+
+/// Only for the user-initiated exclusion picker. This list cannot establish
+/// the identity of a document or grant permission to read one.
+pub fn open_app_ids(
+    inspector: &dyn crate::WindowInspector,
+) -> crate::Result<BTreeSet<VisualAppId>> {
+    Ok(inspector
+        .window_app_ids()?
+        .into_iter()
+        .filter_map(|id| id.try_into().ok())
+        .collect())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
@@ -28,6 +41,8 @@ pub struct Region {
 /// window reuse, document/tab switches or a change of coordinate space.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Target {
+    /// Keep the native spelling for exact identity checks. Only the
+    /// exclusion lookup folds case.
     pub app_id: String,
     pub pid: u32,
     pub window_id: u64,
@@ -53,7 +68,6 @@ impl Scope {
         let t = &self.target;
         !self.session.trim().is_empty()
             && !self.profile.trim().is_empty()
-            && !t.app_id.trim().is_empty()
             && t.pid != 0
             && t.window_id != 0
             && t.incarnation != 0
@@ -78,9 +92,10 @@ pub struct Live<'a> {
     /// The exact scope shown by the visible, accessible pause/revoke control.
     pub indicator: Option<&'a Scope>,
     /// Fresh preferences for this profile. Use the all-off default on error.
-    pub requests: VisualContextRequests,
+    pub requests: &'a VisualContextRequests,
     pub accessibility_permission: bool,
     pub local_ocr_permission: bool,
+    /// Additional host restrictions can only deny access.
     pub excluded: bool,
     pub paused: bool,
 }
@@ -90,6 +105,8 @@ impl Live<'_> {
         self.accessibility_permission
             && (!scope.allow_local_ocr || self.local_ocr_permission)
             && !self.excluded
+            && VisualAppId::parse(&scope.target.app_id)
+                .is_ok_and(|id| !self.requests.excluded_apps.contains(&id))
             && !self.paused
             && match scope.purpose {
                 Purpose::Dictation => self.requests.dictation,

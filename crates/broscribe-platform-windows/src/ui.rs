@@ -42,6 +42,16 @@ pub(crate) fn top_windows(pid: Option<u32>) -> Result<Vec<(HWND, u32)>> {
     Ok(windows)
 }
 impl WindowInspector for WinWindowInspector {
+    fn window_app_ids(&self) -> Result<Vec<String>> {
+        let pids: std::collections::BTreeSet<_> =
+            top_windows(None)?.into_iter().map(|(_, pid)| pid).collect();
+        Ok(pids
+            .into_iter()
+            .filter_map(crate::native::process_path)
+            .filter_map(|path| crate::native::app_identity(&path))
+            .collect())
+    }
+
     fn windows(&self) -> Result<Vec<WindowInfo>> {
         top_windows(None).map(|windows| {
             let mut by_pid: std::collections::HashMap<u32, (String, Option<String>)> =
