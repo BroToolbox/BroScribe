@@ -75,6 +75,68 @@ fn af_library_switch_reserves_app_startup_until_config_is_saved() {
 }
 
 #[test]
+fn visual_context_requests_are_independent_and_never_granted_by_participant_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let deps = Deps::fake(dir.path());
+    let data = data_dir(&deps);
+    let path = Config::path(&data);
+    let status = || command(&deps, &["settings", "visual-context"]);
+    for fallback in ["on", "off"] {
+        assert_eq!(
+            command(&deps, &["settings", "visual-fallback", fallback]).0,
+            0
+        );
+        let before = std::fs::read(&path).unwrap();
+        let (code, value, _) = status();
+        assert_eq!(code, 0);
+        assert_eq!(
+            value,
+            json!({
+                "visual_context": {"dictation": false, "meetings": false},
+                "reader_available": false
+            })
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    for (flag, value, dictation, meetings) in [
+        ("--dictation", "on", true, false),
+        ("--meetings", "on", true, true),
+        ("--dictation", "off", false, true),
+    ] {
+        let (code, saved, _) = command(&deps, &["settings", "visual-context", flag, value]);
+        assert_eq!(code, 0);
+        assert_eq!(saved, status().1);
+        assert_eq!(
+            saved["visual_context"],
+            json!({"dictation": dictation, "meetings": meetings})
+        );
+        assert!(
+            !Config::load(&data)
+                .unwrap()
+                .readers
+                .visual_fallback_enabled()
+        );
+    }
+    std::fs::write(
+        &path,
+        "[visual_context]\nmeetings = true\ndictate = true\nfuture_mode = 'preview'\n",
+    )
+    .unwrap();
+    assert_eq!(
+        status().1["visual_context"],
+        json!({"dictation":false, "meetings":true})
+    );
+    for bad in [
+        "[visual_context]\ndictation = true\nmeetings = 'on'\n",
+        "[visual_context]\ndictation = 1\n",
+        "visual_context = [true, true]\n",
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        assert_ne!(status().0, 0, "{bad}");
+    }
+}
+
+#[test]
 fn speaker_grouping_settings_share_presets_and_validate_custom_percentages() {
     let dir = tempfile::tempdir().unwrap();
     let deps = Deps::fake(dir.path());

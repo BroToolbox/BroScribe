@@ -199,6 +199,26 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
     );
 
     let tools = client.list_all_tools().await.unwrap();
+    let write = client
+        .call_tool(
+            CallToolRequestParams::new("set_app_setting").with_arguments(
+                json!({"setting":"visual_context","enabled":true})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            ),
+        )
+        .await;
+    assert!(write.is_err() || write.is_ok_and(|r| r.is_error == Some(true)));
+    assert_eq!(
+        ok(
+            &client,
+            "get_app_setting",
+            json!({"setting":"visual_context"})
+        )
+        .await["visual_context"],
+        json!({"dictation":false, "meetings":false})
+    );
     for previous_tool in [
         "add_person",
         "cancel_generation",
@@ -756,6 +776,18 @@ fn maintenance_mcp_retains_admission_and_rejects_migrating_reads_without_bootstr
                 .as_str()
                 .unwrap()
                 .contains("pricing memo")
+        );
+        assert_eq!(
+            ok(
+                &client,
+                "get_app_setting",
+                json!({"setting":"visual_context"})
+            )
+            .await,
+            json!({
+                "visual_context": {"dictation": false, "meetings": false},
+                "reader_available": false
+            })
         );
         assert!(
             ok(

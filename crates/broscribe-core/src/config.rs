@@ -168,6 +168,9 @@ pub struct Config {
     /// Meeting-app reader behaviour (`[readers]`).
     #[serde(skip_serializing_if = "is_default")]
     pub readers: ReadersConfig,
+    /// Local requests to read document text (`[visual_context]`).
+    #[serde(skip_serializing_if = "is_default")]
+    pub visual_context: VisualContextRequests,
     /// Reading presentation (`[appearance]`).
     #[serde(skip_serializing_if = "is_default")]
     pub appearance: AppearanceConfig,
@@ -592,6 +595,34 @@ impl UiSpeakerNaming {
             Self::Suggest => "suggest",
             Self::Off => "off",
         }
+    }
+}
+
+/// Which sessions may offer to read document text. Neither preference
+/// grants access to a window or permission to save or send anything.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "toml::Table")]
+pub struct VisualContextRequests {
+    pub dictation: bool,
+    pub meetings: bool,
+}
+
+// Derived struct deserialization also accepts positional arrays. Require
+// a table of named preferences, ignoring future keys on rollback.
+impl TryFrom<toml::Table> for VisualContextRequests {
+    type Error = String;
+
+    fn try_from(values: toml::Table) -> std::result::Result<Self, Self::Error> {
+        let preference = |key: &str| match values.get(key) {
+            None => Ok(false),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| format!("visual_context.{key} must be a boolean")),
+        };
+        Ok(Self {
+            dictation: preference("dictation")?,
+            meetings: preference("meetings")?,
+        })
     }
 }
 

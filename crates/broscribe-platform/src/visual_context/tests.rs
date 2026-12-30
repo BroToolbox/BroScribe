@@ -29,7 +29,10 @@ fn live(scope: &Scope) -> Live<'_> {
     Live {
         current: Some(scope),
         indicator: Some(scope),
-        enabled: Some(scope.purpose),
+        requests: VisualContextRequests {
+            dictation: scope.purpose == Purpose::Dictation,
+            meetings: scope.purpose == Purpose::Meeting,
+        },
         accessibility_permission: true,
         local_ocr_permission: scope.allow_local_ocr,
         excluded: false,
@@ -87,11 +90,14 @@ fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
             ..allowed
         },
         Live {
-            enabled: None,
+            requests: VisualContextRequests::default(),
             ..allowed
         },
         Live {
-            enabled: Some(Purpose::Dictation),
+            requests: VisualContextRequests {
+                dictation: true,
+                meetings: false,
+            },
             ..allowed
         },
         Live {
@@ -281,6 +287,12 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
             purpose,
             ..selection()
         };
+        let mut other_only = live(&scope);
+        other_only.requests = VisualContextRequests {
+            dictation: purpose == Purpose::Meeting,
+            meetings: purpose == Purpose::Dictation,
+        };
+        assert!(!reader.start(&scope, other_only));
         assert!(reader.start(&scope, live(&scope)));
         ready(&mut reader, &scope);
         assert!(!reader.refresh(live(&scope)));

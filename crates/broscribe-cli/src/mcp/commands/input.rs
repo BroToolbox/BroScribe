@@ -437,10 +437,19 @@ pub(super) struct DirectoryInput {
     pub(super) account: Option<String>,
 }
 
+// Only the user can change visual_context in Privacy settings or via the CLI.
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReadAppSetting {
+    VisualContext,
+    #[serde(untagged)]
+    Switch(AppSetting),
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AppSettingInput {
-    pub(super) setting: AppSetting,
+    pub(super) setting: ReadAppSetting,
 }
 
 #[derive(Deserialize, JsonSchema)]

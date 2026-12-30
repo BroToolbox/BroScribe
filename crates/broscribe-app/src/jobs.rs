@@ -3021,6 +3021,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "automatic-summaries",
             "speaker-activity",
             "visual-fallback",
+            "visual-context",
             "browser-calls",
             "notifications",
             "calendar",

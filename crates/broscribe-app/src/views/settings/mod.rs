@@ -8937,6 +8937,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn privacy_saves_document_requests_per_purpose(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
+        let data = state.read_with(visual, |state, _| state.paths().data_dir.clone());
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Privacy, window, cx)
+            });
+        });
+        visual.run_until_parked();
+        let scroll = view.read_with(visual, |this, _| this.page_scroll.clone());
+        for (switch, dictation, meetings) in [
+            ("visual-meetings", false, true),
+            ("visual-dictation", true, true),
+            ("visual-meetings", true, false),
+        ] {
+            let center = kit::dialog_gate::center(visual, switch, Role::Switch);
+            let dy = scroll.bounds().center().y - center.y;
+            scroll.set_offset(gpui::point(px(0.), scroll.offset().y + dy));
+            visual.update(|window, _| window.refresh());
+            kit::dialog_gate::click(visual, switch, Role::Switch);
+            let config = Config::load(&data).unwrap();
+            let saved = config.visual_context;
+            assert_eq!((saved.dictation, saved.meetings), (dictation, meetings));
+            assert_eq!(config.readers.visual_fallback, None);
+        }
+    }
+
+    #[gpui::test]
     fn privacy_names_each_channel_and_opens_people(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let cli = synthetic_cli(dir.path());
@@ -16349,6 +16379,11 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                     SettingsPage::Privacy,
                     "privacy-local",
                     crate::i18n::Key::SettingsPrivacyLocalHeading,
+                ),
+                (
+                    SettingsPage::Privacy,
+                    "privacy-visual-context",
+                    crate::i18n::Key::SettingsPrivacyVisualHeading,
                 ),
                 (
                     SettingsPage::About,

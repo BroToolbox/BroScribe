@@ -1943,6 +1943,14 @@ pub(crate) enum SettingsCmd {
     SpeakerActivity { value: Option<UiSpeakerNamingArg> },
     /// Report or set in-memory visual/OCR fallback for meeting-app tiles.
     VisualFallback { value: Option<OnOff> },
+    /// Report or set whether to offer local document reading for each session.
+    /// These preferences never grant access. Native document reading is unavailable.
+    VisualContext {
+        #[arg(long)]
+        dictation: Option<OnOff>,
+        #[arg(long)]
+        meetings: Option<OnOff>,
+    },
     /// Report or set the notice about possible calls in a browser. It changes only
     /// this notice: recording rules, also the one for Google Meet, stay as they are.
     BrowserCalls { value: Option<OnOff> },

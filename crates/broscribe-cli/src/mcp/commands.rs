@@ -219,6 +219,14 @@ fn check_command(command: &Command) -> Result<()> {
                     | SettingsCmd::ConsentReminder {
                         value: Some(OnOff::Off)
                     }
+                    | SettingsCmd::VisualContext {
+                        dictation: Some(_),
+                        ..
+                    }
+                    | SettingsCmd::VisualContext {
+                        meetings: Some(_),
+                        ..
+                    }
                     | SettingsCmd::DictationRetention {
                         action: Some(DictationRetentionCmd::Set { .. })
                     },
@@ -605,6 +613,8 @@ mod tests {
             &["import", "./synthetic.wav", "--enrich"],
             &["settings", "import-handling", "move"],
             &["settings", "consent-reminder", "off"],
+            &["settings", "visual-context", "--dictation", "on"],
+            &["settings", "visual-context", "--meetings", "off"],
             &["settings", "automatic-summaries", "--recorded", "on"],
             &[
                 "settings",

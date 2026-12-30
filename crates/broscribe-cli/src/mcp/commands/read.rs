@@ -501,8 +501,16 @@ impl Server {
             ),
             read_route(
                 "get_app_setting",
-                "One desktop or recording presentation setting.",
-                |p: AppSettingInput| p.setting.command(SwitchArg::Status),
+                "Read one desktop, recording or privacy setting.",
+                |p: AppSettingInput| match p.setting {
+                    ReadAppSetting::VisualContext => Command::Settings {
+                        action: SettingsCmd::VisualContext {
+                            dictation: None,
+                            meetings: None,
+                        },
+                    },
+                    ReadAppSetting::Switch(setting) => setting.command(SwitchArg::Status),
+                },
             ),
             read_route(
                 "search_people",

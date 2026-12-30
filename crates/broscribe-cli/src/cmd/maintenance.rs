@@ -65,7 +65,12 @@ pub(crate) fn allowed(command: &Command) -> bool {
         ),
         Command::Settings { action } => matches!(
             action,
-            SettingsCmd::VisualFallback { value: None } | SettingsCmd::BrowserCalls { value: None }
+            SettingsCmd::VisualFallback { value: None }
+                | SettingsCmd::VisualContext {
+                    dictation: None,
+                    meetings: None
+                }
+                | SettingsCmd::BrowserCalls { value: None }
         ),
         Command::FollowUp { action, .. } => *action == crate::cli::FollowUpAction::Preview,
         Command::Export(args) => {
@@ -227,10 +232,16 @@ mod tests {
     use crate::cli::OnOff;
 
     #[test]
-    fn allowed_permits_only_readonly_visual_fallback_and_browser_calls_settings() {
+    fn allowed_permits_only_readonly_reader_and_browser_calls_settings() {
         for cmd in [
             Command::Settings {
                 action: SettingsCmd::VisualFallback { value: None },
+            },
+            Command::Settings {
+                action: SettingsCmd::VisualContext {
+                    dictation: None,
+                    meetings: None,
+                },
             },
             Command::Settings {
                 action: SettingsCmd::BrowserCalls { value: None },
@@ -240,6 +251,18 @@ mod tests {
         }
 
         for cmd in [
+            Command::Settings {
+                action: SettingsCmd::VisualContext {
+                    dictation: Some(OnOff::On),
+                    meetings: None,
+                },
+            },
+            Command::Settings {
+                action: SettingsCmd::VisualContext {
+                    dictation: None,
+                    meetings: Some(OnOff::Off),
+                },
+            },
             Command::Settings {
                 action: SettingsCmd::VisualFallback {
                     value: Some(OnOff::On),
