@@ -1,20 +1,17 @@
 //! One view per picker request. Checking a row may query metadata only.
 //! A completed choice still needs fresh host evidence and separate consent.
 
-use std::{rc::Rc, sync::Arc};
+use std::rc::Rc;
 
 use super::{
-    Area, VisualPicker, VisualSelection, WindowList, picker::BoundWindow, purpose_label,
-    single_activation,
+    Area, VisualSelection, WindowList, picker::BoundWindow, purpose_label, single_activation,
 };
 use crate::i18n::{self, Key};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{kit, text_line};
-use broscribe_platform::{
-    WindowInspector,
-    visual_context::{DocumentArea, Purpose, Region, SessionId, Target, WindowCandidate},
+use broscribe_platform::visual_context::{
+    DocumentProbe, Purpose, Region, SessionId, Target, WindowCandidate,
 };
-use futures::future::LocalBoxFuture;
 use gpui::component::input::{InputEvent, InputState};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
@@ -31,50 +28,6 @@ pub enum ChooserEvent {
 }
 
 type Inspect = Box<dyn FnMut(WindowCandidate) -> Option<Target> + Send>;
-
-// Keep the same metadata source for both checks. A window number can
-// outlive the document or editor that the user chose.
-struct Check {
-    row: WindowCandidate,
-    windows: Arc<dyn WindowInspector>,
-    inspect: Inspect,
-}
-
-impl Check {
-    fn listed(&self) -> bool {
-        let Ok(rows) = self.windows.document_windows() else {
-            return false;
-        };
-        let mut matches = rows
-            .iter()
-            .filter(|row| row.window_id == self.row.window_id);
-        matches.next() == Some(&self.row) && matches.next().is_none()
-    }
-
-    fn run(
-        mut self,
-        picker: &VisualPicker,
-        area: Option<DocumentArea>,
-        cx: &App,
-    ) -> LocalBoxFuture<'static, Option<(Self, Target)>> {
-        // Bracket the document probe with fresh, title-free window lists.
-        // Check overlap only on Review, once the user has chosen the area.
-        // All calls share one slot and a single deadline.
-        let work = picker.probe(cx, move |current| {
-            if !self.listed() || !current() {
-                return None;
-            }
-            let target = (self.inspect)(self.row.clone())?;
-            if let Some(area) = area
-                && (!current() || !self.windows.document_area_clear(&self.row, area))
-            {
-                return None;
-            }
-            (current() && self.listed()).then_some((self, target))
-        });
-        Box::pin(async move { work.await.flatten() })
-    }
-}
 
 enum Step {
     Windows(Box<WindowList>, Inspect),
@@ -101,10 +54,11 @@ pub struct VisualChooser {
 impl EventEmitter<ChooserEvent> for VisualChooser {}
 
 impl VisualChooser {
-    /// Inspect only the selected row, off the UI loop, on selection and
-    /// again on Review. Each call must independently observe the document.
-    /// Return None unless the identity, dimensions and coordinate system are
-    /// known. Never acquire document text or pixels to populate this form.
+    /// Inspect only the selected row, off the UI loop, from selection through
+    /// Review and subsequent read attempts. The callback can move between
+    /// workers. Observe the document afresh each time and return None unless
+    /// its identity, dimensions and coordinate system are known. Never read
+    /// document text or pixels here.
     pub fn new(
         list: WindowList,
         inspect: impl FnMut(WindowCandidate) -> Option<Target> + Send + 'static,
@@ -203,16 +157,16 @@ impl VisualChooser {
             return self.cancel(window, cx);
         };
         self.lease = Some(list.picker.lease.clone());
-        let check = Check {
-            row,
-            windows: list.inspector.clone(),
-            inspect,
-        }
-        .run(&list.picker, None, cx);
+        let probe = DocumentProbe::new(row, list.inspector.clone(), inspect);
+        let work = list.picker.probe(cx, move |current| {
+            let target = probe.observe(None, current)?;
+            Some((probe, target))
+        });
         let task = cx.spawn_in(window, async move |this, cx| {
-            let result = check
+            let result = work
                 .await
-                .and_then(|(check, target)| list.bind(index, target).map(|bound| (bound, check)));
+                .flatten()
+                .and_then(|(probe, target)| list.bind(index, target, probe));
             let _ = this.update_in(cx, |this, window, cx| {
                 if !matches!(this.step, Step::Checking { .. }) {
                     return;
@@ -221,9 +175,7 @@ impl VisualChooser {
                     return this.cancel(window, cx);
                 }
                 this.step = match result {
-                    Some((bound, check)) => {
-                        Step::Edit(Box::new(Form::new(bound, check, window, cx)))
-                    }
+                    Some(bound) => Step::Edit(Box::new(Form::new(bound, window, cx))),
                     None => Step::Failed,
                 };
                 cx.notify();
@@ -246,11 +198,14 @@ impl VisualChooser {
             unreachable!()
         };
         self.safe.focus(window, cx);
-        let Form { bound, check, .. } = *form;
+        let Form { bound, .. } = *form;
         let Some(area) = bound.scope(shown.0, shown.1).target.area() else {
             return self.cancel(window, cx);
         };
-        let work = check.run(&bound.picker, Some(area), cx);
+        let probe = bound.probe.clone();
+        let work = bound
+            .picker
+            .probe(cx, move |current| probe.observe(Some(area), current));
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -262,7 +217,10 @@ impl VisualChooser {
                 }
                 // Compare the entire original target before applying the
                 // displayed crop. Never adapt coordinates to a new document.
-                if !result.is_some_and(|(_, current)| current == bound.target) {
+                if !result
+                    .flatten()
+                    .is_some_and(|current| current == bound.target)
+                {
                     this.step = Step::Failed;
                     cx.notify();
                     return;
@@ -280,7 +238,6 @@ impl VisualChooser {
 
 struct Form {
     bound: BoundWindow,
-    check: Check,
     whole: bool,
     ocr: bool,
     fields: [Entity<InputState>; 4],
@@ -288,12 +245,7 @@ struct Form {
 }
 
 impl Form {
-    fn new(
-        bound: BoundWindow,
-        check: Check,
-        window: &mut Window,
-        cx: &mut Context<VisualChooser>,
-    ) -> Self {
+    fn new(bound: BoundWindow, window: &mut Window, cx: &mut Context<VisualChooser>) -> Self {
         let fields = ["0", "0", "", ""].map(|initial| {
             cx.new(|cx| {
                 let mut field = InputState::new(window, cx).default_value(initial);
@@ -310,7 +262,6 @@ impl Form {
         });
         Self {
             bound,
-            check,
             whole: false,
             ocr: false,
             fields,

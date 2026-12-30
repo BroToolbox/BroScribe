@@ -171,9 +171,10 @@ pub trait WindowInspector: Send + Sync {
         ))
     }
 
-    /// Metadata only. Require a single display and no overlapping window
-    /// above the chosen area. A snapshot can refuse Review, never grant
-    /// access. A reader must independently check again at acquisition.
+    /// Metadata only. Require one display and reject obstructions above
+    /// the area. macOS separately checks the system Dock's display-sized
+    /// surface. A snapshot can veto Review or a read, never grant access.
+    /// The reader must independently check again at acquisition.
     fn document_area_clear(
         &self,
         _window: &crate::visual_context::WindowCandidate,
