@@ -19,6 +19,7 @@ use crate::player::{
 };
 use crate::priority::{PriorityClass, ProcessPriority};
 use crate::system::{ProcessUsage, ResourceUsage, check_web_url};
+use crate::visual_context::{LocalTextReader, Method, Observation, Request};
 use broscribe_core::follow_up::{CalendarInviteDraft, EmailDraft, TaskDraft};
 
 use crate::{
@@ -32,6 +33,25 @@ use crate::{
 
 use broscribe_core::lock;
 use serde_json::{Value, json};
+
+/// Script metadata and content separately, including changes during a read.
+pub struct FakeLocalTextReader<I, R> {
+    pub inspect: I,
+    pub read: R,
+}
+
+impl<I, R> LocalTextReader for FakeLocalTextReader<I, R>
+where
+    I: FnMut(&Request, Method) -> Option<Observation> + Send,
+    R: FnMut(&Request, Method) -> Option<String> + Send,
+{
+    fn inspect(&mut self, request: &Request, method: Method) -> Option<Observation> {
+        (self.inspect)(request, method)
+    }
+    fn read(&mut self, request: &Request, method: Method) -> Option<String> {
+        (self.read)(request, method)
+    }
+}
 
 /// Writes an executable script at `path` for a test to start. A child process
 /// writes it: a descriptor open for writing in this process could leak into a

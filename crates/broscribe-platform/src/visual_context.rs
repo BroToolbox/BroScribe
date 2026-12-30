@@ -1,0 +1,340 @@
+//! Ephemeral, local-only document text. Participant tiles have a different
+//! purpose, admission policy and cache. Nothing here accepts tile settings.
+
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::time::{Duration, Instant};
+
+const MAX_AGE: Duration = Duration::from_secs(3);
+const MIN_INTERVAL: Duration = Duration::from_secs(2);
+pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Dictation,
+    Meeting,
+}
+
+/// Window-relative native pixels. No coordinates on the desktop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// No titles or URLs. A native adapter must change the incarnation on
+/// window reuse, document/tab switches or a change of coordinate space.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Target {
+    pub app_id: String,
+    pub pid: u32,
+    pub window_id: u64,
+    pub incarnation: u64,
+    pub width: u32,
+    pub height: u32,
+    /// None selects the exact window. Never fall back to a larger area.
+    pub region: Option<Region>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Scope {
+    pub purpose: Purpose,
+    /// Include in the consent and indicator. False forbids pixel access.
+    pub allow_local_ocr: bool,
+    pub profile: String,
+    pub session: String,
+    pub target: Target,
+}
+
+impl Scope {
+    fn valid(&self) -> bool {
+        let t = &self.target;
+        !self.session.trim().is_empty()
+            && !self.profile.trim().is_empty()
+            && !t.app_id.trim().is_empty()
+            && t.pid != 0
+            && t.window_id != 0
+            && t.incarnation != 0
+            && t.width > 0
+            && t.height > 0
+            && t.region.is_none_or(|r| {
+                r.width > 0
+                    && r.height > 0
+                    && r.x.checked_add(r.width).is_some_and(|x| x <= t.width)
+                    && r.y.checked_add(r.height).is_some_and(|y| y <= t.height)
+            })
+    }
+}
+
+/// The host supplies fresh evidence on each operation, including every
+/// preview. Missing, invalid or legacy preferences give no enabled purpose.
+/// On a change (even a transient one), revoke immediately on the owner loop.
+#[derive(Clone, Copy)]
+pub struct Live<'a> {
+    /// None if the session, focus, visibility or selection is uncertain.
+    pub current: Option<&'a Scope>,
+    /// The exact scope shown by the visible, accessible pause/revoke control.
+    pub indicator: Option<&'a Scope>,
+    pub enabled: Option<Purpose>,
+    pub accessibility_permission: bool,
+    pub local_ocr_permission: bool,
+    pub excluded: bool,
+    pub paused: bool,
+}
+
+impl Live<'_> {
+    fn allows(self, scope: &Scope) -> bool {
+        self.accessibility_permission
+            && (!scope.allow_local_ocr || self.local_ocr_permission)
+            && !self.excluded
+            && !self.paused
+            && self.enabled == Some(scope.purpose)
+            && self.current == Some(scope)
+            && self.indicator == Some(scope)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Accessibility,
+    LocalOcr,
+}
+
+/// Native evidence for one specific method. Unknowns fail closed.
+pub struct Observation {
+    pub target: Target,
+    /// False for hidden, minimized or even partially covered selections.
+    pub unobscured: bool,
+    pub permitted: bool,
+    pub isolated: bool,
+    pub protected: bool,
+}
+
+/// Only the owner holds a strong reference to this grant. A stalled worker
+/// cannot keep it alive or accidentally adopt a later grant for the same scope.
+pub struct Request {
+    scope: Scope,
+    grant: Weak<()>,
+    deadline: Instant,
+}
+
+impl Request {
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub fn current(&self) -> bool {
+        self.grant.strong_count() != 0 && Instant::now() < self.deadline
+    }
+}
+
+/// Called only on the dedicated worker. Inspect metadata without reading
+/// content or prompting. Return None on ambiguity, error or permission loss.
+/// The adapter must also check Request::current and the native target at
+/// acquisition, bound its work and text, and keep pixels local and ephemeral.
+/// Accessibility must never acquire pixels. Only a successful empty read
+/// with OCR consent can lead to a separate LocalOcr request. Never capture
+/// the desktop or read an enclosing document to simulate a region.
+pub trait LocalTextReader: Send {
+    fn inspect(&mut self, request: &Request, method: Method) -> Option<Observation>;
+    fn read(&mut self, request: &Request, method: Method) -> Option<String>;
+}
+
+struct Text {
+    method: Method,
+    value: String,
+}
+
+impl Request {
+    fn check(&self, reader: &mut dyn LocalTextReader, method: Method) -> Option<()> {
+        self.current().then_some(())?;
+        let seen = reader.inspect(self, method)?;
+        (seen.target == self.scope.target
+            && seen.unobscured
+            && seen.permitted
+            && seen.isolated
+            && !seen.protected
+            && self.current())
+        .then_some(())
+    }
+
+    fn run(&self, reader: &mut dyn LocalTextReader) -> Option<Text> {
+        for method in [Method::Accessibility, Method::LocalOcr] {
+            self.check(reader, method)?;
+            let value = reader.read(self, method)?;
+            if value.len() > MAX_TEXT_BYTES {
+                return None;
+            }
+            self.check(reader, method)?;
+            if !self.scope.allow_local_ocr || !value.trim().is_empty() || method == Method::LocalOcr
+            {
+                return Some(Text { method, value });
+            }
+        }
+        None
+    }
+}
+
+struct Job {
+    request: Request,
+    reply: mpsc::SyncSender<Option<Text>>,
+}
+
+enum Read {
+    Pending(mpsc::Receiver<Option<Text>>, Instant),
+    Complete(Text, Instant),
+}
+
+struct Grant {
+    scope: Scope,
+    generation: Arc<()>,
+    read: Read,
+}
+
+/// Borrowed only for the current host update. No Debug, serialization,
+/// outbound approval or permission to persist the text.
+pub enum Preview<'a> {
+    Inactive,
+    Pending,
+    Empty,
+    Ready(Method, &'a str),
+}
+
+/// One owner per app, reused across sessions. A hung adapter can only stall
+/// this worker. Neither submitting, checking nor dropping waits for it.
+pub struct ContextReader {
+    active: Option<Grant>,
+    // The worker owns the slot. Its exit disconnects even a queued reply.
+    next: Weak<Mutex<Option<Job>>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl Drop for ContextReader {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+impl ContextReader {
+    pub fn new(mut reader: impl LocalTextReader + 'static) -> std::io::Result<Self> {
+        let queue = Arc::new(Mutex::new(None::<Job>));
+        let next = Arc::downgrade(&queue);
+        let (wake, incoming) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("local-visual-context".into())
+            .spawn(move || {
+                for () in incoming {
+                    // Release the slot before even the first native probe.
+                    let job = queue.lock().unwrap().take();
+                    if let Some(job) = job {
+                        let result = job.request.run(&mut reader);
+                        let _ = job.reply.try_send(result);
+                    }
+                }
+            })?;
+        Ok(Self {
+            active: None,
+            next,
+            wake,
+        })
+    }
+
+    /// An explicit user action. A failed replacement also revokes the old grant.
+    pub fn start(&mut self, selected: &Scope, live: Live<'_>) -> bool {
+        self.revoke();
+        if !selected.valid() || !live.allows(selected) {
+            return false;
+        }
+        let generation = Arc::new(());
+        let Some(read) = self.submit(selected, &generation) else {
+            return false;
+        };
+        self.active = Some(Grant {
+            scope: selected.clone(),
+            generation,
+            read,
+        });
+        true
+    }
+
+    fn submit(&self, scope: &Scope, generation: &Arc<()>) -> Option<Read> {
+        let deadline = Instant::now() + MAX_AGE;
+        let request = Request {
+            scope: scope.clone(),
+            grant: Arc::downgrade(generation),
+            deadline,
+        };
+        let (reply, result) = mpsc::sync_channel(1);
+        *self.next.upgrade()?.lock().unwrap() = Some(Job { request, reply });
+        // A full channel already has a wake for the latest selection.
+        if let Err(mpsc::TrySendError::Disconnected(())) = self.wake.try_send(()) {
+            return None;
+        }
+        Some(Read::Pending(result, deadline))
+    }
+
+    /// Also used for pause and loss of authority. Resuming requires start.
+    pub fn revoke(&mut self) {
+        self.active = None;
+        if let Some(queue) = self.next.upgrade() {
+            queue.lock().unwrap().take();
+        }
+    }
+
+    /// Dictation is one-shot. Meeting refreshes replace the preview and
+    /// never build up a backlog of observations.
+    pub fn refresh(&mut self, live: Live<'_>) -> bool {
+        if matches!(self.preview(live), Preview::Inactive | Preview::Pending) {
+            return false;
+        }
+        let Some(mut grant) = self.active.take() else {
+            return false;
+        };
+        if grant.scope.purpose != Purpose::Meeting
+            || !matches!(grant.read, Read::Complete(_, at) if at.elapsed() >= MIN_INTERVAL)
+        {
+            self.active = Some(grant);
+            return false;
+        }
+        let Some(read) = self.submit(&grant.scope, &grant.generation) else {
+            return false;
+        };
+        grant.read = read;
+        self.active = Some(grant);
+        true
+    }
+
+    pub fn preview(&mut self, live: Live<'_>) -> Preview<'_> {
+        let Some(grant) = self.active.as_mut() else {
+            return Preview::Inactive;
+        };
+        if !live.allows(&grant.scope) {
+            self.revoke();
+            return Preview::Inactive;
+        }
+        if let Read::Pending(result, deadline) = &grant.read {
+            match result.try_recv() {
+                Ok(Some(text)) if Instant::now() < *deadline => {
+                    grant.read = Read::Complete(text, Instant::now());
+                }
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < *deadline => {
+                    return Preview::Pending;
+                }
+                _ => {
+                    self.revoke();
+                    return Preview::Inactive;
+                }
+            }
+        }
+        match self.active.as_ref().map(|g| &g.read) {
+            Some(Read::Complete(text, _)) if text.value.trim().is_empty() => Preview::Empty,
+            Some(Read::Complete(text, _)) => Preview::Ready(text.method, &text.value),
+            Some(Read::Pending(..)) => Preview::Pending,
+            None => Preview::Inactive,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
