@@ -395,6 +395,33 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 writeln!(out, "Meeting-app visual/OCR fallback is {state}.")
             })
         }
+        SettingsCmd::VisualContext {
+            dictation,
+            meetings,
+        } => {
+            let (config, _) = super::update_config(
+                ctx,
+                (dictation.is_some() || meetings.is_some()).then_some(
+                    move |config: &mut Config| {
+                        let requests = &mut config.visual_context;
+                        if let Some(value) = dictation {
+                            requests.dictation = matches!(value, OnOff::On);
+                        }
+                        if let Some(value) = meetings {
+                            requests.meetings = matches!(value, OnOff::On);
+                        }
+                        Ok(())
+                    },
+                ),
+            )?;
+            let requests = config.visual_context;
+            ctx.emit(json!({"visual_context": requests, "reader_available": false}), |out| {
+                let state = |on| if on { "ask" } else { "off" };
+                writeln!(out, "Dictation requests: {}", state(requests.dictation))?;
+                writeln!(out, "Meeting requests: {}", state(requests.meetings))?;
+                writeln!(out, "Document reading is unavailable in this version. These preferences do not grant screen access.")
+            })
+        }
         SettingsCmd::BrowserCalls { value } => {
             let (config, _) = super::update_config(
                 ctx,

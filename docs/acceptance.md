@@ -42,6 +42,11 @@ observed on a real system stays open here and *verify* in the design document.
 
 ## Local document context
 
+- [x] The [Privacy switches](../crates/broscribe-app/src/views/settings/privacy.rs)
+  and [CLI](../crates/broscribe-cli/tests/integration/config_cli.rs) save independent
+  dictation and meeting request preferences. Old profiles start with both off
+  regardless of participant tile settings. [MCP](../crates/broscribe-cli/tests/integration/mcp.rs)
+  reports both preferences and the unavailable reader without a write option.
 - [x] The [synthetic reader tests](../crates/broscribe-platform/src/visual_context/tests.rs)
   cover scope and indicator changes, revocation, protected fields, local OCR
   consent, stalled reads, expired replies and refresh limits. No native
@@ -50,7 +55,8 @@ observed on a real system stays open here and *verify* in the design document.
   windows on macOS, Windows, X11 and Wayland. Switch tabs, move between
   displays with different scales, obscure the selection and minimize the
   window. Reject uncertain targets without reading a larger area.
-- [ ] *Verify* that pause, exclusion, screen lock, permission loss and closing
+- [ ] *Verify* that disabling requests for the active purpose, changing
+  profiles, pause, exclusion, screen lock, permission loss and closing
   the accessible indicator clear the preview and invalidate pending work.
   Return to the same window and require fresh consent. Stall the reader
   during recording and check that both audio tracks continue.

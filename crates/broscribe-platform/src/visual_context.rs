@@ -1,6 +1,7 @@
 //! Ephemeral, local-only document text. Participant tiles have a different
 //! purpose, admission policy and cache. Nothing here accepts tile settings.
 
+use broscribe_core::config::VisualContextRequests;
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -76,7 +77,8 @@ pub struct Live<'a> {
     pub current: Option<&'a Scope>,
     /// The exact scope shown by the visible, accessible pause/revoke control.
     pub indicator: Option<&'a Scope>,
-    pub enabled: Option<Purpose>,
+    /// Fresh preferences for this profile. Use the all-off default on error.
+    pub requests: VisualContextRequests,
     pub accessibility_permission: bool,
     pub local_ocr_permission: bool,
     pub excluded: bool,
@@ -89,7 +91,10 @@ impl Live<'_> {
             && (!scope.allow_local_ocr || self.local_ocr_permission)
             && !self.excluded
             && !self.paused
-            && self.enabled == Some(scope.purpose)
+            && match scope.purpose {
+                Purpose::Dictation => self.requests.dictation,
+                Purpose::Meeting => self.requests.meetings,
+            }
             && self.current == Some(scope)
             && self.indicator == Some(scope)
     }

@@ -167,6 +167,7 @@ impl SettingsView {
         content
             .child(self.render_privacy_local_section(locale, cx))
             .child(self.render_privacy_optional_section(locale, cx))
+            .child(self.render_visual_context_requests(locale, cx))
             .child(self.render_privacy_people_section(locale, cx))
             .child(settings_section(
                 "settings-removal-heading",
@@ -175,6 +176,54 @@ impl SettingsView {
                 uninstall_card,
                 cx,
             ))
+    }
+
+    fn render_visual_context_requests(&self, locale: Locale, cx: &Context<Self>) -> Div {
+        let requests = self.state.read(cx).config().visual_context;
+        let dictation = self.config_switch_row(
+            [
+                "visual-dictation-title",
+                "visual-dictation-state",
+                "visual-dictation-note",
+                "visual-dictation",
+            ],
+            "visual-dictation",
+            [
+                Key::SettingsPrivacyVisualDictationTitle,
+                Key::SettingsPrivacyVisualDictationNote,
+            ],
+            requests.dictation,
+            |config, on| config.visual_context.dictation = on,
+            cx,
+        );
+        let meetings = self.config_switch_row(
+            [
+                "visual-meetings-title",
+                "visual-meetings-state",
+                "visual-meetings-note",
+                "visual-meetings",
+            ],
+            "visual-meetings",
+            [
+                Key::SettingsPrivacyVisualMeetingsTitle,
+                Key::SettingsPrivacyVisualMeetingsNote,
+            ],
+            requests.meetings,
+            |config, on| config.visual_context.meetings = on,
+            cx,
+        );
+        settings_section(
+            "privacy-visual-context",
+            i18n::t_in(locale, Key::SettingsPrivacyVisualHeading),
+            Some((
+                "privacy-visual-note",
+                i18n::t_in(locale, Key::SettingsPrivacyVisualNote).into(),
+            )),
+            settings_card(cx)
+                .child(settings_card_row(false, cx).child(dictation))
+                .child(settings_card_row(true, cx).child(meetings)),
+            cx,
+        )
     }
 
     fn render_privacy_local_section(&self, locale: Locale, cx: &App) -> Div {

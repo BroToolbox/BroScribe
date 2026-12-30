@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 /// the title. A page shows each of these headings also while it reads its data;
 /// without one, the result goes to the top of the page.
 #[rustfmt::skip]
-const PLACES: [(SettingsPage, Option<&str>, Key); 53] = [
+const PLACES: [(SettingsPage, Option<&str>, Key); 54] = [
     (SettingsPage::General, None, Key::SettingsGeneralThemeTitle),
     (SettingsPage::General, None, Key::SettingsGeneralTextSizeTitle),
     (SettingsPage::General, None, Key::SettingsGeneralAppLanguageLabel),
@@ -64,6 +64,7 @@ const PLACES: [(SettingsPage, Option<&str>, Key); 53] = [
     (SettingsPage::AiTools, None, Key::SettingsAiToolsMcpHeading),
     (SettingsPage::Privacy, Some("privacy-local"), Key::SettingsPrivacyLocalHeading),
     (SettingsPage::Privacy, Some("privacy-optional"), Key::SettingsPrivacyOptionalHeading),
+    (SettingsPage::Privacy, Some("privacy-visual-context"), Key::SettingsPrivacyVisualHeading),
     (SettingsPage::Privacy, Some("privacy-people-heading"), Key::SettingsPrivacyPeopleHeading),
     (SettingsPage::Privacy, Some("privacy-people-heading"), Key::SettingsPrivacyForgetTitle),
     (SettingsPage::Privacy, Some("settings-removal-heading"), Key::SettingsPrivacyUninstallHeading),

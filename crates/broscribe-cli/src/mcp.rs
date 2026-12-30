@@ -2819,6 +2819,7 @@ fn maintenance_tool(request: &rmcp::model::CallToolRequestParams) -> bool {
                     | "live_identity"
                     | "uncalibrated_me_suggestions"
                     | "visual_fallback"
+                    | "visual_context"
                     | "browser_calls",
             )
         ),
