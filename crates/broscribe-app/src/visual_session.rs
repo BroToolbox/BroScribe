@@ -374,6 +374,8 @@ impl VisualSession {
     /// Call on the owner loop with newly sampled evidence. Before first paint
     /// no read is possible. Losing an already presented indicator ends access.
     /// The host must independently verify accessibility and lack of occlusion.
+    /// Each ready result is for this update only. Clear any prior display
+    /// while the reader checks a queued or previously shown result.
     pub fn poll(
         &mut self,
         live: Live<'_>,

@@ -145,10 +145,19 @@ observed on a real system stays open here and *verify* in the design document.
   declines once, schedules a settings reload and allows a fresh request.
   Synthetic changes during inspection or reading veto both accessibility
   and OCR results.
+- [x] Synthetic preview tests cover a crop covered after acquisition,
+  protected content discovered on the final OCR check, stale approvals
+  and the original delivery deadline. Showing a dictation result again
+  checks for missed settings changes without reading content again.
+  Rechecking a preview preserves the meeting refresh interval. Losing
+  the GPUI indicator with a check pending clears the panel.
 - [ ] *Verify* native preference changes during watcher delays or interruption.
   Change exclusions from the CLI while a read is pending and confirm that
   restoring the old file never restores a grant. Include a completed reply
   waiting for the UI, an idle preview and an edit during native acquisition.
+  Measure the three-second deadline and the 250 ms budget from the start
+  of the final check to display. Check events in that last interval and
+  verify the host clears the previous display while awaiting approval.
 - [ ] *Verify* open-app identifiers with synthetic windows on macOS, Windows
   and X11. Check that the picker skips titles, that two windows with the
   same identifier have one entry and that saved exclusions are editable

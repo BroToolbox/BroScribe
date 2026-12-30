@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 const MAX_AGE: Duration = Duration::from_secs(3);
 const MIN_INTERVAL: Duration = Duration::from_secs(2);
+// Bound the age of all delivery checks, including time inside a stalled
+// inspector and time waiting for the host to consume the result.
+const MAX_HANDOFF: Duration = Duration::from_millis(250);
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 
 /// Send once the native event source is listening. Dropping this sender
@@ -396,14 +399,18 @@ impl Request {
         .then_some(())
     }
 
-    fn run(&self, reader: &mut dyn LocalTextReader) -> Option<Text> {
+    fn before_use(&self, reader: &mut dyn LocalTextReader, method: Method) -> Option<()> {
         self.settings_current().then_some(())?;
+        self.check_document()?;
+        self.check(reader, method)?;
+        self.settings_current().then_some(())
+    }
+
+    fn run(&self, reader: &mut dyn LocalTextReader) -> Option<Text> {
         for method in [Method::Accessibility, Method::LocalOcr] {
             // Bracket each attempt independently. Keep the method-specific
             // checks adjacent to acquisition, even if a window query stalls.
-            self.check_document()?;
-            self.check(reader, method)?;
-            self.settings_current().then_some(())?;
+            self.before_use(reader, method)?;
             let value = reader.read(self, method)?;
             if value.len() > MAX_TEXT_BYTES {
                 return None;
@@ -422,12 +429,27 @@ impl Request {
 
 struct Job {
     request: Request,
-    reply: mpsc::SyncSender<Option<Text>>,
+    work: Work,
+}
+
+enum Work {
+    Acquire(mpsc::SyncSender<Option<Text>>),
+    // The text stays with the owner. Never fetch pixels or text again
+    // just because a reply spent time waiting for the host.
+    Check(Method, mpsc::SyncSender<Instant>),
 }
 
 enum Read {
     Pending(mpsc::Receiver<Option<Text>>, Instant),
+    Checking(Presentation),
     Complete(Text, Instant),
+}
+
+struct Presentation {
+    text: Text,
+    first_shown: Option<Instant>,
+    checked: mpsc::Receiver<Instant>,
+    deadline: Instant,
 }
 
 struct Grant {
@@ -471,10 +493,19 @@ impl ContextReader {
             .spawn(move || {
                 for () in incoming {
                     // Release the slot before even the first native probe.
-                    let job = queue.lock().unwrap().take();
-                    if let Some(job) = job {
-                        let result = job.request.run(&mut reader);
-                        let _ = job.reply.try_send(result);
+                    let Some(Job { request, work }) = queue.lock().unwrap().take() else {
+                        continue;
+                    };
+                    match work {
+                        Work::Acquire(reply) => {
+                            let _ = reply.try_send(request.run(&mut reader));
+                        }
+                        Work::Check(method, reply) => {
+                            let started = Instant::now();
+                            if request.before_use(&mut reader, method).is_some() {
+                                let _ = reply.try_send(started);
+                            }
+                        }
                     }
                 }
             })?;
@@ -511,19 +542,31 @@ impl ContextReader {
         probe: &Arc<DocumentProbe>,
     ) -> Option<Read> {
         let deadline = Instant::now() + MAX_AGE;
+        let (reply, result) = mpsc::sync_channel(1);
+        self.enqueue(scope, generation, probe, deadline, Work::Acquire(reply))?;
+        Some(Read::Pending(result, deadline))
+    }
+
+    fn enqueue(
+        &self,
+        scope: &Scope,
+        generation: &Arc<()>,
+        probe: &Arc<DocumentProbe>,
+        deadline: Instant,
+        work: Work,
+    ) -> Option<()> {
         let request = Request {
             scope: scope.clone(),
             probe: probe.clone(),
             grant: Arc::downgrade(generation),
             deadline,
         };
-        let (reply, result) = mpsc::sync_channel(1);
-        *self.next.upgrade()?.lock().unwrap() = Some(Job { request, reply });
+        *self.next.upgrade()?.lock().unwrap() = Some(Job { request, work });
         // A full channel already has a wake for the latest selection.
         if let Err(mpsc::TrySendError::Disconnected(())) = self.wake.try_send(()) {
             return None;
         }
-        Some(Read::Pending(result, deadline))
+        Some(())
     }
 
     /// Also used for pause and loss of authority. Resuming requires start.
@@ -534,13 +577,22 @@ impl ContextReader {
         }
     }
 
-    /// Dictation is one-shot. Meeting refreshes replace the preview and
-    /// never build up a backlog of observations.
-    pub fn refresh(&mut self, live: Live<'_>) -> bool {
-        if matches!(self.preview(live), Preview::Inactive | Preview::Pending) {
-            return false;
+    fn take_authorized(&mut self, live: Live<'_>) -> Option<Grant> {
+        // On denial, revoke must drop the only strong generation before
+        // touching the slot. The worker may be claiming it right now.
+        if !live.allows(&self.active.as_ref()?.scope) {
+            self.revoke();
+            return None;
         }
-        let Some(mut grant) = self.active.take() else {
+        self.active.take()
+    }
+
+    /// Dictation is one-shot. Meeting refreshes replace the preview and
+    /// never build up a backlog of observations. Call preview after this to
+    /// service any pending result, whether or not a refresh was due.
+    pub fn refresh(&mut self, live: Live<'_>) -> bool {
+        // A refresh must not consume the one approval intended for preview.
+        let Some(mut grant) = self.take_authorized(live) else {
             return false;
         };
         if grant.scope.purpose != Purpose::Meeting
@@ -550,6 +602,8 @@ impl ContextReader {
             return false;
         }
         let Some(read) = self.submit(&grant.scope, &grant.generation, &grant.probe) else {
+            drop(grant);
+            self.revoke();
             return false;
         };
         grant.read = read;
@@ -557,33 +611,65 @@ impl ContextReader {
         true
     }
 
+    fn advance(&self, mut grant: Grant) -> Option<Grant> {
+        let (text, first_shown, deadline) = match grant.read {
+            Read::Pending(ref result, deadline) => match result.try_recv() {
+                Ok(Some(text)) if Instant::now() < deadline => (text, None, deadline),
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < deadline => return Some(grant),
+                _ => return None,
+            },
+            // An idle preview has no reusable approval. Its next check must
+            // not reset the meeting's refresh interval.
+            Read::Complete(text, at) => (text, Some(at), Instant::now() + MAX_AGE),
+            Read::Checking(p) => {
+                let result = p.checked.try_recv();
+                let now = Instant::now();
+                if now >= p.deadline {
+                    return None;
+                }
+                grant.read = match result {
+                    Ok(at) if now.duration_since(at) < MAX_HANDOFF => {
+                        Read::Complete(p.text, p.first_shown.unwrap_or(now))
+                    }
+                    Err(mpsc::TryRecvError::Empty) => Read::Checking(p),
+                    _ => return None,
+                };
+                return Some(grant);
+            }
+        };
+        let (reply, checked) = mpsc::sync_channel(1);
+        self.enqueue(
+            &grant.scope,
+            &grant.generation,
+            &grant.probe,
+            deadline,
+            Work::Check(text.method, reply),
+        )?;
+        grant.read = Read::Checking(Presentation {
+            text,
+            first_shown,
+            checked,
+            deadline,
+        });
+        Some(grant)
+    }
+
+    /// Ask for one presentation. The first poll after acquisition or a
+    /// previous presentation starts a metadata-only check on the worker.
+    /// Do not retain a previous preview while pending. Always supply fresh
+    /// host evidence, including on the poll that consumes the approval.
     pub fn preview(&mut self, live: Live<'_>) -> Preview<'_> {
-        let Some(grant) = self.active.as_mut() else {
+        let Some(grant) = self.take_authorized(live) else {
             return Preview::Inactive;
         };
-        if !live.allows(&grant.scope) {
+        let Some(next) = self.advance(grant).filter(|g| g.scope.session.active()) else {
             self.revoke();
             return Preview::Inactive;
-        }
-        if let Read::Pending(result, deadline) = &grant.read {
-            match result.try_recv() {
-                Ok(Some(text)) if Instant::now() < *deadline => {
-                    grant.read = Read::Complete(text, Instant::now());
-                }
-                Err(mpsc::TryRecvError::Empty) if Instant::now() < *deadline => {
-                    return Preview::Pending;
-                }
-                _ => {
-                    self.revoke();
-                    return Preview::Inactive;
-                }
-            }
-        }
-        match self.active.as_ref().map(|g| &g.read) {
-            Some(Read::Complete(text, _)) if text.value.trim().is_empty() => Preview::Empty,
-            Some(Read::Complete(text, _)) => Preview::Ready(text.method, &text.value),
-            Some(Read::Pending(..)) => Preview::Pending,
-            None => Preview::Inactive,
+        };
+        match &self.active.insert(next).read {
+            Read::Complete(text, _) if text.value.trim().is_empty() => Preview::Empty,
+            Read::Complete(text, _) => Preview::Ready(text.method, &text.value),
+            Read::Pending(..) | Read::Checking(_) => Preview::Pending,
         }
     }
 }
