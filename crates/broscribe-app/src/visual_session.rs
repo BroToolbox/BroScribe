@@ -96,9 +96,19 @@ impl VisualPicker {
         capture: VisualCapture,
         binding: policy::Binding,
         requests: VisualContextRequests,
+        current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
+        let session = SessionId::new(capture.lifetime, binding.token, move || {
+            if current() {
+                return true;
+            }
+            // A later restore must never revive this choice, even if the
+            // watcher coalesces the edit or never delivers a notification.
+            (binding.expire)();
+            false
+        });
         Self {
-            session: SessionId::new(capture.lifetime, binding.token),
+            session,
             ends: [capture.end, binding.end],
             lease: binding.lease,
             probes: binding.probes,
@@ -159,6 +169,7 @@ enum Layout {
 
 struct Panel {
     scope: Scope,
+    requests: Arc<VisualContextRequests>,
     probe: Arc<DocumentProbe>,
     phase: Phase,
     // Each presentation gets its own focus handle and element namespace.
@@ -270,6 +281,7 @@ impl VisualSession {
         ));
         self.show(
             selected.clone(),
+            Arc::new(picker.requests.clone()),
             selection.probe.clone(),
             Phase::Asking,
             window,
@@ -281,6 +293,7 @@ impl VisualSession {
     fn show(
         &mut self,
         scope: Scope,
+        requests: Arc<VisualContextRequests>,
         probe: Arc<DocumentProbe>,
         phase: Phase,
         window: &mut Window,
@@ -294,6 +307,7 @@ impl VisualSession {
         safe.focus(window, cx);
         self.panel = Some(Panel {
             scope,
+            requests,
             probe,
             phase,
             safe,
@@ -347,7 +361,14 @@ impl VisualSession {
         };
         self.reader.revoke();
         self.started = false;
-        self.show(panel.scope.clone(), panel.probe.clone(), next, window, cx);
+        self.show(
+            panel.scope.clone(),
+            panel.requests.clone(),
+            panel.probe.clone(),
+            next,
+            window,
+            cx,
+        );
     }
 
     /// Call on the owner loop with newly sampled evidence. Before first paint
@@ -364,6 +385,7 @@ impl VisualSession {
         };
         if window.window_handle().window_id() != self.owner
             || !window.is_visible()
+            || panel.requests.as_ref() != live.requests
             || !live.may_offer(&panel.scope)
             || (panel.layout.get() != Layout::Waiting && !panel.shown(window))
         {

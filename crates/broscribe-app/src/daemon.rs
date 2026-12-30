@@ -2370,6 +2370,51 @@ mod tests {
         cx.run_until_parked();
         assert!(futures::executor::block_on(pending).is_none());
 
+        // No watcher notification. A CLI edit on either side of the
+        // enumeration boundary must prevent the list from reaching GPUI.
+        struct ChangeSettings(Option<std::path::PathBuf>);
+        impl broscribe_platform::WindowInspector for ChangeSettings {
+            fn windows(&self) -> broscribe_platform::Result<Vec<broscribe_platform::WindowInfo>> {
+                panic!("unexpected title query")
+            }
+
+            fn document_windows(
+                &self,
+            ) -> broscribe_platform::Result<Vec<broscribe_platform::visual_context::WindowCandidate>>
+            {
+                let data = self
+                    .0
+                    .as_ref()
+                    .expect("enumerated after disabling requests");
+                disable(data);
+                Ok(vec![])
+            }
+        }
+        fn disable(data: &std::path::Path) {
+            broscribe_core::config::Config::update(data, |config| {
+                config.visual_context.meetings = false;
+                Ok(())
+            })
+            .unwrap();
+        }
+        for during in [false, true] {
+            let current = picker(cx).unwrap();
+            if !during {
+                disable(&data);
+            }
+            let source = ChangeSettings(during.then(|| data.clone()));
+            let list = cx.update(|cx| current.windows(Box::new(source), cx));
+            cx.run_until_parked();
+            assert!(futures::executor::block_on(list).is_err());
+            assert!(
+                !broscribe_core::config::Config::load(&data)
+                    .unwrap()
+                    .visual_context
+                    .meetings
+            );
+            std::fs::write(&file, &enabled).unwrap();
+        }
+
         let first = picker(cx).unwrap();
         assert!(first.active());
         // A transient edit can be coalesced with the original preferences.
@@ -2400,6 +2445,16 @@ mod tests {
             assert!(state.read_with(cx, |s, _| s.config().visual_context.meetings));
         }
         std::fs::write(&file, enabled).unwrap();
+        assert!(picker(cx).unwrap().active());
+        // A missed change to the other purpose still vetoes this request.
+        // Once the normal reload catches up, a fresh request can proceed.
+        broscribe_core::config::Config::update(&data, |config| {
+            config.visual_context.dictation = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(picker(cx).is_none());
+        assert!(state.read_with(cx, |s, _| s.config().visual_context.dictation));
         assert!(picker(cx).unwrap().active());
         let pending = start(cx);
         daemon.update(cx, |d, cx| d.lost(None, cx));

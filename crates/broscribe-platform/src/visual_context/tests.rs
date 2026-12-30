@@ -60,7 +60,7 @@ fn selection(owner: &Arc<()>) -> Scope {
         purpose: Purpose::Meeting,
         allow_local_ocr: true,
         profile: "test".into(),
-        session: SessionId::new(Arc::downgrade(owner), Arc::downgrade(owner)),
+        session: SessionId::new(Arc::downgrade(owner), Arc::downgrade(owner), || true),
         target: Target {
             app_id: "Example.Slides".into(),
             pid: 7,
@@ -166,7 +166,7 @@ fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
     let scope = selection(&owner);
     let other = Arc::new(());
     let changed = Scope {
-        session: SessionId::new(Arc::downgrade(&other), Arc::downgrade(&owner)),
+        session: SessionId::new(Arc::downgrade(&other), Arc::downgrade(&owner), || true),
         ..scope.clone()
     };
     let allowed = live(&scope);
@@ -525,12 +525,56 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
 }
 
 #[test]
+fn a_settings_edit_during_inspection_or_acquisition_prevents_reads_and_replies() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let owner = Arc::new(());
+    for changed in [Accessibility, LocalOcr] {
+        for before in [true, false] {
+            let mut scope = selection(&owner);
+            let allowed = Arc::new(AtomicBool::new(true));
+            let settings = allowed.clone();
+            scope.session =
+                SessionId::new(Arc::downgrade(&owner), Arc::downgrade(&owner), move || {
+                    settings.load(Ordering::SeqCst)
+                });
+            let (send, calls) = mpsc::channel();
+            let on_inspect = allowed.clone();
+            let mut reader = ContextReader::new(FakeLocalTextReader {
+                inspect: move |request: &Request, method| {
+                    if before && method == changed {
+                        on_inspect.store(false, Ordering::SeqCst);
+                    }
+                    visible(request, method)
+                },
+                read: move |_: &Request, method| {
+                    if !before && method == changed {
+                        allowed.store(false, Ordering::SeqCst);
+                    }
+                    send.send(method).unwrap();
+                    Some(if method == Accessibility { "" } else { "slide" }.into())
+                },
+            })
+            .unwrap();
+            assert!(reader.start(&scope, live(&scope), probe(&scope)));
+            ready(&mut reader, &scope);
+            assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
+            let count = usize::from(changed == LocalOcr) + usize::from(!before);
+            assert_eq!(
+                calls.try_iter().collect::<Vec<_>>(),
+                [Accessibility, LocalOcr][..count]
+            );
+        }
+    }
+}
+
+#[test]
 fn ending_capture_or_policy_during_a_read_prevents_ocr_before_ui_cleanup() {
     for expire_capture in [true, false] {
         let owner = Arc::new(());
         let policy = Arc::new(());
         let mut scope = selection(&owner);
-        scope.session = SessionId::new(Arc::downgrade(&owner), Arc::downgrade(&policy));
+        scope.session = SessionId::new(Arc::downgrade(&owner), Arc::downgrade(&policy), || true);
         let (expire, _keep_alive) = if expire_capture {
             (owner, policy)
         } else {

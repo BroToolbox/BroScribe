@@ -1100,15 +1100,6 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Task<std::result::Result<Config, ConfigReloadError>> {
         self.visual_policy.revoke();
-        self.read_config_after_revocation(cx)
-    }
-
-    /// The picker has already revoked the previous selection and installed
-    /// its own expiry token. Do not clear that token when starting the read.
-    pub(crate) fn read_config_after_revocation(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Task<std::result::Result<Config, ConfigReloadError>> {
         let (tx, rx) = oneshot::channel();
         self.enqueue_config_reload(cx);
         self.config_reload_waiters

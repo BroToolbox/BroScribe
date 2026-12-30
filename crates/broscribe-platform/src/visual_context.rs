@@ -209,15 +209,32 @@ impl DocumentArea {
 pub struct SessionId {
     capture: Weak<()>,
     policy: Weak<()>,
+    settings: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl SessionId {
-    pub fn new(capture: Weak<()>, policy: Weak<()>) -> Self {
-        Self { capture, policy }
+    /// The host check must expire this policy on a mismatch. It must not
+    /// own either lifetime or depend on the UI processing a notification.
+    pub fn new(
+        capture: Weak<()>,
+        policy: Weak<()>,
+        settings: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            capture,
+            policy,
+            settings: Arc::new(settings),
+        }
     }
 
     pub fn active(&self) -> bool {
         self.capture.strong_count() != 0 && self.policy.strong_count() != 0
+    }
+
+    /// Worker only. This may access disk. UI code uses the cheap lifetime
+    /// check and fresh host evidence instead.
+    pub fn settings_current(&self) -> bool {
+        self.active() && (self.settings)() && self.active()
     }
 }
 
@@ -330,11 +347,17 @@ impl Request {
             && self.grant.strong_count() != 0
             && Instant::now() < self.deadline
     }
+
+    /// Worker only. Recheck authority at acquisition even when a native
+    /// method has to wait for the OS after the initial inspection.
+    pub fn settings_current(&self) -> bool {
+        self.current() && self.scope.session.settings_current() && self.current()
+    }
 }
 
 /// Called only on the dedicated worker. Inspect metadata without reading
 /// content or prompting. Return None on ambiguity, error or permission loss.
-/// The adapter must also check Request::current and the native target at
+/// The adapter must also check Request::settings_current and the native target at
 /// acquisition, bound its work and text, and keep pixels local and ephemeral.
 /// Accessibility must never acquire pixels. Only a successful empty read
 /// with OCR consent can lead to a separate LocalOcr request. Never capture
@@ -374,17 +397,20 @@ impl Request {
     }
 
     fn run(&self, reader: &mut dyn LocalTextReader) -> Option<Text> {
+        self.settings_current().then_some(())?;
         for method in [Method::Accessibility, Method::LocalOcr] {
             // Bracket each attempt independently. Keep the method-specific
             // checks adjacent to acquisition, even if a window query stalls.
             self.check_document()?;
             self.check(reader, method)?;
+            self.settings_current().then_some(())?;
             let value = reader.read(self, method)?;
             if value.len() > MAX_TEXT_BYTES {
                 return None;
             }
             self.check(reader, method)?;
             self.check_document()?;
+            self.settings_current().then_some(())?;
             if !self.scope.allow_local_ocr || !value.trim().is_empty() || method == Method::LocalOcr
             {
                 return Some(Text { method, value });

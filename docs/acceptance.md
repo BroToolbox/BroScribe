@@ -137,9 +137,18 @@ observed on a real system stays open here and *verify* in the design document.
   cancel pending choices and previews. Include delayed notifications,
   return to the same desktop and a stalled window inspector. Verify an
   independent check of lock state before any document access.
+- [x] With watcher notifications withheld, disabling requests through the
+  same settings update used by the CLI before or during window enumeration
+  prevents delivery of the list. A replacement with identical bytes expires
+  the old settings snapshot. The selection stays expired after settings
+  are restored. With a missed change to the other purpose, the picker
+  declines once, schedules a settings reload and allows a fresh request.
+  Synthetic changes during inspection or reading veto both accessibility
+  and OCR results.
 - [ ] *Verify* native preference changes during watcher delays or interruption.
   Change exclusions from the CLI while a read is pending and confirm that
-  restoring the old file never restores a grant.
+  restoring the old file never restores a grant. Include a completed reply
+  waiting for the UI, an idle preview and an edit during native acquisition.
 - [ ] *Verify* open-app identifiers with synthetic windows on macOS, Windows
   and X11. Check that the picker skips titles, that two windows with the
   same identifier have one entry and that saved exclusions are editable
