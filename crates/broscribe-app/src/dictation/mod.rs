@@ -196,7 +196,7 @@ pub struct Session {
 impl Session {
     /// Only a live shortcut dictation with confirmed microphone input
     /// can be the source of a request to read document text.
-    pub fn visual_capture(&self) -> Option<VisualCapture> {
+    pub(crate) fn visual_capture(&self) -> Option<VisualCapture> {
         self.visual_capture.as_ref().map(CaptureOwner::handle)
     }
 

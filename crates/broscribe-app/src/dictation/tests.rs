@@ -781,7 +781,13 @@ fn mic_readiness_is_bound_to_the_open_session_and_stops_at_release(cx: &mut Test
 #[gpui::test]
 fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let (state, fakes) = setup(cx, dir.path(), quiet);
+    let (state, fakes) = setup(cx, dir.path(), |config| {
+        quiet(config);
+        config.library = Some(dir.path().join("lib"));
+        config.visual_context.dictation = true;
+    });
+    let watcher = broscribe_platform::fakes::FakeLibraryWatcher::default();
+    state.update(cx, |s, cx| s.attach_watcher(&watcher, cx).unwrap());
     let ctl = &fakes.controller;
     let capture = |cx: &mut TestAppContext| {
         ctl.read_with(cx, |c, _| c.session().and_then(Session::visual_capture))
@@ -820,7 +826,12 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
     for end in ["finish", "cancel", "processing", "disconnect"] {
         let id = begin(shortcut, Some(0), cx);
         let prior = capture(cx).unwrap();
-        assert!(prior.active());
+        let picker = state.update(cx, |s, cx| {
+            s.visual_picker(broscribe_platform::visual_context::Purpose::Dictation, cx)
+        });
+        cx.run_until_parked();
+        let picker = futures::executor::block_on(picker).unwrap();
+        assert!(prior.active() && picker.active());
         match end {
             "finish" => ctl.update(cx, |c, cx| c.finish(cx)),
             "cancel" => ctl.update(cx, |c, cx| c.cancel(cx)),
@@ -831,7 +842,10 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
             ),
             _ => send(&fakes, LinkEvent::Closed(None), cx),
         }
-        assert!(!prior.active() && capture(cx).is_none(), "{end}");
+        assert!(
+            !prior.active() && !picker.active() && capture(cx).is_none(),
+            "{end}"
+        );
         ctl.update(cx, |c, cx| c.cancel(cx));
     }
 }

@@ -1,6 +1,5 @@
 use super::*;
 use crate::ui::kit::{dialog_gate, focus_harness};
-use broscribe_core::config::VisualContextRequests;
 use broscribe_platform::{
     fakes::FakeLocalTextReader,
     visual_context::{Method, Observation, Region, Request, Target},
@@ -33,12 +32,22 @@ fn capture(
     view.update(visual, |_, cx| CaptureOwner::new(purpose, cx))
 }
 
+static ENABLED: VisualContextRequests = VisualContextRequests {
+    dictation: true,
+    meetings: true,
+    excluded_apps: std::collections::BTreeSet::new(),
+};
+
+fn picker(owner: &CaptureOwner, policy: &CaptureOwner) -> VisualPicker {
+    VisualPicker::new(
+        owner.handle(),
+        Arc::downgrade(&policy.lifetime),
+        policy.end.downgrade(),
+        ENABLED.clone(),
+    )
+}
+
 fn live(scope: &Scope) -> Live<'_> {
-    static ENABLED: VisualContextRequests = VisualContextRequests {
-        dictation: true,
-        meetings: true,
-        excluded_apps: std::collections::BTreeSet::new(),
-    };
     Live {
         current: Some(scope),
         indicator: Some(scope),
@@ -71,7 +80,7 @@ fn controls(cx: &mut TestAppContext) -> (Entity<VisualSession>, &mut VisualTestC
 
 fn offer(
     view: &Entity<VisualSession>,
-    capture: &VisualCapture,
+    capture: &VisualPicker,
     scope: &Scope,
     visual: &mut VisualTestContext,
 ) -> FocusHandle {
@@ -121,7 +130,7 @@ fn expect_text(view: &Entity<VisualSession>, scope: &Scope, visual: &mut VisualT
 fn keyboard_consent_pause_and_revoke_show_the_exact_selection(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
-    let handle = owner.handle();
+    let handle = picker(&owner, &owner);
     let scope = handle.select(target(), true);
     let cancel = offer(&view, &handle, &scope, visual);
     assert_inactive(&view, live(&scope), visual);
@@ -179,7 +188,7 @@ fn keyboard_consent_pause_and_revoke_show_the_exact_selection(cx: &mut TestAppCo
 fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Dictation, visual);
-    let handle = owner.handle();
+    let handle = picker(&owner, &owner);
     let scope = handle.select(
         Target {
             region: None,
@@ -249,7 +258,7 @@ fn cancel_shortcuts_return_focus_to_the_opener(cx: &mut TestAppContext) {
     cx.update(|cx| cx.bind_keys(crate::menu::key_bindings(cx)));
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
-    let handle = owner.handle();
+    let handle = picker(&owner, &owner);
     let scope = handle.select(target(), true);
     assert!(kit::tab_to(visual, focus_harness::OUTSIDE));
     let opener = visual.update(|window, cx| window.focused(cx).unwrap());
@@ -271,7 +280,7 @@ fn cancel_shortcuts_return_focus_to_the_opener(cx: &mut TestAppContext) {
 fn polling_before_paint_waits_for_the_indicator(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
-    let handle = owner.handle();
+    let handle = picker(&owner, &owner);
     let scope = handle.select(target(), true);
     let presented = offer(&view, &handle, &scope, visual);
     visual.update(|window, cx| {
@@ -299,7 +308,7 @@ fn polling_before_paint_waits_for_the_indicator(cx: &mut TestAppContext) {
 fn losing_the_indicator_ends_access_even_if_it_returns(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
-    let handle = owner.handle();
+    let handle = picker(&owner, &owner);
     let scope = handle.select(target(), true);
     visual.simulate_scale_factor_change(1.5);
     for loss in ["minimize", "clip", "close"] {
@@ -328,10 +337,40 @@ fn losing_the_indicator_ends_access_even_if_it_returns(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn policy_expiry_clears_the_preview_without_ending_the_capture(cx: &mut TestAppContext) {
+    let (view, visual) = controls(cx);
+    let owner = capture(&view, Purpose::Meeting, visual);
+    let policy = capture(&view, Purpose::Meeting, visual);
+    let first = picker(&owner, &policy);
+    let scope = first.select(target(), true);
+    offer(&view, &first, &scope, visual);
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    expect_text(&view, &scope, visual);
+    visual.update(|_, _| drop(policy));
+    assert!(owner.handle().active() && !first.active());
+    assert!(view.read_with(visual, |v, _| v.panel.is_none() && !v.started));
+
+    let policy = capture(&view, Purpose::Meeting, visual);
+    let mut current = picker(&owner, &policy);
+    let fresh = current.select(target(), true);
+    visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            assert!(!v.offer(&current, &scope, live(&scope), window, cx));
+            // An out-of-date host must not omit an exclusion checked on disk.
+            current
+                .requests
+                .excluded_apps
+                .insert(broscribe_core::config::VisualAppId::parse("example.slides").unwrap());
+            assert!(!v.offer(&current, &fresh, live(&fresh), window, cx));
+        })
+    });
+}
+
+#[gpui::test]
 fn ending_capture_clears_the_preview_and_invalidates_the_picker(cx: &mut TestAppContext) {
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
-    let handle = owner.handle();
+    let handle = picker(&owner, &owner);
     let scope = handle.select(target(), true);
     assert!(kit::tab_to(visual, focus_harness::OUTSIDE));
     let opener = visual.update(|window, cx| window.focused(cx).unwrap());
@@ -348,7 +387,7 @@ fn ending_capture_clears_the_preview_and_invalidates_the_picker(cx: &mut TestApp
     assert!(visual.update(|window, _| opener.is_focused(window)));
 
     let resumed = capture(&view, Purpose::Meeting, visual);
-    let current = resumed.handle();
+    let current = picker(&resumed, &resumed);
     let fresh = current.select(target(), true);
     let another = capture(&view, Purpose::Meeting, visual);
     visual.update(|window, cx| {
@@ -356,7 +395,13 @@ fn ending_capture_clears_the_preview_and_invalidates_the_picker(cx: &mut TestApp
             assert!(!v.offer(&handle, &scope, live(&scope), window, cx));
             // Same profile and purpose, both still active. Only their
             // capture identities distinguish these two requests.
-            assert!(!v.offer(&another.handle(), &fresh, live(&fresh), window, cx));
+            assert!(!v.offer(
+                &picker(&another, &resumed),
+                &fresh,
+                live(&fresh),
+                window,
+                cx
+            ));
             for other in [
                 Scope {
                     purpose: Purpose::Dictation,

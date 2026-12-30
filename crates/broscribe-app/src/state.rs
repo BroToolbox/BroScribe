@@ -686,6 +686,7 @@ struct SummaryReceiversLookup {
 }
 
 pub struct AppState {
+    pub(crate) visual_policy: crate::visual_session::VisualPolicy,
     paths: ResolvedPaths,
     config: Config,
     library: Library,
@@ -916,6 +917,7 @@ impl AppState {
         .detach();
         Self {
             paths: init.paths,
+            visual_policy: Default::default(),
             launch_library_setting: init.config.library.clone(),
             retention_choices: Arc::default(),
             agent_library: crate::daemon::AgentLibraryFlag::default(),
@@ -1065,6 +1067,11 @@ impl AppState {
     /// Schedules a serialized `Config::load_effective` without notifying
     /// observers until `set_config` actually applies a changed config.
     pub(crate) fn schedule_config_reload(&mut self, cx: &mut Context<Self>) {
+        self.visual_policy.revoke();
+        self.enqueue_config_reload(cx);
+    }
+
+    fn enqueue_config_reload(&mut self, cx: &mut Context<Self>) {
         self.config_reload_gen = self.config_reload_gen.wrapping_add(1);
         if self.config_reload_in_flight {
             self.config_reload_again = true;
@@ -1092,8 +1099,18 @@ impl AppState {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Task<std::result::Result<Config, ConfigReloadError>> {
+        self.visual_policy.revoke();
+        self.read_config_after_revocation(cx)
+    }
+
+    /// The picker has already revoked the previous selection and installed
+    /// its own expiry token. Do not clear that token when starting the read.
+    pub(crate) fn read_config_after_revocation(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<std::result::Result<Config, ConfigReloadError>> {
         let (tx, rx) = oneshot::channel();
-        self.schedule_config_reload(cx);
+        self.enqueue_config_reload(cx);
         self.config_reload_waiters
             .push((self.config_reload_gen, tx));
         cx.spawn(async move |_, _| {
@@ -1157,6 +1174,7 @@ impl AppState {
         if config.revision() < self.config.revision() || config == self.config {
             return;
         }
+        self.visual_policy.revoke();
         let old_profile = self.config.profile.clone();
         let speaker_model_changed =
             self.config.profile.speaker_embedding != config.profile.speaker_embedding;
@@ -2291,6 +2309,7 @@ impl AppState {
         // The open library is fixed for the app's life: the client compares
         // each library the agent reports with it as the state arrives.
         let open = absolute_dir(self.library.root());
+        self.visual_policy.revoke();
         self.agent_library = daemon.update(cx, |daemon, _| {
             daemon.compare_agent_library_with(open);
             daemon.agent_library().clone()
@@ -2301,6 +2320,9 @@ impl AppState {
         let daemon_sub = cx.subscribe(
             &daemon,
             |state, _, event: &crate::daemon::DaemonEvent, cx| {
+                if state.agent_library.elsewhere() {
+                    state.visual_policy.revoke();
+                }
                 if matches!(event, crate::daemon::DaemonEvent::Received(_))
                     && (state.local_jobs_allowed
                         || state.deferred_wakeup.is_some()
@@ -2321,6 +2343,7 @@ impl AppState {
     }
 
     pub fn attach_dictation(&mut self, dictation: Entity<crate::dictation::DictationController>) {
+        self.visual_policy.revoke();
         self.dictation = Some(dictation);
     }
 
@@ -3711,6 +3734,7 @@ impl AppState {
     }
 
     pub(crate) fn set_watch(&mut self, watch: LibraryWatch) {
+        self.visual_policy.revoke();
         self.watch = Some(watch);
     }
 
@@ -4140,6 +4164,7 @@ impl AppState {
     /// (killing first could leave a token whose child is gone, or let a
     /// child commit after the app stopped tracking it).
     pub fn on_quit(&mut self) -> Option<jobs::ChildrenStopping> {
+        self.visual_policy.revoke();
         if let Some(player) = self.player.as_mut() {
             player.stop();
         }

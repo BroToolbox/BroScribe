@@ -53,25 +53,28 @@ pub struct Target {
     pub region: Option<Region>,
 }
 
-/// A capture owner holds the only strong reference for one uninterrupted
-/// recording interval. Neither the UI nor a stalled adapter can extend it.
-/// A resumed capture gets a different identity even with the same IPC ID.
+/// A selection expires when either the recording interval or the checked
+/// privacy settings change. Neither a picker nor a stalled adapter can
+/// keep either lifetime alive.
 #[derive(Clone)]
-pub struct SessionId(Weak<()>);
+pub struct SessionId {
+    capture: Weak<()>,
+    policy: Weak<()>,
+}
 
 impl SessionId {
-    pub fn new(owner: &Arc<()>) -> Self {
-        Self(Arc::downgrade(owner))
+    pub fn new(capture: Weak<()>, policy: Weak<()>) -> Self {
+        Self { capture, policy }
     }
 
     pub fn active(&self) -> bool {
-        self.0.strong_count() != 0
+        self.capture.strong_count() != 0 && self.policy.strong_count() != 0
     }
 }
 
 impl PartialEq for SessionId {
     fn eq(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
+        self.capture.ptr_eq(&other.capture) && self.policy.ptr_eq(&other.policy)
     }
 }
 
