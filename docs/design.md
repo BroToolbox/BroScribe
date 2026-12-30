@@ -1306,7 +1306,7 @@ The agent removes them on completion and sweeps abandoned files at startup.
 Temporary dictation does not change approvals for translation or rewriting.
 
 The Dictation tab starts one temporary capture at a time. Try it and the
-global shortcuts still start ordinary dictations. The originating window
+global shortcuts outside shortcut practice start ordinary dictations. The originating window
 offers Copy and, when available, Copy original. Temporary text never triggers
 automatic paste or Enter and never replaces the last saved dictation.
 Interrupted results are labelled for review. Discard clears the result.
@@ -1314,6 +1314,26 @@ Settings waits for dictation to finish before switching libraries (§3.1).
 Closing the window or applying a library change clears the result and
 cancels any temporary capture still active in that window. Clipboard
 managers and approved text providers may retain their own copies.
+
+**Shortcut practice.** Settings → Dictation can temporarily route existing
+shortcut actions to a disposable field. Practice uses the same registered
+shortcuts as normal dictation. It never observes other keys, captures an
+external target or tests pasting. Even the AI shortcut starts a temporary
+literal session without provider calls or a popup. Leaving the page, losing
+window activation or closing the window cancels any current attempt and
+discards the results. Esc cancels only the current attempt or exits if idle.
+Queued actions from before the transition cannot start
+a new session. Choosing a different dictation model updates the saved setting.
+
+Practice shows the first signal estimate and measures the time from the
+matching shortcut release or second press until the private result arrives.
+The worker reports the model loaded at warmup. The view keeps just the last
+result and up to three finish times per model and configured dictation
+language. A median needs three completed attempts with a reported model,
+input signal and measured wait. Attempts with microphone or channel fallback are
+excluded. Language support and ratings come from the registry
+for each language separately. The existing five-second sample in Speech
+models tests the meeting model without a microphone or global shortcut.
 
 The start chime precedes microphone opening. Its bounded wait ends even if
 playback stalls. The agent opens the input before muting system output and
@@ -2173,7 +2193,10 @@ clipboard and paste actions to the desktop client. If a transformation fails
 after recognition, the CLI returns the recovered text with a nonzero exit
 status. For ordinary dictation, JSON retains the saved-only outcome and its reason.
 With `--temporary`, JSON includes `temporary: true`, the session ID and text
-metadata, plus `incomplete_reason` on recovery. There is no saved outcome
+metadata, plus `incomplete_reason` on recovery. When a temporary session
+finishes successfully at the CLI's request, `final_wait_ms` measures from
+that request to the result. For literal recognition, `asr_model` identifies
+the loaded model when reported by the worker. There is no saved outcome
 or audio file. Terminal scrollback, redirected output and approved text
 providers may retain text outside BroScribe. The desktop app
 records the delivery result on the original history entry if it still exists.

@@ -193,6 +193,26 @@ each platform, and [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the
 tests. On first launch, a setup assistant walks you through recording permissions,
 downloading the local speech models and recording your voice.
 
+## Practice a dictation shortcut
+
+Open **Settings → Dictation → Practice shortcuts**. Use one of the displayed
+shortcuts and say a short phrase. All shortcuts use local, literal recognition
+here, including the AI shortcut. The words appear in Settings. Practice skips
+pasting, translation, AI editing and Recent. It cannot verify pasting in
+another app. Leaving the page or switching windows ends practice and clears
+the results. Esc cancels the current attempt. Press Esc while idle to leave
+practice.
+
+The first time shown estimates how long it took to receive a microphone
+signal. The second measures the wait from releasing the key or pressing
+the shortcut again until the text arrives. Repeat the same phrase three
+times with each installed model to compare typical waits on this computer.
+Only attempts with a reported input signal and no microphone or channel
+fallback count towards the median.
+**Use for dictation** also changes the model for future dictations.
+Without a microphone, open **Settings → Speech models → Test with 5 s of
+audio** to try the meeting model on a bundled example.
+
 ## Recover a dictation
 
 Set a shortcut in **Settings → Dictation → Shortcuts**. Use it while

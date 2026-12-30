@@ -8,7 +8,10 @@
 
 pub mod chime;
 pub mod link;
+mod practice;
 pub mod shortcuts;
+
+pub(crate) use practice::PracticeResult;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -149,8 +152,8 @@ pub struct Session {
     pub origin: Origin,
     /// Resolved before the start chime, independent of later settings edits.
     pub literal: bool,
-    /// Notes own their controls and handle Escape inside the meeting window.
-    note: bool,
+    /// Notes and shortcut practice own their controls inside the app.
+    embedded: bool,
     target: Option<TargetApp>,
     pub phase: Phase,
     /// The latest preview of what was said.
@@ -206,7 +209,7 @@ impl Session {
     }
 
     fn uses_global_escape(&self) -> bool {
-        !self.note && self.can_cancel() && !(self.languages_open && self.picker_has_focus)
+        !self.embedded && self.can_cancel() && !(self.languages_open && self.picker_has_focus)
     }
 
     fn writing(&mut self) {
@@ -260,6 +263,8 @@ pub struct DictationController {
     cancel_armed: bool,
     /// Settings › Dictation is recording a shortcut: shortcut actions wait.
     recording_shortcut: bool,
+    practice: Option<practice::Practice>,
+    practice_boundary: Option<Instant>,
     permissions: HotkeyPermissions,
     permission_bar: Option<PermissionBar>,
     capabilities: HotkeyCapabilities,
@@ -341,6 +346,8 @@ impl DictationController {
             input_tx,
             cancel_armed: false,
             recording_shortcut: false,
+            practice: None,
+            practice_boundary: None,
             session: None,
             translate_save: None,
             serial: 0,
@@ -567,11 +574,10 @@ impl DictationController {
         if wanted == HotkeyBindings::default() {
             // Settle an active shortcut session before dropping its monitor so
             // a Hold release or Escape is never lost.
-            if self
-                .session
-                .as_ref()
-                .is_some_and(|s| s.can_cancel() && matches!(s.origin, Origin::Shortcut(_)))
-            {
+            if self.session.as_ref().is_some_and(|s| {
+                s.can_cancel()
+                    && (self.practice.is_some() || matches!(s.origin, Origin::Shortcut(_)))
+            }) {
                 self.cancel(cx);
             }
             // Dropping the subscription releases every registration.
@@ -733,7 +739,15 @@ impl DictationController {
             cx.notify();
             return;
         }
-        if self.recording_shortcut {
+        if self.recording_shortcut
+            || self
+                .practice_boundary
+                .is_some_and(|boundary| at <= boundary)
+        {
+            return;
+        }
+        if self.practice.is_some() {
+            self.practice_hotkey(action, at, cx);
             return;
         }
         let active = self
@@ -820,10 +834,14 @@ impl DictationController {
         &mut self,
         origin: Origin,
         triggered: Instant,
-        note: bool,
+        embedded: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.is_active() {
+        if self.is_active()
+            || self
+                .practice
+                .is_some_and(|p| !embedded || origin != Origin::Temporary(p.owner))
+        {
             return;
         }
         // The target is the app in front now, before anything of ours shows.
@@ -840,7 +858,7 @@ impl DictationController {
         };
         let config = self.config(cx).clone();
         let mode = match origin {
-            Origin::Temporary(_) if note => DictationMode::Literal,
+            Origin::Temporary(_) if embedded => DictationMode::Literal,
             Origin::Shortcut(HotkeyKind::Hold) if config.hold_literal => DictationMode::Literal,
             Origin::Shortcut(HotkeyKind::Toggle) if config.toggle_literal => DictationMode::Literal,
             Origin::Shortcut(HotkeyKind::Hold) => DictationMode::Hold,
@@ -871,7 +889,7 @@ impl DictationController {
             serial,
             origin,
             literal,
-            note,
+            embedded,
             target,
             phase: Phase::Arming,
             partial: String::new(),
@@ -898,7 +916,7 @@ impl DictationController {
         self.sync_cancel_hotkey();
         self.close_permission_bar(cx);
         self.close_popup(cx);
-        if !note && config.popup != DictationPopupMode::None && self.popup_supported() {
+        if !embedded && config.popup != DictationPopupMode::None && self.popup_supported() {
             self.open_popup_later(serial, cx);
         }
         // The start chime plays before the agent mutes system audio.
@@ -910,7 +928,7 @@ impl DictationController {
         let params = DictationStart {
             mode,
             target_app: target_app.filter(|app| !app.trim().is_empty() && app.len() <= 512),
-            emit_partials: !note && config.popup == DictationPopupMode::WithText,
+            emit_partials: !embedded && config.popup == DictationPopupMode::WithText,
             ai_rewrite: mode == DictationMode::Ai,
             // Taken from the session when the agent is asked, so a pick made
             // during the chime counts.
@@ -1109,6 +1127,28 @@ impl DictationController {
                     return;
                 }
                 let incomplete = incomplete_reason.is_some();
+                if let Some(practice) = self.practice {
+                    if incomplete || result.text.trim().is_empty() {
+                        self.fail(Failure::TemporaryIncomplete, cx);
+                        return;
+                    }
+                    cx.emit(PracticeResult {
+                        owner,
+                        serial,
+                        text: result.text,
+                        model: result.asr_model,
+                        language: result.source_language,
+                        first_signal_ms: session.first_signal_ms,
+                        final_wait_ms: practice
+                            .stopped
+                            .and_then(|stop| at.checked_duration_since(stop))
+                            .map(|wait| wait.as_millis() as u64),
+                        mic_fallback: session.mic_fallback,
+                        channel_fallback: session.channel_fallback,
+                    });
+                    self.settle(Phase::Done(Done::Temporary), cx);
+                    return;
+                }
                 cx.emit(TemporaryText {
                     owner,
                     id: dictation_id,
@@ -1220,8 +1260,8 @@ impl DictationController {
         session.finish_requested = true;
         if session.started.is_some() {
             session.send(LinkCommand::Finish);
-        } else if session.note || session.commands.is_none() {
-            // Nothing has started during the chime. In Notes also withdraw a
+        } else if session.embedded || session.commands.is_none() {
+            // Nothing has started during the chime. In embedded views also withdraw a
             // pending start so the microphone cannot open after leaving the view.
             self.cancel(cx);
             return;
@@ -1251,6 +1291,10 @@ impl DictationController {
         };
         if session.delivering {
             return;
+        }
+        if self.practice.is_some() {
+            // A stop already queued for this take must not start another one.
+            self.practice_boundary = Some(Instant::now());
         }
         if session.is_active() {
             session.send(LinkCommand::Cancel);

@@ -939,6 +939,7 @@ mod tests {
             .unbounded_send(LinkEvent::Dictation(DictationEvent::TemporaryResult {
                 dictation_id,
                 result: Box::new(DictationText {
+                    asr_model: None,
                     text: "Local words.".into(),
                     original_text: None,
                     source_language: None,

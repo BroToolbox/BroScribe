@@ -889,3 +889,246 @@ fn dictation_translate_picker_displays_active_regional_tag_outside_preferred_and
     let (_, _, visual4, _) = open(cx, dir4.path(), config4, Rc::new(FakeOverlay::default()));
     assert_eq!(combo_value(visual4, translate_label), "Last used");
 }
+
+#[gpui::test]
+fn shortcut_practice_routes_all_three_keys_privately_and_discards_on_leave(
+    cx: &mut TestAppContext,
+) {
+    use crate::dictation::link::{LinkCommand, LinkEvent};
+    use broscribe_core::dictation::DictationId;
+    use broscribe_ipc::dictation::{DictationEvent, DictationInput, DictationMode, DictationText};
+    use broscribe_platform::HotkeyAction::{AiToggle, HoldDown, HoldUp, Toggle};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.set_preferred_languages(["en", "fr", "ja"]).unwrap();
+    config.dictation.sound_enabled = false;
+    config.dictation.ai_enabled = true;
+    config.dictation.translate = DictationTranslateMode::Language("fr".into());
+    let (state, view, v, fakes) = open(cx, dir.path(), config, Rc::new(FakeOverlay::default()));
+    v.update(|window, _| window.activate_window());
+    v.run_until_parked();
+    click_id(v, "settings-practice");
+    let catalog = state.read_with(v, |s, _| s.model_catalog().clone());
+    catalog.update(v, |c, cx| {
+        c.set_list_for_tests(crate::model_catalog::parse_models_list(&serde_json::json!({
+            "models": [
+                {"id":"warm", "display_name":"Local Example", "roles":["asr"], "state":"installed",
+                 "platform_supported":true,"languages":["en","fr"],"language_scores":{"en":4}},
+                {"id":"other","roles":["asr"],"state":"installed","platform_supported":true}
+            ]
+        })),cx);
+    });
+    draw_twice(v);
+    assert!(has(v, "practice-hint"));
+    assert!(has(v, "practice-missing"));
+    let coverage = text(v, "practice-coverage-0");
+    for expected in ["EN 4/5", "FR unmeasured", "JA not supported"] {
+        assert!(coverage.contains(expected), "{coverage}");
+    }
+    for (down, up, fallback, signal) in [
+        (HoldDown, HoldUp, true, Some(0)),
+        (HoldDown, HoldUp, false, None),
+        (HoldDown, HoldUp, false, Some(0)),
+        (Toggle, Toggle, false, Some(0)),
+        (AiToggle, AiToggle, false, Some(0)),
+    ] {
+        assert!(fakes.monitor.emit(down));
+        v.run_until_parked();
+        let start = fakes.link.starts.lock().unwrap().last().unwrap().clone();
+        assert!(
+            fakes
+                .link
+                .temporary
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert_eq!(start.mode, DictationMode::Literal);
+        assert!(
+            start.target_app.is_none()
+                && start.translate_to.is_none()
+                && !start.emit_partials
+                && !start.ai_rewrite
+        );
+        let id = DictationId::generate();
+        let events = fakes.link.session().0;
+        events
+            .unbounded_send(LinkEvent::Started(id.clone()))
+            .unwrap();
+        events
+            .unbounded_send(LinkEvent::Dictation(DictationEvent::Level {
+                dictation_id: id.clone(),
+                level: 0.25,
+                input: Some(DictationInput {
+                    first_signal_age_ms: signal,
+                    channel_fallback: fallback,
+                    ..Default::default()
+                }),
+            }))
+            .unwrap();
+        v.run_until_parked();
+        fakes.monitor.emit(up);
+        v.run_until_parked();
+        assert_eq!(fakes.link.session().1, [LinkCommand::Finish]);
+        // The window owns Escape. Practice never arms the global shortcut.
+        assert!(!fakes.monitor.emit(broscribe_platform::HotkeyAction::Cancel));
+        events
+            .unbounded_send(LinkEvent::Dictation(DictationEvent::TemporaryResult {
+                dictation_id: id,
+                result: Box::new(DictationText {
+                    asr_model: Some("warm".into()),
+                    text: "Synthetic sample".into(),
+                    original_text: None,
+                    source_language: None,
+                    target_language: None,
+                    ai_rewritten: false,
+                }),
+                incomplete_reason: None,
+                rewrite_review: None,
+            }))
+            .unwrap();
+        v.run_until_parked();
+        draw_twice(v);
+        assert_eq!(text(v, "practice-text"), "Synthetic sample");
+        assert!(text(v, "practice-time").contains("Local Example"));
+        assert_eq!(has(v, "practice-fallback"), fallback);
+        if fallback || signal.is_none() {
+            assert!(text(v, "practice-stats-0").contains("0/3"));
+        }
+    }
+    assert!(text(v, "practice-stats-0").contains("Median"));
+    assert!(text(v, "practice-stats-1").contains("0/3"));
+    click_id(v, "practice-use-1");
+    v.run_until_parked();
+    assert_eq!(
+        saved(&state, v).dictation.asr_model.as_deref(),
+        Some("other")
+    );
+    assert!(fakes.output.take_deliveries().is_empty());
+    assert!(fakes.link.calls.lock().unwrap().is_empty());
+    fakes.monitor.emit(Toggle);
+    v.run_until_parked();
+    v.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_page(SettingsPage::General, window, cx)
+        })
+    });
+    v.run_until_parked();
+    assert_eq!(fakes.link.session().1, [LinkCommand::Cancel]);
+    assert!(view.read_with(v, |view, _| view.dictation.practice.is_none()));
+    fakes.monitor.emit(Toggle);
+    v.run_until_parked();
+    assert!(
+        !fakes
+            .link
+            .temporary
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+}
+
+#[gpui::test]
+fn shortcut_practice_early_release_and_escape_withdraw_pending_starts(cx: &mut TestAppContext) {
+    use broscribe_platform::HotkeyAction::{HoldDown, HoldUp};
+    let dir = tempfile::tempdir().unwrap();
+    let state =
+        crate::test_support::dictation_state(cx, dir.path(), |c| c.dictation.sound_enabled = false);
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let (main, v) = crate::ui::u56_tests::root_shell(&state, cx);
+    v.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(1000.)));
+    let view = v.update(|window, cx| {
+        main.update(cx, |main, cx| {
+            main.open_settings_with_follow_up(
+                Some(SettingsPage::Dictation),
+                true,
+                crate::views::settings::SettingsPageFollowUp::None,
+                window,
+                cx,
+            );
+            main.settings_entity().unwrap()
+        })
+    });
+    v.run_until_parked();
+    draw_twice(v);
+    click_id(v, "settings-dictation-change-1");
+    click_id(v, "settings-practice");
+    assert!(!view.read_with(v, |view, _| view.dictation.is_recording()));
+    fakes.monitor.emit(HoldDown);
+    fakes.monitor.emit(HoldUp);
+    v.run_until_parked();
+    assert!(has(v, "practice-short"));
+    fakes.monitor.emit(HoldDown);
+    v.run_until_parked();
+    assert!(!has(v, "practice-short"));
+    v.simulate_keystrokes("shift-f6");
+    v.run_until_parked();
+    assert!(v.update(|window, cx| main.read(cx).settings_list_focus().is_focused(window)));
+    let escape =
+        v.update(|_, cx| gpui::Keystroke::parse_with_os("escape", cx.platform_info().os).unwrap());
+    let press = |is_held| gpui::KeyDownEvent {
+        keystroke: escape.clone(),
+        is_held,
+        prefer_character_input: false,
+    };
+    v.simulate_event(press(false));
+    v.run_until_parked();
+    assert!(
+        has(v, "practice-hint"),
+        "Esc from the sidebar should only cancel this attempt"
+    );
+    assert_eq!(
+        fakes.link.session().1,
+        [crate::dictation::link::LinkCommand::Cancel]
+    );
+    // X11 may repeat the down event without marking it as held.
+    v.simulate_event(press(true));
+    v.simulate_event(press(false));
+    v.simulate_event(gpui::KeyUpEvent {
+        keystroke: escape.clone(),
+    });
+    v.run_until_parked();
+    assert!(
+        has(v, "practice-hint"),
+        "holding Esc must preserve the comparison"
+    );
+    // RightCtrl+Esc cancels through the hold monitor. Release Ctrl first.
+    fakes.monitor.emit(HoldDown);
+    v.run_until_parked();
+    assert!(fakes.controller.read_with(v, |ctl, _| ctl.is_active()));
+    let mut chord = press(false);
+    chord.keystroke.modifiers.control = true;
+    v.simulate_event(chord);
+    fakes.controller.update(v, |ctl, cx| ctl.cancel(cx));
+    v.simulate_event(press(false));
+    v.simulate_event(gpui::KeyUpEvent { keystroke: escape });
+    v.run_until_parked();
+    assert!(
+        has(v, "practice-hint"),
+        "releasing Ctrl must not exit practice"
+    );
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    assert!(!has(v, "practice-hint"));
+    assert!(main.read_with(v, |main, _| main.is_settings_open()));
+    assert!(v.update(|window, cx| view.read(cx).dictation.try_focus.is_focused(window)));
+}
+
+#[gpui::test]
+fn shortcut_practice_all_off_supports_sample_and_heading_navigation(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.dictation.hold_enabled = false;
+    config.dictation.toggle_enabled = false;
+    config.dictation.ai_enabled = false;
+    let (_state, view, v, _fakes) = open(cx, dir.path(), config, Rc::new(FakeOverlay::default()));
+    v.update(|window, _| window.activate_window());
+    v.run_until_parked();
+    click_id(v, "settings-practice");
+    assert!(has(v, "practice-example"));
+    assert_eq!(text(v, "practice-hint"), "All dictation shortcuts are off");
+    v.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.focus_heading(Some("settings-dictation-shortcuts-heading"), window, cx);
+        })
+    });
+    v.run_until_parked();
+    assert!(has(v, "settings-dictation-all-off"));
+    assert!(!has(v, "practice-example"));
+}

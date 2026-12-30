@@ -22,6 +22,8 @@ use crate::views::dictation::{desktop_key, keycap, notice_rows, shortcut_name};
 use super::render::{settings_card, settings_card_row, settings_section, switch_setting};
 use super::*;
 
+mod practice;
+
 const SHORTCUTS: &str = "dictation-shortcuts";
 const POPUP: &str = "dictation-popup";
 const SOUND: &str = "dictation-sound";
@@ -33,6 +35,7 @@ const MODEL: &str = "dictation-model";
 
 /// The page's own state: the shortcut being recorded and what it answered.
 pub(super) struct DictationSettings {
+    practice: Option<practice::Pane>,
     recording: Option<Shortcut>,
     refusal: Option<(Shortcut, RecordRefusal)>,
     recorder_focus: FocusHandle,
@@ -49,6 +52,7 @@ pub(super) struct DictationSettings {
 impl DictationSettings {
     pub(super) fn new(cx: &mut App) -> Self {
         Self {
+            practice: None,
             recording: None,
             refusal: None,
             recorder_focus: cx.focus_handle(),
@@ -235,6 +239,9 @@ impl SettingsView {
         content: kit::ScrollArea,
         cx: &mut Context<Self>,
     ) -> kit::ScrollArea {
+        if let Some(pane) = &self.dictation.practice {
+            return content.child(self.render_practice(pane, cx));
+        }
         content
             .child(self.render_dictation_try(cx))
             .child(self.render_dictation_shortcuts(cx))
@@ -317,6 +324,7 @@ impl SettingsView {
                     }
                 },
             ))
+            .child(self.practice_button(cx))
             .children(
                 controller
                     .as_ref()
@@ -339,12 +347,7 @@ impl SettingsView {
         let saving = self.saving.contains(SHORTCUTS);
         let name = i18n::t_in(locale, shortcut_name(shortcut));
         let recording = self.dictation.recording == Some(shortcut);
-        let key = self
-            .dictation_controller(cx)
-            .filter(|_| enabled)
-            .and_then(|ctl| ctl.read(cx).desktop_shortcuts())
-            .map(|desktop| desktop_key(&desktop, shortcut, locale))
-            .unwrap_or_else(|| shortcuts::display(&shortcut.binding(&config, host), host).into());
+        let key = self.shortcut_key(shortcut, cx);
         let keys = if recording {
             div()
                 .id("settings-dictation-recorder")

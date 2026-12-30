@@ -143,7 +143,7 @@ fn notice_pane(notice: Notice, settings: &dyn SystemSettingsOpener) -> Option<(S
     settings.supports(pane.0).then_some(pane)
 }
 
-fn notice_text(notice: Notice, locale: Locale) -> String {
+pub(crate) fn notice_text(notice: Notice, locale: Locale) -> String {
     match notice {
         Notice::ShortcutTaken(shortcut) => i18n::fmt_in(
             locale,

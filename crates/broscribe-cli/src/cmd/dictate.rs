@@ -509,6 +509,7 @@ fn start(
     let mut deadline =
         began + Duration::from_secs(duration.unwrap_or(MAX_CAPTURE_SECONDS)) + processing_budget;
     let mut processing = false;
+    let mut finish_sent = None;
     let mut finish_error = None;
     let mut input = None;
     let mut noted_device = false;
@@ -531,7 +532,7 @@ fn start(
             match client.call(Call::DictationFinish {
                 dictation_id: started.dictation_id.clone(),
             }) {
-                Ok(_) => {}
+                Ok(_) => finish_sent = Some(now),
                 // A meeting can preempt capture just before Finish. Drain the
                 // private result, which may be the only copy of the text.
                 Err(CallError::Remote(e)) if temporary && e.code == "dictation_not_owned" => {
@@ -617,9 +618,15 @@ fn start(
                 incomplete_reason,
                 rewrite_review,
             } if dictation_id == started.dictation_id && temporary => {
+                let final_wait = finish_sent.map(|sent| sent.elapsed().as_millis() as u64);
                 ctx.check_request_cancelled()?;
                 let mut payload = value(&result)?;
                 payload["temporary"] = Value::Bool(true);
+                if let Some(ms) =
+                    final_wait.filter(|_| incomplete_reason.is_none() && rewrite_review.is_none())
+                {
+                    payload["final_wait_ms"] = Value::from(ms);
+                }
                 payload["id"] = Value::String(dictation_id.into());
                 if let Some(reason) = incomplete_reason {
                     ctx.note(format!(

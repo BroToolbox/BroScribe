@@ -1078,6 +1078,7 @@ impl Manager {
         } else {
             (
                 DictationText {
+                    asr_model: None,
                     text: std::mem::take(&mut active.partial),
                     source_language: None,
                     original_text: None,
@@ -1711,6 +1712,7 @@ impl Active {
                 ..
             } if self.recognized.is_none() => (
                 DictationText {
+                    asr_model: None,
                     text,
                     source_language,
                     original_text: None,
@@ -2353,6 +2355,7 @@ mod tests {
                     .send(WorkerReply::Finished {
                         fence: fixture.fence(),
                         result: DictationText {
+                            asr_model: None,
                             text: " ".into(),
                             original_text: None,
                             source_language: None,
@@ -2468,6 +2471,7 @@ mod tests {
             .send(WorkerReply::Finished {
                 fence: fixture.fence(),
                 result: DictationText {
+                    asr_model: None,
                     text: "A short synthetic dictation.".into(),
                     original_text: None,
                     source_language: Some("en".into()),
@@ -2565,6 +2569,7 @@ mod tests {
                         .send(WorkerReply::Finished {
                             fence,
                             result: DictationText {
+                                asr_model: None,
                                 text: text.into(),
                                 original_text: None,
                                 source_language: None,
@@ -2647,6 +2652,7 @@ mod tests {
             .send(WorkerReply::Finished {
                 fence,
                 result: DictationText {
+                    asr_model: None,
                     text: "Phrase reformulée.".into(),
                     original_text: Some("Original sentence.".into()),
                     source_language: Some("en".into()),
@@ -2720,6 +2726,7 @@ mod tests {
                     .send(WorkerReply::TransformInput {
                         fence: fence.clone(),
                         result: DictationText {
+                            asr_model: None,
                             text: text.into(),
                             original_text: Some("Um, only 15.".into()),
                             source_language: Some("en".into()),
@@ -2813,6 +2820,7 @@ mod tests {
                 Ok(DictationEvent::Processing { .. })
             ));
             let text = |translated: bool| DictationText {
+                asr_model: None,
                 text: if translated {
                     "Bonjour.".into()
                 } else if original.is_none() {
@@ -3023,6 +3031,7 @@ mod tests {
             .send(WorkerReply::Finished {
                 fence,
                 result: DictationText {
+                    asr_model: None,
                     text: "Right text.".into(),
                     original_text: None,
                     source_language: None,
@@ -3298,6 +3307,7 @@ mod tests {
                 .send(WorkerReply::Finished {
                     fence,
                     result: DictationText {
+                        asr_model: None,
                         text: "Synthetic dictation.".into(),
                         original_text: None,
                         source_language: None,
@@ -3413,6 +3423,7 @@ mod tests {
                 .send(WorkerReply::Finished {
                     fence: fixture.fence(),
                     result: DictationText {
+                        asr_model: None,
                         text: "Fresh recognition.".into(),
                         original_text: None,
                         source_language: None,
@@ -3610,6 +3621,7 @@ mod tests {
                 .send(WorkerReply::Finished {
                     fence,
                     result: DictationText {
+                        asr_model: None,
                         text: "Finished dictation.".into(),
                         original_text: None,
                         source_language: None,
@@ -3660,6 +3672,7 @@ mod tests {
             .send(WorkerReply::Finished {
                 fence,
                 result: DictationText {
+                    asr_model: None,
                     text: "Finished rewrite.".into(),
                     original_text: Some("a".repeat(MAX_TEXT_BYTES + 1)),
                     source_language: Some("en".into()),
@@ -3933,6 +3946,7 @@ mod tests {
             .send(WorkerReply::Finished {
                 fence,
                 result: DictationText {
+                    asr_model: None,
                     text: "Recovered while processing.".into(),
                     original_text: None,
                     source_language: None,
@@ -3979,6 +3993,7 @@ mod tests {
             .send(WorkerReply::Finished {
                 fence,
                 result: DictationText {
+                    asr_model: None,
                     text: "Done after config warning.".into(),
                     original_text: None,
                     source_language: None,
@@ -4047,6 +4062,7 @@ mod tests {
             .send(WorkerReply::Finished {
                 fence,
                 result: DictationText {
+                    asr_model: None,
                     text: "Finish cleared mute warning.".into(),
                     original_text: None,
                     source_language: None,
@@ -4213,6 +4229,7 @@ mod tests {
             .send(WorkerReply::Finished {
                 fence,
                 result: DictationText {
+                    asr_model: None,
                     text: "Sixth entry must not trim oldest.".into(),
                     original_text: None,
                     source_language: None,
@@ -4358,6 +4375,7 @@ mod tests {
             .send(WorkerReply::Finished {
                 fence,
                 result: DictationText {
+                    asr_model: None,
                     text: "Saved dictation.".into(),
                     original_text: None,
                     source_language: None,

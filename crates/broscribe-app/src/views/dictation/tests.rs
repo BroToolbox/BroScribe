@@ -293,6 +293,7 @@ fn temporary_result(dictation_id: DictationId, interrupted: bool) -> LinkEvent {
     LinkEvent::Dictation(DictationEvent::TemporaryResult {
         dictation_id,
         result: Box::new(broscribe_ipc::dictation::DictationText {
+            asr_model: None,
             text: "Synthetic words.".into(),
             original_text: Some("Palavras sintéticas.".into()),
             source_language: Some("pt".into()),
