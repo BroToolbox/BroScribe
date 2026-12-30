@@ -50,6 +50,7 @@ type Surface = (&'static str, &'static str, Opener, usize, Escape);
 
 #[rustfmt::skip]
 const SURFACES: &[Surface] = &[
+    ("visual_session/chooser.rs", "new", Field, 1, In("Visual chooser")),
     ("menu.rs", "append_popup_entries", Menu, 1, Component),
     ("menu.rs", "show_shortcut_dialog", Dialog, 1, Component),
     ("ui.rs", "new", Field, 1, Persistent),

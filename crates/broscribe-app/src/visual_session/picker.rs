@@ -41,13 +41,20 @@ impl VisualCapture {
 /// One frozen list per request. A refresh needs a new picker, invalidating
 /// callbacks for the previous list even if the same row number is reused.
 pub struct WindowList {
-    picker: VisualPicker,
+    pub(super) picker: VisualPicker,
     windows: Vec<WindowCandidate>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Area {
     WholeWindow,
     Region(Region),
+}
+
+/// Only this row survives the metadata check. No area has been chosen yet.
+pub(super) struct BoundWindow {
+    picker: VisualPicker,
+    pub(super) target: Target,
 }
 
 /// Keep the selection immutable through consent. A caller can supply live
@@ -134,30 +141,50 @@ impl WindowList {
         }
     }
 
-    /// Consume the exact list from which the user chose. The native
-    /// observation must describe the entire window before the user crops
-    /// it. A bad rectangle must never turn into whole-window consent.
-    pub fn select(
+    #[cfg(test)]
+    pub(super) fn select(
         self,
         index: usize,
-        mut current: Target,
+        current: Target,
         area: Area,
         allow_local_ocr: bool,
     ) -> Option<VisualSelection> {
+        self.bind(index, current)?.select(area, allow_local_ocr)
+    }
+
+    /// Consume the exact list from which the user chose. The observation
+    /// must describe the entire window before the user crops it.
+    pub(super) fn bind(self, index: usize, current: Target) -> Option<BoundWindow> {
         let chosen = self.entries().get(index)?;
         if current.app_id != chosen.app_id
             || current.pid != chosen.pid
             || current.window_id != chosen.window_id
             || current.region.is_some()
             || current.editor.as_ref() != self.picker.editor.as_ref().map(|field| &field.control)
+            || !self.picker.scope(current.clone(), false).valid()
         {
             return None;
         }
+        Some(BoundWindow {
+            picker: self.picker,
+            target: current,
+        })
+    }
+}
+
+impl BoundWindow {
+    pub(super) fn scope(&self, area: Area, allow_local_ocr: bool) -> Scope {
+        let mut current = self.target.clone();
         current.region = match area {
             Area::WholeWindow => None,
             Area::Region(region) => Some(region),
         };
-        let scope = self.picker.scope(current, allow_local_ocr);
+        self.picker.scope(current, allow_local_ocr)
+    }
+
+    /// A bad rectangle must never turn into whole-window consent.
+    pub(super) fn select(self, area: Area, allow_local_ocr: bool) -> Option<VisualSelection> {
+        let scope = self.scope(area, allow_local_ocr);
         scope.valid().then_some(VisualSelection {
             picker: self.picker,
             scope,

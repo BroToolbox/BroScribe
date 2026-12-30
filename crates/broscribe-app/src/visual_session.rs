@@ -1,6 +1,8 @@
 //! Consent and controls for a single on-screen selection. No native document
 //! adapter is installed yet. Participant readers never enter this path.
 
+mod chooser;
+pub use chooser::{ChooserEvent, VisualChooser};
 mod picker;
 pub use picker::{Area, VisualSelection, WindowList};
 mod policy;
@@ -133,6 +135,16 @@ fn single_activation(event: &gpui::ClickEvent) -> bool {
     event.standard_click()
         && event.click_count() == 1
         && !matches!(event, gpui::ClickEvent::Mouse(click) if click.down.click_count != 1)
+}
+
+fn purpose_label(purpose: Purpose, cx: &App) -> &'static str {
+    i18n::t(
+        match purpose {
+            Purpose::Dictation => Key::VisualDictation,
+            Purpose::Meeting => Key::VisualMeeting,
+        },
+        cx,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -390,10 +402,6 @@ impl Render for VisualSession {
             ],
             cx,
         );
-        let purpose = match scope.purpose {
-            Purpose::Dictation => Key::VisualDictation,
-            Purpose::Meeting => Key::VisualMeeting,
-        };
         let method = if scope.allow_local_ocr {
             Key::VisualOcr
         } else {
@@ -471,9 +479,13 @@ impl Render for VisualSession {
                     .text_role(TextRole::Label),
             )
             .child(
-                text_line("visual-purpose", Role::Label, i18n::t(purpose, cx))
-                    .min_w_0()
-                    .text_role(TextRole::Body),
+                text_line(
+                    "visual-purpose",
+                    Role::Label,
+                    purpose_label(scope.purpose, cx),
+                )
+                .min_w_0()
+                .text_role(TextRole::Body),
             )
             .child(
                 text_line("visual-source", Role::Label, source)

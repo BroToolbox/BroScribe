@@ -44,6 +44,7 @@ use Cover::{Owned, Tab, TextOnly};
 /// (file, function that builds the area, region name the harness sees, test)
 #[rustfmt::skip]
 const REGIONS: &[(&str, &str, &str, Cover)] = &[
+    ("visual_session/chooser.rs", "render", "visual-choices", Tab("chooser_reveals_each_area_control_by_keyboard")),
     ("menu.rs", "show_shortcut_dialog", "shortcuts-dialog-body", TextOnly("shortcuts_dialog_scrolls_only_text", "Keyboard shortcut list")),
     ("views/settings/update.rs", "main_card", "main-update-card", TextOnly("main_card_keyboard_reaches_controls_and_installation_status", "Updates")),
     ("ui.rs", "render", "startup-error", Tab("r13_launch_windows_tab_reveal_their_actions")),
