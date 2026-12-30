@@ -149,6 +149,7 @@ objc2-core-graphics = { workspace = true, features = [
     "CGWindow",
     "CGWindowLevel",
     "CGDirectDisplay",
+    "CGDisplayConfiguration",
     "CGError",
     "CGGeometry",
     "CGEvent",

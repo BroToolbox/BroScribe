@@ -77,6 +77,22 @@ observed on a real system stays open here and *verify* in the design document.
   change before reading, even when the host and text adapter still report
   the old target. Covering the selected crop before or during either
   accessibility or local OCR stops the attempt or discards its result.
+- [x] The [macOS document check](../crates/broscribe-platform-macos/src/windows/document.rs)
+  ran off the main thread against a synthetic AppKit window at 2×. The
+  same file passed whole-window and region checks. Changing the represented
+  file in place ended the selection. Restoring it did not revive the
+  selection. Two windows, a moved window and a missing file identifier
+  failed. Cancelling a native check midway allowed a fresh check of the
+  same file. A file change during the pause blocked it. The preview
+  worker also withheld synthetic text after a file switch even when the
+  host and text adapter still reported the original selection. GPUI
+  declines a row without an inspector for its purpose.
+- [ ] *Verify* document identity before enabling the chooser. Try a replaced
+  file at the same path, two tabs with the same represented URL, a tab
+  switch and immediate return, Accessibility revocation during inspection,
+  a reused process ID, display rotation and movement between displays.
+  Require independent checks at acquisition. Keep native reads off when
+  the app cannot tell documents apart.
 - [ ] *Verify* native area checks on macOS, Windows and X11. Move an
   overlapping window behind the target and then one pixel across the
   selected edge. Try a menu, a clipped window, two displays, a scale

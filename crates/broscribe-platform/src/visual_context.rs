@@ -73,10 +73,24 @@ impl WindowCandidate {
 pub struct DocumentProbe {
     row: WindowCandidate,
     windows: Arc<dyn WindowInspector>,
-    inspect: Mutex<Inspect>,
+    inspect: Mutex<InspectDocument>,
 }
 
-type Inspect = Box<dyn FnMut(WindowCandidate) -> Option<Target> + Send>;
+/// One selected row, reused on background workers through the last read.
+/// Check the supplied lifetime and deadline between native calls.
+pub type InspectDocument =
+    Box<dyn FnMut(&WindowCandidate, &dyn Fn() -> bool) -> Option<Target> + Send>;
+
+/// Compare native document metadata without keeping its original value.
+/// Never put this in a target, a log, a file or a message.
+#[derive(PartialEq, Eq)]
+pub struct DocumentFingerprint(String);
+
+impl DocumentFingerprint {
+    pub fn from_metadata(bytes: &[u8]) -> Self {
+        Self(broscribe_core::schema::sha256_hex(bytes))
+    }
+}
 
 impl DocumentProbe {
     /// The callback must observe the whole window afresh without fetching
@@ -84,12 +98,12 @@ impl DocumentProbe {
     pub fn new(
         row: WindowCandidate,
         windows: Arc<dyn WindowInspector>,
-        inspect: impl FnMut(WindowCandidate) -> Option<Target> + Send + 'static,
+        inspect: InspectDocument,
     ) -> Arc<Self> {
         Arc::new(Self {
             row,
             windows,
-            inspect: Mutex::new(Box::new(inspect)),
+            inspect: Mutex::new(inspect),
         })
     }
 
@@ -114,7 +128,7 @@ impl DocumentProbe {
         if !current() || !self.listed() || !current() {
             return None;
         }
-        let target = inspect(self.row.clone())?;
+        let target = inspect(&self.row, &current)?;
         if !self.row.matches(&target) || target.region.is_some() {
             return None;
         }

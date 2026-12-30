@@ -253,7 +253,7 @@ impl WindowList {
         let probe = DocumentProbe::new(
             self.entries().get(index)?.clone(),
             self.inspector.clone(),
-            move |_| Some(target.clone()),
+            Box::new(move |_, _| Some(target.clone())),
         );
         self.bind(index, current, probe)?
             .select(area, allow_local_ocr)

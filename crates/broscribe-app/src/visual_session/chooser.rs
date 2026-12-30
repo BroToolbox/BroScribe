@@ -9,9 +9,7 @@ use super::{
 use crate::i18n::{self, Key};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{kit, text_line};
-use broscribe_platform::visual_context::{
-    DocumentProbe, Purpose, Region, SessionId, Target, WindowCandidate,
-};
+use broscribe_platform::visual_context::{DocumentProbe, Purpose, Region, SessionId};
 use gpui::component::input::{InputEvent, InputState};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
@@ -27,10 +25,8 @@ pub enum ChooserEvent {
     Review(Rc<VisualSelection>),
 }
 
-type Inspect = Box<dyn FnMut(WindowCandidate) -> Option<Target> + Send>;
-
 enum Step {
-    Windows(Box<WindowList>, Inspect),
+    Windows(Box<WindowList>),
     Checking { _task: Task<()> },
     Edit(Box<Form>),
     Failed,
@@ -55,16 +51,9 @@ impl EventEmitter<ChooserEvent> for VisualChooser {}
 
 impl VisualChooser {
     /// Inspect only the selected row, off the UI loop, from selection through
-    /// Review and subsequent read attempts. The callback can move between
-    /// workers. Observe the document afresh each time and return None unless
-    /// its identity, dimensions and coordinate system are known. Never read
-    /// document text or pixels here.
-    pub fn new(
-        list: WindowList,
-        inspect: impl FnMut(WindowCandidate) -> Option<Target> + Send + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    /// Review and subsequent read attempts. Use the same platform source
+    /// that listed the windows.
+    pub fn new(list: WindowList, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let owner = window.window_handle().window_id();
         let weak = cx.weak_entity();
         let mut subscriptions = vec![
@@ -91,7 +80,7 @@ impl VisualChooser {
             subscriptions.extend([capture, policy].map(|end| {
                 cx.observe_release_in(&end, window, |this, _, window, cx| this.cancel(window, cx))
             }));
-            Step::Windows(Box::new(list), Box::new(inspect))
+            Step::Windows(Box::new(list))
         } else {
             Step::Failed
         };
@@ -148,7 +137,7 @@ impl VisualChooser {
             return self.cancel(window, cx);
         }
         let step = std::mem::replace(&mut self.step, Step::Failed);
-        let Step::Windows(list, inspect) = step else {
+        let Step::Windows(list) = step else {
             self.step = step;
             return;
         };
@@ -157,8 +146,11 @@ impl VisualChooser {
             return self.cancel(window, cx);
         };
         self.lease = Some(list.picker.lease.clone());
-        let probe = DocumentProbe::new(row, list.inspector.clone(), inspect);
+        let inspector = list.inspector.clone();
+        let purpose = self.purpose;
         let work = list.picker.probe(cx, move |current| {
+            let inspect = inspector.document_inspector(purpose)?;
+            let probe = DocumentProbe::new(row, inspector, inspect);
             let target = probe.observe(None, current)?;
             Some((probe, target))
         });
@@ -419,7 +411,7 @@ impl Render for VisualChooser {
         let t = |key| i18n::t(key, cx);
         let dismiss = match &self.step {
             Step::Failed => Key::CommonClose,
-            Step::Windows(list, _) if list.entries().is_empty() => Key::CommonClose,
+            Step::Windows(list) if list.entries().is_empty() => Key::CommonClose,
             _ => Key::CommonCancel,
         };
         let cancel =
@@ -427,7 +419,7 @@ impl Render for VisualChooser {
         let mut action = None;
         let mut body = kit::stack().w_full().min_w_0();
         let status = match &self.step {
-            Step::Windows(list, _) if !list.entries().is_empty() => {
+            Step::Windows(list) if !list.entries().is_empty() => {
                 for (index, row) in list.entries().iter().enumerate() {
                     let name = i18n::fmt(
                         Key::VisualCandidate,
