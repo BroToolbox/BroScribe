@@ -182,7 +182,8 @@ struct Panel {
 
 impl Panel {
     fn shown(&self, window: &Window) -> bool {
-        window.is_visible()
+        window.is_window_active()
+            && window.is_visible()
             && self.layout.get() == Layout::Visible
             && self.safe.is_rendered(window)
             && self.action.is_rendered(window)
@@ -210,6 +211,7 @@ pub struct VisualSession {
     panel: Option<Panel>,
     ends: Option<([Subscription; 2], Rc<Subscription>)>,
     started: bool,
+    _activation: Subscription,
     _visibility: Subscription,
     _closed: Subscription,
 }
@@ -226,6 +228,11 @@ impl VisualSession {
             panel: None,
             ends: None,
             started: false,
+            _activation: cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.revoke(window, cx);
+                }
+            }),
             _visibility: cx.observe_window_visibility(window, |this, visibility, window, cx| {
                 if !visibility.is_visible() {
                     this.revoke(window, cx);
@@ -251,6 +258,7 @@ impl VisualSession {
         let selected = selection.scope();
         self.revoke(window, cx);
         if window.window_handle().window_id() != self.owner
+            || !window.is_window_active()
             || !window.is_visible()
             || picker.session != selected.session
             || &picker.requests != live.requests
@@ -386,6 +394,7 @@ impl VisualSession {
             return Preview::Inactive;
         };
         if window.window_handle().window_id() != self.owner
+            || !window.is_window_active()
             || !window.is_visible()
             || panel.requests.as_ref() != live.requests
             || !live.may_offer(&panel.scope)

@@ -444,7 +444,7 @@ fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut Te
 }
 
 #[gpui::test]
-fn cancel_shortcuts_return_focus_to_the_opener(cx: &mut TestAppContext) {
+fn cancelling_before_paint_or_by_shortcut_returns_focus_to_the_opener(cx: &mut TestAppContext) {
     cx.update(|cx| cx.bind_keys(crate::menu::key_bindings(cx)));
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
@@ -452,6 +452,14 @@ fn cancel_shortcuts_return_focus_to_the_opener(cx: &mut TestAppContext) {
     let scope = handle.scope();
     assert!(kit::tab_to(visual, focus_harness::OUTSIDE));
     let opener = visual.update(|window, cx| window.focused(cx).unwrap());
+    // An interruption can arrive after construction but before first paint.
+    visual.update(|window, cx| {
+        let list = picker(&owner, &owner).filter_windows(Vec::new());
+        let chooser = cx.new(|cx| VisualChooser::new(list, window, cx));
+        assert!(!opener.is_focused(window));
+        chooser.update(cx, |v, cx| v.cancel(window, cx));
+        assert!(opener.is_focused(window));
+    });
     for key in ["secondary-.", "escape"] {
         offer(&view, &handle, visual);
         dialog_gate::click(visual, "visual-change", Role::Button);
@@ -501,7 +509,9 @@ fn losing_the_indicator_ends_access_even_if_it_returns(cx: &mut TestAppContext) 
     let handle = selection(&owner, &owner);
     let scope = handle.scope();
     visual.simulate_scale_factor_change(1.5);
-    for loss in ["minimize", "clip", "close"] {
+    assert!(kit::tab_to(visual, focus_harness::OUTSIDE));
+    let opener = visual.update(|window, cx| window.focused(cx).unwrap());
+    for loss in ["deactivate", "minimize", "clip", "close"] {
         offer(&view, &handle, visual);
         dialog_gate::click(visual, "visual-change", Role::Button);
         expect_text(&view, scope, visual);
@@ -513,6 +523,18 @@ fn losing_the_indicator_ends_access_even_if_it_returns(cx: &mut TestAppContext) 
             })
         });
         match loss {
+            "deactivate" => {
+                visual.deactivate_window();
+                assert!(view.read_with(visual, |v, _| v.panel.is_none() && !v.started));
+                visual.update(|window, cx| {
+                    assert!(window.is_visible() && !window.is_window_active());
+                    assert!(opener.is_focused(window));
+                    view.update(cx, |v, cx| {
+                        assert!(!v.offer(&handle, live(scope), window, cx));
+                    });
+                    window.activate_window();
+                });
+            }
             "minimize" => {
                 visual.simulate_visibility_change(WindowVisibility::Hidden);
                 visual.simulate_visibility_change(WindowVisibility::Visible);
@@ -704,11 +726,14 @@ fn ending_capture_clears_the_preview_and_invalidates_the_picker(cx: &mut TestApp
     assert_inactive(&view, live(fresh), visual);
 }
 
-struct ChooserHost(FocusHandle, Entity<VisualChooser>);
+struct ChooserHost(FocusHandle, Option<Entity<VisualChooser>>);
 
 impl Render for ChooserHost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().track_focus(&self.0).child(self.1.clone())
+        div()
+            .size_full()
+            .track_focus(&self.0)
+            .children(self.1.clone())
     }
 }
 
@@ -735,11 +760,14 @@ fn chooser(
     std::sync::mpsc::Receiver<Option<Rc<VisualSelection>>>,
     &mut VisualTestContext,
 ) {
-    let mut owner = None;
-    let (host, visual) = focus_harness::root_window(cx, 540., 500., |window, cx| {
-        let opener = cx.focus_handle();
+    let (host, visual) = focus_harness::root_window(cx, 540., 500., |_, cx| {
+        cx.new(|cx| ChooserHost(cx.focus_handle(), None))
+    });
+    // Open the chooser only after the test harness activates its window.
+    let session = host.update(visual, |_, cx| CaptureOwner::new(Purpose::Meeting, cx));
+    let (opener, view) = visual.update(|window, cx| {
+        let opener = host.read(cx).0.clone();
         opener.focus(window, cx);
-        let session = CaptureOwner::new(Purpose::Meeting, cx);
         // Model the preferences watcher expiring the worker token while
         // its corresponding GPUI entity is still alive.
         let mut expiry = matches!(scenario, Scenario::ExpireOnOpen | Scenario::ExpireOnReview)
@@ -761,7 +789,6 @@ fn chooser(
         });
         let list = picker.test_windows(source.clone());
         let mut checks = 0;
-        owner = Some(session);
         if scenario != Scenario::Unsupported {
             let weak = Arc::downgrade(&source);
             *source.inspect.lock().unwrap() =
@@ -795,9 +822,13 @@ fn chooser(
                 }));
         }
         let view = cx.new(|cx| VisualChooser::new(list, window, cx));
-        cx.new(|_| ChooserHost(opener, view))
+        host.update(cx, |host, cx| {
+            host.1 = Some(view.clone());
+            cx.notify();
+        });
+        (opener, view)
     });
-    let (opener, view) = host.read_with(visual, |host, _| (host.0.clone(), host.1.clone()));
+    dialog_gate::draw(visual);
     let (send, events) = std::sync::mpsc::channel();
     visual.update(|_, cx| {
         cx.subscribe(&view, move |_, event, _| {
@@ -812,7 +843,7 @@ fn chooser(
     assert!(kit::tab_to(visual, "Window 18 · Example.Slides"));
     focus_harness::press(visual, "enter");
     dialog_gate::draw(visual);
-    (owner.unwrap(), opener, events, visual)
+    (session, opener, events, visual)
 }
 
 fn second_press(visual: &mut VisualTestContext, id: &str, role: Role) {
@@ -972,6 +1003,14 @@ fn chooser_requires_explicit_whole_window_and_expires_with_the_session(cx: &mut 
         }
         assert!(events.try_recv().is_err());
     }
+    let (_owner, opener, events, visual) = chooser(cx, Scenario::Stable);
+    visual.deactivate_window();
+    visual.update(|window, _| {
+        assert!(!window.is_window_active() && opener.is_focused(window));
+        window.activate_window();
+    });
+    visual.run_until_parked();
+    assert!(events.try_recv().unwrap().is_none());
     let (_owner, _, events, _) = chooser(cx, Scenario::ExpireOnOpen);
     assert!(events.try_recv().unwrap().is_none());
 }

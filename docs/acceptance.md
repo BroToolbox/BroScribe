@@ -129,9 +129,13 @@ observed on a real system stays open here and *verify* in the design document.
   missing watch, deleted, invalid and older files, overlapping settings
   edits, a delayed picker and expiry before GPUI handles a file notification.
   The panel clears on expiry and the worker skips any subsequent OCR read.
-- [x] A private [macOS notification center](../crates/broscribe-platform-macos/src/desktop.rs)
-  delivers synthetic sleep, wake, session, Spaces and power notifications
-  only while subscribed. [App tests](../crates/broscribe-app/src/visual_session/tests.rs)
+- [x] Two private [macOS notification centers](../crates/broscribe-platform-macos/src/desktop.rs)
+  deliver synthetic workspace events (app activation and deactivation,
+  sleep, wake, session, Spaces and power) and display changes on their
+  respective centers only while subscribed. In an isolated process,
+  synthetic activation, deactivation and display events on the real
+  centers produced 48 callbacks across 16 subscriptions, none after
+  removal or failed readiness. [App tests](../crates/broscribe-app/src/visual_session/tests.rs)
   interrupt a preview before GPUI processes the event, keep the recording
   active and reject overlapping window checks. A result waiting for the
   UI at the three-second deadline is discarded. A late callback cannot
@@ -143,6 +147,14 @@ observed on a real system stays open here and *verify* in the design document.
   with simulated session changes, sleep, service loss and an already locked
   session. An event for another session left the choice intact. Sixteen
   immediate replacements on the same source completed in succession.
+- [x] A visible GPUI window loses activation with a chooser open or
+  a preview pending. Both are dismissed. The inactive window refuses
+  consent and regaining focus does not resume a pending preview.
+- [ ] *Verify* real app and display changes while the worker is busy.
+  Switch apps and back, then change the display configuration and
+  restore it between checks. Try a focus change within the target app
+  and a nonactivating panel. Keep native reads off until the host can
+  detect focus changes independently of window activation.
 - [ ] *Verify* Windows session registration and power broadcasts on a real
   desktop, including the first display report, display off and on, and
   Modern Standby. Check Linux session discovery with both a desktop

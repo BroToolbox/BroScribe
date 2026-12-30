@@ -9,7 +9,9 @@ use objc2::MainThreadMarker;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
-    NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidWakeNotification,
+    NSApplicationDidChangeScreenParametersNotification, NSWorkspace,
+    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidDeactivateApplicationNotification, NSWorkspaceDidWakeNotification,
     NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
     NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification,
     NSWorkspaceWillPowerOffNotification, NSWorkspaceWillSleepNotification,
@@ -18,20 +20,22 @@ use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
 
 pub struct MacDesktopInterruptions;
 
-struct Observers {
+struct Registration {
     center: Retained<NSNotificationCenter>,
-    tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
+
+struct Observers(Vec<Registration>);
 
 impl DesktopSubscription for Observers {}
 
 impl Drop for Observers {
     fn drop(&mut self) {
         autoreleasepool(|_| {
-            for token in &self.tokens {
-                let observer: &AnyObject = (**token).as_ref();
-                // SAFETY: this center issued all the retained observer tokens.
-                unsafe { self.center.removeObserver(observer) }
+            for entry in &self.0 {
+                let observer: &AnyObject = (*entry.token).as_ref();
+                // SAFETY: each token stays paired with its issuing center.
+                unsafe { entry.center.removeObserver(observer) }
             }
         });
     }
@@ -47,6 +51,7 @@ impl DesktopInterruptions for MacDesktopInterruptions {
         let observers = autoreleasepool(|_| {
             observe(
                 NSWorkspace::sharedWorkspace().notificationCenter(),
+                NSNotificationCenter::defaultCenter(),
                 interrupt,
             )
         });
@@ -56,14 +61,17 @@ impl DesktopInterruptions for MacDesktopInterruptions {
 }
 
 fn observe(
-    center: Retained<NSNotificationCenter>,
+    workspace: Retained<NSNotificationCenter>,
+    application: Retained<NSNotificationCenter>,
     interrupt: Arc<dyn Fn() + Send + Sync>,
 ) -> Observers {
     // Both edges revoke. A delayed wake or session activation must never
     // restore a grant that predates the interruption.
     // SAFETY: these are AppKit's process-lifetime notification names.
-    let names = unsafe {
+    let workspace_names = unsafe {
         [
+            NSWorkspaceDidActivateApplicationNotification,
+            NSWorkspaceDidDeactivateApplicationNotification,
             NSWorkspaceWillSleepNotification,
             NSWorkspaceDidWakeNotification,
             NSWorkspaceScreensDidSleepNotification,
@@ -75,22 +83,25 @@ fn observe(
         ]
     };
     let block = RcBlock::new(move |_: NonNull<NSNotification>| interrupt());
-    let mut observers = Observers {
-        center,
-        tokens: Vec::new(),
-    };
-    for name in names {
+    // Display changes are posted on the default center. A move back to
+    // the original configuration between probes must still end access.
+    // SAFETY: process-lifetime AppKit constant.
+    let display = unsafe { NSApplicationDidChangeScreenParametersNotification };
+    let mut observers = Observers(Vec::new());
+    for (center, name) in workspace_names
+        .into_iter()
+        .map(|name| (&workspace, name))
+        .chain([(&application, display)])
+    {
         // SAFETY: the center copies the block. The callback owns only a
         // thread-safe cancellation signal. No GPUI access or queue hop.
         let token = unsafe {
-            observers.center.addObserverForName_object_queue_usingBlock(
-                Some(name),
-                None,
-                None,
-                &block,
-            )
+            center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
         };
-        observers.tokens.push(token);
+        observers.0.push(Registration {
+            center: center.clone(),
+            token,
+        });
     }
     observers
 }
@@ -103,13 +114,15 @@ mod tests {
     #[test]
     fn desktop_observer_cancels_on_both_edges_and_unregisters() {
         autoreleasepool(|_| {
-            // An isolated center exercises AppKit names without signalling
+            // Isolated centers exercise AppKit names without signalling
             // real sleep, changing Spaces or notifying other observers.
-            let center = NSNotificationCenter::new();
+            let workspace = NSNotificationCenter::new();
+            let application = NSNotificationCenter::new();
             let count = Arc::new(AtomicUsize::new(0));
             let called = count.clone();
             let watch = observe(
-                center.clone(),
+                workspace.clone(),
+                application.clone(),
                 Arc::new(move || {
                     called.fetch_add(1, Ordering::SeqCst);
                 }),
@@ -119,6 +132,8 @@ mod tests {
                 // observer registered on this private notification center.
                 unsafe {
                     for name in [
+                        NSWorkspaceDidActivateApplicationNotification,
+                        NSWorkspaceDidDeactivateApplicationNotification,
                         NSWorkspaceWillSleepNotification,
                         NSWorkspaceDidWakeNotification,
                         NSWorkspaceScreensDidSleepNotification,
@@ -128,15 +143,19 @@ mod tests {
                         NSWorkspaceActiveSpaceDidChangeNotification,
                         NSWorkspaceWillPowerOffNotification,
                     ] {
-                        center.postNotificationName_object(name, None);
+                        workspace.postNotificationName_object(name, None);
                     }
+                    application.postNotificationName_object(
+                        NSApplicationDidChangeScreenParametersNotification,
+                        None,
+                    );
                 }
             };
             post();
-            assert_eq!(count.load(Ordering::SeqCst), 8);
+            assert_eq!(count.load(Ordering::SeqCst), 11);
             drop(watch);
             post();
-            assert_eq!(count.load(Ordering::SeqCst), 8);
+            assert_eq!(count.load(Ordering::SeqCst), 11);
         });
     }
 }
