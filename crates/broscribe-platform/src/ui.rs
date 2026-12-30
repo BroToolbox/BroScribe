@@ -171,6 +171,16 @@ pub trait WindowInspector: Send + Sync {
         ))
     }
 
+    /// Create a fresh identity check for the chosen row. On ambiguity or
+    /// loss of identity, decline instead of following a different document.
+    /// Never prompt, read text or acquire pixels. Unsupported by default.
+    fn document_inspector(
+        &self,
+        _purpose: crate::visual_context::Purpose,
+    ) -> Option<crate::visual_context::InspectDocument> {
+        None
+    }
+
     /// Metadata only. Require one display and reject obstructions above
     /// the area. macOS separately checks the system Dock's display-sized
     /// surface. A snapshot can veto Review or a read, never grant access.

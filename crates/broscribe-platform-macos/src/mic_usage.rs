@@ -268,6 +268,10 @@ pub(crate) fn responsible_pid(pid: u32) -> Option<u32> {
 }
 
 fn parent_pid(pid: libc::pid_t) -> Option<u32> {
+    Some(process_info(pid)?.pbi_ppid)
+}
+
+pub(crate) fn process_info(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
     // SAFETY: an all-zero `proc_bsdinfo` is a valid out-parameter.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -281,7 +285,7 @@ fn parent_pid(pid: libc::pid_t) -> Option<u32> {
             size,
         )
     };
-    (n == size).then_some(info.pbi_ppid)
+    (n == size).then_some(info)
 }
 
 #[cfg(test)]

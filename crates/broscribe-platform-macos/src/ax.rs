@@ -339,7 +339,7 @@ fn ax_size(value: Option<&CFType>) -> Option<CGSize> {
     unsafe { value.value(AXValueType::CGSize, NonNull::from(&mut size).cast()) }.then_some(size)
 }
 
-fn ax_frame(position: Option<&CFType>, size: Option<&CFType>) -> Option<AxRect> {
+pub(crate) fn ax_frame(position: Option<&CFType>, size: Option<&CFType>) -> Option<AxRect> {
     let pos = ax_point(position)?;
     let size = ax_size(size)?;
     let rect = AxRect {

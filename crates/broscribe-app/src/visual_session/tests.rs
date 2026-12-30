@@ -2,7 +2,10 @@ use super::*;
 use crate::ui::kit::{dialog_gate, focus_harness};
 use broscribe_platform::{
     fakes::FakeLocalTextReader,
-    visual_context::{DocumentArea, Method, Observation, Region, Request, Target, WindowCandidate},
+    visual_context::{
+        DocumentArea, InspectDocument, Method, Observation, Region, Request, Target,
+        WindowCandidate,
+    },
 };
 use gpui::{TestAppContext, VisualTestContext, WindowVisibility};
 use std::time::{Duration, Instant};
@@ -59,6 +62,7 @@ fn picker(owner: &CaptureOwner, policy: &CaptureOwner) -> VisualPicker {
 }
 
 struct Windows {
+    inspect: std::sync::Mutex<Option<InspectDocument>>,
     rows: std::sync::Mutex<Vec<WindowCandidate>>,
     cover_left_edge: bool,
 }
@@ -67,6 +71,7 @@ impl VisualPicker {
     fn filter_windows(self, rows: Vec<WindowCandidate>) -> WindowList {
         self.test_windows(Arc::new(Windows {
             rows: rows.into(),
+            inspect: Default::default(),
             cover_left_edge: false,
         }))
     }
@@ -79,6 +84,11 @@ impl broscribe_platform::WindowInspector for Windows {
 
     fn document_windows(&self) -> broscribe_platform::Result<Vec<WindowCandidate>> {
         Ok(self.rows.lock().unwrap().clone())
+    }
+
+    fn document_inspector(&self, purpose: Purpose) -> Option<InspectDocument> {
+        assert!(purpose == Purpose::Meeting);
+        self.inspect.lock().unwrap().take()
     }
 
     fn document_area_clear(&self, window: &WindowCandidate, area: DocumentArea) -> bool {
@@ -211,6 +221,7 @@ fn window_choice_is_an_exact_unexpired_row_and_never_widens_a_crop(cx: &mut Test
             .insert("example.private".to_owned().try_into().unwrap());
         let pid = target().pid;
         let inspector = Windows {
+            inspect: Default::default(),
             cover_left_edge: false,
             rows: vec![
                 candidate("Example.Slides", pid, 18),
@@ -579,6 +590,7 @@ fn desktop_interruption_expires_a_live_preview_and_stale_probes(cx: &mut TestApp
     // until the deadline. The list must not arrive with selectable rows.
     let rows = Windows {
         rows: vec![candidate("Example.Slides", target().pid, 17)].into(),
+        inspect: Default::default(),
         cover_left_edge: false,
     };
     let delayed = visual.update(|_, cx| next.windows(Box::new(rows), cx));
@@ -703,6 +715,7 @@ impl Render for ChooserHost {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Stable,
+    Unsupported,
     ExpireOnOpen,
     ExpireOnReview,
     SwitchDocument,
@@ -738,6 +751,7 @@ fn chooser(
             || true,
         );
         let source = Arc::new(Windows {
+            inspect: Default::default(),
             cover_left_edge: scenario == Scenario::CoveredEdge,
             rows: vec![
                 candidate("Example.Slides", target().pid, 17),
@@ -748,10 +762,12 @@ fn chooser(
         let list = picker.test_windows(source.clone());
         let mut checks = 0;
         owner = Some(session);
-        let view = cx.new(|cx| {
-            VisualChooser::new(
-                list,
-                move |row| {
+        if scenario != Scenario::Unsupported {
+            let weak = Arc::downgrade(&source);
+            *source.inspect.lock().unwrap() =
+                Some(Box::new(move |row, current| {
+                    assert!(current());
+                    let source = weak.upgrade().unwrap();
                     let mut observed = Target {
                         window_id: row.window_id,
                         region: None,
@@ -776,11 +792,9 @@ fn chooser(
                         drop(expiry.take());
                     }
                     Some(observed)
-                },
-                window,
-                cx,
-            )
-        });
+                }));
+        }
+        let view = cx.new(|cx| VisualChooser::new(list, window, cx));
         cx.new(|_| ChooserHost(opener, view))
     });
     let (opener, view) = host.read_with(visual, |host, _| (host.0.clone(), host.1.clone()));
@@ -821,6 +835,7 @@ fn second_press(visual: &mut VisualTestContext, id: &str, role: Role) {
 #[gpui::test]
 fn chooser_rechecks_the_document_and_list_before_sending_a_review(cx: &mut TestAppContext) {
     for scenario in [
+        Scenario::Unsupported,
         Scenario::SwitchDocument,
         Scenario::Resize,
         Scenario::Hide,
@@ -829,9 +844,11 @@ fn chooser_rechecks_the_document_and_list_before_sending_a_review(cx: &mut TestA
         Scenario::ExpireOnReview,
     ] {
         let (_owner, opener, events, visual) = chooser(cx, scenario);
-        assert!(kit::tab_to(visual, "Custom area"));
-        visual.simulate_keystrokes("right");
-        dialog_gate::click(visual, "visual-review", Role::Button);
+        if scenario != Scenario::Unsupported {
+            assert!(kit::tab_to(visual, "Custom area"));
+            visual.simulate_keystrokes("right");
+            dialog_gate::click(visual, "visual-review", Role::Button);
+        }
         if scenario != Scenario::ExpireOnReview {
             // The second press on Review can land on Close after a fast failure.
             second_press(visual, "visual-back", Role::Button);

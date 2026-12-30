@@ -122,7 +122,11 @@ fn clear_for(scope: &Scope, checks: usize) -> Arc<DocumentProbe> {
         area: scope.target.area(),
         clear_checks: Mutex::new(checks),
     };
-    DocumentProbe::new(row, Arc::new(windows), move |_| Some(target.clone()))
+    DocumentProbe::new(
+        row,
+        Arc::new(windows),
+        Box::new(move |_, _| Some(target.clone())),
+    )
 }
 
 fn live(scope: &Scope) -> Live<'_> {

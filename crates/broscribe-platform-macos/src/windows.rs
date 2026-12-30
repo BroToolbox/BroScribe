@@ -6,10 +6,12 @@
 //! permission here: without it every title is `None` and detection relies on
 //! mic usage and app identity.
 
+mod document;
+
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use broscribe_platform::visual_context::{DocumentArea, WindowCandidate};
+use broscribe_platform::visual_context::{DocumentArea, InspectDocument, Purpose, WindowCandidate};
 use broscribe_platform::{AxRect, Result, WindowInfo, WindowInspector};
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
@@ -19,11 +21,11 @@ use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect,
 };
 use objc2_core_graphics::{
-    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGGetActiveDisplayList,
-    CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation, CGWindowLevelForKey,
-    CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
-    kCGWindowAlpha, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName,
-    kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
+    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGDisplayRotation, CGError,
+    CGGetActiveDisplayList, CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
+    CGWindowLevelForKey, CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer,
+    kCGWindowName, kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
 use objc2_foundation::NSPoint;
 
@@ -71,6 +73,10 @@ impl WindowInspector for MacWindowInspector {
             .collect())
     }
 
+    fn document_inspector(&self, purpose: Purpose) -> Option<InspectDocument> {
+        (purpose == Purpose::Meeting).then(document::inspector)
+    }
+
     fn document_area_clear(&self, window: &WindowCandidate, area: DocumentArea) -> bool {
         clear_area(window, area).is_some()
     }
@@ -103,7 +109,7 @@ fn bounds(dict: &WindowDict) -> Option<AxRect> {
     }
 }
 
-fn display_for(frame: AxRect) -> Option<(AxRect, u32)> {
+fn display_for(frame: AxRect) -> Option<(u32, AxRect, u32)> {
     // Keep a spare slot to detect a truncated list. Reject ambiguity
     // instead of choosing a scale for a window spanning displays.
     let mut displays = [0; 33];
@@ -120,7 +126,8 @@ fn display_for(frame: AxRect) -> Option<(AxRect, u32)> {
         if screen.disjoint(frame) {
             continue;
         }
-        if display.is_some() || !screen.contains_rect(frame) {
+        // Pixel dimensions alone cannot detect a half turn.
+        if display.is_some() || !screen.contains_rect(frame) || CGDisplayRotation(id) != 0. {
             return None;
         }
         let mode = CGDisplayCopyDisplayMode(id)?;
@@ -130,7 +137,7 @@ fn display_for(frame: AxRect) -> Option<(AxRect, u32)> {
             screen.width * f64::from(factor) == width as f64
                 && screen.height * f64::from(factor) == height as f64
         })?;
-        display = Some((screen, scale));
+        display = Some((id, screen, scale));
     }
     display
 }
@@ -237,7 +244,7 @@ fn clear_area(window: &WindowCandidate, area: DocumentArea) -> Option<()> {
                 return None;
             }
             let frame = bounds(&dict)?;
-            let (screen, scale) = display_for(frame)?;
+            let (_, screen, scale) = display_for(frame)?;
             let crop = area.project(frame, scale)?;
             let mut dock = None;
             for other in list.iter().take(index) {

@@ -1,5 +1,5 @@
-//! Consent and controls for a single on-screen selection. No native document
-//! adapter is installed yet. Participant readers never enter this path.
+//! Consent and controls for a single on-screen selection. Native document
+//! text reading remains off. Participant readers never enter this path.
 
 mod chooser;
 pub use chooser::{ChooserEvent, VisualChooser};
