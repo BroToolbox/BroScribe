@@ -219,6 +219,7 @@ fn check_command(command: &Command) -> Result<()> {
                     | SettingsCmd::ConsentReminder {
                         value: Some(OnOff::Off)
                     }
+                    | SettingsCmd::VisualExclusions { .. }
                     | SettingsCmd::VisualContext {
                         dictation: Some(_),
                         ..
@@ -615,6 +616,9 @@ mod tests {
             &["settings", "consent-reminder", "off"],
             &["settings", "visual-context", "--dictation", "on"],
             &["settings", "visual-context", "--meetings", "off"],
+            &["settings", "visual-exclusions"],
+            &["settings", "visual-exclusions", "--list-apps"],
+            &["settings", "visual-exclusions", "--spec-stdin"],
             &["settings", "automatic-summaries", "--recorded", "on"],
             &[
                 "settings",

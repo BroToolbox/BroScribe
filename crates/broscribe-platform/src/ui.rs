@@ -160,6 +160,12 @@ pub struct WindowInfo {
 
 pub trait WindowInspector: Send + Sync {
     fn windows(&self) -> Result<Vec<WindowInfo>>;
+
+    /// Application identifiers only. Never read a window title or request access to
+    /// screen contents for this operation.
+    fn window_app_ids(&self) -> Result<Vec<String>> {
+        Err(Error::Unsupported("Window owners are unavailable".into()))
+    }
 }
 
 /// The shared role vocabulary: every role a platform mapper emits for

@@ -32,14 +32,33 @@ type WindowDict = CFDictionary<CFString, CFType>;
 
 impl WindowInspector for MacWindowInspector {
     fn windows(&self) -> Result<Vec<WindowInfo>> {
+        self.enumerate(true)
+    }
+
+    fn window_app_ids(&self) -> Result<Vec<String>> {
+        Ok(self
+            .enumerate(false)?
+            .into_iter()
+            .filter_map(|win| win.bundle_id)
+            .collect())
+    }
+}
+
+impl MacWindowInspector {
+    fn enumerate(&self, include_titles: bool) -> Result<Vec<WindowInfo>> {
         let options = CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements;
         let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
+            if !include_titles {
+                return Err(broscribe_platform::Error::Unsupported(
+                    "The window server is unavailable".into(),
+                ));
+            }
             return Ok(Vec::new());
         };
         // SAFETY: the window list is documented as an array of dictionaries
         // keyed by CFString.
         let list: CFRetained<CFArray<WindowDict>> = unsafe { CFRetained::cast_unchecked(list) };
-        let titles = Self::titles_available();
+        let titles = include_titles && Self::titles_available();
         // SAFETY: the `kCGWindow*` keys are immutable CFString constants.
         let (k_pid, k_owner, k_name, k_layer) = unsafe {
             (

@@ -415,11 +415,57 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 ),
             )?;
             let requests = config.visual_context;
-            ctx.emit(json!({"visual_context": requests, "reader_available": false}), |out| {
+            // This status also goes to MCP. Keep application identifiers local.
+            ctx.emit(json!({"visual_context": {
+                "dictation": requests.dictation, "meetings": requests.meetings
+            }, "reader_available": false}), |out| {
                 let state = |on| if on { "ask" } else { "off" };
                 writeln!(out, "Dictation requests: {}", state(requests.dictation))?;
                 writeln!(out, "Meeting requests: {}", state(requests.meetings))?;
                 writeln!(out, "Document reading is unavailable in this version. These preferences do not grant screen access.")
+            })
+        }
+        SettingsCmd::VisualExclusions {
+            list_apps,
+            spec_stdin,
+        } => {
+            use broscribe_core::config::VisualAppId;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "snake_case")]
+            enum Edit {
+                Exclude(VisualAppId),
+                Remove(VisualAppId),
+            }
+            let (key, apps) = if list_apps {
+                let inspector = broscribe_platform_native::NativePlatform::window_inspector();
+                (
+                    "open_apps",
+                    broscribe_platform::visual_context::open_app_ids(inspector.as_ref())?,
+                )
+            } else {
+                let edit = spec_stdin
+                    .then(|| ctx.input_json::<Edit>("visual-exclusions"))
+                    .transpose()?;
+                let (config, _) = super::update_config(
+                    ctx,
+                    edit.map(|edit| {
+                        move |config: &mut Config| {
+                            let apps = &mut config.visual_context.excluded_apps;
+                            match edit {
+                                Edit::Exclude(app) => apps.insert(app),
+                                Edit::Remove(app) => apps.remove(&app),
+                            };
+                            Ok(())
+                        }
+                    }),
+                )?;
+                ("excluded_apps", config.visual_context.excluded_apps)
+            };
+            ctx.emit(json!({(key): apps}), |out| {
+                for app in apps {
+                    writeln!(out, "{}", app.as_str())?;
+                }
+                Ok(())
             })
         }
         SettingsCmd::BrowserCalls { value } => {

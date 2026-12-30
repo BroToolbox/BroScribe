@@ -1951,6 +1951,15 @@ pub(crate) enum SettingsCmd {
         #[arg(long)]
         meetings: Option<OnOff>,
     },
+    /// List apps excluded from on-screen text requests in both dictation and meetings.
+    VisualExclusions {
+        /// List supported identifiers of open apps on this desktop instead.
+        #[arg(long, conflicts_with = "spec_stdin")]
+        list_apps: bool,
+        /// Read one JSON edit on stdin, {"exclude":"app.id"} or {"remove":"app.id"}.
+        #[arg(long)]
+        spec_stdin: bool,
+    },
     /// Report or set the notice about possible calls in a browser. It changes only
     /// this notice: recording rules, also the one for Google Meet, stay as they are.
     BrowserCalls { value: Option<OnOff> },

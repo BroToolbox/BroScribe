@@ -1,5 +1,8 @@
 //! Settings › Privacy pane.
 
+use std::collections::BTreeSet;
+
+use broscribe_core::config::VisualAppId;
 use broscribe_platform::{HostPlatform, SystemSettingsOpener as _};
 use gpui::component::{Icon, IconName};
 
@@ -11,6 +14,13 @@ use super::providers::{CloudAiPrivacyState, cloud_ai_privacy};
 use super::render::{settings_card, settings_card_row, settings_group, settings_section};
 use super::update::UpdatesPrivacyState;
 use super::*;
+
+pub(super) enum OpenApps {
+    Closed,
+    Loading { _task: Task<()> },
+    Listed(BTreeSet<VisualAppId>),
+    Failed,
+}
 
 fn cloud_ai_badge(locale: Locale, state: CloudAiPrivacyState) -> (kit::BadgeTone, &'static str) {
     match state {
@@ -168,6 +178,7 @@ impl SettingsView {
             .child(self.render_privacy_local_section(locale, cx))
             .child(self.render_privacy_optional_section(locale, cx))
             .child(self.render_visual_context_requests(locale, cx))
+            .child(self.render_visual_exclusions(locale, cx))
             .child(self.render_privacy_people_section(locale, cx))
             .child(settings_section(
                 "settings-removal-heading",
@@ -179,7 +190,7 @@ impl SettingsView {
     }
 
     fn render_visual_context_requests(&self, locale: Locale, cx: &Context<Self>) -> Div {
-        let requests = self.state.read(cx).config().visual_context;
+        let requests = &self.state.read(cx).config().visual_context;
         let dictation = self.config_switch_row(
             [
                 "visual-dictation-title",
@@ -222,6 +233,141 @@ impl SettingsView {
             settings_card(cx)
                 .child(settings_card_row(false, cx).child(dictation))
                 .child(settings_card_row(true, cx).child(meetings)),
+            cx,
+        )
+    }
+
+    fn toggle_open_apps(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.visual_apps, OpenApps::Closed | OpenApps::Failed) {
+            let result = self.state.read(cx).run_cli(
+                args(["settings", "visual-exclusions", "--list-apps"]),
+                ChildKind::Command,
+                cx,
+            );
+            // Closing the list or leaving Privacy drops the task, even if a
+            // native window enumeration is still finishing in the child.
+            let task = cx.spawn(async move |this, cx| {
+                let apps = result.await.ok().and_then(|mut data| {
+                    serde_json::from_value(data.get_mut("open_apps")?.take()).ok()
+                });
+                let _ = this.update(cx, |this, cx| {
+                    this.visual_apps = apps.map_or(OpenApps::Failed, OpenApps::Listed);
+                    cx.notify();
+                });
+            });
+            self.visual_apps = OpenApps::Loading { _task: task };
+        } else {
+            self.visual_apps = OpenApps::Closed;
+        }
+        cx.notify();
+    }
+
+    fn render_visual_exclusions(&self, locale: Locale, cx: &Context<Self>) -> Div {
+        let excluded = &self.state.read(cx).config().visual_context.excluded_apps;
+        let show = matches!(self.visual_apps, OpenApps::Closed | OpenApps::Failed);
+        let toggle = Button::new("visual-open-apps")
+            .track_focus(&self.visual_apps_focus)
+            .outline()
+            .label(i18n::t_in(
+                locale,
+                if show {
+                    Key::SettingsPrivacyVisualShow
+                } else {
+                    Key::SettingsPrivacyVisualHide
+                },
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_open_apps(cx)));
+        let controls = kit::stack()
+            .child(kit::focus_target(toggle))
+            .children(self.setting_notice("visual-exclusions", cx));
+        let row = |app: &VisualAppId, remove: bool| {
+            let action = if remove {
+                Key::SettingsPrivacyVisualRemove
+            } else {
+                Key::SettingsPrivacyVisualExclude
+            };
+            let label = i18n::t_in(locale, action);
+            let id = app.as_str();
+            let item = app.clone();
+            settings_card_row(true, cx).child(kit::field_row(
+                format!("visual-app-{id}"),
+                id.to_owned(),
+                None,
+                self.use_vertical_fields(cx),
+                |_| {
+                    Button::new(format!(
+                        "visual-{}-{id}",
+                        if remove { "remove" } else { "exclude" }
+                    ))
+                    .label(label)
+                    .outline()
+                    .accessibility_label(format!("{label} {id}"))
+                    .disabled(self.saving.contains("visual-exclusions"))
+                    .on_click(cx.listener(
+                        move |this, event: &ClickEvent, window, cx| {
+                            // GPUI delivers assistive clicks as mouse events.
+                            if event.is_keyboard() || window.is_a11y_active() {
+                                this.visual_apps_focus.focus(window, cx);
+                            }
+                            let item = item.clone();
+                            this.apply_setting(
+                                "visual-exclusions",
+                                move |config| {
+                                    let apps = &mut config.visual_context.excluded_apps;
+                                    if remove {
+                                        apps.remove(&item);
+                                    } else {
+                                        apps.insert(item);
+                                    }
+                                },
+                                cx,
+                            );
+                        },
+                    ))
+                },
+                cx,
+            ))
+        };
+        let mut list = settings_card(cx)
+            .child(settings_card_row(false, cx).child(controls))
+            .children(excluded.iter().map(|app| row(app, true)));
+        match &self.visual_apps {
+            OpenApps::Closed => {}
+            OpenApps::Loading { .. } => {
+                list = list.child(settings_card_row(true, cx).child(kit::status_line(
+                    "visual-loading",
+                    StatusKind::Pending,
+                    i18n::t_in(locale, Key::CommonLoading),
+                    cx,
+                )))
+            }
+            OpenApps::Failed => {
+                list = list.child(settings_card_row(true, cx).child(kit::status_line(
+                    "visual-failed",
+                    StatusKind::Failed,
+                    i18n::t_in(locale, Key::SettingsPrivacyVisualFailed),
+                    cx,
+                )))
+            }
+            OpenApps::Listed(apps) if apps.is_subset(excluded) => {
+                list = list.child(settings_card_row(true, cx).child(muted(
+                    "visual-empty",
+                    i18n::t_in(locale, Key::SettingsPrivacyVisualEmpty),
+                    cx,
+                )));
+            }
+            OpenApps::Listed(apps) => {
+                list = list.children(apps.difference(excluded).map(|app| row(app, false)))
+            }
+        }
+        settings_section(
+            "privacy-visual-exclusions",
+            i18n::t_in(locale, Key::SettingsPrivacyVisualExclusions),
+            Some((
+                "privacy-visual-exclusions-note",
+                i18n::t_in(locale, Key::SettingsPrivacyVisualExclusionsNote).into(),
+            )),
+            list,
             cx,
         )
     }

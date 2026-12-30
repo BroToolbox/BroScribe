@@ -1720,6 +1720,8 @@ pub struct SettingsView {
     failed_language_add: Option<String>,
     setting_notices: BTreeMap<&'static str, SettingNotice>,
     saving: std::collections::BTreeSet<&'static str>,
+    visual_apps: privacy::OpenApps,
+    visual_apps_focus: FocusHandle,
     summary_section_focus: [FocusHandle; 4],
     window_page: SettingsPage,
     page_scroll: gpui::ScrollHandle,
@@ -2064,6 +2066,8 @@ impl SettingsView {
             speaker_naming,
             failed_language_add: None,
             setting_notices: BTreeMap::new(),
+            visual_apps: privacy::OpenApps::Closed,
+            visual_apps_focus: cx.focus_handle(),
             saving: std::collections::BTreeSet::new(),
             summary_section_focus: std::array::from_fn(|_| cx.focus_handle()),
             window_page: page,
@@ -2495,6 +2499,7 @@ impl SettingsView {
     ) {
         self.landing = None;
         match page {
+            SettingsPage::Privacy => self.visual_apps = privacy::OpenApps::Closed,
             SettingsPage::SpeechAndVoices => {
                 self.flush_or_cancel_speaker_grouping_debounce(cx);
                 self.discard_speaker_grouping_failure_and_draft(window, cx);
@@ -8964,6 +8969,76 @@ mod tests {
             assert_eq!((saved.dictation, saved.meetings), (dictation, meetings));
             assert_eq!(config.readers.visual_fallback, None);
         }
+    }
+
+    #[gpui::test]
+    fn visual_context_picker_is_explicit_and_saved_exclusions_survive_leaving_privacy(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let scans = Arc::new(AtomicU64::new(0));
+        let count = scans.clone();
+        let cli = TestCli::fake(move |req, _| {
+            if req
+                .full_joined()
+                .contains("settings visual-exclusions --list-apps")
+            {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({"open_apps":["example.slides"]}))
+            } else {
+                Ok(serde_json::json!({}))
+            }
+        });
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let data = state.read_with(visual, |state, _| state.paths().data_dir.clone());
+        let scroll = view.read_with(visual, |this, _| this.page_scroll.clone());
+        let click = |visual: &mut gpui::VisualTestContext, id: &'static str| {
+            let center = kit::dialog_gate::center(visual, id, Role::Button);
+            let dy = scroll.bounds().center().y - center.y;
+            scroll.set_offset(gpui::point(px(0.), scroll.offset().y + dy));
+            visual.update(|window, _| window.refresh());
+            kit::dialog_gate::click(visual, id, Role::Button);
+            visual.run_until_parked();
+        };
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Privacy, window, cx)
+            });
+        });
+        visual.run_until_parked();
+        assert_eq!(scans.load(Ordering::SeqCst), 0);
+        click(visual, "visual-open-apps");
+        let toggle = view.read_with(visual, |this, _| this.visual_apps_focus.clone());
+        visual.update(|window, cx| toggle.focus(window, cx));
+        assert!(kit::tab_to(visual, "Exclude example.slides"));
+        kit::focus_harness::press(visual, "enter");
+        assert!(visual.update(|window, _| toggle.is_focused(window)));
+        let saved = Config::load(&data).unwrap().visual_context;
+        assert_eq!(
+            saved.excluded_apps.first().unwrap().as_str(),
+            "example.slides"
+        );
+        assert!(!saved.dictation && !saved.meetings);
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::About, window, cx);
+                this.set_page(SettingsPage::Privacy, window, cx);
+                assert!(matches!(this.visual_apps, privacy::OpenApps::Closed));
+            });
+        });
+        visual.run_until_parked();
+        assert!(kit::tab_to(visual, "Remove exclusion example.slides"));
+        click(visual, "visual-remove-example.slides");
+        assert!(visual.update(|window, _| toggle.is_focused(window)));
+        assert!(
+            Config::load(&data)
+                .unwrap()
+                .visual_context
+                .excluded_apps
+                .is_empty()
+        );
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
     }
 
     #[gpui::test]
@@ -16384,6 +16459,11 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                     SettingsPage::Privacy,
                     "privacy-visual-context",
                     crate::i18n::Key::SettingsPrivacyVisualHeading,
+                ),
+                (
+                    SettingsPage::Privacy,
+                    "privacy-visual-exclusions",
+                    crate::i18n::Key::SettingsPrivacyVisualExclusions,
                 ),
                 (
                     SettingsPage::About,

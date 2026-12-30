@@ -70,6 +70,10 @@ pub(crate) fn allowed(command: &Command) -> bool {
                     dictation: None,
                     meetings: None
                 }
+                | SettingsCmd::VisualExclusions {
+                    list_apps: false,
+                    spec_stdin: false
+                }
                 | SettingsCmd::BrowserCalls { value: None }
         ),
         Command::FollowUp { action, .. } => *action == crate::cli::FollowUpAction::Preview,
@@ -244,6 +248,12 @@ mod tests {
                 },
             },
             Command::Settings {
+                action: SettingsCmd::VisualExclusions {
+                    list_apps: false,
+                    spec_stdin: false,
+                },
+            },
+            Command::Settings {
                 action: SettingsCmd::BrowserCalls { value: None },
             },
         ] {
@@ -251,6 +261,18 @@ mod tests {
         }
 
         for cmd in [
+            Command::Settings {
+                action: SettingsCmd::VisualExclusions {
+                    list_apps: false,
+                    spec_stdin: true,
+                },
+            },
+            Command::Settings {
+                action: SettingsCmd::VisualExclusions {
+                    list_apps: true,
+                    spec_stdin: false,
+                },
+            },
             Command::Settings {
                 action: SettingsCmd::VisualContext {
                     dictation: Some(OnOff::On),

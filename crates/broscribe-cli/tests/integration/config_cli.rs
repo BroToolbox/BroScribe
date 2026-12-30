@@ -130,10 +130,62 @@ fn visual_context_requests_are_independent_and_never_granted_by_participant_sett
         "[visual_context]\ndictation = true\nmeetings = 'on'\n",
         "[visual_context]\ndictation = 1\n",
         "visual_context = [true, true]\n",
+        "[visual_context]\nmeetings = true\nexcluded_apps = 'example.slides'\n",
+        "[visual_context]\ndictation = true\nexcluded_apps = ['example.slides', '']\n",
+        "[visual_context]\nexcluded_apps = ['example.slides', 2]\n",
+        "[visual_context]\nexcluded_apps = ['example.slides',,]\n",
     ] {
         std::fs::write(&path, bad).unwrap();
-        assert_ne!(status().0, 0, "{bad}");
+        let (code, response, stderr) = status();
+        assert_ne!(code, 0, "{bad}");
+        assert!(!response.to_string().contains("example.slides"));
+        assert!(!stderr.contains("example.slides"));
     }
+}
+
+#[test]
+fn visual_context_exclusions_edit_one_id_and_keep_identifiers_out_of_shared_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let deps = Deps::fake(dir.path());
+    let path = Config::path(&data_dir(&deps));
+    let edit = |input: Value| {
+        let args = [
+            "broscribe",
+            "--json",
+            "settings",
+            "visual-exclusions",
+            "--spec-stdin",
+        ];
+        broscribe_cli::run_with_input(
+            args.map(OsString::from).into(),
+            &deps,
+            Some(input.to_string()),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+    };
+    let list = || command(&deps, &["settings", "visual-exclusions"]).1;
+    assert_eq!(list(), json!({"excluded_apps":[]}));
+    assert!(!path.exists());
+    let status = command(&deps, &["settings", "visual-context", "--meetings", "on"]).1;
+    for app in ["Example.Slides", "example.slides", "Notes App.exe"] {
+        assert_eq!(edit(json!({"exclude":app})), 0);
+    }
+    assert_eq!(
+        list(),
+        json!({"excluded_apps":["example.slides", "notes app.exe"]})
+    );
+    assert_eq!(command(&deps, &["settings", "visual-context"]).1, status);
+    let before = std::fs::read(&path).unwrap();
+    for invalid in [
+        json!({"exclude":"a/b"}),
+        json!({"remove":"example.slides","exclude":"example.notes"}),
+    ] {
+        assert_ne!(edit(invalid), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    assert_eq!(edit(json!({"remove":"EXAMPLE.SLIDES"})), 0);
+    assert_eq!(list(), json!({"excluded_apps":["notes app.exe"]}));
 }
 
 #[test]
