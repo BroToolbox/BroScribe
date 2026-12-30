@@ -20,7 +20,8 @@ use crate::player::{
 use crate::priority::{PriorityClass, ProcessPriority};
 use crate::system::{ProcessUsage, ResourceUsage, check_web_url};
 use crate::visual_context::{
-    DesktopInterruptions, DesktopSubscription, LocalTextReader, Method, Observation, Request,
+    DesktopInterruptions, DesktopReady, DesktopSubscription, LocalTextReader, Method, Observation,
+    Request,
 };
 use broscribe_core::follow_up::{CalendarInviteDraft, EmailDraft, TaskDraft};
 
@@ -34,6 +35,7 @@ use crate::{
 };
 
 use broscribe_core::lock;
+use futures::channel::oneshot;
 use serde_json::{Value, json};
 
 type Interrupt = dyn Fn() + Send + Sync;
@@ -41,9 +43,16 @@ type Interrupt = dyn Fn() + Send + Sync;
 #[derive(Default, Clone)]
 pub struct FakeDesktopInterruptions {
     current: Rc<std::cell::RefCell<std::rc::Weak<FakeDesktopSubscription>>>,
+    deferred: Rc<std::cell::RefCell<Option<oneshot::Sender<DesktopReady>>>>,
 }
 
 impl FakeDesktopInterruptions {
+    pub fn defer_next(&self) -> oneshot::Receiver<DesktopReady> {
+        let (send, receive) = oneshot::channel();
+        self.deferred.replace(Some(send));
+        receive
+    }
+
     pub fn callback(&self) -> Option<Arc<Interrupt>> {
         Some(self.current.borrow().upgrade()?.0.clone())
     }
@@ -53,9 +62,18 @@ struct FakeDesktopSubscription(Arc<Interrupt>);
 impl DesktopSubscription for Rc<FakeDesktopSubscription> {}
 
 impl DesktopInterruptions for FakeDesktopInterruptions {
-    fn subscribe(&self, interrupt: Arc<Interrupt>) -> Option<Box<dyn DesktopSubscription>> {
+    fn subscribe(
+        &self,
+        interrupt: Arc<Interrupt>,
+        ready: DesktopReady,
+    ) -> Option<Box<dyn DesktopSubscription>> {
         let handle = Rc::new(FakeDesktopSubscription(interrupt));
         self.current.replace(Rc::downgrade(&handle));
+        if let Some(deferred) = self.deferred.take() {
+            deferred.send(ready).ok()?;
+        } else {
+            ready.send(()).ok()?;
+        }
         Some(Box::new(handle))
     }
 }

@@ -7,7 +7,10 @@ use std::{
 };
 
 use broscribe_platform::visual_context::{DesktopInterruptions, DesktopSubscription};
-use futures::channel::oneshot;
+use futures::{
+    channel::oneshot,
+    future::{Either, select},
+};
 use gpui::{AppContext as _, Context, Entity, Subscription, Task};
 
 use super::{Purpose, VisualCapture, VisualPicker};
@@ -64,7 +67,7 @@ impl VisualPolicy {
         &mut self,
         capture: &VisualCapture,
         cx: &mut Context<AppState>,
-    ) -> Option<Binding> {
+    ) -> Option<(Binding, oneshot::Receiver<()>)> {
         let desktop = self.desktop.as_ref()?;
         let source = capture.end.upgrade()?;
         let (ended, wake) = oneshot::channel();
@@ -96,7 +99,8 @@ impl VisualPolicy {
         // A failed check, abandoned chooser or dismissed panel releases
         // the last lease even when the audio session continues.
         let lease = Rc::new(Subscription::new(move || cancel()));
-        let observer = desktop.subscribe(interrupt.clone())?;
+        let (ready, listening) = oneshot::channel();
+        let observer = desktop.subscribe(interrupt.clone(), ready)?;
         let end = cx.new(|_| ());
         let marker = end.downgrade();
         let id = end.entity_id();
@@ -114,12 +118,15 @@ impl VisualPolicy {
                 });
             }),
         });
-        Some(Binding {
-            token,
-            end: marker,
-            lease,
-            probes: self.probes.clone(),
-        })
+        Some((
+            Binding {
+                token,
+                end: marker,
+                lease,
+                probes: self.probes.clone(),
+            },
+            listening,
+        ))
     }
 
     pub(crate) fn watcher(&self) -> impl Fn() + Send + 'static {
@@ -168,13 +175,26 @@ impl AppState {
         let Some(capture) = self.visual_source(purpose, cx) else {
             return Task::ready(None);
         };
-        let Some(binding) = self.visual_policy.arm(&capture, cx) else {
+        let clock = cx.background_executor().clone();
+        let timeout = std::time::Duration::from_secs(3);
+        let deadline = clock.now() + timeout;
+        let limit = clock.timer(timeout);
+        let Some((binding, listening)) = self.visual_policy.arm(&capture, cx) else {
             return Task::ready(None);
         };
-        // A watcher notification can arrive before GPUI gets a chance to
-        // run again. Arm the worker lifetime before dispatching any I/O.
-        let disk = self.read_config_after_revocation(cx);
         cx.spawn(async move |this, cx| {
+            // Connecting to the system bus must not block GPUI. A delayed
+            // acknowledgement cannot start I/O for a replaced capture.
+            if !matches!(select(listening, limit).await, Either::Left((Ok(()), _)))
+                || clock.now() >= deadline
+                || !capture.active()
+                || binding.token.strong_count() == 0
+            {
+                return None;
+            }
+            let disk = this
+                .update(cx, |state, cx| state.read_config_after_revocation(cx))
+                .ok()?;
             let config = disk.await.ok()?;
             this.read_with(cx, |state, _| {
                 (capture.active()

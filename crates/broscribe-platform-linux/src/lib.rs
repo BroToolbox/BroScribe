@@ -21,6 +21,8 @@ mod dictation;
 #[cfg(target_os = "linux")]
 mod display;
 #[cfg(target_os = "linux")]
+mod interruptions;
+#[cfg(target_os = "linux")]
 mod ipc;
 #[cfg(target_os = "linux")]
 mod machine;
@@ -44,6 +46,7 @@ pub use {
     desktop::LinuxWindowInspector,
     dictation::{LinuxDictationOutput, LinuxGlobalHotkeyMonitor, LinuxSystemAudioMuter},
     display::LinuxDisplayAccessibility,
+    interruptions::LinuxDesktopInterruptions,
     ipc::{LinuxPeerCredentials, profile_identity, socket_location},
     machine::{
         LinuxPaths, LinuxProcessPriority, LinuxProcessProbe, LinuxResourceUsage, LinuxSystemInfo,

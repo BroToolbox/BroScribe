@@ -94,6 +94,19 @@ observed on a real system stays open here and *verify* in the design document.
   active and reject overlapping window checks. A result waiting for the
   UI at the three-second deadline is discarded. A late callback cannot
   end the next selection.
+- [x] The [picker tests](../crates/broscribe-app/src/daemon.rs) hold back
+  registration, drop the reply, deliver it after an interruption and
+  let the deadline pass. Only a live, timely registration can proceed.
+  An isolated D-Bus service exercised the [logind observer](../crates/broscribe-platform-linux/src/interruptions.rs)
+  with simulated session changes, sleep, service loss and an already locked
+  session. An event for another session left the choice intact. Sixteen
+  immediate replacements on the same source completed in succession.
+- [ ] *Verify* Windows session registration and power broadcasts on a real
+  desktop, including the first display report, display off and on, and
+  Modern Standby. Check Linux session discovery with both a desktop
+  launcher and a terminal, including missing logind and loss of the system
+  bus. User services without a session for their PID are declined.
+  Resolve that limitation before enabling document choices.
 - [ ] *Verify* on real desktops that locking, sleeping and switching users
   cancel pending choices and previews. Include delayed notifications,
   return to the same desktop and a stalled window inspector. Verify an

@@ -47,8 +47,10 @@ impl NativePlatform {
     -> Option<Box<dyn broscribe_platform::visual_context::DesktopInterruptions>> {
         #[cfg(target_os = "macos")]
         return Some(Box::new(imp::MacDesktopInterruptions));
-        #[cfg(not(target_os = "macos"))]
-        None
+        #[cfg(target_os = "windows")]
+        return Some(Box::new(imp::WinDesktopInterruptions));
+        #[cfg(target_os = "linux")]
+        return Some(Box::new(imp::LinuxDesktopInterruptions::default()));
     }
 
     /// Selects the platform's title style for fixed notification copy.

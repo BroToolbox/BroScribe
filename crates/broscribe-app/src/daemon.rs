@@ -2310,6 +2310,38 @@ mod tests {
         assert!(futures::executor::block_on(pending).is_none());
         assert!(desktop.callback().is_none());
 
+        let deferred = |cx: &mut gpui::TestAppContext| {
+            let mut ready = desktop.defer_next();
+            let mut pending = start(cx);
+            let send = ready.try_recv().unwrap().unwrap();
+            cx.run_until_parked();
+            assert!(futures::FutureExt::now_or_never(&mut pending).is_none());
+            (send, pending)
+        };
+        let (send, pending) = deferred(cx);
+        drop(send);
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(pending).is_none());
+        assert!(desktop.callback().is_none());
+
+        let (send, pending) = deferred(cx);
+        cx.background_executor.advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(pending).is_none());
+        assert!(send.send(()).is_err());
+        assert!(desktop.callback().is_none());
+
+        let (send, pending) = deferred(cx);
+        desktop.callback().unwrap()();
+        send.send(()).unwrap();
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(pending).is_none());
+
+        let (send, pending) = deferred(cx);
+        send.send(()).unwrap();
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(pending).unwrap().active());
+
         let first = picker(cx).unwrap();
         late();
         cx.run_until_parked();
@@ -2325,8 +2357,14 @@ mod tests {
             "an ineligible replacement ends the previous selection"
         );
 
-        let pending = start(cx);
-        // Interrupt a check whose disk reply has not reached the UI yet.
+        // Drain the registration timer before releasing the acknowledgement.
+        // The next background task must be the disk check. Hold its reply
+        // back from the UI until the watcher fires.
+        let (send, pending) = deferred(cx);
+        send.send(()).unwrap();
+        while !cx.dispatcher.tick(true) {
+            assert!(cx.dispatcher.tick(false), "settings check was never queued");
+        }
         while cx.dispatcher.tick(true) {}
         assert_eq!(watcher.trigger(&data, vec![file.clone()]), 1);
         cx.run_until_parked();

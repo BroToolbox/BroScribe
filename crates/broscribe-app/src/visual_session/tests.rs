@@ -487,7 +487,9 @@ fn desktop_interruption_expires_a_live_preview_and_stale_probes(cx: &mut TestApp
     let owner = capture(&view, Purpose::Meeting, visual);
     let request = |visual: &mut VisualTestContext| {
         let handle = owner.handle();
-        let binding = state.update(visual, |s, cx| s.visual_policy.arm(&handle, cx).unwrap());
+        let (binding, mut listening) =
+            state.update(visual, |s, cx| s.visual_policy.arm(&handle, cx).unwrap());
+        assert_eq!(listening.try_recv(), Ok(Some(())));
         VisualPicker::new(handle, binding, ENABLED.clone())
     };
     let choice = select_region(request(visual));
