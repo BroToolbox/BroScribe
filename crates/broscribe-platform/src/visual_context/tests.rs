@@ -79,6 +79,52 @@ fn selection(owner: &Arc<()>) -> Scope {
     }
 }
 
+struct Windows {
+    row: WindowCandidate,
+    area: Option<DocumentArea>,
+    clear_checks: Mutex<usize>,
+}
+
+impl WindowInspector for Windows {
+    fn windows(&self) -> crate::Result<Vec<crate::WindowInfo>> {
+        panic!("no titles")
+    }
+
+    fn document_windows(&self) -> crate::Result<Vec<WindowCandidate>> {
+        Ok(vec![self.row.clone()])
+    }
+
+    fn document_area_clear(&self, row: &WindowCandidate, area: DocumentArea) -> bool {
+        assert!(row == &self.row && Some(area) == self.area);
+        let mut left = self.clear_checks.lock().unwrap();
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        true
+    }
+}
+
+fn probe(scope: &Scope) -> Arc<DocumentProbe> {
+    clear_for(scope, usize::MAX)
+}
+
+fn clear_for(scope: &Scope, checks: usize) -> Arc<DocumentProbe> {
+    let mut target = scope.target.clone();
+    target.region = None;
+    let row = WindowCandidate {
+        app_id: target.app_id.clone(),
+        pid: target.pid,
+        window_id: target.window_id,
+    };
+    let windows = Windows {
+        row: row.clone(),
+        area: scope.target.area(),
+        clear_checks: Mutex::new(checks),
+    };
+    DocumentProbe::new(row, Arc::new(windows), move |_| Some(target.clone()))
+}
+
 fn live(scope: &Scope) -> Live<'_> {
     static ENABLED: VisualContextRequests = VisualContextRequests {
         dictation: true,
@@ -176,8 +222,8 @@ fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
             ..allowed
         },
     ] {
-        assert!(!reader.start(&scope, denied));
-        assert!(reader.start(&scope, allowed));
+        assert!(!reader.start(&scope, denied, probe(&scope)));
+        assert!(reader.start(&scope, allowed, probe(&scope)));
         ready(&mut reader, &scope);
         assert!(matches!(
             reader.preview(allowed),
@@ -190,11 +236,11 @@ fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
         allow_local_ocr: false,
         ..selection(&owner)
     };
-    assert!(reader.start(&ax_only, live(&ax_only)));
+    assert!(reader.start(&ax_only, live(&ax_only), probe(&ax_only)));
     let mut bad = selection(&owner);
     for x in [201, u32::MAX] {
         bad.target.region.as_mut().unwrap().x = x;
-        assert!(!reader.start(&bad, live(&bad)));
+        assert!(!reader.start(&bad, live(&bad), probe(&bad)));
     }
 }
 
@@ -239,22 +285,23 @@ fn owner_ids_block_both_purposes_and_revoke_the_preview_until_fresh_consent() {
             requests: &blocked,
             ..allowed
         };
-        assert!(!reader.start(&scope, denied));
-        assert!(reader.start(&scope, allowed));
+        assert!(!reader.start(&scope, denied, probe(&scope)));
+        assert!(reader.start(&scope, allowed, probe(&scope)));
         ready(&mut reader, &scope);
         assert!(matches!(reader.preview(allowed), Preview::Ready(..)));
         assert!(matches!(reader.preview(denied), Preview::Inactive));
         assert!(matches!(reader.preview(allowed), Preview::Inactive));
         let mut other = scope;
         other.target.app_id = "bad\nID".into();
-        assert!(!reader.start(&other, live(&other)));
+        assert!(!reader.start(&other, live(&other), probe(&other)));
         other.target.app_id = "example.slides.beta".into();
         assert!(reader.start(
             &other,
             Live {
                 requests: &blocked,
                 ..live(&other)
-            }
+            },
+            probe(&other)
         ));
     }
 }
@@ -263,8 +310,10 @@ fn owner_ids_block_both_purposes_and_revoke_the_preview_until_fresh_consent() {
 fn recheck_before_and_after_each_method_never_widen_or_overread() {
     let owner = Arc::new(());
     let generation = Arc::new(());
+    let scope = selection(&owner);
     let request = Request {
-        scope: selection(&owner),
+        probe: probe(&scope),
+        scope,
         deadline: Instant::now() + MAX_AGE,
         grant: Arc::downgrade(&generation),
     };
@@ -306,11 +355,39 @@ fn recheck_before_and_after_each_method_never_widen_or_overread() {
 }
 
 #[test]
+fn a_covered_crop_stops_each_method_even_when_the_reader_reports_success() {
+    let owner = Arc::new(());
+    let scope = selection(&owner);
+    for clear_checks in 0..4 {
+        let (sent, reads) = mpsc::channel();
+        let mut reader = ContextReader::new(FakeLocalTextReader {
+            inspect: visible,
+            read: move |_: &Request, method| {
+                sent.send(method).unwrap();
+                Some(if method == Accessibility { "" } else { "slide" }.into())
+            },
+        })
+        .unwrap();
+        assert!(reader.start(&scope, live(&scope), clear_for(&scope, clear_checks)));
+        ready(&mut reader, &scope);
+        assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
+        // The cover arrives before or after accessibility, then before
+        // or after local OCR. No fallback or result may survive it.
+        assert_eq!(
+            reads.try_iter().collect::<Vec<_>>(),
+            [Accessibility, LocalOcr][..clear_checks.div_ceil(2)]
+        );
+    }
+}
+
+#[test]
 fn ocr_requires_consent_and_a_successful_empty_read() {
     let owner = Arc::new(());
     let generation = Arc::new(());
+    let scope = selection(&owner);
     let mut request = Request {
-        scope: selection(&owner),
+        probe: probe(&scope),
+        scope,
         deadline: Instant::now() + MAX_AGE,
         grant: Arc::downgrade(&generation),
     };
@@ -375,7 +452,7 @@ fn stalled_reader_cannot_reuse_a_grant_or_accumulate_observations() {
     })
     .unwrap();
     let scope = selection(&owner);
-    assert!(reader.start(&scope, live(&scope)));
+    assert!(reader.start(&scope, live(&scope), probe(&scope)));
     assert_eq!(
         calls.recv_timeout(MAX_AGE).unwrap(),
         ("test".into(), Accessibility)
@@ -385,8 +462,8 @@ fn stalled_reader_cannot_reuse_a_grant_or_accumulate_observations() {
         ..scope.clone()
     };
     assert!(matches!(reader.preview(live(&other)), Preview::Inactive));
-    assert!(reader.start(&other, live(&other)));
-    assert!(reader.start(&scope, live(&scope)));
+    assert!(reader.start(&other, live(&other), probe(&other)));
+    assert!(reader.start(&scope, live(&scope), probe(&scope)));
     assert!(matches!(reader.preview(live(&scope)), Preview::Pending));
     resume.send(()).unwrap();
     ready(&mut reader, &scope);
@@ -422,8 +499,8 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
             requests: &other_requests,
             ..live(&scope)
         };
-        assert!(!reader.start(&scope, other_only));
-        assert!(reader.start(&scope, live(&scope)));
+        assert!(!reader.start(&scope, other_only, probe(&scope)));
+        assert!(reader.start(&scope, live(&scope), probe(&scope)));
         ready(&mut reader, &scope);
         assert!(!reader.refresh(live(&scope)));
         let Read::Complete(_, at) = &mut reader.active.as_mut().unwrap().read else {
@@ -470,7 +547,7 @@ fn ending_capture_or_policy_during_a_read_prevents_ocr_before_ui_cleanup() {
             },
         })
         .unwrap();
-        assert!(reader.start(&scope, live(&scope)));
+        assert!(reader.start(&scope, live(&scope), probe(&scope)));
         // Let the worker finish before polling. A UI poll would independently
         // revoke the grant and could hide an unwanted second read.
         let Read::Pending(result, _) = &reader.active.as_ref().unwrap().read else {
@@ -482,6 +559,6 @@ fn ending_capture_or_policy_during_a_read_prevents_ocr_before_ui_cleanup() {
             [(Accessibility, false)]
         );
         assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
-        assert!(!reader.start(&scope, live(&scope)));
+        assert!(!reader.start(&scope, live(&scope), probe(&scope)));
     }
 }

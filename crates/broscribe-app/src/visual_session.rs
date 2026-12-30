@@ -17,7 +17,7 @@ use std::{
 use broscribe_core::config::VisualContextRequests;
 
 use broscribe_platform::visual_context::{
-    ContextReader, Live, Preview, Purpose, Scope, SessionId, Target,
+    ContextReader, DocumentProbe, Live, Preview, Purpose, Scope, SessionId, Target,
 };
 use gpui::base::ElementExt as _;
 use gpui::{
@@ -159,6 +159,7 @@ enum Layout {
 
 struct Panel {
     scope: Scope,
+    probe: Arc<DocumentProbe>,
     phase: Phase,
     // Each presentation gets its own focus handle and element namespace.
     // Replacing a request with an identical one invalidates old button events.
@@ -267,11 +268,24 @@ impl VisualSession {
             }),
             picker.lease.clone(),
         ));
-        self.show(selected.clone(), Phase::Asking, window, cx);
+        self.show(
+            selected.clone(),
+            selection.probe.clone(),
+            Phase::Asking,
+            window,
+            cx,
+        );
         true
     }
 
-    fn show(&mut self, scope: Scope, phase: Phase, window: &mut Window, cx: &mut Context<Self>) {
+    fn show(
+        &mut self,
+        scope: Scope,
+        probe: Arc<DocumentProbe>,
+        phase: Phase,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let opener = match self.panel.take() {
             Some(panel) => panel.opener,
             None => window.focused(cx).map(|handle| handle.downgrade()),
@@ -280,6 +294,7 @@ impl VisualSession {
         safe.focus(window, cx);
         self.panel = Some(Panel {
             scope,
+            probe,
             phase,
             safe,
             action: cx.focus_handle().tab_stop(true),
@@ -332,7 +347,7 @@ impl VisualSession {
         };
         self.reader.revoke();
         self.started = false;
-        self.show(panel.scope.clone(), next, window, cx);
+        self.show(panel.scope.clone(), panel.probe.clone(), next, window, cx);
     }
 
     /// Call on the owner loop with newly sampled evidence. Before first paint
@@ -359,7 +374,7 @@ impl VisualSession {
             return Preview::Inactive;
         }
         if !self.started {
-            self.started = self.reader.start(&panel.scope, live);
+            self.started = self.reader.start(&panel.scope, live, panel.probe.clone());
         } else if panel.scope.purpose == Purpose::Meeting {
             self.reader.refresh(live);
         }

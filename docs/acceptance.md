@@ -73,6 +73,10 @@ observed on a real system stays open here and *verify* in the design document.
   refuses a changed document, a resize, a missing window and a duplicate
   window number in the final list. A covered edge blocks whole-window
   review while a crop outside the obstruction reaches consent.
+- [x] The same synthetic chooser reaches consent and then rejects a tab
+  change before reading, even when the host and text adapter still report
+  the old target. Covering the selected crop before or during either
+  accessibility or local OCR stops the attempt or discards its result.
 - [ ] *Verify* native area checks on macOS, Windows and X11. Move an
   overlapping window behind the target and then one pixel across the
   selected edge. Try a menu, a clipped window, two displays, a scale
@@ -82,8 +86,10 @@ observed on a real system stays open here and *verify* in the design document.
   check the worker's DPI awareness, maximized and snapped windows and an
   empty window above the target. Try a transparent overlay on each system.
   On macOS also check a rotated display, a zero-size window, Dock
-  magnification and auto-hide, a side Dock and Mission Control. Check
-  that the full-display Dock exception fails without a reserved edge.
+  magnification and auto-hide, a side Dock, full-screen Spaces and Mission
+  Control. Check that the full-display Dock exception fails without a
+  reserved edge. Even with a small inset, reveal the hidden Dock over
+  a corner between sample points and check that no read can follow.
   On the 2× Mac with the full window stack, both main and worker probes
   accepted touching edges and rejected a one-pixel overlap from a window
   that ignored clicks. A window crossing the bottom Dock strip failed

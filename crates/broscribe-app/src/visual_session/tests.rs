@@ -80,7 +80,9 @@ impl broscribe_platform::WindowInspector for Windows {
     }
 
     fn document_area_clear(&self, window: &WindowCandidate, area: DocumentArea) -> bool {
-        assert_eq!(window.window_id, 18);
+        if !self.rows.lock().unwrap().contains(window) {
+            return false;
+        }
         let frame = broscribe_platform::AxRect {
             width: 800.,
             height: 600.,
@@ -666,6 +668,7 @@ enum Scenario {
     ExpireOnOpen,
     ExpireOnReview,
     SwitchDocument,
+    SwitchAfterReview,
     Resize,
     Hide,
     DuplicateId,
@@ -704,7 +707,7 @@ fn chooser(
             .into(),
         });
         let list = picker.test_windows(source.clone());
-        let mut opened = false;
+        let mut checks = 0;
         owner = Some(session);
         let view = cx.new(|cx| {
             VisualChooser::new(
@@ -715,9 +718,11 @@ fn chooser(
                         region: None,
                         ..target()
                     };
-                    if opened {
+                    checks += 1;
+                    if checks > 1 {
                         match scenario {
                             Scenario::SwitchDocument => observed.incarnation += 1,
+                            Scenario::SwitchAfterReview if checks > 2 => observed.incarnation += 1,
                             Scenario::Resize => observed.width += 1,
                             Scenario::Hide => source.rows.lock().unwrap().clear(),
                             Scenario::DuplicateId => source.rows.lock().unwrap().push(candidate(
@@ -731,7 +736,6 @@ fn chooser(
                     } else if scenario == Scenario::ExpireOnOpen {
                         drop(expiry.take());
                     }
-                    opened = true;
                     Some(observed)
                 },
                 window,
@@ -855,6 +859,41 @@ fn chooser_cannot_widen_bad_input_and_reviews_only_the_displayed_window(cx: &mut
     let cancel = offer(&panel, &choice, visual);
     assert!(visual.update(|window, _| cancel.is_focused(window)));
     assert_inactive(&panel, live(choice.scope()), visual);
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    expect_text(&panel, choice.scope(), visual);
+}
+
+#[gpui::test]
+fn allowing_a_request_cannot_follow_a_tab_switch_after_review(cx: &mut TestAppContext) {
+    let (_owner, _, events, visual) = chooser(cx, Scenario::SwitchAfterReview);
+    assert!(kit::tab_to(visual, "Custom area"));
+    visual.simulate_keystrokes("right");
+    dialog_gate::click(visual, "visual-review", Role::Button);
+    let choice = events.try_recv().unwrap().unwrap();
+    let (panel, visual) = controls(cx);
+    offer(&panel, &choice, visual);
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    // Both the host and the text adapter still report the original scope.
+    // Only the chooser's stateful inspector knows about the new tab.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while visual.update(|window, cx| {
+        panel.update(cx, |this, cx| {
+            assert!(
+                this.panel
+                    .as_ref()
+                    .is_some_and(|p| p.phase == Phase::Allowed)
+            );
+            match this.poll(live(choice.scope()), window, cx) {
+                Preview::Pending => true,
+                Preview::Inactive => false,
+                _ => panic!("a different tab reached the preview"),
+            }
+        })
+    }) {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(panel.read_with(visual, |this, _| this.panel.is_none()));
 }
 
 #[gpui::test]

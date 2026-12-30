@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use broscribe_core::config::{VisualAppId, VisualContextRequests};
 use broscribe_platform::{
     FocusedControl, TargetApp, WindowInspector,
-    visual_context::{Region, WindowCandidate},
+    visual_context::{DocumentProbe, Region, WindowCandidate},
 };
 use futures::future::{Either, LocalBoxFuture, select};
 use gpui::{App, AppContext as _};
@@ -68,6 +68,7 @@ pub enum Area {
 pub(super) struct BoundWindow {
     pub(super) picker: VisualPicker,
     pub(super) target: Target,
+    pub(super) probe: Arc<DocumentProbe>,
 }
 
 /// Keep the selection immutable through consent. A caller can supply live
@@ -75,6 +76,7 @@ pub(super) struct BoundWindow {
 pub struct VisualSelection {
     pub(super) picker: VisualPicker,
     pub(super) scope: Scope,
+    pub(super) probe: Arc<DocumentProbe>,
 }
 
 impl VisualSelection {
@@ -237,12 +239,24 @@ impl WindowList {
         area: Area,
         allow_local_ocr: bool,
     ) -> Option<VisualSelection> {
-        self.bind(index, current)?.select(area, allow_local_ocr)
+        let target = current.clone();
+        let probe = DocumentProbe::new(
+            self.entries().get(index)?.clone(),
+            self.inspector.clone(),
+            move |_| Some(target.clone()),
+        );
+        self.bind(index, current, probe)?
+            .select(area, allow_local_ocr)
     }
 
     /// Consume the exact list from which the user chose. The observation
     /// must describe the entire window before the user crops it.
-    pub(super) fn bind(self, index: usize, current: Target) -> Option<BoundWindow> {
+    pub(super) fn bind(
+        self,
+        index: usize,
+        current: Target,
+        probe: Arc<DocumentProbe>,
+    ) -> Option<BoundWindow> {
         let chosen = self.entries().get(index)?;
         if current.app_id != chosen.app_id
             || current.pid != chosen.pid
@@ -256,6 +270,7 @@ impl WindowList {
         Some(BoundWindow {
             picker: self.picker,
             target: current,
+            probe,
         })
     }
 }
@@ -276,6 +291,7 @@ impl BoundWindow {
         scope.valid().then_some(VisualSelection {
             picker: self.picker,
             scope,
+            probe: self.probe,
         })
     }
 }

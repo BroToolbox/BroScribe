@@ -1,7 +1,7 @@
 //! Ephemeral, local-only document text. Participant tiles have a different
 //! purpose, admission policy and cache. Nothing here accepts tile settings.
 
-use crate::AxRect;
+use crate::{AxRect, WindowInspector};
 use broscribe_core::config::{VisualAppId, VisualContextRequests};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -56,6 +56,72 @@ pub struct WindowCandidate {
     pub app_id: String,
     pub pid: u32,
     pub window_id: u64,
+}
+
+impl WindowCandidate {
+    fn matches(&self, target: &Target) -> bool {
+        self.app_id == target.app_id && self.pid == target.pid && self.window_id == target.window_id
+    }
+}
+
+/// The metadata source for one chosen row. Keep this exact instance from
+/// selection through the last refresh. A new source could mistake a reused
+/// window number or tab for the document that the user approved.
+pub struct DocumentProbe {
+    row: WindowCandidate,
+    windows: Arc<dyn WindowInspector>,
+    inspect: Mutex<Inspect>,
+}
+
+type Inspect = Box<dyn FnMut(WindowCandidate) -> Option<Target> + Send>;
+
+impl DocumentProbe {
+    /// The callback must observe the whole window afresh without fetching
+    /// text or pixels, even after the user has narrowed the selection.
+    pub fn new(
+        row: WindowCandidate,
+        windows: Arc<dyn WindowInspector>,
+        inspect: impl FnMut(WindowCandidate) -> Option<Target> + Send + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            row,
+            windows,
+            inspect: Mutex::new(Box::new(inspect)),
+        })
+    }
+
+    fn listed(&self) -> bool {
+        let Ok(rows) = self.windows.document_windows() else {
+            return false;
+        };
+        let mut matches = rows
+            .iter()
+            .filter(|row| row.window_id == self.row.window_id);
+        matches.next() == Some(&self.row) && matches.next().is_none()
+    }
+
+    /// Worker only. Before area selection, establish identity and size.
+    /// On Review and every read, also check exactly the requested pixels.
+    pub fn observe(
+        &self,
+        area: Option<DocumentArea>,
+        current: impl Fn() -> bool,
+    ) -> Option<Target> {
+        let mut inspect = self.inspect.try_lock().ok()?;
+        if !current() || !self.listed() || !current() {
+            return None;
+        }
+        let target = inspect(self.row.clone())?;
+        if !self.row.matches(&target) || target.region.is_some() {
+            return None;
+        }
+        if let Some(area) = area
+            && (!current() || !self.windows.document_area_clear(&self.row, area))
+        {
+            return None;
+        }
+        (current() && self.listed() && current()).then_some(target)
+    }
 }
 
 /// Window-relative native pixels. No coordinates on the desktop.
@@ -249,6 +315,7 @@ pub struct Observation {
 /// cannot keep it alive or accidentally adopt a later grant for the same scope.
 pub struct Request {
     scope: Scope,
+    probe: Arc<DocumentProbe>,
     grant: Weak<()>,
     deadline: Instant,
 }
@@ -283,6 +350,17 @@ struct Text {
 }
 
 impl Request {
+    fn check_document(&self) -> Option<()> {
+        let target = &self.scope.target;
+        // A method's own checks cannot stand in for the chooser's view of
+        // the document. Reapply the exact crop only after checking its area.
+        let mut observed = self
+            .probe
+            .observe(Some(target.area()?), || self.current())?;
+        observed.region = target.region;
+        (observed == *target && self.current()).then_some(())
+    }
+
     fn check(&self, reader: &mut dyn LocalTextReader, method: Method) -> Option<()> {
         self.current().then_some(())?;
         let seen = reader.inspect(self, method)?;
@@ -297,12 +375,16 @@ impl Request {
 
     fn run(&self, reader: &mut dyn LocalTextReader) -> Option<Text> {
         for method in [Method::Accessibility, Method::LocalOcr] {
+            // Bracket each attempt independently. Keep the method-specific
+            // checks adjacent to acquisition, even if a window query stalls.
+            self.check_document()?;
             self.check(reader, method)?;
             let value = reader.read(self, method)?;
             if value.len() > MAX_TEXT_BYTES {
                 return None;
             }
             self.check(reader, method)?;
+            self.check_document()?;
             if !self.scope.allow_local_ocr || !value.trim().is_empty() || method == Method::LocalOcr
             {
                 return Some(Text { method, value });
@@ -324,6 +406,7 @@ enum Read {
 
 struct Grant {
     scope: Scope,
+    probe: Arc<DocumentProbe>,
     generation: Arc<()>,
     read: Read,
 }
@@ -377,27 +460,34 @@ impl ContextReader {
     }
 
     /// An explicit user action. A failed replacement also revokes the old grant.
-    pub fn start(&mut self, selected: &Scope, live: Live<'_>) -> bool {
+    pub fn start(&mut self, selected: &Scope, live: Live<'_>, probe: Arc<DocumentProbe>) -> bool {
         self.revoke();
-        if !live.allows(selected) {
+        if !live.allows(selected) || !probe.row.matches(&selected.target) {
             return false;
         }
         let generation = Arc::new(());
-        let Some(read) = self.submit(selected, &generation) else {
+        let Some(read) = self.submit(selected, &generation, &probe) else {
             return false;
         };
         self.active = Some(Grant {
             scope: selected.clone(),
+            probe,
             generation,
             read,
         });
         true
     }
 
-    fn submit(&self, scope: &Scope, generation: &Arc<()>) -> Option<Read> {
+    fn submit(
+        &self,
+        scope: &Scope,
+        generation: &Arc<()>,
+        probe: &Arc<DocumentProbe>,
+    ) -> Option<Read> {
         let deadline = Instant::now() + MAX_AGE;
         let request = Request {
             scope: scope.clone(),
+            probe: probe.clone(),
             grant: Arc::downgrade(generation),
             deadline,
         };
@@ -433,7 +523,7 @@ impl ContextReader {
             self.active = Some(grant);
             return false;
         }
-        let Some(read) = self.submit(&grant.scope, &grant.generation) else {
+        let Some(read) = self.submit(&grant.scope, &grant.generation, &grant.probe) else {
             return false;
         };
         grant.read = read;
