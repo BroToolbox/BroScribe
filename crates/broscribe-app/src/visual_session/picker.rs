@@ -28,6 +28,10 @@ struct EditorWindow {
 }
 
 impl VisualCapture {
+    pub(super) fn editor_pid(&self) -> Option<u32> {
+        Some(self.editor.as_ref()?.window.pid)
+    }
+
     /// Use the shortcut's original field, never the frontmost window at
     /// picker time. Don't retain a display name or fetch the editor value.
     pub(crate) fn for_editor(mut self, target: &TargetApp) -> Option<Self> {

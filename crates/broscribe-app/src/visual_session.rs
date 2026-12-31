@@ -5,6 +5,8 @@ mod chooser;
 pub use chooser::{ChooserEvent, VisualChooser};
 mod dictation;
 pub use dictation::DictationSurface;
+mod popup;
+pub use popup::DictationPanel;
 mod picker;
 pub use picker::{Area, VisualSelection, WindowList};
 mod policy;
@@ -240,7 +242,10 @@ pub trait DictationHost {
 /// unmount, session, focus, permission, document or policy changes, even if
 /// the original target returns before the next poll.
 pub struct VisualSession {
-    reader: ContextReader,
+    // Returned to the panel owner on release, so a stalled native call
+    // cannot cause a second worker to start when the user tries again.
+    reader: Option<ContextReader>,
+    opening: Option<popup::Opening>,
     owner: WindowId,
     chooser: Option<(Entity<VisualChooser>, Subscription)>,
     panel: Option<Panel>,
@@ -260,7 +265,8 @@ impl VisualSession {
         let owner = window.window_handle().window_id();
         let weak = cx.weak_entity();
         Self {
-            reader,
+            reader: Some(reader),
+            opening: None,
             owner,
             chooser: None,
             panel: None,
@@ -271,11 +277,15 @@ impl VisualSession {
             _activation: cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.revoke(window, cx);
+                } else {
+                    this.present_when_ready(window, cx);
                 }
             }),
             _visibility: cx.observe_window_visibility(window, |this, visibility, window, cx| {
                 if !visibility.is_visible() {
                     this.revoke(window, cx);
+                } else {
+                    this.present_when_ready(window, cx);
                 }
             }),
             _closed: cx.on_window_closed(move |cx, id| {
@@ -404,8 +414,13 @@ impl VisualSession {
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.opening.take().is_some() {
+            cx.notify();
+        }
         self.chooser = None;
-        self.reader.revoke();
+        if let Some(reader) = self.reader.as_mut() {
+            reader.revoke();
+        }
         self.dictation = None;
         self.redraw = None;
         self.ends = None;
@@ -440,7 +455,9 @@ impl VisualSession {
             Phase::Allowed => Phase::Paused,
             Phase::Paused => Phase::Asking,
         };
-        self.reader.revoke();
+        if let Some(reader) = self.reader.as_mut() {
+            reader.revoke();
+        }
         self.started = false;
         self.show(
             panel.scope.clone(),
@@ -479,12 +496,15 @@ impl VisualSession {
         if panel.layout.get() == Layout::Waiting || panel.phase != Phase::Allowed {
             return Preview::Inactive;
         }
+        let Some(reader) = self.reader.as_mut() else {
+            return Preview::Inactive;
+        };
         if !self.started {
-            self.started = self.reader.start(&panel.scope, live, panel.probe.clone());
+            self.started = reader.start(&panel.scope, live, panel.probe.clone());
         } else if panel.scope.purpose == Purpose::Meeting {
-            self.reader.refresh(live);
+            reader.refresh(live);
         }
-        let preview = self.reader.preview(live);
+        let preview = reader.preview(live);
         if matches!(preview, Preview::Inactive) {
             panel.restore(window, cx);
             self.started = false;
@@ -527,7 +547,7 @@ impl VisualSession {
             }
             Preview::Empty => i18n::t(Key::VisualNoTerms, cx).to_owned(),
             Preview::Pending => {
-                if let Some((ready, remaining)) = self.reader.take_dictation_update() {
+                if let Some((ready, remaining)) = self.reader.as_mut()?.take_dictation_update() {
                     let timeout = cx.background_executor().timer(remaining);
                     self.redraw = Some(cx.spawn(async move |view, cx| {
                         let _ = futures::future::select(ready, timeout).await;
@@ -547,6 +567,17 @@ impl Render for VisualSession {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if window.window_handle().window_id() != self.owner {
             return div().into_any_element();
+        }
+        if let Some(opening) = &self.opening {
+            return div()
+                .track_focus(&opening.focus)
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                        this.revoke(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .into_any_element();
         }
         if let Some((chooser, _)) = &self.chooser {
             return chooser.clone().into_any_element();

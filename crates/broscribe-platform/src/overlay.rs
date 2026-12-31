@@ -298,6 +298,17 @@ pub trait RecordingOverlay {
         Err(unsupported())
     }
 
+    /// Only after the user requests a spelling preview. Show a fresh hidden
+    /// popup and take the keyboard without activating this app or changing
+    /// the foreground editor. The caller must close the popup on failure.
+    fn present_dictation_preview(
+        &self,
+        _window: &dyn HasWindowHandle,
+        _editor_pid: u32,
+    ) -> Result<Box<dyn OverlayPresence>> {
+        Err(unsupported())
+    }
+
     fn capture_exclusion_supported(&self) -> bool {
         false
     }
@@ -465,6 +476,10 @@ mod tests {
         ));
         assert!(matches!(
             overlay.present_existing(&NoHandle),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            overlay.present_dictation_preview(&NoHandle, 42),
             Err(Error::Unsupported(_))
         ));
     }

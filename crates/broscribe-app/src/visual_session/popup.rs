@@ -1,0 +1,165 @@
+//! A fresh, nonactivating window per explicit request. Only the single
+//! reader worker is reused. No old window surface can appear on reopening.
+
+use super::{ContextReader, DictationSurface, Scope, VisualCapture, VisualSession, dictation};
+use crate::state::AppState;
+use crate::ui::{assets, theme, windows::close_window_checked};
+use broscribe_platform::WindowInspector;
+use gpui::{
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Task, WeakEntity,
+    Window, WindowBounds, WindowKind, WindowOptions, component::Root, px, size,
+};
+use std::{cell::RefCell, rc::Rc, time::Duration};
+
+/// Keep one per profile. No automatic opening on the microphone path.
+pub struct DictationPanel {
+    state: WeakEntity<AppState>,
+    reader: Rc<RefCell<Option<ContextReader>>>,
+}
+
+pub(super) struct Opening {
+    capture: VisualCapture,
+    choice: dictation::Choice,
+    pub(super) focus: FocusHandle,
+    _timeout: Task<()>,
+}
+
+impl DictationPanel {
+    pub fn new(state: &Entity<AppState>, reader: ContextReader) -> Self {
+        Self {
+            state: state.downgrade(),
+            reader: Rc::new(RefCell::new(Some(reader))),
+        }
+    }
+
+    /// Call from a user action only. The caller must independently verify
+    /// the editor, region and visible indicator as for choose_dictation.
+    pub fn open(
+        &self,
+        inspector: Box<dyn WindowInspector>,
+        observe: impl Fn(&Scope, &Window, &App) -> DictationSurface + 'static,
+        cx: &mut App,
+    ) -> Option<AnyWindowHandle> {
+        let state = self.state.upgrade()?;
+        let mut available = self.reader.try_borrow_mut().ok()?;
+        available.as_ref()?;
+        let app = state.read(cx);
+        if !dictation::permitted(app, cx) {
+            state.update(cx, |state, _| state.visual_policy.revoke());
+            return None;
+        }
+        let controller = app.dictation()?.read(cx);
+        let capture = controller.session()?.visual_capture()?;
+        let end = capture.end.upgrade()?;
+        let pid = capture.editor_pid()?;
+        let overlay = controller.overlay().clone();
+        let choice = dictation::Choice::pin(&state, inspector, observe, cx);
+        let escape = choice.escape.clone()?;
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(540.), px(500.)),
+                cx,
+            ))),
+            kind: WindowKind::PopUp,
+            show: false,
+            focus: false,
+            is_resizable: false,
+            is_minimizable: false,
+            titlebar: None,
+            ..assets::window_options(cx)
+        };
+        let slot = self.reader.clone();
+        let handle = cx
+            .open_window_sync(options, |window, cx| {
+                theme::follow_appearance(window, cx);
+                let view = cx.new(|cx| {
+                    let reader = available.take().expect("checked before opening");
+                    drop(available);
+                    let mut view = VisualSession::new(reader, window, cx);
+                    let stopped = cx.observe_release_in(&end, window, |view, _, window, cx| {
+                        view.revoke(window, cx);
+                    });
+                    cx.on_release(move |view, _| {
+                        drop(stopped);
+                        if let Some(reader) = &mut view.reader {
+                            reader.revoke();
+                        }
+                        *slot.borrow_mut() = view.reader.take();
+                    })
+                    .detach();
+                    view.await_focus(capture, choice, window, cx);
+                    view
+                });
+                // The same Escape owner moves from startup to chooser to
+                // consent and preview. Its release also covers revocation
+                // during a draw, when GPUI can suppress view notifications.
+                cx.observe_release_in(&escape, window, |_, window, cx| {
+                    close_window_checked(window, cx);
+                })
+                .detach();
+                cx.new(|cx| Root::new(view, window, cx))
+            })
+            .ok()?;
+        let root = handle.entity(cx).ok()?;
+        let handle: AnyWindowHandle = handle.into();
+        handle
+            .update(cx, |_, window, cx| {
+                match overlay.present_dictation_preview(&*window, pid) {
+                    Ok(presence) => {
+                        cx.observe_release(&root, move |_, _| drop(presence))
+                            .detach();
+                        Some(handle)
+                    }
+                    Err(_) => {
+                        close_window_checked(window, cx);
+                        None
+                    }
+                }
+            })
+            .ok()?
+    }
+}
+
+impl VisualSession {
+    fn await_focus(
+        &mut self,
+        capture: VisualCapture,
+        choice: dictation::Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let limit = cx.background_executor().timer(Duration::from_secs(2));
+        let timeout = cx.spawn_in(window, async move |this, cx| {
+            limit.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.opening.is_some() {
+                    this.revoke(window, cx);
+                }
+            });
+        });
+        self.opening = Some(Opening {
+            capture,
+            choice,
+            focus,
+            _timeout: timeout,
+        });
+    }
+
+    // AppKit can make the panel key before GPUI has received either
+    // notification. Never reselect the shortcut at notification time.
+    pub(super) fn present_when_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active()
+            && window.is_visible()
+            && let Some(opening) = self.opening.take()
+        {
+            if opening.capture.active() {
+                self.mount_dictation(opening.choice, window, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+}

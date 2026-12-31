@@ -3,7 +3,7 @@
 
 use super::{
     ChooserEvent, DictationHost, Live, Purpose, Scope, VisualChooser, VisualContextRequests,
-    VisualSession,
+    VisualPicker, VisualSession,
 };
 use crate::state::AppState;
 use broscribe_platform::WindowInspector;
@@ -18,7 +18,7 @@ pub enum DictationSurface {
     EditorWithIndicator,
 }
 
-fn permitted(state: &AppState, cx: &App) -> bool {
+pub(super) fn permitted(state: &AppState, cx: &App) -> bool {
     state.data_dir_watched()
         && state.settings_library_mismatch().is_none()
         && state.config().visual_context.dictation
@@ -27,15 +27,25 @@ fn permitted(state: &AppState, cx: &App) -> bool {
             .is_some_and(|controller| controller.read(cx).visual_access())
 }
 
-struct Editor<F> {
+type Observe = Rc<dyn Fn(&Scope, &Window, &App) -> DictationSurface>;
+
+pub(super) struct Choice {
+    state: WeakEntity<AppState>,
+    pub(super) escape: Option<Entity<()>>,
+    picker: Task<Option<VisualPicker>>,
+    inspector: Box<dyn WindowInspector>,
+    observe: Observe,
+}
+
+struct Editor {
     state: WeakEntity<AppState>,
     _escape: Option<Entity<()>>,
     scope: Scope,
     requests: VisualContextRequests,
-    observe: Rc<F>,
+    observe: Observe,
 }
 
-impl<F: Fn(&Scope, &Window, &App) -> DictationSurface> DictationHost for Editor<F> {
+impl DictationHost for Editor {
     fn live(&self, window: &Window, cx: &App) -> Option<Live<'_>> {
         let state = self.state.upgrade()?;
         let state = state.read(cx);
@@ -83,24 +93,24 @@ impl VisualSession {
         if !window.is_window_active() || !window.is_visible() {
             return;
         }
-        // Pin the capture now, before the first await. A later shortcut
-        // cannot inherit this click, even in the same editor.
-        let mut escape = state
-            .read(cx)
-            .dictation()
-            .cloned()
-            .and_then(|ctl| ctl.update(cx, |ctl, cx| ctl.visual_prompt(cx)));
-        let picker = state.update(cx, |state, cx| {
-            if permitted(state, cx) {
-                state.visual_picker(Purpose::Dictation, cx)
-            } else {
-                state.visual_policy.revoke();
-                Task::ready(None)
-            }
-        });
+        let choice = Choice::pin(state, inspector, observe, cx);
+        self.mount_dictation(choice, window, cx);
+    }
+
+    pub(super) fn mount_dictation(
+        &mut self,
+        choice: Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Choice {
+            state,
+            mut escape,
+            picker,
+            inspector,
+            observe,
+        } = choice;
         let chooser = cx.new(|cx| VisualChooser::dictation(picker, inspector, window, cx));
-        let state = state.downgrade();
-        let observe = Rc::new(observe);
         let events = cx.subscribe_in(&chooser, window, move |this, source, event, window, cx| {
             if !this
                 .chooser
@@ -124,5 +134,37 @@ impl VisualSession {
         });
         self.chooser = Some((chooser, events));
         cx.notify();
+    }
+}
+
+impl Choice {
+    pub(super) fn pin(
+        state: &Entity<AppState>,
+        inspector: Box<dyn WindowInspector>,
+        observe: impl Fn(&Scope, &Window, &App) -> DictationSurface + 'static,
+        cx: &mut App,
+    ) -> Self {
+        // Pin the capture now, before the first await. A later shortcut
+        // cannot inherit this click, even in the same editor.
+        let escape = state
+            .read(cx)
+            .dictation()
+            .cloned()
+            .and_then(|ctl| ctl.update(cx, |ctl, cx| ctl.visual_prompt(cx)));
+        let picker = state.update(cx, |state, cx| {
+            if permitted(state, cx) {
+                state.visual_picker(Purpose::Dictation, cx)
+            } else {
+                state.visual_policy.revoke();
+                Task::ready(None)
+            }
+        });
+        Self {
+            state: state.downgrade(),
+            escape,
+            picker,
+            inspector,
+            observe: Rc::new(observe),
+        }
     }
 }

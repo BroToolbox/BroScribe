@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_support::fake_target;
 use crate::ui::kit::{self, dialog_gate, focus_harness};
-use crate::visual_session::{DictationSurface, VisualSession};
+use crate::visual_session::{DictationPanel, DictationSurface, VisualSession};
 use broscribe_platform::{
     WindowInspector,
     fakes::{FakeDesktopInterruptions, FakeLocalTextReader},
@@ -82,20 +82,28 @@ fn review(visual: &mut VisualTestContext) {
     assert!(labels(visual).contains("Allow access"));
 }
 
-#[gpui::test]
-fn dictation_preview_reads_once_after_shortcut_selection_and_consent(cx: &mut TestAppContext) {
+type ActiveCapture = Arc<Mutex<Option<DictationId>>>;
+
+fn listening(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    desktop: FakeDesktopInterruptions,
+) -> (Entity<AppState>, DictationFakes, ActiveCapture) {
     cx.executor().allow_parking();
-    let dir = tempfile::tempdir().unwrap();
     let active = Arc::new(Mutex::new(None));
-    let desktop = FakeDesktopInterruptions::default();
-    let (state, fakes) = visual_setup(cx, dir.path(), active.clone(), desktop.clone());
+    let (state, fakes) = visual_setup(cx, dir, active.clone(), desktop);
     fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Allowed;
+    begin(&fakes, &active, cx);
+    (state, fakes, active)
+}
+
+fn begin(fakes: &DictationFakes, active: &Mutex<Option<DictationId>>, cx: &mut TestAppContext) {
     assert!(fakes.monitor.emit(HotkeyAction::Toggle));
     cx.run_until_parked();
-    let id = started(&fakes, cx);
+    let id = started(fakes, cx);
     *active.lock().unwrap() = Some(id.clone());
     send(
-        &fakes,
+        fakes,
         LinkEvent::Dictation(DictationEvent::Level {
             dictation_id: id,
             level: 0.8,
@@ -107,6 +115,9 @@ fn dictation_preview_reads_once_after_shortcut_selection_and_consent(cx: &mut Te
         }),
         cx,
     );
+}
+
+fn counting_reader(readable: bool) -> (ContextReader, Arc<AtomicUsize>) {
     let count = Arc::new(AtomicUsize::new(0));
     let reads = count.clone();
     let reader = ContextReader::new(FakeLocalTextReader {
@@ -122,10 +133,19 @@ fn dictation_preview_reads_once_after_shortcut_selection_and_consent(cx: &mut Te
         read: move |request: &Request, method: Method| {
             assert!(method == Method::Accessibility && !request.scope().allow_local_ocr);
             reads.fetch_add(1, Ordering::SeqCst);
-            Some("Use BroScribe with the API".into())
+            readable.then(|| "Use BroScribe with the API".into())
         },
     })
     .unwrap();
+    (reader, count)
+}
+
+#[gpui::test]
+fn dictation_preview_reads_once_after_shortcut_selection_and_consent(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = FakeDesktopInterruptions::default();
+    let (state, fakes, _) = listening(cx, dir.path(), desktop.clone());
+    let (reader, count) = counting_reader(true);
     let (view, visual) = focus_harness::root_window(cx, 540., 500., |window, cx| {
         cx.new(|cx| VisualSession::new(reader, window, cx))
     });
@@ -202,17 +222,7 @@ fn dictation_preview_reads_once_after_shortcut_selection_and_consent(cx: &mut Te
     review(visual);
     assert_eq!(count.load(Ordering::SeqCst), 0);
     dialog_gate::click(visual, "visual-change", Role::Button);
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        visual.run_until_parked();
-        let frame = labels(visual);
-        assert!(!frame.contains("Use BroScribe"));
-        if frame.contains("Terms from the selection · BroScribe · API") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "missing spelling preview");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_for_terms(visual);
     assert!(!fakes.monitor.emit(HotkeyAction::Cancel));
     // The controller sees permission disappear and return before the next
     // frame. The original shortcut must not regain access.
@@ -235,4 +245,141 @@ fn dictation_preview_reads_once_after_shortcut_selection_and_consent(cx: &mut Te
     assert!(fakes.monitor.emit(HotkeyAction::Cancel));
     visual.run_until_parked();
     assert_eq!(phase(&fakes, visual), None);
+}
+
+#[gpui::test]
+fn popup_waits_for_focus_and_returns_escape_without_stopping_the_mic(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes, _) = listening(cx, dir.path(), Default::default());
+    cx.update(crate::ui::theme::init);
+    let (reader, count) = counting_reader(true);
+    let panel = DictationPanel::new(&state, reader);
+    let open = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            panel.open(
+                Box::new(Notes),
+                |_, _, _| DictationSurface::EditorWithIndicator,
+                cx,
+            )
+        })
+    };
+    let first = open(cx).unwrap();
+    cx.run_until_parked();
+    assert!(open(cx).is_none());
+    assert!(!fakes.monitor.emit(HotkeyAction::Cancel));
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert!(!cx.windows().contains(&first));
+    assert_eq!(
+        fakes.monitor.calls().last(),
+        Some(&HotkeyCall::CancelActive(true))
+    );
+
+    let second = open(cx).unwrap();
+    assert_ne!(first, second);
+    let _visual = review_popup(second, cx);
+    cx.simulate_keystrokes(second, "escape");
+    assert!(!cx.windows().contains(&second));
+    assert_eq!(phase(&fakes, cx), Some(Phase::Listening));
+
+    let third = open(cx).unwrap();
+    assert!(fakes.monitor.emit(HotkeyAction::Toggle));
+    cx.run_until_parked();
+    assert!(!cx.windows().contains(&third));
+    assert!(open(cx).is_none());
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+}
+
+fn wait_for_terms(visual: &mut VisualTestContext) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        visual.run_until_parked();
+        let frame = labels(visual);
+        assert!(!frame.contains("Use BroScribe"));
+        if frame.contains("Terms from the selection · BroScribe · API") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing spelling preview");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn review_popup(handle: gpui::AnyWindowHandle, cx: &mut TestAppContext) -> VisualTestContext {
+    let mut visual = VisualTestContext::from_window(handle, cx);
+    focus_harness::resize(&mut visual, 540., 500.);
+    visual.update(|window, _| {
+        window.activate_a11y_for_tests();
+        window.activate_window();
+    });
+    visual.run_until_parked();
+    dialog_gate::draw(&mut visual);
+    review(&mut visual);
+
+    visual
+}
+
+enum EndPreview {
+    Escape,
+    LostEditor,
+    FailedRead,
+}
+
+#[gpui::test]
+fn popup_closes_after_one_authorized_preview(cx: &mut TestAppContext) {
+    check_dismissal(cx, EndPreview::Escape);
+}
+
+#[gpui::test]
+fn popup_closes_on_editor_loss_during_draw(cx: &mut TestAppContext) {
+    check_dismissal(cx, EndPreview::LostEditor);
+}
+
+#[gpui::test]
+fn popup_closes_on_failed_read_during_draw(cx: &mut TestAppContext) {
+    check_dismissal(cx, EndPreview::FailedRead);
+}
+
+fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes, active) = listening(cx, dir.path(), Default::default());
+    cx.update(crate::ui::theme::init);
+    let (reader, count) = counting_reader(!matches!(end, EndPreview::FailedRead));
+    let panel = DictationPanel::new(&state, reader);
+    let surface = Rc::new(Cell::new(DictationSurface::EditorWithIndicator));
+    let open = |cx: &mut TestAppContext| {
+        let surface = surface.clone();
+        cx.update(|cx| panel.open(Box::new(Notes), move |_, _, _| surface.get(), cx))
+    };
+    let handle = open(cx).unwrap();
+    let mut visual = review_popup(handle, cx);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let allow = dialog_gate::center(&mut visual, "visual-change", Role::Button);
+    visual.simulate_click(allow, gpui::Modifiers::none());
+    if !matches!(end, EndPreview::FailedRead) {
+        wait_for_terms(&mut visual);
+        if matches!(end, EndPreview::Escape) {
+            cx.simulate_keystrokes(handle, "escape");
+        } else {
+            surface.set(DictationSurface::Unavailable);
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while cx.windows().contains(&handle) {
+        cx.run_until_parked();
+        assert!(Instant::now() < deadline, "empty popup retained keyboard");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(open(cx).is_none());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(phase(&fakes, cx), Some(Phase::Listening));
+    assert!(fakes.monitor.emit(HotkeyAction::Cancel));
+    cx.run_until_parked();
+    begin(&fakes, &active, cx);
+    surface.set(DictationSurface::EditorWithIndicator);
+    let fresh = open(cx).unwrap();
+    let _visual = review_popup(fresh, cx);
+    cx.simulate_keystrokes(fresh, "escape");
+    assert!(!cx.windows().contains(&fresh));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }
