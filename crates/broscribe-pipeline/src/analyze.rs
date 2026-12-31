@@ -1585,3 +1585,7 @@ mod bounded_embedding_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "incremental/replay.rs"]
+mod replay;
