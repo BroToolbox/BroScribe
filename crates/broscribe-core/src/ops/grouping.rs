@@ -46,8 +46,9 @@ pub fn group_of(meeting: &Meeting, id: SpeakerId) -> Option<&SpeakerGroup> {
 }
 
 /// Whether `id` is a grouped member (shown as another speaker). Members are
-/// frozen: automatic identity producers leave their assignment, suggestion,
-/// rejections and samples exactly as they are.
+/// frozen: automatic identity producers leave their assignment, suggestion
+/// and rejections intact. A group dispute also withdraws reader and
+/// weak automatic samples from the members' speech.
 pub fn is_grouped_member(meeting: &Meeting, id: SpeakerId) -> bool {
     meeting
         .speaker_groups
@@ -789,7 +790,7 @@ pub fn group_speakers(
     meeting.speaker_groups.sort_by_key(|g| g.kept);
     meeting.not_same = not_same;
     check_overlay(&meeting, Some(&proven)).map_err(Error::Internal)?;
-    let mut renamed = resolve_kept_against_members(&lib, &mut meeting, model, thresholds)?;
+    let (mut renamed, _) = resolve_kept_against_members(&lib, &mut meeting, model, thresholds)?;
     tx.begin_transcript_merge(meeting_id)?;
     let result = (|| -> Result<GroupOutcome> {
         let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
@@ -805,6 +806,12 @@ pub fn group_speakers(
             model,
             &TranscriptRevision::capture(&meeting)?,
         )?;
+        if meeting
+            .speaker(group.kept)
+            .is_some_and(Speaker::has_caption_dispute)
+        {
+            super::withdraw_disputed_samples(tx, &meeting, &lib.list_people()?)?;
+        }
         super::sync_weak_samples(tx, &meeting, &renamed)?;
         let followup_warnings = super::publish_and_index(tx, index, &mut meeting)?;
         Ok(GroupOutcome {
@@ -1212,7 +1219,7 @@ fn auto_group_meeting_inner(
     let change = apply_auto_groups(&mut meeting, model, thresholds, &proven)?;
     out.groups_added = change.groups_added;
     out.speakers_after = count_shown(&meeting);
-    let renamed = resolve_kept_against_members(&lib, &mut meeting, model, thresholds)?;
+    let (renamed, _) = resolve_kept_against_members(&lib, &mut meeting, model, thresholds)?;
     let changed = meeting.speaker_groups != before.0
         || meeting.speakers != before.1
         || meeting.review_notes != before.2
@@ -1244,7 +1251,8 @@ fn auto_group_meeting_inner(
         // the persisted file keeps all word timestamps intact.
         let mut full = lib.load_meeting_at(&dir)?;
         let _ = apply_auto_groups(&mut full, model, thresholds, &proven)?;
-        let mut renamed = resolve_kept_against_members(&lib, &mut full, model, thresholds)?;
+        let (mut renamed, recheck) =
+            resolve_kept_against_members(&lib, &mut full, model, thresholds)?;
         tx.begin_transcript_merge(&full.id)?;
         let result = (|| {
             let _ = super::live_speaker::line_evidence_changed(tx, &mut full)?;
@@ -1261,6 +1269,9 @@ fn auto_group_meeting_inner(
             // render or SQLite index failure still leaves the committed meeting
             // and cleaned weak samples aligned and receives follow-up.
             let revision = TranscriptRevision::capture(&full)?;
+            if recheck {
+                crate::learning::request_for_publication(tx, model, &revision)?;
+            }
             super::sync_weak_samples(tx, &full, &renamed)?;
             let mut follow_up_err = tx.publish_meeting_edit(&full)?;
             *committed_out = Some((out.clone(), revision.clone()));
@@ -1304,11 +1315,12 @@ fn resolve_kept_against_members(
     meeting: &mut Meeting,
     model: &str,
     thresholds: Option<&Thresholds>,
-) -> Result<Vec<super::SpeakerChange>> {
+) -> Result<(Vec<super::SpeakerChange>, bool)> {
     if !has_rejected_kept(meeting) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let people = super::load_person_samples(lib, model)?;
     let roster = meeting.roster_person_ids(lib.invitees_for_suggestions());
-    super::resolve_rejected_kept(meeting, model, &people, thresholds, Some(&roster))
+    let pending = super::has_saved_captions(lib, &meeting.id)?;
+    super::resolve_rejected_kept(meeting, model, &people, thresholds, Some(&roster), pending)
 }

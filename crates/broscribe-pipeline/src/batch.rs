@@ -2668,6 +2668,7 @@ impl Run<'_, '_> {
                         &self.model,
                         thresholds.as_ref(),
                         Some(&mut people_cache),
+                        self.env.config.readers.speaker_activity_mode(),
                     )?;
                     let publication =
                         crate::vectors::indexed_publication(tx, &index, &hints.meeting_id)?;

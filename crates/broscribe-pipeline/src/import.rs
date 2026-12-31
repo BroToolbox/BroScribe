@@ -1196,7 +1196,14 @@ fn resume_import(
                 // The journal proves this move already finished identity and sample work.
                 index.upsert_meeting(tx, &current)?;
             } else {
-                finish_meeting(tx, &mut index, id, &model, thresholds.as_ref())?;
+                finish_meeting(
+                    tx,
+                    &mut index,
+                    id,
+                    &model,
+                    thresholds.as_ref(),
+                    env.config.readers.speaker_activity_mode(),
+                )?;
             }
             let publication = crate::vectors::indexed_publication(tx, &index, id)?;
             // A recovery that found an already-final transcript can repair the
@@ -1361,7 +1368,14 @@ fn run_import(
         tx.save_meeting(&meeting)?;
         crate::batch::failpoint(crate::batch::FailPoint::ImportAfterSave)?;
         let mut index = Index::open(tx.root())?;
-        finish_meeting(tx, &mut index, &id, &model, thresholds.as_ref())?;
+        finish_meeting(
+            tx,
+            &mut index,
+            &id,
+            &model,
+            thresholds.as_ref(),
+            env.config.readers.speaker_activity_mode(),
+        )?;
         let publication = crate::vectors::indexed_publication(tx, &index, &id)?;
         if let Some(j) = journal.as_mut() {
             j.state = MoveState::Committed;

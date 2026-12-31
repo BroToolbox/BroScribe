@@ -2434,6 +2434,38 @@ pub(super) struct SpeechSampleOwner {
     pub conflicting_lines: Vec<(f64, f64)>,
 }
 
+/// A damaged profile must not prevent an explicit speech edit elsewhere.
+/// Refuse the edit when it could change a known owner's samples.
+pub(super) fn samples_for_edit(
+    lib: &Library,
+    meeting: &Meeting,
+    ids: &BTreeSet<SpeakerId>,
+    person: &PersonId,
+) -> Result<Option<schema::Voiceprints>> {
+    match lib.load_voiceprints(person) {
+        Ok(prints) => Ok(Some(prints)),
+        Err(error)
+            if ids.iter().filter_map(|&id| meeting.speaker(id)).any(|sp| {
+                sp.named_person() == Some(person)
+                    || sp
+                        .suggestion
+                        .as_ref()
+                        .is_some_and(|s| &s.person_id == person)
+                    || sp.rejected_person_ids.contains(person)
+            }) =>
+        {
+            Err(error)
+        }
+        Err(error) => {
+            tracing::warn!(
+                code = error.code(),
+                "could not inspect a voice profile with no known link to the affected speakers"
+            );
+            Ok(None)
+        }
+    }
+}
+
 /// Reader agreement can confirm samples across meetings. They survive a
 /// later loss of the automatic name, so the speaker label alone cannot
 /// tell us which profiles to capture and update when speech changes hands.
@@ -2461,27 +2493,8 @@ pub(super) fn speech_sample_owners(
         }
     }
     for person in lib.list_people()? {
-        let prints = match lib.load_voiceprints(&person.id) {
-            Ok(prints) => prints,
-            // Named owners and known corrections are checked separately.
-            // A broken profile elsewhere must not make all speech uneditable.
-            Err(error)
-                if !ids.iter().filter_map(|&id| before.speaker(id)).any(|sp| {
-                    sp.named_person() == Some(&person.id)
-                        || sp
-                            .suggestion
-                            .as_ref()
-                            .is_some_and(|s| s.person_id == person.id)
-                        || sp.rejected_person_ids.contains(&person.id)
-                }) =>
-            {
-                tracing::warn!(
-                    code = error.code(),
-                    "could not inspect a voice profile with no known link to the affected speakers"
-                );
-                continue;
-            }
-            Err(error) => return Err(error),
+        let Some(prints) = samples_for_edit(lib, before, &ids, &person.id)? else {
+            continue;
         };
         for sample in prints.embeddings.iter().filter(|p| {
             p.source.meeting_id.as_ref() == Some(&before.id)
@@ -3272,7 +3285,10 @@ pub(super) fn centroid_is_contaminated(
     c.ranges.is_empty() || ranges_overlap_any(c.ranges.iter().copied(), removed_spans)
 }
 
-fn ranges_overlap_any(ranges: impl Iterator<Item = [f32; 2]>, cut: &[(f64, f64)]) -> bool {
+pub(super) fn ranges_overlap_any(
+    ranges: impl Iterator<Item = [f32; 2]>,
+    cut: &[(f64, f64)],
+) -> bool {
     let eps = live_identity::ROUNDING_S;
     ranges.into_iter().any(|[a, b]| {
         let (a, b) = (f64::from(a), f64::from(b));

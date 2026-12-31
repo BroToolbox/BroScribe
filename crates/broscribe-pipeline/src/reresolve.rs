@@ -295,6 +295,26 @@ pub(crate) struct Evidence {
     own_weak_added: BTreeSet<ops::WeakAutoKey>,
 }
 
+// The preview and publication both exclude automatic samples this run
+// added, even if a dispute forces a reload after several meetings.
+fn remember_additions(
+    meeting: &Meeting,
+    model: &str,
+    people: &ops::PeopleSamples,
+    added: &mut BTreeSet<ops::WeakAutoKey>,
+) {
+    for speaker in ops::effective_speakers(meeting) {
+        if speaker.assignment == Assignment::Auto
+            && let Some(person) = &speaker.person_id
+            && speaker.centroid.as_ref().is_some_and(|c| c.model == model)
+            && let Some(key) = ops::weak_auto_key(meeting, speaker.id)
+            && !people.has_weak_auto(person, &key)
+        {
+            added.insert(key);
+        }
+    }
+}
+
 impl Evidence {
     /// The samples of `model` as stored now.
     pub(crate) fn load(lib: &Library, model: &str) -> Result<Self> {
@@ -336,27 +356,29 @@ impl Evidence {
     /// (automatic names never teach the rest of the run, including after a
     /// later reload or profile merge).
     pub(crate) fn own_write(&mut self, lib: &Library, written: &MeetingId) -> Result<()> {
+        let mut disputed = false;
         match lib.load_meeting_without_words(written) {
             Ok(meeting) => {
-                for speaker in ops::effective_speakers(&meeting) {
-                    if speaker.assignment == Assignment::Auto
-                        && let Some(person) = &speaker.person_id
-                        && speaker
-                            .centroid
-                            .as_ref()
-                            .is_some_and(|c| c.model == self.model)
-                        && let Some(key) = ops::weak_auto_key(&meeting, speaker.id)
-                        && !self.tracked.samples.has_weak_auto(person, &key)
-                    {
-                        self.own_weak_added.insert(key);
-                    }
-                }
+                remember_additions(
+                    &meeting,
+                    &self.model,
+                    &self.tracked.samples,
+                    &mut self.own_weak_added,
+                );
+                disputed = ops::effective_speakers(&meeting).any(|s| s.has_caption_dispute());
             }
             Err(Error::NotFound(_)) => {}
             Err(error) => return Err(error),
         }
         self.expected = evidence_fingerprint(lib)?;
-        self.tracked.refresh_reader_source(lib, written);
+        // A dispute can also withdraw a weak automatic sample from a
+        // meeting without a reader-source stamp. Reload before the next
+        // batch, still excluding this sweep's own additions.
+        if disputed {
+            self.tracked.cacheable = false;
+        } else {
+            self.tracked.refresh_reader_source(lib, written);
+        }
         Ok(())
     }
 }
@@ -393,9 +415,17 @@ fn plan_meeting(
     let mut meeting = base.clone();
     crate::live_identity::recheck_meeting(lib, &mut meeting)?;
     let states = caption_replay::speaker_states(&meeting);
-    crate::finish::resolve_identities(&mut meeting, model, people, thresholds, invitees)?;
+    let check_captions = broscribe_core::cleanup::present_or_unknown(&dir.join("captions.jsonl"));
+    crate::finish::resolve_identities(
+        &mut meeting,
+        model,
+        people,
+        thresholds,
+        invitees,
+        check_captions,
+    )?;
     let mut captions = CaptionWrites::default();
-    if broscribe_core::cleanup::present_or_unknown(&dir.join("captions.jsonl")) {
+    if check_captions {
         let mut stored;
         let known = if let Some(people) = caption_people {
             people
@@ -415,26 +445,28 @@ fn plan_meeting(
         )?;
         *kept_captions = replay.kept;
     }
-    let proven = ops::caption_proven_with(&meeting, |pid| {
+    let mut load = |pid: &PersonId| {
         if let Some(cached) = vp_cache.get(pid) {
             return Ok(cached.clone());
         }
         let loaded = lib.load_voiceprints(pid)?;
         vp_cache.insert(pid.clone(), loaded.clone());
         Ok(loaded)
-    })?;
+    };
+    let proven = ops::caption_proven_with(&meeting, &mut load)?;
     if !ops::reconcile_auto_groups(&mut meeting, &proven).is_empty() {
         meeting.set_generated_stale();
     }
     ops::guard_automatic_names(&mut meeting);
-    ops::reconcile_live_speakers(lib, &mut meeting, live)?;
+    ops::reconcile_live_speakers_with(lib, &mut meeting, live, load)?;
     // Do not rewrite pre-upgrade meetings solely to backfill `auto_source`
     // when a speaker kept the exact same assignment and person. Preserve
-    // fresh activity evidence even then: weak-sample repair needs to know
-    // it must not enroll the full centroid.
+    // fresh activity evidence for weak-sample repair and voice provenance
+    // for a newly disputed suggestion, even if its score stayed the same.
     for speaker in &mut meeting.speakers {
         if let Some(prev) = base.speaker(speaker.id)
             && prev.auto_source.is_none()
+            && !speaker.has_caption_hold()
             && speaker.auto_source != Some(broscribe_core::schema::AutoNameSource::UiActivity)
             && prev.assignment == speaker.assignment
             && prev.person_id == speaker.person_id
@@ -635,7 +667,7 @@ pub(crate) fn visit(
 
 /// Writes `plan` in the write that planned it: the people and samples
 /// caption replay creates, the meeting and its index rows, and its weak
-/// samples ([`ops::sync_weak_samples`]); a refresh of its search vectors is
+/// samples ([`ops::sync_rechecked_samples`]); a refresh of its search vectors is
 /// queued when its windows changed. Every step is idempotent, so a retry
 /// after a crash repairs what the crash left out.
 pub(crate) fn publish(
@@ -647,8 +679,11 @@ pub(crate) fn publish(
     if let Some(confirmation) = search_confirmation {
         tx.bind_learning_search(confirmation);
     }
-    if plan.captions != CaptionWrites::default() {
+    if plan.captions != CaptionWrites::default()
+        || ops::effective_speakers(&plan.meeting).any(|s| s.has_caption_dispute())
+    {
         let mut people = tx.library().list_people()?;
+        ops::withdraw_disputed_samples_strict(tx, &plan.meeting, &people)?;
         people.extend(
             plan.captions
                 .created
@@ -676,7 +711,7 @@ pub(crate) fn publish(
         tx.save_meeting(&meeting)?;
         index.upsert_meeting(tx, &meeting)?;
     }
-    ops::sync_weak_samples(tx, &meeting, &plan.changes)
+    ops::sync_rechecked_samples(tx, &meeting, &plan.changes)
 }
 
 /// What [`repair_publication`] found.
@@ -750,7 +785,7 @@ pub(crate) fn repair_publication(
     tx.bind_learning_search(approval);
     broscribe_core::queue::request_vectors_for_publication(tx, &revision, Some(approval))?;
     index.upsert_meeting(tx, &meeting)?;
-    ops::sync_weak_samples(tx, &meeting, &applied)?;
+    ops::sync_rechecked_samples(tx, &meeting, &applied)?;
     // A legacy Search checkpoint cannot authorize retention for the
     // current speaker assignments. Carry the original revision forward.
     let retained = target
@@ -839,8 +874,8 @@ fn repair_interrupted(tx: &mut WriteTx<'_>) -> Result<Option<MeetingPlan>> {
 /// ([`Queue::active_jobs_readonly`]): what `identity re-resolve
 /// --dry-run` shows. Meetings a job works on are listed as `skipped_busy`;
 /// meetings with nothing to change are left out. Every meeting is planned
-/// against the saved samples and a catalog that includes the people
-/// earlier plans would create. Planned in meeting ID order, as
+/// against the saved samples minus earlier dispute withdrawals and a catalog
+/// that includes the people earlier plans would create. Planned in meeting ID order, as
 /// [`re_resolve`] runs them.
 pub fn plan(
     lib: &Library,
@@ -874,11 +909,12 @@ fn plan_meetings(
     activity_mode: UiSpeakerNaming,
     kept_unchanged: &mut Vec<PathBuf>,
 ) -> Result<Vec<MeetingPlan>> {
-    let people = ops::load_person_samples_strict(lib, model)?;
+    let (mut samples, mut people) = ops::SamplePreview::load(lib, model)?;
     let mut caption_people = lib.list_people()?;
     let active_jobs = Queue::active_jobs_readonly(lib.root())?;
     let invitees = lib.invitees_for_suggestions();
     let mut vp_cache = HashMap::new();
+    let mut own_weak_added = BTreeSet::new();
     let mut bindings = CaptionBindings::new();
     let mut out = Vec::new();
     for home in lib.meeting_homes(Library::load_meeting_without_words_at)? {
@@ -940,6 +976,13 @@ fn plan_meetings(
             }
         };
         if let Some(p) = planned {
+            remember_additions(&p.meeting, model, &people, &mut own_weak_added);
+            if let Some(mut updated) =
+                samples.apply(lib, model, &p.base, &p.meeting, &p.changes, &mut vp_cache)?
+            {
+                updated.exclude_weak_auto_samples(&own_weak_added);
+                people = updated;
+            }
             let mut shown = p.summary();
             shown.approval = Some(p.approval(&bindings)?);
             bind_created_people(
@@ -3358,6 +3401,7 @@ mod tests {
                     "fake",
                     Some(&thresholds),
                     Some(&mut cache),
+                    broscribe_core::config::UiSpeakerNaming::Off,
                 )
             })
             .unwrap();
@@ -3629,6 +3673,144 @@ mod tests {
         pool.exclude_weak_auto_samples(&[key].into());
         ops::resolve_meeting(&mut t2, "fake", &pool, Some(thresholds), None).unwrap();
         t2.speakers[0].assignment
+    }
+
+    #[test]
+    fn degraded_preview_sees_the_first_meetings_withdrawn_sample() {
+        use broscribe_core::schema::{AutoNameSource, Strength};
+        let fx = Fixture::new();
+        let lib = &fx.lib;
+        let voice = Person::new(lib.new_person_id(), "Pat Example");
+        let damaged = Person::new(lib.new_person_id(), "Other Example");
+        let mut first = make_target("m-000001", "2026-01-01T10:00:00Z", &[1., 0.]);
+        let last = make_target("m-000002", "2026-01-02T10:00:00Z", &[1., 0.]);
+        let speaker = &mut first.speakers[0];
+        speaker.assignment = Assignment::Auto;
+        speaker.auto_source = Some(AutoNameSource::Voice);
+        speaker.person_id = Some(voice.id.clone());
+        let mut weak = enrollment("vp-weak", "fake");
+        weak.strength = Strength::Weak;
+        weak.source.kind = VoiceprintKind::Auto;
+        weak.source.meeting_id = Some(first.id.clone());
+        weak.source.set_speaker(&first, first.speakers[0].id);
+        ops::with_index(lib, |tx, idx| {
+            for p in [&voice, &damaged] {
+                tx.save_person(p)?;
+                idx.upsert_person(tx, p)?;
+            }
+            for m in [&first, &last] {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+                idx.upsert_meeting(tx, m)?;
+            }
+            tx.upsert_voiceprints(&voice.id, vec![weak])
+        })
+        .unwrap();
+        std::fs::write(lib.person_dir(&damaged.id).join("person.md"), b"broken").unwrap();
+        let preview = plan(lib, "fake", Some(&voice_thresholds())).unwrap();
+        let actual = re_resolve(lib, "fake", Some(&voice_thresholds())).unwrap();
+        assert!(
+            lib.load_own_voiceprints(&voice.id)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+        assert_eq!(
+            lib.load_meeting(&last.id).unwrap().speakers[0].assignment,
+            Assignment::None
+        );
+        assert_eq!(changes(preview), changes(actual));
+    }
+
+    #[test]
+    fn preview_rechecks_member_samples_against_the_planned_group_after_a_dispute() {
+        use broscribe_core::schema::{
+            AutoNameSource, GroupOrigin, Segment, Speaker, SpeakerGroup, Strength, Suggestion,
+            encode_vector,
+        };
+
+        let fx = Fixture::new();
+        let lib = &fx.lib;
+        let sam = Person::new(lib.new_person_id(), "Sam Example");
+        let pat = Person::new(lib.new_person_id(), "Pat Example");
+        // The first meeting's kept voice will match Pat. The member's
+        // caption remains on file but can no longer teach Sam's voice.
+        let mut group = make_target("m-000001", "2026-01-01T10:00:00Z", &[0., 1.]);
+        let kept = group.speakers[0].id;
+        let member = SpeakerId::new(2).unwrap();
+        let mut speaker = Speaker::new(member, "system");
+        speaker.clean_speech = vec![[3., 5.]];
+        speaker.assignment = Assignment::Auto;
+        speaker.person_id = Some(sam.id.clone());
+        speaker.auto_source = Some(AutoNameSource::Captions);
+        group.speakers.push(speaker);
+        group
+            .segments
+            .push(Segment::new(0, "system", Some(kept), 0., 2., "First turn"));
+        group.segments.push(Segment::new(
+            1,
+            "system",
+            Some(member),
+            3.,
+            5.,
+            "Second turn",
+        ));
+        group
+            .speaker_groups
+            .push(SpeakerGroup::new(kept, [kept, member], GroupOrigin::User));
+        let mut caption = enrollment("vp-caption", "fake");
+        caption.strength = Strength::Weak;
+        caption.source.kind = VoiceprintKind::Captions;
+        caption.source.meeting_id = Some(group.id.clone());
+        caption.source.set_speaker(&group, member);
+        caption.source.start = 3.;
+        caption.source.end = 5.;
+        let mut voice = enrollment("vp-voice", "fake");
+        voice.vector_b64 = encode_vector(&[0., 1.]);
+        // A revised score on a held voice refreshes the pool before
+        // the last meeting, which matches only Sam's caption sample.
+        let mut held = make_target("m-000002", "2026-01-02T10:00:00Z", &[0., 1.]);
+        let s = &mut held.speakers[0];
+        s.assignment = Assignment::Suggested;
+        s.auto_source = Some(AutoNameSource::Voice);
+        s.suggestion = Some(Suggestion {
+            person_id: pat.id.clone(),
+            score: 0.87,
+        });
+        s.caption_review = Some(broscribe_core::schema::CaptionReview::Disputed);
+        let last = make_target("m-000003", "2026-01-03T10:00:00Z", &[1., 0.]);
+        ops::with_index(lib, |tx, index| {
+            for person in [&sam, &pat] {
+                tx.save_person(person)?;
+                index.upsert_person(tx, person)?;
+            }
+            for m in [&group, &held, &last] {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+                index.upsert_meeting(tx, m)?;
+            }
+            tx.upsert_voiceprints(&pat.id, vec![voice])?;
+            tx.upsert_voiceprints(&sam.id, vec![caption])
+        })
+        .unwrap();
+        let preview = plan(lib, "fake", Some(&voice_thresholds())).unwrap();
+        assert_eq!(
+            lib.load_meeting(&group.id).unwrap().speakers[0].assignment,
+            Assignment::None
+        );
+        let actual = re_resolve(lib, "fake", Some(&voice_thresholds())).unwrap();
+        assert!(actual.iter().any(|m| m.meeting_id == held.id));
+        assert_eq!(
+            lib.load_meeting(&group.id).unwrap().speakers[0].named_person(),
+            Some(&pat.id)
+        );
+        assert_eq!(lib.load_voiceprints(&sam.id).unwrap().embeddings.len(), 1);
+        assert!(
+            actual
+                .iter()
+                .all(|m| m.meeting_id != last.id || m.changes.is_empty())
+        );
+        assert_eq!(changes(preview), changes(actual));
     }
 
     #[test]

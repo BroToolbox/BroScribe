@@ -908,9 +908,9 @@ fn reprocess_published(
     let job_dir = lease.job_dir();
     let finished = loop {
         pass += 1;
-        let has_captions = crate::caption_replay::has_saved_captions(env.lib, meeting_id)?;
+        let has_captions = ops::has_saved_captions(env.lib, meeting_id)?;
         let me = multitrack::me_evidence(env, &inputs, &model, &[])?
-            .map(|evidence| evidence.excluding_line_samples_from(meeting_id));
+            .map(|evidence| evidence.for_meeting(meeting_id));
         let mut staged: Vec<Option<multitrack::StagedTrackPcm>> =
             (0..inputs.len()).map(|_| None).collect();
         let mut analysis = multitrack::analyze_sources_streaming(
@@ -993,7 +993,11 @@ fn reprocess_published(
                 return Err(me_evidence_changed("reprocessing"));
             }
             let old = read_current(tx)?;
-            ops::check_sample_owners(tx.library(), &old)?;
+            if has_captions {
+                ops::check_reprocess_owners(tx.library(), &old, &model)?;
+            } else {
+                ops::check_sample_owners(tx.library(), &old)?;
+            }
             let before = meeting_window_revision(&old);
             let plan = plan_publication(
                 &old,
@@ -1076,11 +1080,16 @@ fn reprocess_published(
             let checkpoint = cur.clone();
             let mut index = Index::open(tx.root())?;
             let people = ops::load_person_samples_with_meeting(tx.library(), &model, Some(&cur))?;
-            let finished =
-                finish_meeting_in_memory(tx, &mut cur, &model, thresholds.as_ref(), Some(&people))?;
+            let finished = finish_meeting_in_memory(
+                tx.library(),
+                &mut cur,
+                &model,
+                thresholds.as_ref(),
+                Some(&people),
+            )?;
             // Saved captions name speakers after resolution, as on recording,
             // aligned with this publish's groups folded.
-            let (_, _, replay) = crate::caption_replay::realign_in_memory(
+            let replay = crate::caption_replay::realign_in_memory(
                 tx,
                 &mut index,
                 &mut cur,
@@ -1089,6 +1098,16 @@ fn reprocess_published(
                 env.config.readers.speaker_activity_mode(),
             )?;
             let kept_captions = replay.kept;
+            // Only learn voice matches after caption disputes are settled.
+            // A later group rejection must see the resulting sample caps.
+            ops::sync_weak_samples(
+                tx,
+                &cur,
+                &crate::caption_replay::speaker_changes(
+                    &cur,
+                    crate::caption_replay::speaker_states(&checkpoint),
+                ),
+            )?;
             // Group after individual names so a caption-proven speaker
             // never ends up hidden under someone else.
             let mut done = cur;
@@ -1109,8 +1128,7 @@ fn reprocess_published(
                 )?;
                 crate::record::write_caption_names(tx, &mut index, &people, &writes)?;
             }
-            // Resolution and caption replay synced weak samples before the groups
-            // existed: a grouped member's own auto name must teach nothing.
+            // Remove the individual samples of speakers now hidden in a group.
             let members: Vec<SpeakerId> = done
                 .speaker_groups
                 .iter()
@@ -1119,6 +1137,7 @@ fn reprocess_published(
                 .collect();
             ops::drop_member_auto_samples(tx, &done, &members)?;
             // A kept speaker never stays named as someone a member rejected.
+            let mut recheck = false;
             if !done.speaker_groups.is_empty() {
                 let people = ops::load_person_samples_with_meeting(
                     tx.library(),
@@ -1126,12 +1145,13 @@ fn reprocess_published(
                     Some(&identity_before),
                 )?;
                 let roster = done.roster_person_ids(finished.invitees);
-                ops::resolve_rejected_kept(
+                (_, recheck) = ops::resolve_rejected_kept(
                     &mut done,
                     &model,
                     &people,
                     thresholds.as_ref(),
                     Some(&roster),
+                    has_captions,
                 )?;
             }
             ops::guard_automatic_names(&mut done);
@@ -1155,15 +1175,20 @@ fn reprocess_published(
                 stale |= ops::mark_generated_stale(&mut done);
             }
             done.updated_at = checkpoint.updated_at;
-            let revision = if done != checkpoint {
+            let publish = done != checkpoint;
+            let revision = if publish {
                 done.updated_at = broscribe_core::schema::now();
-                let revision = TranscriptRevision::capture(&done)?;
-                broscribe_core::queue::narrow_pending_vectors(tx, &revision, search_confirmation)?;
-                tx.save_meeting(&done)?;
-                revision
+                TranscriptRevision::capture(&done)?
             } else {
                 checkpoint_revision
             };
+            if recheck {
+                broscribe_core::learning::request_for_publication(tx, &model, &revision)?;
+            }
+            if publish {
+                broscribe_core::queue::narrow_pending_vectors(tx, &revision, search_confirmation)?;
+                tx.save_meeting(&done)?;
+            }
             index.upsert_meeting(tx, &done)?;
             let revision = committed_publication(&old, &done, revision)?;
             let counts = (
@@ -3285,6 +3310,42 @@ mod tests {
         );
     }
 
+    // The fixture uses identical audio for both clusters. To exercise
+    // caption publication without a competing automatic voice match,
+    // keep the grouping threshold but make voice matching suggest only.
+    fn grouping_with_voice_suggestions(fx: &mut Fixture) {
+        grouping(fx);
+        let model = fx.config.profile.speaker_embedding.clone();
+        let naming = broscribe_core::config::SpeakerNaming::custom(None, Some(70.), None).unwrap();
+        fx.config.set_speaker_naming(&model, naming).unwrap();
+    }
+
+    #[test]
+    fn caption_conflict_never_folds_the_disputed_turn_into_a_confirmed_voice() {
+        let mut fx = Fixture::new();
+        let (id, _, second) = split_import(&fx);
+        confirm(&fx, &id, second, "Ana Invented");
+        save_split_caption(&fx, &id, "synthetic-caption");
+        grouping(&mut fx);
+        reprocess(
+            &fx.env(),
+            &mut split_models(),
+            &id,
+            ReprocessOptions::default(),
+        )
+        .unwrap();
+        let m = fx.lib.load_meeting(&id).unwrap();
+        assert!(m.speaker_groups.is_empty());
+        assert!(fx.lib.find_person_by_name("Bob Example").unwrap().is_none());
+        let ana = fx.lib.find_person_by_name("Ana Invented").unwrap().unwrap();
+        let first = m.speaker(raw_at(&m, 7.0)).unwrap();
+        assert!(first.person_id.is_none());
+        assert_eq!(first.suggestion.as_ref().unwrap().person_id, ana.id);
+        let kept = m.speaker(raw_at(&m, 12.0)).unwrap();
+        assert_eq!(kept.assignment, Assignment::Confirmed);
+        assert_eq!(kept.person_id.as_ref(), Some(&ana.id));
+    }
+
     /// A fresh cluster the saved captions prove to be Bob, as similar as can
     /// be to the cluster confirmed as Ana, is not grouped after reprocessing.
     #[test]
@@ -3293,7 +3354,7 @@ mod tests {
         let (id, _, second) = split_import(&fx);
         confirm(&fx, &id, second, "Ana Invented");
         save_split_caption(&fx, &id, "synthetic-caption");
-        grouping(&mut fx);
+        grouping_with_voice_suggestions(&mut fx);
         reprocess(
             &fx.env(),
             &mut split_models(),
@@ -3848,7 +3909,8 @@ mod tests {
     }
 
     #[test]
-    fn mic_reprocess_cannot_name_me_from_the_same_meetings_line_sample() {
+    fn mic_reprocess_cannot_name_me_from_the_same_meetings_line_or_reader_samples() {
+        use broscribe_core::schema::VoiceprintKind;
         let mut fx = Fixture::new();
         let (id, me) = paired_meeting(
             &mut fx,
@@ -3860,7 +3922,7 @@ mod tests {
             .write(|tx| {
                 let mut prints = tx.library().load_voiceprints(&me)?;
                 let own = &mut prints.embeddings[0];
-                own.source.kind = broscribe_core::schema::VoiceprintKind::Confirmation;
+                own.source.kind = VoiceprintKind::Confirmation;
                 own.source.meeting_id = Some(id.clone());
                 own.source.line = Some(ops::SegmentFingerprint {
                     track: "t0".into(),
@@ -3872,6 +3934,13 @@ mod tests {
                 other.id = "other-meeting".into();
                 other.source.meeting_id = Some(MeetingId::random());
                 other.vector_b64 = broscribe_core::schema::encode_vector(&[0.0, 1.0]);
+                let mut promoted = own.clone();
+                promoted.source.line = None;
+                for kind in [VoiceprintKind::Captions, VoiceprintKind::UiActivity] {
+                    promoted.id = kind.as_str().into();
+                    promoted.source.kind = kind;
+                    prints.embeddings.push(promoted.clone());
+                }
                 prints.embeddings.push(other);
                 tx.save_voiceprints(&prints)
             })
@@ -4259,7 +4328,7 @@ mod tests {
         let initial_segments = fx.lib.load_meeting(&id).unwrap().segments.len();
         confirm(&fx, &id, second, "Ana Invented");
         save_split_caption(&fx, &id, "synthetic-caption");
-        grouping(&mut fx);
+        grouping_with_voice_suggestions(&mut fx);
 
         // 1 full load in `read_current` + 1 metadata-only `meeting_dir` in caption
         // replay + 2 `save_dir`s (checkpoint + conditional final save), 0 intermediate
@@ -4357,7 +4426,7 @@ mod tests {
         let (id, _, second) = split_import(&fx);
         confirm(&fx, &id, second, "Ana Invented");
         save_split_caption(&fx, &id, "synthetic-caption-blocked");
-        grouping(&mut fx);
+        grouping_with_voice_suggestions(&mut fx);
         fx.lib
             .write(|tx| broscribe_core::queue::request_vectors(tx, &id, None))
             .unwrap();
@@ -4655,6 +4724,15 @@ mod tests {
 
     #[test]
     fn evicted_weak_sample_at_max_weak_not_reused_for_grouped_speaker_resolution() {
+        grouped_reprocess_with_capped_samples(false);
+    }
+
+    #[test]
+    fn pending_captions_queue_recheck_after_group_reprocessing() {
+        grouped_reprocess_with_capped_samples(true);
+    }
+
+    fn grouped_reprocess_with_capped_samples(pending: bool) {
         use broscribe_core::identity::MAX_WEAK;
         use broscribe_core::schema::{
             Person, Strength, Voiceprint, VoiceprintKind, VoiceprintSource, Voiceprints,
@@ -4750,7 +4828,8 @@ mod tests {
             created_at: broscribe_core::schema::now(),
         });
 
-        // Person B has 1 confirmed sample (0.82 vs K) + MAX_WEAK (10) older weak samples
+        // Only the pending case has enough independent evidence after eviction.
+        // Person B has 1 confirmed sample + MAX_WEAK (10) older weak samples
         // (oldest scores 0.90 vs K, the remaining 9 score 0.62 vs K).
         let person_b = Person::new(fx.lib.new_person_id(), "Blair Example");
         let mut vps_b = Voiceprints::empty(person_b.id.clone());
@@ -4760,7 +4839,7 @@ mod tests {
             id: "vp-b-conf".into(),
             model: "synthetic-evict-weak".into(),
             dim: 4,
-            vector_b64: encode_vector(&vec_d(0.82)),
+            vector_b64: encode_vector(&vec_d(if pending { 0.89 } else { 0.82 })),
             strength: Strength::Confirmed,
             source: VoiceprintSource {
                 meeting_id: Some(fx.lib.new_meeting_id().unwrap()),
@@ -4809,6 +4888,10 @@ mod tests {
         })
         .unwrap();
 
+        if pending {
+            // A sidecar exists, but no caption will contest the replacement.
+            crate::caption_replay::tests::write_saved_captions(&fx, &id, String::new());
+        }
         // Enable auto-grouping and reprocess.
         fx.config
             .identity
@@ -4837,6 +4920,28 @@ mod tests {
         );
         let kept_id = published.speaker_groups[0].kept;
         let kept = published.speaker(kept_id).unwrap();
+        if pending {
+            assert_eq!(kept.assignment, Assignment::Suggested);
+            assert_eq!(kept.suggestion.as_ref().unwrap().person_id, person_b.id);
+            let model = &fx.config.profile.speaker_embedding;
+            let job = Queue::open(fx.lib.root())
+                .unwrap()
+                .get(&broscribe_core::learning::profile_job_id(&fx.lib, model))
+                .unwrap();
+            assert!(
+                broscribe_core::learning::ReidentifyInput::of(&job)
+                    .unwrap()
+                    .source_meetings
+                    .contains(&id)
+            );
+            crate::reresolve::re_resolve(&fx.lib, model, fx.config.identity.get(model)).unwrap();
+            let checked = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(
+                checked.speaker(kept_id).unwrap().named_person(),
+                Some(&person_b.id)
+            );
+            return;
+        }
         assert_eq!(
             kept.assignment,
             Assignment::None,
