@@ -11,7 +11,9 @@ mod document;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use broscribe_platform::visual_context::{DocumentArea, InspectDocument, Purpose, WindowCandidate};
+use broscribe_platform::visual_context::{
+    DocumentArea, DocumentInspection, Purpose, WindowCandidate,
+};
 use broscribe_platform::{AxRect, Result, WindowInfo, WindowInspector};
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
@@ -73,8 +75,17 @@ impl WindowInspector for MacWindowInspector {
             .collect())
     }
 
-    fn document_inspector(&self, purpose: Purpose) -> Option<InspectDocument> {
-        (purpose == Purpose::Meeting).then(document::inspector)
+    fn document_inspector(
+        &self,
+        purpose: Purpose,
+        row: &WindowCandidate,
+        interrupt: std::sync::Arc<dyn Fn() + Send + Sync>,
+        current: &dyn Fn() -> bool,
+    ) -> Option<DocumentInspection> {
+        if purpose != Purpose::Meeting {
+            return None;
+        }
+        autoreleasepool(|_| document::inspector(row, interrupt, current))
     }
 
     fn document_area_clear(&self, window: &WindowCandidate, area: DocumentArea) -> bool {

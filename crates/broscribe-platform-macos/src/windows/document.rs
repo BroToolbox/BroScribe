@@ -2,10 +2,13 @@
 //! mapping from a window element to its Core Graphics number. Require a
 //! single window on both sides and exact agreement about its frame.
 
+mod focus;
+
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use broscribe_platform::visual_context::{DocumentFingerprint, Target};
+use broscribe_platform::visual_context::{DocumentFingerprint, InspectDocument, Target};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 
 use super::*;
@@ -143,6 +146,7 @@ fn file_id(value: &CFType) -> Option<DocumentFingerprint> {
 struct Identity {
     geometry: Geometry,
     window: Element,
+    focus: Element,
     file: DocumentFingerprint,
 }
 
@@ -155,6 +159,7 @@ type Inspection = std::result::Result<Identity, Stop>;
 
 fn observe(
     row: &WindowCandidate,
+    launch: (u64, u64),
     current: &dyn Fn() -> bool,
     original: Option<&Identity>,
 ) -> Inspection {
@@ -172,12 +177,10 @@ fn observe(
             Ok(())
         }
     };
-    if row.pid == 0 || row.pid == std::process::id() || row.window_id == 0 {
-        return Err(Denied);
-    }
     check()?;
     let before = geometry(row).ok_or(Denied)?;
-    if original.is_some_and(|id| id.geometry != before) {
+    // The PID may have been reassigned during observer registration.
+    if before.launch != launch || original.is_some_and(|id| id.geometry != before) {
         return Err(Denied);
     }
     check()?;
@@ -197,6 +200,7 @@ fn observe(
     if standard_frame(&window) != Some(before.frame) {
         return Err(Denied);
     }
+    let focus = focus::element(&app, &key, row.pid, original.map(|id| &id.focus), &check)?;
     let document = || {
         let value = copy_attribute(&window, "AXDocument").ok()?;
         file_id(&value)
@@ -222,16 +226,34 @@ fn observe(
     if document().ok_or(Denied)? != file {
         return Err(Denied);
     }
+    focus::element(&app, &key, row.pid, Some(&focus), &check)?;
     check()?;
     Ok(Identity {
         geometry: before,
         window: key,
+        focus,
         file,
     })
 }
 
-pub(super) fn inspector() -> InspectDocument {
-    bind(|row, current, previous| autoreleasepool(|_| observe(row, current, previous)))
+pub(super) fn inspector(
+    row: &WindowCandidate,
+    interrupt: Arc<dyn Fn() + Send + Sync>,
+    current: &dyn Fn() -> bool,
+) -> Option<DocumentInspection> {
+    if !current() || row.pid == 0 || row.pid == std::process::id() || row.window_id == 0 {
+        return None;
+    }
+    let launch = geometry(row)?.launch;
+    let attach = focus::prepare(row.pid, interrupt, current)?;
+    let chosen = row.clone();
+    let inspect = bind(move |row, current, previous| {
+        if row != &chosen {
+            return Err(Stop::Denied);
+        }
+        autoreleasepool(|_| observe(row, launch, current, previous))
+    });
+    Some(DocumentInspection { inspect, attach })
 }
 
 fn bind(
@@ -307,9 +329,19 @@ mod tests {
         }
         assert!(fingerprint(&format!("file:///{}", "a".repeat(4090))).is_none());
         assert!(fingerprint("file:///Deck%20A.pdf").is_some());
+        let row = WindowCandidate {
+            pid: 123,
+            app_id: "Example.Slides".into(),
+            window_id: 7,
+        };
         assert!(
             MacWindowInspector
-                .document_inspector(Purpose::Dictation)
+                .document_inspector(
+                    Purpose::Dictation,
+                    &row,
+                    Arc::new(|| unreachable!()),
+                    &|| panic!("unsupported purpose")
+                )
                 .is_none()
         );
     }
@@ -334,6 +366,7 @@ mod tests {
                 scale: 2,
             },
             window: Element::from(crate::ax::application(123, AX_TIMEOUT).unwrap()),
+            focus: Element::from(crate::ax::application(123, AX_TIMEOUT).unwrap()),
             file: file_id(&CFString::from_str("file:///Deck.pdf")).unwrap(),
         }
     }
@@ -361,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_window_number_cannot_follow_a_different_file_or_display() {
+    fn a_reused_window_number_cannot_follow_a_different_file_focus_or_display() {
         let row = WindowCandidate {
             pid: 123,
             app_id: "Example.Slides".into(),
@@ -371,6 +404,8 @@ mod tests {
         other.file = file_id(&CFString::from_str("file:///Other.pdf")).unwrap();
         let mut replacement = sample();
         replacement.window = Element::from(crate::ax::application(124, AX_TIMEOUT).unwrap());
+        let mut refocused = sample();
+        refocused.focus = Element::from(crate::ax::application(124, AX_TIMEOUT).unwrap());
         let mut relaunched = sample();
         relaunched.geometry.launch.1 += 1;
         let mut moved = sample();
@@ -381,6 +416,7 @@ mod tests {
         for change in [
             Some(other),
             Some(replacement),
+            Some(refocused),
             Some(relaunched),
             Some(moved),
             Some(resized),

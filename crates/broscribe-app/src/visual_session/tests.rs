@@ -3,8 +3,8 @@ use crate::ui::kit::{dialog_gate, focus_harness};
 use broscribe_platform::{
     fakes::FakeLocalTextReader,
     visual_context::{
-        DocumentArea, InspectDocument, Method, Observation, Region, Request, Target,
-        WindowCandidate,
+        DesktopSubscription, DocumentArea, DocumentInspection, InspectDocument, Method,
+        Observation, Region, Request, Target, WindowCandidate,
     },
 };
 use gpui::{TestAppContext, VisualTestContext, WindowVisibility};
@@ -61,8 +61,14 @@ fn picker(owner: &CaptureOwner, policy: &CaptureOwner) -> VisualPicker {
     )
 }
 
+struct Watch {
+    lifetime: Arc<()>,
+}
+
+impl DesktopSubscription for Watch {}
+
 struct Windows {
-    inspect: std::sync::Mutex<Option<InspectDocument>>,
+    inspect: std::sync::Mutex<Option<(InspectDocument, Scenario, Watch)>>,
     rows: std::sync::Mutex<Vec<WindowCandidate>>,
     cover_left_edge: bool,
 }
@@ -86,9 +92,27 @@ impl broscribe_platform::WindowInspector for Windows {
         Ok(self.rows.lock().unwrap().clone())
     }
 
-    fn document_inspector(&self, purpose: Purpose) -> Option<InspectDocument> {
+    fn document_inspector(
+        &self,
+        purpose: Purpose,
+        row: &WindowCandidate,
+        interrupt: Arc<dyn Fn() + Send + Sync>,
+        current: &dyn Fn() -> bool,
+    ) -> Option<DocumentInspection> {
         assert!(purpose == Purpose::Meeting);
-        self.inspect.lock().unwrap().take()
+        assert!(current() && row.window_id == 18);
+        let (inspect, scenario, watch) = self.inspect.lock().unwrap().take()?;
+        Some(DocumentInspection {
+            inspect,
+            attach: Box::new(move || {
+                match scenario {
+                    Scenario::FocusUnavailable => return None,
+                    Scenario::FocusOnAttach => interrupt(),
+                    _ => {}
+                }
+                Some(Box::new(watch))
+            }),
+        })
     }
 
     fn document_area_clear(&self, window: &WindowCandidate, area: DocumentArea) -> bool {
@@ -741,6 +765,8 @@ impl Render for ChooserHost {
 enum Scenario {
     Stable,
     Unsupported,
+    FocusUnavailable,
+    FocusOnAttach,
     ExpireOnOpen,
     ExpireOnReview,
     SwitchDocument,
@@ -751,33 +777,40 @@ enum Scenario {
     CoveredEdge,
 }
 
-fn chooser(
-    cx: &mut TestAppContext,
-    scenario: Scenario,
-) -> (
+type ChooserFixture<'a> = (
     CaptureOwner,
     FocusHandle,
     std::sync::mpsc::Receiver<Option<Rc<VisualSelection>>>,
-    &mut VisualTestContext,
-) {
+    &'a mut VisualTestContext,
+    Weak<()>,
+);
+
+fn chooser(cx: &mut TestAppContext, scenario: Scenario) -> ChooserFixture<'_> {
     let (host, visual) = focus_harness::root_window(cx, 540., 500., |_, cx| {
         cx.new(|cx| ChooserHost(cx.focus_handle(), None))
     });
     // Open the chooser only after the test harness activates its window.
     let session = host.update(visual, |_, cx| CaptureOwner::new(Purpose::Meeting, cx));
+    let watch = Watch {
+        lifetime: Arc::new(()),
+    };
+    let watching = Arc::downgrade(&watch.lifetime);
     let (opener, view) = visual.update(|window, cx| {
         let opener = host.read(cx).0.clone();
         opener.focus(window, cx);
         // Model the preferences watcher expiring the worker token while
         // its corresponding GPUI entity is still alive.
-        let mut expiry = matches!(scenario, Scenario::ExpireOnOpen | Scenario::ExpireOnReview)
-            .then(|| Arc::new(()));
-        let picker = VisualPicker::new(
-            session.handle(),
-            binding(&session, expiry.as_ref().unwrap_or(&session.lifetime)),
-            ENABLED.clone(),
-            || true,
-        );
+        let mut expiry = matches!(
+            scenario,
+            Scenario::ExpireOnOpen | Scenario::ExpireOnReview | Scenario::FocusOnAttach
+        )
+        .then(|| Arc::new(()));
+        let mut policy = binding(&session, expiry.as_ref().unwrap_or(&session.lifetime));
+        if scenario == Scenario::FocusOnAttach {
+            let token = std::sync::Mutex::new(expiry.take());
+            policy.expire = Arc::new(move || drop(token.lock().unwrap().take()));
+        }
+        let picker = VisualPicker::new(session.handle(), policy, ENABLED.clone(), || true);
         let source = Arc::new(Windows {
             inspect: Default::default(),
             cover_left_edge: scenario == Scenario::CoveredEdge,
@@ -791,8 +824,8 @@ fn chooser(
         let mut checks = 0;
         if scenario != Scenario::Unsupported {
             let weak = Arc::downgrade(&source);
-            *source.inspect.lock().unwrap() =
-                Some(Box::new(move |row, current| {
+            *source.inspect.lock().unwrap() = Some((
+                Box::new(move |row, current| {
                     assert!(current());
                     let source = weak.upgrade().unwrap();
                     let mut observed = Target {
@@ -819,7 +852,10 @@ fn chooser(
                         drop(expiry.take());
                     }
                     Some(observed)
-                }));
+                }),
+                scenario,
+                watch,
+            ));
         }
         let view = cx.new(|cx| VisualChooser::new(list, window, cx));
         host.update(cx, |host, cx| {
@@ -843,7 +879,7 @@ fn chooser(
     assert!(kit::tab_to(visual, "Window 18 · Example.Slides"));
     focus_harness::press(visual, "enter");
     dialog_gate::draw(visual);
-    (session, opener, events, visual)
+    (session, opener, events, visual, watching)
 }
 
 fn second_press(visual: &mut VisualTestContext, id: &str, role: Role) {
@@ -867,6 +903,7 @@ fn second_press(visual: &mut VisualTestContext, id: &str, role: Role) {
 fn chooser_rechecks_the_document_and_list_before_sending_a_review(cx: &mut TestAppContext) {
     for scenario in [
         Scenario::Unsupported,
+        Scenario::FocusUnavailable,
         Scenario::SwitchDocument,
         Scenario::Resize,
         Scenario::Hide,
@@ -874,8 +911,8 @@ fn chooser_rechecks_the_document_and_list_before_sending_a_review(cx: &mut TestA
         Scenario::CoveredEdge,
         Scenario::ExpireOnReview,
     ] {
-        let (_owner, opener, events, visual) = chooser(cx, scenario);
-        if scenario != Scenario::Unsupported {
+        let (_owner, opener, events, visual, _) = chooser(cx, scenario);
+        if !matches!(scenario, Scenario::Unsupported | Scenario::FocusUnavailable) {
             assert!(kit::tab_to(visual, "Custom area"));
             visual.simulate_keystrokes("right");
             dialog_gate::click(visual, "visual-review", Role::Button);
@@ -902,7 +939,7 @@ fn chooser_rechecks_the_document_and_list_before_sending_a_review(cx: &mut TestA
 #[gpui::test]
 fn chooser_cannot_widen_bad_input_and_reviews_only_the_displayed_window(cx: &mut TestAppContext) {
     // The leftmost two pixels are covered, outside the chosen crop.
-    let (_owner, _, events, visual) = chooser(cx, Scenario::CoveredEdge);
+    let (owner, _, events, visual, watching) = chooser(cx, Scenario::CoveredEdge);
     // A second press from the row must not widen the area or opt into OCR.
     for (id, role) in [
         ("visual-whole", Role::RadioButton),
@@ -948,11 +985,16 @@ fn chooser_cannot_widen_bad_input_and_reviews_only_the_displayed_window(cx: &mut
     assert_inactive(&panel, live(choice.scope()), visual);
     dialog_gate::click(visual, "visual-change", Role::Button);
     expect_text(&panel, choice.scope(), visual);
+    assert!(watching.upgrade().is_some());
+    // Let GPUI dispatch the release while the stale choice is still alive.
+    visual.update(|_, _| drop(owner));
+    assert!(!choice.picker.active());
+    assert!(watching.upgrade().is_none());
 }
 
 #[gpui::test]
 fn allowing_a_request_cannot_follow_a_tab_switch_after_review(cx: &mut TestAppContext) {
-    let (_owner, _, events, visual) = chooser(cx, Scenario::SwitchAfterReview);
+    let (_owner, _, events, visual, _) = chooser(cx, Scenario::SwitchAfterReview);
     assert!(kit::tab_to(visual, "Custom area"));
     visual.simulate_keystrokes("right");
     dialog_gate::click(visual, "visual-review", Role::Button);
@@ -986,7 +1028,7 @@ fn allowing_a_request_cannot_follow_a_tab_switch_after_review(cx: &mut TestAppCo
 #[gpui::test]
 fn chooser_requires_explicit_whole_window_and_expires_with_the_session(cx: &mut TestAppContext) {
     for cancel in [false, true] {
-        let (owner, _, events, visual) = chooser(cx, Scenario::Stable);
+        let (owner, _, events, visual, _) = chooser(cx, Scenario::Stable);
         assert!(kit::tab_to(visual, "Custom area"));
         visual.simulate_keystrokes("right");
         assert!(kit::tab_to(visual, "Review request"));
@@ -1003,7 +1045,7 @@ fn chooser_requires_explicit_whole_window_and_expires_with_the_session(cx: &mut 
         }
         assert!(events.try_recv().is_err());
     }
-    let (_owner, opener, events, visual) = chooser(cx, Scenario::Stable);
+    let (_owner, opener, events, visual, _) = chooser(cx, Scenario::Stable);
     visual.deactivate_window();
     visual.update(|window, _| {
         assert!(!window.is_window_active() && opener.is_focused(window));
@@ -1011,14 +1053,16 @@ fn chooser_requires_explicit_whole_window_and_expires_with_the_session(cx: &mut 
     });
     visual.run_until_parked();
     assert!(events.try_recv().unwrap().is_none());
-    let (_owner, _, events, _) = chooser(cx, Scenario::ExpireOnOpen);
-    assert!(events.try_recv().unwrap().is_none());
+    for scenario in [Scenario::ExpireOnOpen, Scenario::FocusOnAttach] {
+        let (_owner, _, events, ..) = chooser(cx, scenario);
+        assert!(events.try_recv().unwrap().is_none());
+    }
 }
 
 #[gpui::test]
 fn chooser_reveals_each_area_control_by_keyboard(cx: &mut TestAppContext) {
     cx.update(|cx| cx.bind_keys(crate::menu::key_bindings(cx)));
-    let (_owner, opener, events, visual) = chooser(cx, Scenario::Stable);
+    let (_owner, opener, events, visual, _) = chooser(cx, Scenario::Stable);
     kit::assert_tab_region_at_both_sizes(
         visual,
         "Document area",
@@ -1038,7 +1082,7 @@ fn chooser_reveals_each_area_control_by_keyboard(cx: &mut TestAppContext) {
     visual.simulate_keystrokes("escape");
     assert!(events.try_recv().unwrap().is_none());
     assert!(visual.update(|window, _| opener.is_focused(window)));
-    let (_owner, opener, events, visual) = chooser(cx, Scenario::Stable);
+    let (_owner, opener, events, visual, _) = chooser(cx, Scenario::Stable);
     assert!(kit::tab_to(visual, "Top (px)"));
     visual.simulate_keystrokes("secondary-.");
     assert!(events.try_recv().unwrap().is_none());

@@ -82,6 +82,7 @@ impl VisualCapture {
 /// not move to a new capture or use different preferences.
 pub struct VisualPicker {
     session: SessionId,
+    interrupt: Arc<dyn Fn() + Send + Sync>,
     ends: [gpui::WeakEntity<()>; 2],
     lease: Rc<Subscription>,
     probes: picker::Probes,
@@ -98,6 +99,7 @@ impl VisualPicker {
         requests: VisualContextRequests,
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
+        let interrupt = binding.expire.clone();
         let session = SessionId::new(capture.lifetime, binding.token, move || {
             if current() {
                 return true;
@@ -109,6 +111,7 @@ impl VisualPicker {
         });
         Self {
             session,
+            interrupt,
             ends: [capture.end, binding.end],
             lease: binding.lease,
             probes: binding.probes,

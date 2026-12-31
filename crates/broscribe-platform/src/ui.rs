@@ -171,13 +171,17 @@ pub trait WindowInspector: Send + Sync {
         ))
     }
 
-    /// Create a fresh identity check for the chosen row. On ambiguity or
-    /// loss of identity, decline instead of following a different document.
+    /// Prepare a fresh identity check and focus observer on the worker.
+    /// Interrupt only this selection on a focus change, even if it is
+    /// transient. Decline if either check is unsupported or ambiguous.
     /// Never prompt, read text or acquire pixels. Unsupported by default.
     fn document_inspector(
         &self,
         _purpose: crate::visual_context::Purpose,
-    ) -> Option<crate::visual_context::InspectDocument> {
+        _row: &crate::visual_context::WindowCandidate,
+        _interrupt: Arc<dyn Fn() + Send + Sync>,
+        _current: &dyn Fn() -> bool,
+    ) -> Option<crate::visual_context::DocumentInspection> {
         None
     }
 

@@ -150,11 +150,24 @@ observed on a real system stays open here and *verify* in the design document.
 - [x] A visible GPUI window loses activation with a chooser open or
   a preview pending. Both are dismissed. The inactive window refuses
   consent and regaining focus does not resume a pending preview.
+- [x] In an isolated macOS app with one file window and two buttons,
+  changing the focused button invalidated the selection before the main
+  loop processed the event. Returning to the original button did not
+  restore it. Both changes delivered notifications. Pausing just
+  after either focus sample could not hide an observed change.
+  With the same button focused, pausing at either point still allowed
+  revalidation after fresh consent. A synthetic event
+  posted before attachment arrived after attachment. Across 16 further
+  subscriptions, synthetic window and control events arrived only while
+  attached. GPUI tests decline a failed attachment and cancel on a
+  focus change during attachment. The observer remains attached
+  during preview and is released on expiry even with a stale selection.
 - [ ] *Verify* real app and display changes while the worker is busy.
   Switch apps and back, then change the display configuration and
-  restore it between checks. Try a focus change within the target app
-  and a nonactivating panel. Keep native reads off until the host can
-  detect focus changes independently of window activation.
+  restore it between checks. Try a click that activates the app and
+  opens the chooser, tab switches within the target app, delayed or
+  missing notifications and a nonactivating panel. Keep native reads
+  off until independent checks of focus and protected content pass.
 - [ ] *Verify* Windows session registration and power broadcasts on a real
   desktop, including the first display report, display off and on, and
   Modern Standby. Check Linux session discovery with both a desktop

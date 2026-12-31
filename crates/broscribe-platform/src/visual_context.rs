@@ -81,6 +81,16 @@ pub struct DocumentProbe {
 pub type InspectDocument =
     Box<dyn FnMut(&WindowCandidate, &dyn Fn() -> bool) -> Option<Target> + Send>;
 
+pub type AttachDocumentFocus = Box<dyn FnOnce() -> Option<Box<dyn DesktopSubscription>> + Send>;
+
+/// Register for focus changes on the worker before establishing identity.
+/// The UI must attach the prepared subscription before offering the area
+/// form and retain it until the selection expires, including across pauses.
+pub struct DocumentInspection {
+    pub inspect: InspectDocument,
+    pub attach: AttachDocumentFocus,
+}
+
 /// Compare native document metadata without keeping its original value.
 /// Never put this in a target, a log, a file or a message.
 #[derive(PartialEq, Eq)]
