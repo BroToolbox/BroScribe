@@ -266,7 +266,7 @@ fn observe(
     if original.is_some_and(|id| id.file != file) {
         return Err(Denied);
     }
-    controls::inspect(&window, row.pid, &focus_path, &check)?;
+    controls::inspect(&window, row.pid, &focus_path, None, &check)?;
     check()?;
     if key != Element::from(one_window(&app, row.pid).ok_or(Denied)?) {
         return Err(Denied);

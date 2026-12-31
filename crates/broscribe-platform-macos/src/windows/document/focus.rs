@@ -53,7 +53,7 @@ pub(super) fn path(
         return Err(Stop::Denied);
     }
     let mut node = read("AXFocusedUIElement")?;
-    let names = control_attributes();
+    let names = control_attributes(false);
     let mut path = Vec::new();
     loop {
         // A pause cannot hide a change already returned by Accessibility.
@@ -73,13 +73,64 @@ pub(super) fn path(
             return Err(Stop::Denied);
         }
         path.push(key);
-        node = parent(&node, window, pid, &names, check, false)?;
+        node = parent(&node, window, pid, &names, check, false, None)?;
     }
 }
 
-pub(super) fn control_attributes() -> CFRetained<CFArray<CFString>> {
+pub(super) fn control_attributes(frames: bool) -> CFRetained<CFArray<CFString>> {
     let names = ["AXRole", "AXSubrole", "AXWindow", "AXParent"].map(CFString::from_str);
-    CFArray::from_retained_objects(&names)
+    if !frames {
+        return CFArray::from_retained_objects(&names);
+    }
+    let [role, subrole, window, parent] = names;
+    CFArray::from_retained_objects(&[
+        role,
+        subrole,
+        window,
+        parent,
+        CFString::from_str("AXPosition"),
+        CFString::from_str("AXSize"),
+    ])
+}
+
+pub(super) fn owned(element: &AXUIElement, pid: u32) -> Option<()> {
+    let mut owner = 0;
+    // SAFETY: a writable pid_t and a checked element reference. Bound its IPC.
+    if unsafe { element.pid(NonNull::from(&mut owner)) } != AXError::Success
+        || u32::try_from(owner) != Ok(pid)
+        || unsafe { element.set_messaging_timeout(AX_TIMEOUT) } != AXError::Success
+    {
+        return None;
+    }
+    Some(())
+}
+
+fn clear_of_text(metadata: &CFArray<CFType>, text: AxRect) -> bool {
+    let size = metadata.get(5);
+    if let Some(frame) = ax_frame(metadata.get(4).as_deref(), size.as_deref()) {
+        return frame.disjoint(text);
+    }
+    // AppKit lists absent arrows and, at the beginning or end of a
+    // document, a zero-height page button on the conventional scrollbar.
+    let named = |index, name| {
+        metadata
+            .get(index)
+            .as_deref()
+            .and_then(CFType::downcast_ref::<CFString>)
+            == Some(&*CFString::from_str(name))
+    };
+    let Some(size) = crate::ax::ax_size(size.as_deref()) else {
+        return false;
+    };
+    if !named(0, "AXButton") || size.height != 0. {
+        return false;
+    }
+    if size.width == 0. {
+        return named(1, "AXIncrementArrow") || named(1, "AXDecrementArrow");
+    }
+    size.width.is_finite()
+        && size.width > 0.
+        && (named(1, "AXIncrementPage") || named(1, "AXDecrementPage"))
 }
 
 pub(super) fn parent(
@@ -89,15 +140,9 @@ pub(super) fn parent(
     names: &CFArray<CFString>,
     check: &dyn Fn() -> Result<(), Stop>,
     allow_missing_window: bool,
+    avoid: Option<AxRect>,
 ) -> Result<CFRetained<AXUIElement>, Stop> {
-    let mut owner = 0;
-    // SAFETY: each element has a checked type and the pid output is writable.
-    if unsafe { node.pid(NonNull::from(&mut owner)) } != AXError::Success
-        || u32::try_from(owner) != Ok(pid)
-        || unsafe { node.set_messaging_timeout(AX_TIMEOUT) } != AXError::Success
-    {
-        return Err(Stop::Denied);
-    }
+    owned(node, pid).ok_or(Stop::Denied)?;
     check()?;
     // Never request labels or values.
     let metadata = copy_attributes(node, names).map_err(|_| Stop::Denied)?;
@@ -117,6 +162,9 @@ pub(super) fn parent(
         || !absent(&reported)
         || at(0)?.downcast_ref::<CFString>() != Some(&*CFString::from_str("AXGroup"))
     {
+        return Err(Stop::Denied);
+    }
+    if avoid.is_some_and(|text| !clear_of_text(&metadata, text)) {
         return Err(Stop::Denied);
     }
     at(3)?.downcast::<AXUIElement>().map_err(|_| Stop::Denied)
@@ -242,4 +290,50 @@ fn an_optional_subrole_can_be_absent_but_must_not_hide_a_protected_control() {
         assert!(!ordinary_role(&value, false));
         assert!(!ordinary_role(&value, true));
     }
+}
+
+#[test]
+fn an_overlapping_or_unlocated_control_vetoes_the_read() {
+    use objc2_application_services::{AXValue, AXValueType};
+    use objc2_core_foundation::{CGPoint, CGSize, Type};
+    let text = AxRect {
+        x: 20.,
+        y: 60.,
+        width: 100.,
+        height: 18.,
+    };
+    let clear = |subrole: &str, x: f64, width: f64, height: f64| {
+        let mut origin = CGPoint::new(x, 60.);
+        let mut size = CGSize::new(width, height);
+        // SAFETY: AXValue copies each matching geometry type.
+        let (position, size) = unsafe {
+            (
+                AXValue::new(AXValueType::CGPoint, NonNull::from(&mut origin).cast()).unwrap(),
+                AXValue::new(AXValueType::CGSize, NonNull::from(&mut size).cast()).unwrap(),
+            )
+        };
+        let role: &CFType = &CFString::from_str("AXButton");
+        let subrole: &CFType = &CFString::from_str(subrole);
+        let point: &CFType = &position;
+        let size: &CFType = &size;
+        let attrs = CFArray::from_retained_objects(&[
+            role.retain(),
+            subrole.retain(),
+            role.retain(),
+            role.retain(),
+            point.retain(),
+            size.retain(),
+        ]);
+        clear_of_text(&attrs, text)
+    };
+    assert!(clear("AXButton", 120., 10., 10.));
+    assert!(!clear("AXButton", 119.5, 10., 10.));
+    assert!(!clear("AXButton", 30., 0., 0.));
+    assert!(clear("AXIncrementArrow", 30., 0., 0.));
+    assert!(!clear("AXDecrementArrow", 30., 12., 12.));
+    assert!(!clear("AXDecrementArrow", 30., 0., 12.));
+    assert!(clear("AXDecrementPage", 30., 11., 0.));
+    assert!(!clear("AXIncrementPage", 30., 11., 0.5));
+    assert!(!clear("AXButton", 30., 11., 0.));
+    assert!(!clear_of_text(&CFArray::from_retained_objects(&[]), text));
 }

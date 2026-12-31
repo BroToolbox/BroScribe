@@ -333,7 +333,7 @@ fn ax_point(value: Option<&CFType>) -> Option<CGPoint> {
     unsafe { value.value(AXValueType::CGPoint, NonNull::from(&mut point).cast()) }.then_some(point)
 }
 
-fn ax_size(value: Option<&CFType>) -> Option<CGSize> {
+pub(crate) fn ax_size(value: Option<&CFType>) -> Option<CGSize> {
     let value = value?.downcast_ref::<AXValue>()?;
     let mut size = CGSize::new(0.0, 0.0);
     // SAFETY: `size` matches `AXValueType::CGSize`.
