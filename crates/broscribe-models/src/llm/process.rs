@@ -66,6 +66,9 @@ pub const ENV_ALLOW_WINDOWS: [&str; 18] = [
 pub(super) const MAX_STDOUT: usize = 32 << 20;
 /// Substring of the inference error returned when child stdout exceeds [`MAX_STDOUT`].
 pub(super) const STDOUT_TOO_LARGE: &str = "wrote more than ";
+/// Substring of the inference error returned when a child exits or closes stdin
+/// before consuming the whole prompt.
+pub const PROMPT_NOT_READ: &str = "exited without reading the whole prompt";
 /// Bytes of stderr kept: reported only for `--version` / `--help` failures,
 /// and searched for a registry `reported_model` stderr header (only the
 /// validated model name is kept; stderr itself is never logged).
@@ -73,6 +76,9 @@ const STDERR_HEAD: usize = 4096;
 /// Time given to the output readers after the child exits (grandchildren may
 /// still hold the pipes).
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
+/// Bounded time given to drain stdout after a transcript CLI times out so an
+/// already-written refusal or oversize reply survives without stalling.
+const TIMEOUT_DRAIN_GRACE: Duration = Duration::from_millis(500);
 /// How often a call that both watches a cancel flag and writes a prompt
 /// checks the two.
 const RELAY_POLL: Duration = Duration::from_millis(20);
@@ -261,12 +267,25 @@ pub fn run(spec: &RunSpec<'_>, execution: &ExecutionContext) -> Result<RunOutput
     run_inner(spec, None, execution, None, |_| Ok(()))
 }
 
+pub(super) struct DispatchBudget<'a> {
+    pub provider_id: &'a str,
+    pub limit_tokens: usize,
+    pub known_tokens: Option<usize>,
+    pub max_output_tokens: Option<usize>,
+    pub prompt: &'a str,
+    pub schema_tokens: usize,
+}
+
 pub(super) struct PromptApproval<'a> {
     pub provider: Option<&'a crate::outbound::OutboundProvider>,
     pub model: Option<&'a str>,
     pub scope: Option<&'a crate::outbound::RequestScope<'a>>,
     /// The file that carries the prompt, when stdin does not.
     pub prompt_file: Option<&'a Path>,
+    /// Optional final-dispatch budget check for transcript prompts (checked
+    /// after `outbound.rs` resolves the real authorized ending and before
+    /// modifying the prompt file or spawning the child process).
+    pub budget: Option<DispatchBudget<'a>>,
 }
 
 impl PromptApproval<'_> {
@@ -325,6 +344,20 @@ fn run_inner(
     let mut stdin_bytes = spec.stdin.map(<[u8]>::to_vec);
     let mut child = match approval {
         Some(approval) => approval.handoff(|ending| {
+            if let Some(b) = &approval.budget
+                && !super::budget::PromptBudget::fits_dispatched_request(
+                    b.limit_tokens,
+                    b.max_output_tokens,
+                    b.prompt,
+                    ending,
+                    b.schema_tokens,
+                )
+            {
+                return Err(super::budget::context_limit_error(
+                    b.provider_id,
+                    b.known_tokens,
+                ));
+            }
             if let Some(file) = approval.prompt_file.filter(|_| !ending.is_empty()) {
                 std::fs::OpenOptions::new()
                     .append(true)
@@ -442,27 +475,67 @@ fn run_inner(
             spec.timeout.as_secs()
         ))
     };
+    let is_transcript = matches!(
+        approval.and_then(|a| a.scope),
+        Some(crate::outbound::RequestScope::Transcript { .. })
+    );
     if let Some(scope) = dictation {
         scope.check_cancelled()?;
-    } else if exit == TreeExit::TimedOut {
-        return Err(timeout());
     }
-    if exit == TreeExit::Cancelled && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+    let timed_out = exit == TreeExit::TimedOut;
+    if (exit == TreeExit::Cancelled || timed_out)
+        && cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    {
         return Err(Error::Inference(format!(
             "{name} was cancelled and stopped"
         )));
     }
+    if timed_out && !is_transcript && dictation.is_none() {
+        return Err(timeout());
+    }
 
-    // A CLI can finish its reply before hanging or closing its input.
-    // After a timeout only a terminal refusal can change the diagnosis.
+    // Only inspect bounded output for failure signals when the command times out.
     let mut out = None;
     let mut err = None;
-    let drain_deadline = Instant::now() + DRAIN_GRACE;
-    while out.is_none() || (exit != TreeExit::TimedOut && err.is_none()) {
-        match receive_until(&rx, drain_deadline, dictation)? {
-            Some(Drained::Stdout { buf, overflow }) => out = Some((buf, overflow)),
-            Some(Drained::Stderr { head, total }) => err = Some((head, total)),
-            None => break, // Processes outside the tree can keep the pipes open.
+    let drain_deadline = Instant::now()
+        + if timed_out && is_transcript {
+            TIMEOUT_DRAIN_GRACE
+        } else {
+            DRAIN_GRACE
+        };
+    while out.is_none() || (!timed_out && err.is_none()) {
+        if dictation.is_some() {
+            match receive_until(&rx, drain_deadline, dictation)? {
+                Some(Drained::Stdout { buf, overflow }) => out = Some((buf, overflow)),
+                Some(Drained::Stderr { head, total }) => err = Some((head, total)),
+                None => break, // Processes outside the tree can keep the pipes open.
+            }
+            continue;
+        }
+        if timed_out && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(Error::Inference(format!(
+                "{name} was cancelled and stopped"
+            )));
+        }
+        let left = drain_deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let wait = if timed_out && cancel.is_some() {
+            left.min(RELAY_POLL)
+        } else {
+            left
+        };
+        match rx.recv_timeout(wait) {
+            Ok(Drained::Stdout { buf, overflow }) => out = Some((buf, overflow)),
+            Ok(Drained::Stderr { head, total }) => err = Some((head, total)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !timed_out || cancel.is_none() {
+                    // Processes outside the tree keep the pipes open.
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     let delivered = match (exit, delivered, dictation) {
@@ -475,6 +548,20 @@ fn run_inner(
     };
     let (TreeExit::Exited(status), true) = (exit, delivered) else {
         if let Some(scope) = dictation {
+            scope.check_cancelled()?;
+        }
+        if timed_out && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(Error::Inference(format!(
+                "{name} was cancelled and stopped"
+            )));
+        }
+        if is_transcript && matches!(out, Some((_, true))) {
+            return Err(Error::Inference(format!(
+                "{name} {STDOUT_TOO_LARGE}{} MiB",
+                MAX_STDOUT >> 20
+            )));
+        }
+        if let Some(scope) = dictation {
             // A reply file is independent of missing or over-limit stdout.
             let failure = check_failure(match &out {
                 Some((stdout, false)) => stdout,
@@ -482,13 +569,13 @@ fn run_inner(
             });
             scope.check_cancelled()?;
             failure?;
+        } else if !matches!(out, Some((_, true))) {
+            check_failure(out.as_ref().map_or(&[][..], |(buf, _)| buf.as_slice()))?;
         }
-        if exit == TreeExit::TimedOut {
+        if timed_out {
             return Err(timeout());
         }
-        return Err(Error::Inference(format!(
-            "{name} exited without reading the whole prompt"
-        )));
+        return Err(Error::Inference(format!("{name} {PROMPT_NOT_READ}")));
     };
     if let Some(scope) = dictation
         && !matches!(&out, Some((_, false)))
@@ -815,6 +902,7 @@ mod tests {
             model: None,
             scope: Some(&scope),
             prompt_file: None,
+            budget: None,
         };
         let (tree, execution) = crate::execution::test_context();
         let marker = data.path().join("started");

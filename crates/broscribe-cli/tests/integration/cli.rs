@@ -9418,6 +9418,8 @@ fn turning_search_on_does_not_share_the_word_list_with_summaries() {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
             let (mut len, mut line) = (0, String::new());
             while line != "\r\n" {
                 line.clear();
@@ -9425,6 +9427,12 @@ fn turning_search_on_does_not_share_the_word_list_with_summaries() {
                 if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     len = v.trim().parse().unwrap();
                 }
+            }
+            if first.starts_with("GET ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
             }
             let mut body = vec![0u8; len];
             reader.read_exact(&mut body).unwrap();
@@ -10522,31 +10530,40 @@ fn answer_request(
 ) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
 
-    let (mut stream, _) = listener.accept().unwrap();
-    let mut reader = BufReader::new(&stream);
-    let mut request = String::new();
-    let mut len = 0usize;
+    let skip_get_probes = body.contains("\"choices\"");
     loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            len = v.trim().parse().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut request = String::new();
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+            request.push_str(&line);
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
         }
-        request.push_str(&line);
-        if line == "\r\n" || line.is_empty() {
-            break;
+        if skip_get_probes && request.starts_with("GET ") {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            continue;
         }
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload).unwrap();
+        request.push_str(&String::from_utf8(payload).unwrap());
+        on_request(&request);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+        return request;
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).unwrap();
-    request.push_str(&String::from_utf8(payload).unwrap());
-    on_request(&request);
-    let reply = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(reply.as_bytes()).unwrap();
-    request
 }
 
 fn enable_http(f: &Fixture, id: &str, port: u16) {
@@ -16457,8 +16474,9 @@ fn f33_queued_default_template_falls_back_when_deleted_and_terminally_fails_when
                 break;
             }
             let mut stream = stream.unwrap();
-            hits_bg.fetch_add(1, Ordering::SeqCst);
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
             let mut len = 0usize;
             loop {
                 let mut line = String::new();
@@ -16470,6 +16488,13 @@ fn f33_queued_default_template_falls_back_when_deleted_and_terminally_fails_when
                     break;
                 }
             }
+            if first.starts_with("GET ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            hits_bg.fetch_add(1, Ordering::SeqCst);
             let mut payload = vec![0u8; len];
             reader.read_exact(&mut payload).unwrap();
             payloads_bg

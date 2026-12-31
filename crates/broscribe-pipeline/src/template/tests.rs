@@ -298,7 +298,7 @@ fn per_run_instructions_join_the_template_and_are_validated() {
 fn long_meetings_are_mapped_then_reduced_with_the_instructions() {
     let fx = Fixture::new();
     let words = "budget ".repeat(300);
-    let extra: Vec<Segment> = (0..40)
+    let extra: Vec<Segment> = (0..14)
         .map(|i| seg(10 + i, 1 + i % 2, 100.0 + f64::from(i) * 5.0, &words))
         .collect();
     let id = add_meeting(&fx, extra);
@@ -756,10 +756,10 @@ fn automatic_template_jobs_recheck_the_policy_when_they_start() {
     assert_eq!(run(&requested).unwrap_err().code(), "consent_required");
 }
 
-/// `n` segments of about 47 k characters each after the invented ones, so
-/// the meeting is mapped in `n` parts.
+/// `n` segments sized so each maps into its own part under the conservative
+/// 8k-token default budget.
 fn long_segments(n: u32) -> Vec<Segment> {
-    let words = "synthetic ".repeat(4_700);
+    let words = "synthetic ".repeat(1_200);
     (0..n)
         .map(|i| seg(10 + i, 1 + i % 2, 100.0 + f64::from(i) * 10.0, &words))
         .collect()
@@ -797,9 +797,10 @@ fn long_templates_reduce_in_bounded_levels_and_publish_the_document() {
             "{parts} parts"
         );
         assert!(
-            p.len() < crate::enrich::REDUCE_CHARS,
-            "bounded: {}",
-            p.len()
+            broscribe_models::llm::estimate_tokens(p)
+                < broscribe_models::llm::DEFAULT_CONSERVATIVE_CONTEXT_TOKENS,
+            "bounded: {} tokens",
+            broscribe_models::llm::estimate_tokens(p)
         );
         assert!(!p.contains("synthetic"), "no transcript in a reduce");
         assert!(p.contains("{{S1}} raised the budget [00:01:40]"));
@@ -970,4 +971,143 @@ fn template_prompts_omit_notes_rule_when_unused_and_share_map_prefix() {
         assert!(prompt.find("</instructions>").unwrap() < prompt.find(day).unwrap());
     }
     assert!(!reduced.contains("The ## Notes block contains"));
+}
+
+#[test]
+fn adaptive_templates_respect_4k_8k_32k_condensation_and_preserve_last_valid() {
+    use broscribe_models::llm::{ContextCapacity, estimate_tokens, schema_overhead_tokens};
+
+    let fx = Fixture::new();
+    let filler = "The team reviewed English qualification criteria, rollout timeline, budget approvals, and risk mitigation milestones. ".repeat(18);
+    let extra: Vec<Segment> = (0..22u32)
+        .map(|i| seg(10 + i, 1 + i % 2, 100.0 + f64::from(i) * 30.0, &filler))
+        .collect();
+    let id = add_meeting(&fx, extra);
+    let template = builtin(&fx, "meddic");
+    let schema_tokens = schema_overhead_tokens(&template_schema());
+    let vocab_ending = format!(
+        "\n## Word list\n<vocabulary>\n{}\n</vocabulary>\n",
+        (0..50)
+            .map(|i| format!("MeddicTerm{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    // 1. Same adaptive budgeting across 4k, 8k, and 32k limits.
+    let mut chunk_counts = Vec::new();
+    for limit in [4_096usize, 8_192, 32_768] {
+        let llm = FakeLlm::new(&format!("tpl-{limit}"))
+            .with_discovered_capacity(ContextCapacity::from_session(limit))
+            .with_enforced_limit(limit, true)
+            .with_word_list_ending(vocab_ending.clone());
+        for _ in 0..30 {
+            llm.push_reply(md("## Metrics\n- {{S1}} noted budget targets [00:01:40]"));
+        }
+        let out = run_template(&fx.env(), &[&llm], &id, &template, None, DEFAULT_TIMEOUT).unwrap();
+        assert_eq!(llm.discovery_calls(), 1);
+        chunk_counts.push(out.chunks);
+        for prompt in llm.prompts() {
+            assert!(prompt.contains("<vocabulary>\nMeddicTerm00"));
+            assert!(
+                estimate_tokens(&prompt) + schema_tokens < limit,
+                "limit={limit}: template prompt exceeded budget"
+            );
+        }
+    }
+    assert!(
+        chunk_counts[0] > chunk_counts[1] && chunk_counts[1] > chunk_counts[2],
+        "template chunks must scale 4k > 8k > 32k: {chunk_counts:?}"
+    );
+    assert_eq!(chunk_counts[2], 1);
+
+    // 2. Controlled condensation at 4k when map notes are too verbose to merge directly.
+    let verbose_md =
+        "- Detailed sales note about economic buyer and decision process.\n".repeat(55);
+    let llm_condense = FakeLlm::new("tpl-condense")
+        .with_context_window(4_096)
+        .with_enforced_limit(4_096, true)
+        .with_word_list_ending(vocab_ending.clone());
+    let expected_chunks = chunk_counts[0];
+    for _ in 0..expected_chunks {
+        llm_condense.push_reply(md(&verbose_md));
+    }
+    for _ in 0..30 {
+        llm_condense.push_reply(md(
+            "## Economic buyer\n- {{S1}} reversed earlier rollout approval.",
+        ));
+    }
+    let out = run_template(
+        &fx.env(),
+        &[&llm_condense],
+        &id,
+        &template,
+        None,
+        DEFAULT_TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(out.chunks, expected_chunks);
+    assert!(
+        llm_condense
+            .prompts()
+            .iter()
+            .all(|p| p.contains("<vocabulary>\nMeddicTerm00")
+                && estimate_tokens(p) + schema_tokens < 4_096)
+    );
+    assert!(
+        llm_condense
+            .prompts()
+            .iter()
+            .any(|p| p.contains("Condense them into shorter Markdown notes"))
+    );
+
+    let last_valid_md = fx
+        .lib
+        .load_meeting(&id)
+        .unwrap()
+        .template_result("meddic")
+        .unwrap()
+        .markdown
+        .clone();
+
+    // 3. Partial failure / internal model markup preserves the last valid template result.
+    let leaky = FakeLlm::new("tpl-leaky").with_context_window(32_768);
+    for _ in 0..4 {
+        leaky.push_reply(md("<think>hidden reasoning</think>\n## Notes"));
+    }
+    assert!(run_template(&fx.env(), &[&leaky], &id, &template, None, DEFAULT_TIMEOUT).is_err());
+    assert_eq!(
+        fx.lib
+            .load_meeting(&id)
+            .unwrap()
+            .template_result("meddic")
+            .unwrap()
+            .markdown,
+        last_valid_md
+    );
+
+    // 4. Fallback recalculates for a smaller already-authorized alternative (32k -> 4k + vocab).
+    let primary_32k = FakeLlm::new("primary-32k").with_context_window(32_768);
+    primary_32k.push_error(Error::Inference("primary-32k: HTTP 500".into()));
+    primary_32k.push_error(Error::Inference("primary-32k: HTTP 500".into()));
+    let fallback_4k = FakeLlm::new("fallback-4k")
+        .with_context_window(4_096)
+        .with_enforced_limit(4_096, true)
+        .with_word_list_ending(vocab_ending);
+    for _ in 0..30 {
+        fallback_4k.push_reply(md("## Summary\n- Recalculated for 4k fallback."));
+    }
+    let out = run_template(
+        &fx.env(),
+        &[&primary_32k, &fallback_4k],
+        &id,
+        &template,
+        None,
+        DEFAULT_TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(out.provider, "fallback-4k");
+    assert!(out.chunks >= 4);
+    assert!(fallback_4k.prompts().iter().all(|p| {
+        p.contains("<vocabulary>\nMeddicTerm00") && estimate_tokens(p) + schema_tokens < 4_096
+    }));
 }

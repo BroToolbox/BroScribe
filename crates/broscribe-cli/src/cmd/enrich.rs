@@ -1607,16 +1607,23 @@ mod tests {
         assert!(skipped.failed.is_empty());
     }
 
+    struct ProviderCounts {
+        connections: Arc<AtomicUsize>,
+        chat_posts: Arc<AtomicUsize>,
+    }
+
     fn test_provider(
         data_dir: &std::path::Path,
         template: &str,
         summary: &str,
         mut before_reply: impl FnMut(usize) + Send + 'static,
-    ) -> (crate::loopback::Server, Arc<AtomicUsize>) {
+    ) -> (crate::loopback::Server, ProviderCounts) {
         use std::io::{BufRead, BufReader, Read, Write};
 
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_bg = hits.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let connections_bg = connections.clone();
+        let chat_posts = Arc::new(AtomicUsize::new(0));
+        let chat_posts_bg = chat_posts.clone();
         let reply_json = json!({
             "choices": [{
                 "message": {
@@ -1634,8 +1641,10 @@ mod tests {
         })
         .to_string();
         let server = crate::loopback::Server::start(move |mut stream, _| {
-            let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            connections_bg.fetch_add(1, Ordering::SeqCst);
             let mut reader = BufReader::new(&stream);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
             let mut len = 0usize;
             loop {
                 let mut line = String::new();
@@ -1647,6 +1656,18 @@ mod tests {
                     break;
                 }
             }
+            if first.starts_with("GET ") {
+                assert_eq!(len, 0, "capacity discovery GET must carry no body: {first}");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return;
+            }
+            assert!(
+                first.starts_with("POST /v1/chat/completions "),
+                "unexpected request to fake chat provider: {first}"
+            );
+            let n = chat_posts_bg.fetch_add(1, Ordering::SeqCst) + 1;
             let mut payload = vec![0u8; len];
             reader.read_exact(&mut payload).unwrap();
             before_reply(n);
@@ -1669,7 +1690,13 @@ mod tests {
         );
         config.enrichment.default_template = Some(template.into());
         config.save(data_dir).unwrap();
-        (server, hits)
+        (
+            server,
+            ProviderCounts {
+                connections,
+                chat_posts,
+            },
+        )
     }
 
     #[test]
@@ -1707,7 +1734,7 @@ mod tests {
             })
             .unwrap();
 
-        let (_server, hits) = test_provider(
+        let (_server, counts) = test_provider(
             &paths.data_dir,
             "weekly-confirm",
             "Unexpected provider call.",
@@ -1785,7 +1812,8 @@ mod tests {
                 },
             );
             assert_eq!(res.unwrap_err().code(), TEMPLATE_CHANGED);
-            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            assert_eq!(counts.connections.load(Ordering::SeqCst), 0);
+            assert_eq!(counts.chat_posts.load(Ordering::SeqCst), 0);
         }
         assert!(
             library
@@ -2201,7 +2229,7 @@ mod tests {
         .unwrap();
 
         let data_bg = paths.data_dir.clone();
-        let (_server, hits) = test_provider(
+        let (_server, counts) = test_provider(
             &paths.data_dir,
             "mid-edit",
             "Synthetic summary.",
@@ -2255,7 +2283,7 @@ mod tests {
         assert_eq!(first["refused"]["code"], TEMPLATE_CHANGED, "{first}");
         assert!(first["interrupted"].is_null(), "{first}");
         assert_eq!(first["not_started"], json!(["m-0000f3"]), "{first}");
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.chat_posts.load(Ordering::SeqCst), 1);
 
         // Run 2 (2 remaining targets: m-0000f2, m-0000f3): m-0000f2 succeeds, last-row m-0000f3
         // refused with empty `not_started` -> still exits 1 with `status: "refused"`.
@@ -2266,6 +2294,6 @@ mod tests {
         assert_eq!(second["refused"]["meeting_id"], "m-0000f3", "{second}");
         assert_eq!(second["refused"]["code"], TEMPLATE_CHANGED, "{second}");
         assert_eq!(second["not_started"], json!([]), "{second}");
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.chat_posts.load(Ordering::SeqCst), 2);
     }
 }

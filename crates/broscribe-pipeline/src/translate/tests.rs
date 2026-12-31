@@ -1504,3 +1504,78 @@ fn published_translation_completes_index_repair_on_retry_without_re_calling_prov
     assert_eq!(queue.get(&job).unwrap().state, JobState::Done);
     assert!(Index::health(fx.lib.root()).unwrap().is_current());
 }
+
+#[test]
+fn truncated_translation_reply_preserves_second_try_while_content_filter_stays_permanent() {
+    struct TruncateOnce {
+        failed_once: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+        permanent_filter: bool,
+    }
+    impl LlmProvider for TruncateOnce {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> Option<&str> {
+            None
+        }
+        fn complete_json(&self, prompt: &str, _schema: &Value, _t: Duration) -> Result<Completion> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.permanent_filter {
+                return Err(Error::Inference(format!(
+                    "fake: {}",
+                    broscribe_models::llm::ABNORMAL_FINISH_MARKER
+                )));
+            }
+            if !self.failed_once.swap(true, Ordering::SeqCst) {
+                return Err(broscribe_models::llm::truncated_reply_error("fake"));
+            }
+            Ok(Completion {
+                value: reply_for(prompt),
+                reported_model: None,
+            })
+        }
+    }
+
+    let fx = Fixture::new();
+    let id = basic(&fx);
+
+    // 1. A truncated reply on a translation request gets its second attempt and succeeds.
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let llm = TruncateOnce {
+        failed_once: std::sync::atomic::AtomicBool::new(false),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        permanent_filter: false,
+    };
+    let (res, lease) = run_job(&fx, &job, &llm);
+    let out = res.unwrap();
+    lease.release(&fx.lib).unwrap();
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(out.segments, 3);
+    assert!(
+        fx.lib
+            .load_meeting(&id)
+            .unwrap()
+            .translations
+            .contains_key("es")
+    );
+
+    // 2. Abnormal/filtered completion remains permanent (1 call, nothing published).
+    let job2 = enqueue(&fx, &id, "fr").unwrap();
+    let filtered = TruncateOnce {
+        failed_once: std::sync::atomic::AtomicBool::new(false),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        permanent_filter: true,
+    };
+    let (res2, lease2) = run_job(&fx, &job2, &filtered);
+    assert!(res2.is_err());
+    lease2.release(&fx.lib).unwrap();
+    assert_eq!(filtered.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !fx.lib
+            .load_meeting(&id)
+            .unwrap()
+            .translations
+            .contains_key("fr")
+    );
+}

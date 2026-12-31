@@ -191,6 +191,11 @@ pub struct OutboundProvider {
     llm: Option<Vec<String>>,
     requested_model: Option<String>,
     word_list: AtomicBool,
+    /// Whether future prompt sends in this run may still carry the Word list:
+    /// initialized from `word_list` and cleared monotonically whenever a prompt
+    /// send or metadata check observes withdrawal, so re-enabling only takes
+    /// effect on the next run without erasing the preceding send's provenance.
+    word_list_allowed: AtomicBool,
 }
 
 impl OutboundProvider {
@@ -219,6 +224,9 @@ impl OutboundProvider {
             word_list: AtomicBool::new(
                 accepts_word_list(config, &entry.id) && !config.hotwords.is_empty(),
             ),
+            word_list_allowed: AtomicBool::new(
+                accepts_word_list(config, &entry.id) && !config.hotwords.is_empty(),
+            ),
         })
     }
 
@@ -226,6 +234,24 @@ impl OutboundProvider {
     /// with named it, there was one, and no request found that withdrawn.
     pub(crate) fn word_list(&self) -> bool {
         self.word_list.load(Ordering::SeqCst)
+    }
+
+    /// Estimated token cost of the authorized Word list block that `approve()`
+    /// will currently append to a `Transcript` request for this provider.
+    /// Read-only helper for summary/document budgeting; never alters consent
+    /// or dispatch gating.
+    pub(crate) fn word_list_tokens(&self, library: &Library) -> usize {
+        if !self.word_list_allowed.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let Ok((current, _)) = Config::load_effective(&self.data_dir) else {
+            return 0;
+        };
+        if !accepts_word_list(&current, &self.entry.id) {
+            return 0;
+        }
+        let ending = word_list(library, &current);
+        crate::llm::budget::estimate_tokens(&ending)
     }
 
     fn check(
@@ -539,6 +565,15 @@ fn approve(
     model: Option<&str>,
     scope: &RequestScope<'_>,
 ) -> Result<String> {
+    approve_inner(provider, model, scope, false)
+}
+
+fn approve_inner(
+    provider: Option<&OutboundProvider>,
+    model: Option<&str>,
+    scope: &RequestScope<'_>,
+    metadata_only: bool,
+) -> Result<String> {
     let mut ending = String::new();
     let check_destination = |auto, job| {
         scope.check_cancelled()?;
@@ -682,10 +717,17 @@ fn approve(
                 let Some((now, provider)) = check_destination(*auto, *job)?.zip(provider) else {
                     return Ok(String::new());
                 };
-                let named = provider.word_list() && accepts_word_list(&now, &provider.entry.id);
-                provider.word_list.store(named, Ordering::SeqCst);
-                scope.check_notes(named)?;
-                Ok(if named {
+                let allowed = provider.word_list_allowed.load(Ordering::SeqCst)
+                    && accepts_word_list(&now, &provider.entry.id);
+                if !allowed {
+                    provider.word_list_allowed.store(false, Ordering::SeqCst);
+                }
+                if metadata_only {
+                    return Ok(String::new());
+                }
+                provider.word_list.store(allowed, Ordering::SeqCst);
+                scope.check_notes(allowed)?;
+                Ok(if allowed {
                     word_list(tx.library(), &now)
                 } else {
                     String::new()
@@ -737,6 +779,25 @@ pub(crate) fn provider_dispatch<T>(
     let provider = provider.ok_or_else(missing_scope)?;
     let scope = scope.ok_or_else(missing_scope)?;
     send(&approve(Some(provider), model, scope)?)
+}
+
+/// [`approve`] for metadata-only requests (such as capacity probes) that carry
+/// no transcript, notes, or Word list: enforces the full outbound gate without
+/// mutating the provider's Word-list provenance from an earlier prompt send.
+pub(crate) fn provider_dispatch_metadata<T>(
+    provider: Option<&OutboundProvider>,
+    model: Option<&str>,
+    scope: Option<&RequestScope<'_>>,
+    send: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if cfg!(test) && provider.is_none() && scope.is_none() {
+        approve_inner(None, model, &RequestScope::Direct, true)?;
+        return send();
+    }
+    let provider = provider.ok_or_else(missing_scope)?;
+    let scope = scope.ok_or_else(missing_scope)?;
+    approve_inner(Some(provider), model, scope, true)?;
+    send()
 }
 
 #[cfg(test)]
@@ -1400,5 +1461,74 @@ pub(crate) mod tests {
                 && preview.label[1].contains("https://gateway.example")
         );
         assert!(!preview.label[0].contains("team-a") && !preview.label[1].contains("team-b"));
+    }
+
+    #[test]
+    fn equivalent_config_preserves_fingerprints_while_revocation_and_destination_change_invalidate()
+    {
+        use broscribe_core::config::ProviderConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let granted = "2026-12-01T10:00:00Z".parse().unwrap();
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai-http".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(granted),
+                model: Some("local-qwen".into()),
+                base_url: Some("http://127.0.0.1:8080/v1".into()),
+                word_list: true,
+                ..Default::default()
+            },
+        );
+        config.profile.llm = vec!["openai-http".into()];
+        config.save(dir.path()).unwrap();
+
+        let registry = ProviderRegistry::load_with_config(dir.path(), &config).unwrap();
+        let recorded_fp = recorded_recipients(&config, &registry).unwrap();
+        let (_, confirm_fp) = llm_confirmation(&config, &registry, None).unwrap();
+        config.approve_recorded(Some(&recorded_fp));
+        config.save(dir.path()).unwrap();
+
+        // Reloading an equivalent config preserves both fingerprints and approval.
+        let reloaded = Config::load(dir.path()).unwrap();
+        let reloaded_reg = ProviderRegistry::load_with_config(dir.path(), &reloaded).unwrap();
+        assert_eq!(
+            recorded_recipients(&reloaded, &reloaded_reg).unwrap(),
+            recorded_fp
+        );
+        assert_eq!(
+            llm_confirmation(&reloaded, &reloaded_reg, None).unwrap().1,
+            confirm_fp
+        );
+        assert!(auto_approved(&reloaded, &reloaded_reg, Source::Recording));
+
+        // Revocation invalidates approval.
+        let mut revoked = reloaded.clone();
+        revoked.providers.get_mut("openai-http").unwrap().enabled = false;
+        assert!(!auto_approved(&revoked, &reloaded_reg, Source::Recording));
+        assert!(llm_confirmation(&revoked, &reloaded_reg, None).is_err());
+
+        // Changing destination origin or path invalidates both approval and confirmation.
+        for new_url in [
+            "http://127.0.0.1:9090/v1",
+            "http://127.0.0.1:8080/other/v1",
+            "https://api.example.org/v1",
+        ] {
+            let mut moved = reloaded.clone();
+            moved.providers.get_mut("openai-http").unwrap().base_url = Some(new_url.into());
+            assert_ne!(
+                recorded_recipients(&moved, &reloaded_reg).unwrap(),
+                recorded_fp,
+                "{new_url}"
+            );
+            assert_ne!(
+                llm_confirmation(&moved, &reloaded_reg, None).unwrap().1,
+                confirm_fp,
+                "{new_url}"
+            );
+            assert!(!auto_approved(&moved, &reloaded_reg, Source::Recording));
+        }
     }
 }
