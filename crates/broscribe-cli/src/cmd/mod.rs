@@ -186,6 +186,11 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 spec_stdin,
             } => timeline::meeting_clip(ctx, &meeting, &from, &to, out.as_deref(), spec_stdin),
             MeetingCmd::Timeline { meeting } => timeline::timeline(ctx, &meeting),
+            MeetingCmd::ReviewPassages {
+                meeting,
+                check_audio,
+                expect,
+            } => timeline::review_passages(ctx, &meeting, check_audio, expect.as_deref()),
             MeetingCmd::Bookmark {
                 meeting,
                 at,

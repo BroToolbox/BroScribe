@@ -1715,9 +1715,9 @@ impl MeetingView {
         cx.notify();
     }
 
-    fn toggle_line_preview(
+    pub(super) fn toggle_line_preview(
         &mut self,
-        key: &'static str,
+        key: impl Into<SharedString>,
         start: f64,
         end: f64,
         cx: &mut Context<Self>,
@@ -1731,7 +1731,7 @@ impl MeetingView {
         self.reference_voice_origin = None;
         self.prepare_sample_player(cx);
         self.samples.toggle(
-            SharedString::from(key),
+            key.into(),
             Clip {
                 source,
                 start_s: start,
@@ -3479,6 +3479,18 @@ impl MeetingView {
                     cx,
                     Self::open_find,
                 ))
+            })
+            .when(meeting.is_some() && !self.translation.active(), |tools| {
+                tools.child(
+                    button(
+                        "review-passages",
+                        i18n::t_in(locale, Key::MeetingPassagesTitle),
+                        true,
+                        cx,
+                        Self::present_passages,
+                    )
+                    .small(),
+                )
             })
             .when(meeting.is_some(), |tools| {
                 tools.child(

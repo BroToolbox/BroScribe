@@ -2940,6 +2940,66 @@ fn owned_recording(payload: &[u8]) -> broscribe_core::schema::Recording {
 }
 
 #[test]
+fn review_passages_analyzes_audio_only_on_explicit_cli_request_and_expires_on_edit() {
+    let mut f = Fixture::new_small();
+    f.deps.decoder = broscribe_platform::DecoderChain::new(vec![Box::new(
+        broscribe_platform::symphonia_decoder::SymphoniaDecoder,
+    )]);
+    let lib = Library::open(f.lib()).unwrap();
+    let id = &f.ids[0];
+    let mut samples = vec![0.0; 16_000 * 20];
+    samples[68_000..76_000].fill(0.5);
+    let audio = broscribe_pipeline::worker::wav_16k_bytes(&samples).unwrap();
+    let path = lib.meeting_dir(id).unwrap().join("audio.wav");
+    std::fs::write(&path, &audio).unwrap();
+    lib.write(|tx| {
+        let mut m = tx.load_meeting(id)?;
+        m.recording = Some(owned_recording(&audio));
+        m.processing.status = ProcessingStatus::Done;
+        m.models.vad = Some(Config::default().profile.vad);
+        m.segments[0].speech_overlap = vec![[1., 2.]];
+        tx.save_meeting(&m)
+    })
+    .unwrap();
+    let before = lib.load_meeting(id).unwrap();
+    let args = ["meeting", "review-passages", id.as_str()];
+    let saved = f.cli_ok(&args);
+    assert_eq!(saved["speech_checked"], false);
+    assert_eq!(saved["unchecked_tracks"]["mixed"], "not_requested");
+    assert_eq!(saved["passages"][0]["reason"], "overlap");
+    assert!(!saved.to_string().contains("pricing"));
+    assert!(!saved.to_string().contains("audio.wav"));
+    let revision = saved["revision"].as_str().unwrap();
+    let check = [
+        "meeting",
+        "review-passages",
+        id.as_str(),
+        "--check-audio",
+        "--expect",
+        revision,
+    ];
+    let checked = f.cli_ok(&check);
+    assert_eq!(checked["checked_tracks"], json!(["mixed"]));
+    assert_eq!(checked["passages"][1]["reason"], "possible_omission");
+    assert_eq!(checked["passages"][1]["segment_ids"], json!([]));
+    assert_eq!(f.cli_ok(&args), saved);
+    assert_eq!(lib.load_meeting(id).unwrap(), before);
+    lib.write(|tx| {
+        let mut m = tx.load_meeting(id)?;
+        m.segments[0].text = "Updated".into();
+        tx.save_meeting(&m)
+    })
+    .unwrap();
+    assert_eq!(f.cli(&check).1["error"]["code"], "passage_review_changed");
+    std::fs::remove_file(path).unwrap();
+    let missing = f.cli_ok(&check[..4]);
+    assert_eq!(missing["audio_available"], false);
+    assert_eq!(missing["speech_checked"], false);
+    assert_eq!(missing["unchecked_tracks"]["mixed"], "audio_unavailable");
+    assert_eq!(missing["passages"], saved["passages"]);
+}
+
+#[test]
 fn mcp_speaker_rejection_runs_retention_after_the_decision() {
     use broscribe_core::config::Retention;
     use broscribe_core::schema::Person;

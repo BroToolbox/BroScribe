@@ -2381,6 +2381,11 @@ fn mcp_command_reads_use_cli_rows_and_error_codes() {
             ("get_library_filters", empty(), &["library", "filters"]),
             ("check_library", empty(), &["library", "check"]),
             (
+                "get_meeting_passages",
+                me.clone(),
+                &["meeting", "review-passages", id],
+            ),
+            (
                 "get_meeting_timeline",
                 me.clone(),
                 &["meeting", "timeline", id],

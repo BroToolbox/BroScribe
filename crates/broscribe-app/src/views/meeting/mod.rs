@@ -37,6 +37,7 @@ mod follow_up;
 mod header;
 mod history;
 mod overview;
+mod passages;
 pub(crate) mod recording_actions;
 use recording_actions::RecordingResult;
 mod render;
@@ -3283,6 +3284,7 @@ pub struct MeetingView {
     enrichment_scroll: ScrollHandle,
     translation: translation::Reading,
     follow_up_open: bool,
+    passages: passages::Review,
     created_reminders: Vec<follow_up::CreatedReminder>,
     bookmark_dialog: Option<gpui::component::dialog::DialogId>,
     notes: document::Notes,
@@ -3672,6 +3674,7 @@ impl MeetingView {
             enrichment_scroll: ScrollHandle::new(),
             translation: translation::Reading::default(),
             follow_up_open: false,
+            passages: passages::Review::default(),
             created_reminders: Vec::new(),
             bookmark_dialog: None,
             rail_scroll: ScrollHandle::new(),
@@ -3773,6 +3776,7 @@ impl MeetingView {
 
     pub(crate) fn dialog_open(&self) -> bool {
         self.follow_up_open
+            || self.passages.dialog.is_some()
             || self.bookmark_dialog.is_some()
             || self.export.is_some()
             || self.delete.is_some()
@@ -4307,6 +4311,15 @@ impl MeetingView {
         }
         self.full_reload_pending = false;
         self.translation.loaded();
+        if self.data.as_ref().is_some_and(|old| {
+            result.as_ref().ok().is_none_or(|new| {
+                old.meeting_dir != new.meeting_dir
+                    || old.meeting_json_version.is_none()
+                    || old.meeting_json_version != new.meeting_json_version
+            })
+        }) {
+            self.clear_passages(window, cx);
+        }
         let data = match result {
             Ok(data) => data,
             Err(e) => {
@@ -5041,7 +5054,12 @@ impl MeetingView {
     }
 
     fn state_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.state.read(cx).route(), Route::Meeting { id } if *id == self.meeting_id) {
+        let state = self.state.read(cx);
+        let left = !matches!(state.route(), Route::Meeting { id } if *id == self.meeting_id);
+        if left || self.passages.root != state.library().root() {
+            self.clear_passages(window, cx);
+        }
+        if left {
             self.interrupt_note(cx);
             self.end_naming(cx);
         }

@@ -361,6 +361,17 @@ impl Server {
                 },
             ),
             read_route(
+                "get_meeting_passages",
+                "Up to five listening suggestions from saved meeting evidence. Never analyzes audio.",
+                |p: MeetingInput| Command::Meeting {
+                    action: MeetingCmd::ReviewPassages {
+                        meeting: p.meeting_id,
+                        check_audio: false,
+                        expect: None,
+                    },
+                },
+            ),
+            read_route(
                 "get_meeting_timeline",
                 "A meeting's bookmarks and notes in time order.",
                 |p: MeetingInput| Command::Meeting {
