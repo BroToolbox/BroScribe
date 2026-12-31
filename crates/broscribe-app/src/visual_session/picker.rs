@@ -31,7 +31,7 @@ impl VisualCapture {
     /// Use the shortcut's original field, never the frontmost window at
     /// picker time. Don't retain a display name or fetch the editor value.
     pub(crate) fn for_editor(mut self, target: &TargetApp) -> Option<Self> {
-        if self.purpose != Purpose::Dictation
+        if self.purpose() != Purpose::Dictation
             || target.secure_input
             || target.pid == 0
             || target.pid == std::process::id()

@@ -1136,7 +1136,7 @@ impl DictationController {
                             && elapsed.is_some_and(|time| Duration::from_millis(age) <= time)
                         {
                             session.visual_capture = Some(CaptureOwner::new(
-                                broscribe_platform::visual_context::Purpose::Dictation,
+                                broscribe_ipc::protocol::CaptureInterval::Dictation(dictation_id),
                                 cx,
                             ));
                         }

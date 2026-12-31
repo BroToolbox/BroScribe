@@ -81,6 +81,16 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
   exercise the consent panel with synthetic selections. They cover the
   accessible scope, keyboard and pointer actions, fresh consent after
   pause, stale actions, ending the capture and loss of the indicator.
+- [x] With synthetic audio, the agent reports a different interval on
+  resume and none during a pause, after stop or during dictation processing.
+  With session events withheld, the GPUI tests block window enumeration
+  for the old interval and reject a previous dictation. Meeting snapshots
+  without an interval cannot start a choice.
+- [ ] *Verify* with the native host and a separate agent process. Delay
+  the event stream while pausing and resuming from the CLI, finishing a
+  dictation or quitting the agent. Repeat during a delayed document read
+  and after its final check but before drawing the preview. Confirm that
+  old choices and replies cannot display text or initiate another read.
 - [x] Synthetic [window choices](../crates/broscribe-app/src/visual_session/picker.rs)
   keep distinct windows of the same app, skip excluded and ambiguous owners,
   reject a different dictation field and reject an invalid crop. Ending

@@ -33,7 +33,13 @@ fn capture(
     purpose: Purpose,
     visual: &mut VisualTestContext,
 ) -> CaptureOwner {
-    view.update(visual, |_, cx| CaptureOwner::new(purpose, cx))
+    let interval = match purpose {
+        Purpose::Meeting => CaptureInterval::Meeting(std::num::NonZeroU64::MIN),
+        Purpose::Dictation => {
+            CaptureInterval::Dictation(broscribe_core::dictation::DictationId::generate())
+        }
+    };
+    view.update(visual, |_, cx| CaptureOwner::new(interval, cx))
 }
 
 static ENABLED: VisualContextRequests = VisualContextRequests {
@@ -790,7 +796,9 @@ fn chooser(cx: &mut TestAppContext, scenario: Scenario) -> ChooserFixture<'_> {
         cx.new(|cx| ChooserHost(cx.focus_handle(), None))
     });
     // Open the chooser only after the test harness activates its window.
-    let session = host.update(visual, |_, cx| CaptureOwner::new(Purpose::Meeting, cx));
+    let session = host.update(visual, |_, cx| {
+        CaptureOwner::new(CaptureInterval::Meeting(std::num::NonZeroU64::MIN), cx)
+    });
     let watch = Watch {
         lifetime: Arc::new(()),
     };

@@ -36,7 +36,7 @@ use broscribe_core::queue::{
 };
 use broscribe_core::schema;
 use broscribe_core::{Error, Library, MeetingId};
-use broscribe_ipc::protocol::{DiscardReceipt, RecordingMark, RecordingMarkKind};
+use broscribe_ipc::protocol::{CaptureInterval, DiscardReceipt, RecordingMark, RecordingMarkKind};
 use broscribe_ipc::recording_words::{
     DETECTION_SUFFIX, RECORDING_SAVE_FAILED, UNTITLED_MEETING, interrupted_stop,
     recording_save_conflict, stop_notice, transcription_cause, visible_meeting_title,
@@ -206,6 +206,7 @@ pub(crate) use broscribe_core::lock;
 /// The running session and what the daemon keeps beside it.
 pub(crate) struct Active {
     pub handle: Box<dyn SessionHandle>,
+    capture_interval: std::num::NonZeroU64,
     pub(crate) started_at: DateTime<FixedOffset>,
     title: Option<String>,
     /// `title` is the user's own, not the call window's.
@@ -640,6 +641,8 @@ impl Shared {
             let st = a.handle.status();
             RecordingState {
                 session_id: a.handle.session_id().to_owned(),
+                capture_interval: (st.status == RecordingStatus::Recording)
+                    .then_some(a.capture_interval),
                 status: st.status,
                 started_at: a.started_at,
                 elapsed_s: st.elapsed_s,
@@ -1069,6 +1072,26 @@ impl Shared {
     /// A recording runs or a start is opening its devices.
     pub(crate) fn capturing(&self) -> bool {
         lock(&self.session).is_some() || lock(&self.starting).is_some()
+    }
+
+    /// Read directly from the capture owners. Building the entire daemon
+    /// state here would also fetch the library, roster and job progress.
+    fn capture_interval(&self) -> Option<CaptureInterval> {
+        if self.is_shutting_down()
+            || self.startup_pending.load(Ordering::Acquire)
+            || lock(&self.install).hold().is_some()
+        {
+            return None;
+        }
+        if let Some(active) = lock(&self.session).as_ref() {
+            return (active.handle.status().status == RecordingStatus::Recording)
+                .then_some(CaptureInterval::Meeting(active.capture_interval));
+        }
+        let status = self.dictation.status();
+        if status.state != broscribe_ipc::dictation::DictationState::Recording {
+            return None;
+        }
+        status.dictation_id.map(CaptureInterval::Dictation)
     }
 
     /// The active recording's session and status (running or paused, time
@@ -1943,6 +1966,7 @@ impl Daemon {
                 s.startup_pending.load(Ordering::Acquire),
             )),
             Call::Status => blocking(move || to_value(&s.state().without_calendar_title())).await,
+            Call::CaptureInterval => blocking(move || to_value(&s.capture_interval())).await,
             Call::RequestStatus { request_id } => to_value(&lock(&s.requests).state(&request_id)),
             Call::Subscribe | Call::Watch => Ok(json!({ "subscribed": true })),
             Call::AppShow => Ok(json!({
@@ -2560,6 +2584,9 @@ fn with_active_session(
         let before = active.handle.status().status;
         let out = f(active).map_err(IpcError::from);
         if before != active.handle.status().status {
+            // The UI can miss the paused snapshot entirely. Never let a
+            // resumed interval reuse an earlier document selection.
+            active.capture_interval = rand::random();
             // Pause and resume: a new reader incarnation, and no evidence
             // carries across (paused preview absence never counts as an end).
             crate::readers::new_incarnation(s, active);
@@ -5601,6 +5628,7 @@ fn start_recording(
     ));
     *session = Some(Active {
         handle,
+        capture_interval: rand::random(),
         started_at,
         title_typed: params.title.is_some() && !params.title_detected,
         title: params.title,
@@ -17379,6 +17407,44 @@ policy = "ask"
                 .any(|n| n.id == "cal-after-relink-stop")
         );
         d.finish().await;
+    }
+
+    #[tokio::test]
+    async fn capture_interval_changes_on_resume_without_replacing_the_recording() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = fake_recording_daemon(tmp.path());
+        let request = async |call| daemon.handle(Request::new(call)).await.outcome.unwrap();
+        assert!(!Call::CaptureInterval.is_mutating());
+        assert!(request(Call::CaptureInterval).await.is_null());
+        request(Call::RecordStart(Default::default())).await;
+        let active = daemon.state().recording.unwrap();
+        let first = active.capture_interval.unwrap();
+        assert_eq!(
+            request(Call::CaptureInterval).await,
+            json!({"meeting": first})
+        );
+        let session_id = active.session_id;
+        request(Call::RecordPause {
+            session_id: session_id.clone(),
+        })
+        .await;
+        assert!(request(Call::CaptureInterval).await.is_null());
+        assert!(daemon.state().recording.unwrap().capture_interval.is_none());
+        request(Call::RecordResume {
+            session_id: session_id.clone(),
+        })
+        .await;
+        let resumed = daemon.state().recording.unwrap();
+        assert_eq!(resumed.session_id, session_id);
+        let second = resumed.capture_interval.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            request(Call::CaptureInterval).await,
+            json!({"meeting": second})
+        );
+        request(Call::RecordStop { session_id }).await;
+        assert!(request(Call::CaptureInterval).await.is_null());
+        daemon.finish().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

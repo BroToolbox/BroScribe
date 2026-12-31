@@ -2903,6 +2903,7 @@ mod tests {
             access: Default::default(),
             recording: Some(RecordingState {
                 session_id: "synthetic-session".into(),
+                capture_interval: None,
                 status: session.status().status,
                 started_at: chrono::Utc::now().fixed_offset(),
                 elapsed_s: 0.0,

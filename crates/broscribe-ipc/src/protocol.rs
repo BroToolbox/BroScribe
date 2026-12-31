@@ -382,6 +382,10 @@ pub enum Call {
     /// Result: `{"recording": RecordingState | null}`.
     #[serde(rename = "record.status")]
     RecordStatus,
+    /// Only the current uninterrupted audio interval, or null. No document
+    /// metadata or recording contents are needed to check a visual request.
+    #[serde(rename = "capture.interval")]
+    CaptureInterval,
     /// Starts a new language span now (`auto`: detect from now on); fenced
     /// like [`Call::RecordStop`].
     #[serde(rename = "record.lang")]
@@ -713,6 +717,7 @@ impl Call {
             Call::RecordPause { .. } => "record.pause",
             Call::RecordResume { .. } => "record.resume",
             Call::RecordStatus => "record.status",
+            Call::CaptureInterval => "capture.interval",
             Call::RecordLanguage { .. } => "record.lang",
             Call::RecordBookmark { .. } => "record.bookmark",
             Call::RecordNote { .. } => "record.note",
@@ -791,6 +796,7 @@ impl Call {
                 | Call::Watch
                 | Call::AppShow
                 | Call::RecordStatus
+                | Call::CaptureInterval
                 | Call::RecordLive { .. }
                 | Call::RecordResolveJournalPreview { .. }
                 | Call::DetectStatus
@@ -1039,10 +1045,23 @@ pub enum RecordingStatus {
     Paused,
 }
 
+/// A freshness check, never permission to access a document. Dictations
+/// already have a distinct ID for each uninterrupted capture.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureInterval {
+    Meeting(std::num::NonZeroU64),
+    Dictation(broscribe_core::dictation::DictationId),
+}
+
 /// The active capture session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecordingState {
     pub session_id: String,
+    /// Changes on resume, even within the same recording. Absent when
+    /// paused and from older agents that cannot attest to continuity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_interval: Option<std::num::NonZeroU64>,
     pub status: RecordingStatus,
     pub started_at: DateTime<FixedOffset>,
     /// Recording time so far (pauses excluded).
