@@ -2235,6 +2235,7 @@ pub fn is_live_auto_sample_in_meeting(
     }
     for speaker in super::effective_speakers(meeting) {
         if speaker.assignment == Assignment::Auto
+            && super::learns_auto_centroid(speaker)
             && speaker.person_id.as_ref() == Some(person_id)
             && super::weak_sample(meeting, speaker.id, person_id)?
                 .is_some_and(|weak| weak.id == print.id)

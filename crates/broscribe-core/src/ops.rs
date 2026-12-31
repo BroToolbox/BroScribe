@@ -1962,11 +1962,22 @@ pub(super) fn weak_sample_id(
     ))
 }
 
+// Activity may teach only the ranges that agreed with the indicator.
+// Keep weak_sample itself available for manual confirmation and removal
+// of older samples made from the full centroid.
+fn learns_auto_centroid(speaker: &Speaker) -> bool {
+    speaker.auto_source != Some(schema::AutoNameSource::UiActivity)
+}
+
 /// Merge-invariant key for the weak `Auto` sample of `speaker` on `meeting`,
 /// computed strictly from model and timing metadata without decoding the
 /// centroid vector.
 pub fn weak_auto_key(meeting: &Meeting, speaker: SpeakerId) -> Option<WeakAutoKey> {
-    let c = meeting.speaker(speaker).and_then(|s| s.centroid.as_ref())?;
+    let c = meeting
+        .speaker(speaker)
+        .filter(|s| learns_auto_centroid(s))?
+        .centroid
+        .as_ref()?;
     let (start, end) = centroid_span(meeting, speaker, c);
     Some(WeakAutoKey {
         meeting_id: meeting.id.clone(),
@@ -2038,7 +2049,7 @@ pub fn confirmation_centroid(
 }
 
 /// Applies the weak-sample side of `changes` on `meeting`: a speaker that
-/// became `auto` for a person adds its [`weak_sample`] to that person; one
+/// became `auto` (except via UI activity) adds its [`weak_sample`]. One
 /// that stopped being `auto` for a person removes it (weak only). Keeps at
 /// most [`MAX_WEAK`] weak samples per person and model (newest). Grouped
 /// members are frozen: their samples are neither added nor removed.
@@ -2111,6 +2122,7 @@ fn stage_weak_samples_with_base(
     // the oldest must not come back as the newest.
     for speaker in effective_speakers(meeting) {
         if speaker.assignment == Assignment::Auto
+            && learns_auto_centroid(speaker)
             && !changed.contains(&speaker.id)
             && let Some(person) = &speaker.person_id
             && let Some(mut sample) = weak_sample(meeting, speaker.id, person)?
@@ -2217,6 +2229,7 @@ impl WeakEdits {
             self.remove.entry(p.clone()).or_default().insert(vp.id);
         }
         if let Some(p) = a
+            && meeting.speaker(speaker).is_some_and(learns_auto_centroid)
             && let Some(vp) = weak_sample(meeting, speaker, p)?
         {
             self.add.entry(p.clone()).or_default().push(vp);

@@ -1080,7 +1080,7 @@ fn reprocess_published(
                 finish_meeting_in_memory(tx, &mut cur, &model, thresholds.as_ref(), Some(&people))?;
             // Saved captions name speakers after resolution, as on recording,
             // aligned with this publish's groups folded.
-            let (_, _, kept_captions) = crate::caption_replay::realign_in_memory(
+            let (_, _, replay) = crate::caption_replay::realign_in_memory(
                 tx,
                 &mut index,
                 &mut cur,
@@ -1088,7 +1088,8 @@ fn reprocess_published(
                 &plan.provisional,
                 env.config.readers.speaker_activity_mode(),
             )?;
-            // Groups last: with every name known, a caption-proven speaker
+            let kept_captions = replay.kept;
+            // Group after individual names so a caption-proven speaker
             // never ends up hidden under someone else.
             let mut done = cur;
             let identity_before = done.clone();
@@ -1096,6 +1097,18 @@ fn reprocess_published(
             ops::reconcile_live_speakers(tx.library(), &mut done, &env.config.live)?;
             let proven = ops::caption_proven(tx.library(), &done)?;
             ops::apply_auto_groups(&mut done, &model, thresholds.as_ref(), &proven)?;
+            if let Some(activity) = replay.grouped {
+                let mut people = tx.library().list_people()?;
+                let mut writes = crate::record::CaptionWrites::default();
+                activity.plan(
+                    tx.library(),
+                    &mut done,
+                    &mut people,
+                    &caption_embeddings,
+                    &mut writes,
+                )?;
+                crate::record::write_caption_names(tx, &mut index, &people, &writes)?;
+            }
             // Resolution and caption replay synced weak samples before the groups
             // existed: a grouped member's own auto name must teach nothing.
             let members: Vec<SpeakerId> = done

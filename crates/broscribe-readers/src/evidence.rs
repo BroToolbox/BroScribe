@@ -39,11 +39,51 @@ pub fn align_activity(
     setup: Setup,
     self_names: &[String],
 ) -> Result<ActivityAlignment> {
+    align_grouped_activity(captions, meeting, setup, self_names, &[])
+}
+
+fn automatic_members(groups: &[schema::SpeakerGroup]) -> BTreeMap<SpeakerId, SpeakerId> {
+    groups
+        .iter()
+        .filter(|g| matches!(g.origin, schema::GroupOrigin::Auto { .. }))
+        .flat_map(|g| g.members.iter().map(|&id| (id, g.kept)))
+        .collect()
+}
+
+/// A combined vote borrows the other speakers' audio. Check their current
+/// identities, not the folded copy made before caption names were applied.
+pub fn members_allow_activity(
+    meeting: &Meeting,
+    kept: SpeakerId,
+    person: &broscribe_core::PersonId,
+) -> bool {
+    meeting.speaker_groups.iter().any(|g| {
+        g.kept == kept
+            && matches!(g.origin, schema::GroupOrigin::Auto { .. })
+            && g.members.iter().all(|&id| {
+                meeting.speaker(id).is_some_and(|s| {
+                    !matches!(s.assignment, Assignment::Auto | Assignment::Confirmed)
+                        && s.identity_conflict.is_none()
+                        && !s.rejected_person_ids.contains(person)
+                })
+            })
+    })
+}
+
+/// Replay against the original diarized turns, even when testing the
+/// combined evidence for a provisional automatic group.
+pub fn align_grouped_activity(
+    captions: Option<&[u8]>,
+    meeting: &Meeting,
+    setup: Setup,
+    self_names: &[String],
+    groups: &[schema::SpeakerGroup],
+) -> Result<ActivityAlignment> {
     let Some(captions) = captions else {
         return Ok(ActivityAlignment::default());
     };
     let (aligner, turns) = activity_input(captions, meeting)?;
-    Ok(aligner.align(&turns, setup, self_names))
+    Ok(aligner.align_grouped(&turns, setup, self_names, &automatic_members(groups)))
 }
 
 fn activity_input(
@@ -89,6 +129,11 @@ fn activity_input(
         .segments
         .iter()
         .filter_map(|s| {
+            // A line without an identified voice still occupies the audio.
+            // Treat a marked line as a whole, just as transcript attribution does.
+            if s.speaker.is_none() || !s.speech_overlap.is_empty() {
+                aligner.exclude_speech(s.start, s.end);
+            }
             s.speaker.map(|speaker_id| SpeakerTurn {
                 speaker_id,
                 track: if s.track == "mic" {
@@ -240,34 +285,24 @@ impl<'a> EvidenceReader<'a> {
             Some("headphones" | "bluetooth_call") => Setup::Headphones,
             _ => Setup::Speakerphone,
         };
-        let (aligner, mut turns) = activity_input(&bytes, meeting)?;
+        let (aligner, turns) = activity_input(&bytes, meeting)?;
         let self_names = self_names_for(people, &roster);
         // Replay ignores forgotten votes before testing whether an automatic
         // group can win as a whole. User merges never introduce a new vote.
-        let groups = meeting
-            .speaker_groups
-            .iter()
-            .filter(|g| matches!(g.origin, schema::GroupOrigin::Auto { .. }));
-        let kept: BTreeMap<_, _> = groups
-            .clone()
-            .flat_map(|g| g.members.iter().map(|&id| (id, g.kept)))
-            .collect();
-        let mut fallback: BTreeSet<_> = groups
-            .map(|g| g.kept)
+        let kept = automatic_members(&meeting.speaker_groups);
+        let mut fallback: BTreeSet<_> = kept
+            .values()
+            .copied()
             .filter(|id| candidates.contains_key(id))
             .collect();
         for folded in [false, true] {
-            if folded {
-                if fallback.is_empty() {
-                    break;
-                }
-                for turn in &mut turns {
-                    if let Some(&id) = kept.get(&turn.speaker_id) {
-                        turn.speaker_id = id;
-                    }
-                }
-            }
-            let alignment = aligner.align(&turns, setup, &self_names);
+            let alignment = if !folded {
+                aligner.align(&turns, setup, &self_names)
+            } else if fallback.is_empty() {
+                break;
+            } else {
+                aligner.align_grouped(&turns, setup, &self_names, &kept)
+            };
             for naming in alignment.namings {
                 let id = naming.speaker_id;
                 let root = kept.get(&id).copied().unwrap_or(id);
@@ -300,6 +335,7 @@ impl<'a> EvidenceReader<'a> {
                     continue;
                 };
                 if !person.is_some_and(|p| &p.id == expected && !p.is_self)
+                    || (folded && !members_allow_activity(meeting, id, expected))
                     || (assignment == Assignment::Auto
                         && naming.source == ActivitySource::SoleVisiblePresence)
                 {

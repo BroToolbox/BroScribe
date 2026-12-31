@@ -1300,7 +1300,13 @@ fn publish_pass(
     let activity_names = if activity_mode == broscribe_core::config::UiSpeakerNaming::Off {
         Vec::new()
     } else {
-        reader_activity_evidence_bytes(evidence.captions.as_deref(), &meeting, setup, &self_names)?
+        broscribe_readers::evidence::align_activity(
+            evidence.captions.as_deref(),
+            &meeting,
+            reader_setup(setup),
+            &self_names,
+        )?
+        .namings
     };
     // Caption and UI-activity samples come from the agreed clean speech,
     // embedded here, outside the library lock, from the tracks the recording
@@ -1632,7 +1638,6 @@ fn publish_pass(
             tx,
             &mut index,
             &mut meeting,
-            None,
             &roster,
             &activity_names,
             &activity_embeddings,
@@ -2139,12 +2144,14 @@ pub(crate) fn reader_activity_evidence_bytes(
     meeting: &Meeting,
     setup: Setup,
     self_names: &[String],
+    groups: &[schema::SpeakerGroup],
 ) -> Result<Vec<broscribe_readers::ActivityNaming>> {
-    Ok(broscribe_readers::evidence::align_activity(
+    Ok(broscribe_readers::evidence::align_grouped_activity(
         captions,
         meeting,
         reader_setup(setup),
         self_names,
+        groups,
     )?
     .namings)
 }
@@ -2308,12 +2315,10 @@ fn sampled_speaker(speaker: &schema::Speaker, view: Option<&Meeting>) -> schema:
     sampled
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_activity_names(
+fn apply_activity_names(
     tx: &mut broscribe_core::WriteTx<'_>,
     index: &mut Index,
     meeting: &mut Meeting,
-    view: Option<&Meeting>,
     roster: &[broscribe_readers::RosterMember],
     names: &[broscribe_readers::ActivityNaming],
     embeddings: &broscribe_readers::alignment::RangeEmbeddings,
@@ -2328,7 +2333,7 @@ pub(crate) fn apply_activity_names(
         tx.library(),
         &mut people,
         meeting,
-        view,
+        None,
         roster,
         names,
         embeddings,
@@ -2393,6 +2398,27 @@ pub(crate) fn plan_activity_names(
             };
             (person, true)
         };
+        if view.is_some() {
+            if !broscribe_readers::evidence::members_allow_activity(
+                meeting,
+                naming.speaker_id,
+                &person.id,
+            ) {
+                continue;
+            }
+            // A new remote participant raises the grouping floor by one
+            // (also count the user when the roster was previously empty).
+            // Never make the vote invalidate the group it depends on.
+            if effective_mode == UiSpeakerNaming::Auto
+                && !meeting
+                    .participants
+                    .iter()
+                    .any(|p| !p.is_self && p.person_id.as_ref() == Some(&person.id))
+                && ops::effective_speakers(meeting).count() <= meeting.roster_floor().unwrap_or(1)
+            {
+                continue;
+            }
+        }
         if let Some(conflict) = user.conflict(meeting, naming.speaker_id, &person) {
             if effective_mode == UiSpeakerNaming::Suggest {
                 // Suggestion-only sources never clear state or raise conflicts.
