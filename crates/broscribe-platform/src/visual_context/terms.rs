@@ -33,7 +33,19 @@ fn sensitive(text: &str) -> bool {
     let lower = text.to_lowercase();
     // Recognize labels such as API_KEY, apiKey and "API key" across
     // punctuation and line breaks. Err on the side of an empty preview.
-    let compact: String = lower.chars().filter(|c| c.is_alphanumeric()).collect();
+    // Fold accents in the supported labels only. Decomposed accents
+    // already disappear when dropping non-alphanumeric characters.
+    let compact: String = lower
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| match c {
+            'ó' => 'o',
+            'ã' => 'a',
+            'ç' => 'c',
+            'é' => 'e',
+            other => other,
+        })
+        .collect();
     [
         "password",
         "passwd",
@@ -42,6 +54,7 @@ fn sensitive(text: &str) -> bool {
         "passkey",
         "senha",
         "motdepasse",
+        "motsdepasse",
         "secret",
         "token",
         "bearer",
@@ -55,16 +68,24 @@ fn sensitive(text: &str) -> bool {
         "recoverycode",
         "backupcode",
         "securitycode",
-        "códigodesegurança",
         "codigodeseguranca",
-        "codedesécurité",
+        "codigosdeseguranca",
         "codedesecurite",
+        "codesdesecurite",
+        "codigoderecuperacao",
+        "codigosderecuperacao",
+        "codigodebackup",
+        "codigosdebackup",
+        "codedesecours",
+        "codesdesecours",
+        "codederecuperation",
+        "codesderecuperation",
         "accesscode",
         "verificationcode",
-        "códigodeverificação",
         "codigodeverificacao",
-        "codedevérification",
+        "codigosdeverificacao",
         "codedeverification",
+        "codesdeverification",
         "onetimecode",
     ]
     .iter()
@@ -82,8 +103,11 @@ fn sensitive(text: &str) -> bool {
                     | "key"
                     | "keys"
                     | "chave"
+                    | "chaves"
                     | "clé"
+                    | "clés"
                     | "cle"
+                    | "cles"
                     | "auth"
             )
         })
@@ -184,12 +208,22 @@ mod tests {
             "Password:",
             "SENHA",
             "Chave:",
+            "Chaves de acesso",
+            "Clés API",
             "cle\u{301}",
             "MFA",
             "backup codes",
             "security code",
             "código de segurança",
+            "Códigos de segurança",
+            "Códigos de backup",
+            "Código de recuperação",
+            "codigos de verificacao",
             "code de sécurité",
+            "Codes de sécurité",
+            "Codes de secours",
+            "Codes de récupération",
+            "mots de passe",
             "Passkey",
             "code de verification",
             "mot de passe",

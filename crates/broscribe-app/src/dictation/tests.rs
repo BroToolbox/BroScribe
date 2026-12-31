@@ -900,8 +900,7 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
     let capture = |cx: &mut TestAppContext| {
         ctl.read_with(cx, |c, _| c.session().and_then(Session::visual_capture))
     };
-    let begin = |origin, signal: Option<u64>, cx: &mut TestAppContext| {
-        ctl.update(cx, |c, cx| c.start(origin, cx));
+    let signal = |signal: Option<u64>, cx: &mut TestAppContext| {
         let id = started(&fakes, cx);
         assert!(capture(cx).is_none());
         send(
@@ -920,7 +919,23 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
         assert_eq!(phase(&fakes, cx), Some(Phase::Listening));
         id
     };
+    let begin = |origin, age, cx: &mut TestAppContext| {
+        ctl.update(cx, |c, cx| c.start(origin, cx));
+        signal(age, cx)
+    };
     let shortcut = Origin::Shortcut(HotkeyKind::Toggle);
+    let open_languages = |cx: &mut TestAppContext| {
+        ctl.update(cx, |c, cx| {
+            c.set_languages_open(true, cx);
+            assert!(c.session().unwrap().languages_open);
+            c.set_languages_open(false, cx);
+        });
+    };
+    ctl.update(cx, |c, cx| c.start(shortcut, cx));
+    open_languages(cx);
+    signal(Some(0), cx);
+    assert!(capture(cx).is_none());
+    ctl.update(cx, |c, cx| c.cancel(cx));
     for (origin, signal) in [
         (Origin::Test, Some(0)),
         (Origin::Temporary(state.entity_id()), Some(0)),
@@ -944,7 +959,7 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
         ctl.update(cx, |c, cx| c.cancel(cx));
         *fakes.output.target.lock().unwrap() = crate::test_support::fake_target();
     }
-    for end in ["finish", "cancel", "processing", "disconnect"] {
+    for end in ["finish", "cancel", "processing", "languages", "disconnect"] {
         let id = begin(shortcut, Some(0), cx);
         let prior = capture(cx).unwrap();
         // The agent still reports a different dictation or none at all.
@@ -963,6 +978,11 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
         match end {
             "finish" => ctl.update(cx, |c, cx| c.finish(cx)),
             "cancel" => ctl.update(cx, |c, cx| c.cancel(cx)),
+            "languages" => {
+                open_languages(cx);
+                assert_eq!(phase(&fakes, cx), Some(Phase::Listening));
+                assert!(ctl.read_with(cx, |c, _| c.session().unwrap().can_verify_target()));
+            }
             "processing" => send(
                 &fakes,
                 LinkEvent::Dictation(DictationEvent::Processing { dictation_id: id }),

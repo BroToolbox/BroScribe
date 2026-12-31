@@ -110,6 +110,20 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
   reject a different dictation field and reject an invalid crop. Ending
   access invalidates the open list. Literal dictation and protected or
   unidentified fields cannot open a document picker.
+- [x] Opening and closing the language picker before the first microphone
+  signal prevents document access. Opening it while listening invalidates
+  the current choice. The microphone stays active and the delivery
+  target remains available for verification. A synthetic macOS inspection
+  rejects a replacement editor permanently, even in the same window.
+- [x] In a synthetic file-backed AppKit window with two text views,
+  dictation accepted the same editor with hidden input surfaces. Changing
+  fields and returning did not revive the selection. A file change, a
+  read-only field, a second visible window and a hidden window with the
+  same frame blocked access. Meetings still rejected extra surfaces.
+- [ ] *Verify* with the native dictation host that the shortcut, chooser
+  and final check identify the same editor. Try two fields in one file,
+  read-only and secure fields, and a switch away and back. When the
+  editor cannot be verified, keep the preview unavailable.
 - [x] In a synthetic GPUI window, the [chooser tests](../crates/broscribe-app/src/visual_session/tests.rs)
   select the second window of one app, correct an out-of-bounds area,
   choose the whole window and opt into local image recognition separately.

@@ -6,6 +6,7 @@ mod output;
 
 pub use mute::MacSystemAudioMuter;
 pub use output::MacDictationOutput;
+pub(crate) use output::document_editor;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_short, c_void};

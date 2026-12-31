@@ -82,10 +82,7 @@ impl WindowInspector for MacWindowInspector {
         interrupt: std::sync::Arc<dyn Fn() + Send + Sync>,
         current: &dyn Fn() -> bool,
     ) -> Option<DocumentInspection> {
-        if purpose != Purpose::Meeting {
-            return None;
-        }
-        autoreleasepool(|_| document::inspector(row, interrupt, current))
+        autoreleasepool(|_| document::inspector(purpose, row, interrupt, current))
     }
 
     fn document_area_clear(&self, window: &WindowCandidate, area: DocumentArea) -> bool {

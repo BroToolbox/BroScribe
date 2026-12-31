@@ -1,6 +1,6 @@
-//! Metadata for a file-backed meeting window. Accessibility has no public
+//! Metadata for a file-backed window. Accessibility has no public
 //! mapping from a window element to its Core Graphics number. Require a
-//! single window on both sides and exact agreement about its frame.
+//! single Accessibility window and an unambiguous match for its frame.
 
 mod controls;
 mod focus;
@@ -14,7 +14,7 @@ use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 
 use super::*;
 use crate::ax::{Element, ax_frame, copy_attribute, copy_attributes};
-use crate::dictation::event_input_secure;
+use crate::dictation::{document_editor, event_input_secure};
 
 const AX_TIMEOUT: f32 = 0.1;
 
@@ -38,7 +38,18 @@ impl Geometry {
     }
 }
 
-fn geometry(row: &WindowCandidate) -> Option<Geometry> {
+// Text input can create hidden AppKit surfaces outside AXWindows. For
+// dictation we also have the shortcut's window and control references.
+// A hidden surface with the same frame could still be the AX window.
+fn allows_hidden(purpose: Purpose, frame: AxRect, hidden: &[AxRect]) -> bool {
+    hidden.is_empty()
+        || (purpose == Purpose::Dictation
+            && hidden
+                .iter()
+                .all(|other| other.is_valid() && *other != frame))
+}
+
+fn geometry(purpose: Purpose, row: &WindowCandidate) -> Option<Geometry> {
     let app =
         NSRunningApplication::runningApplicationWithProcessIdentifier(row.pid.try_into().ok()?)?;
     // AppKit launchDate is absent for some directly launched applications.
@@ -61,19 +72,32 @@ fn geometry(row: &WindowCandidate) -> Option<Geometry> {
     // SAFETY: immutable Core Graphics keys.
     let (id, pid, layer) = unsafe { (kCGWindowNumber, kCGWindowOwnerPID, kCGWindowLayer) };
     let mut found = None;
+    let mut hidden = Vec::new();
     for dict in list.iter() {
         if number(&dict, pid)? != i64::from(row.pid) || number(&dict, layer)? != 0 {
             continue;
         }
-        if found.is_some()
-            || number(&dict, id)? != i64::try_from(row.window_id).ok()?
-            || !on_screen(&dict)
-        {
+        if number(&dict, id)? != i64::try_from(row.window_id).ok()? {
+            // Offscreen entries omit the flag. Opacity alone cannot
+            // establish that an extra window is offscreen.
+            // SAFETY: immutable Core Graphics key.
+            if let Some(flag) = value(&dict, unsafe { kCGWindowIsOnscreen })
+                && flag.downcast_ref::<CFBoolean>()?.as_bool()
+            {
+                return None;
+            }
+            hidden.push(bounds(&dict)?);
+            continue;
+        }
+        if found.is_some() || !on_screen(&dict) {
             return None;
         }
         found = Some(bounds(&dict)?);
     }
     let frame = found?;
+    if !allows_hidden(purpose, frame, &hidden) {
+        return None;
+    }
     let (display, screen, scale) = display_for(frame)?;
     Some(Geometry {
         launch,
@@ -149,6 +173,7 @@ struct Identity {
     geometry: Geometry,
     window: Element,
     focus_path: Vec<Element>,
+    editor: Option<broscribe_platform::FocusedControl>,
     file: DocumentFingerprint,
 }
 
@@ -165,6 +190,7 @@ fn permitted() -> bool {
 }
 
 fn observe(
+    purpose: Purpose,
     row: &WindowCandidate,
     launch: (u64, u64),
     current: &dyn Fn() -> bool,
@@ -184,7 +210,7 @@ fn observe(
         }
     };
     check()?;
-    let before = geometry(row).ok_or(Denied)?;
+    let before = geometry(purpose, row).ok_or(Denied)?;
     // The PID may have been reassigned during observer registration.
     if before.launch != launch || original.is_some_and(|id| id.geometry != before) {
         return Err(Denied);
@@ -213,6 +239,19 @@ fn observe(
         original.map(|id| id.focus_path.as_slice()),
         &check,
     )?;
+    // The chooser compares this independently observed pair with the
+    // shortcut's original window and field before offering consent.
+    let editor = match purpose {
+        Purpose::Meeting => None,
+        Purpose::Dictation => {
+            let field = focus_path
+                .first()
+                .filter(|field| **field != key)
+                .ok_or(Denied)?;
+            check()?;
+            Some(document_editor(&app, row.pid, &key, field).ok_or(Denied)?)
+        }
+    };
     let document = || {
         let value = copy_attribute(&window, "AXDocument").ok()?;
         file_id(&value)
@@ -232,7 +271,7 @@ fn observe(
         return Err(Denied);
     }
     check()?;
-    if geometry(row).ok_or(Denied)? != before {
+    if geometry(purpose, row).ok_or(Denied)? != before {
         return Err(Denied);
     }
     check()?;
@@ -245,11 +284,13 @@ fn observe(
         geometry: before,
         window: key,
         focus_path,
+        editor,
         file,
     })
 }
 
 pub(super) fn inspector(
+    purpose: Purpose,
     row: &WindowCandidate,
     interrupt: Arc<dyn Fn() + Send + Sync>,
     current: &dyn Fn() -> bool,
@@ -262,14 +303,14 @@ pub(super) fn inspector(
     {
         return None;
     }
-    let launch = geometry(row)?.launch;
+    let launch = geometry(purpose, row)?.launch;
     let attach = focus::prepare(row.pid, interrupt, current)?;
     let chosen = row.clone();
     let inspect = bind(move |row, current, previous| {
         if row != &chosen {
             return Err(Stop::Denied);
         }
-        autoreleasepool(|_| observe(row, launch, current, previous))
+        autoreleasepool(|_| observe(purpose, row, launch, current, previous))
     });
     Some(DocumentInspection { inspect, attach })
 }
@@ -301,6 +342,7 @@ fn bind(
             }
         };
         let (width, height) = seen.geometry.pixels()?;
+        let editor = seen.editor.clone();
         let incarnation = match &first {
             None => {
                 let id = NEXT
@@ -317,7 +359,7 @@ fn bind(
             pid: row.pid,
             window_id: row.window_id,
             app_id: row.app_id.clone(),
-            editor: None,
+            editor,
             incarnation,
             width,
             height,
@@ -347,21 +389,6 @@ mod tests {
         }
         assert!(fingerprint(&format!("file:///{}", "a".repeat(4090))).is_none());
         assert!(fingerprint("file:///Deck%20A.pdf").is_some());
-        let row = WindowCandidate {
-            pid: 123,
-            app_id: "Example.Slides".into(),
-            window_id: 7,
-        };
-        assert!(
-            MacWindowInspector
-                .document_inspector(
-                    Purpose::Dictation,
-                    &row,
-                    Arc::new(|| unreachable!()),
-                    &|| panic!("unsupported purpose")
-                )
-                .is_none()
-        );
     }
 
     fn sample() -> Identity {
@@ -387,8 +414,45 @@ mod tests {
             focus_path: vec![Element::from(
                 crate::ax::application(123, AX_TIMEOUT).unwrap(),
             )],
+            editor: None,
             file: file_id(&CFString::from_str("file:///Deck.pdf")).unwrap(),
         }
+    }
+
+    #[test]
+    fn hidden_input_surfaces_must_be_distinguishable_from_the_editor() {
+        let frame = sample().geometry.frame;
+        let other = AxRect { x: 10., ..frame };
+        assert!(allows_hidden(Purpose::Meeting, frame, &[]));
+        assert!(!allows_hidden(Purpose::Meeting, frame, &[other]));
+        assert!(allows_hidden(Purpose::Dictation, frame, &[other]));
+        assert!(!allows_hidden(Purpose::Dictation, frame, &[other, frame]));
+        assert!(!allows_hidden(
+            Purpose::Dictation,
+            frame,
+            &[AxRect::default()]
+        ));
+    }
+
+    #[test]
+    fn dictation_reports_the_editor_and_cannot_follow_a_replacement() {
+        let row = WindowCandidate {
+            pid: 123,
+            app_id: "Example.Notes".into(),
+            window_id: 7,
+        };
+        let with_editor = |field: u32| {
+            let mut seen = sample();
+            seen.editor = Some(broscribe_platform::FocusedControl::new(field));
+            Ok(seen)
+        };
+        let mut steps = [with_editor(1), with_editor(1), with_editor(2)].into_iter();
+        let mut check = bind(move |_, _, _| steps.next().expect("replaced editor revived"));
+        let target = check(&row, &|| true).unwrap();
+        assert!(target.editor == Some(broscribe_platform::FocusedControl::new(1u32)));
+        assert!(check(&row, &|| true) == Some(target));
+        assert!(check(&row, &|| true).is_none());
+        assert!(check(&row, &|| true).is_none());
     }
 
     #[test]
@@ -407,6 +471,7 @@ mod tests {
         .into_iter();
         let mut check = bind(move |_, _, _| steps.next().expect("denial must end the selection"));
         let target = check(&row, &|| true).unwrap();
+        assert!(target.editor.is_none());
         assert!(check(&row, &|| true).is_none());
         assert!(check(&row, &|| true) == Some(target));
         assert!(check(&row, &|| true).is_none());
