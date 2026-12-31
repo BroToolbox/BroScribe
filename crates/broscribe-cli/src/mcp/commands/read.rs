@@ -362,7 +362,7 @@ impl Server {
             ),
             read_route(
                 "get_meeting_passages",
-                "Up to five listening suggestions from saved meeting evidence. Never analyzes audio.",
+                "Up to five passages from saved data. No audio analysis.",
                 |p: MeetingInput| Command::Meeting {
                     action: MeetingCmd::ReviewPassages {
                         meeting: p.meeting_id,

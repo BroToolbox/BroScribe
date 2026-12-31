@@ -501,7 +501,6 @@ struct SearchFilters {
     /// Match all words (case/accent-insensitive); omit to list all.
     #[serde(default)]
     query: Option<String>,
-    /// Person ID/name/alias/email.
     #[serde(default)]
     person: Option<String>,
     #[serde(default)]
@@ -653,7 +652,6 @@ struct PersonParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ForgetParams {
-    /// Person ID/name/alias/email.
     person: String,
     /// `true` to permanently delete; omit to preview.
     #[serde(default)]
@@ -677,7 +675,6 @@ struct KeepIdentificationParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct KeepSampleOutlierParams {
-    /// Person ID/name/alias/email.
     person: String,
     /// From `recheck_identifications`.
     sample_id: String,
@@ -687,7 +684,6 @@ struct KeepSampleOutlierParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ReopenIdentificationParams {
-    /// Person ID/name/alias/email.
     person: String,
     /// With `speaker_id`.
     #[serde(default)]
@@ -705,7 +701,6 @@ struct ReopenIdentificationParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RemoveVoiceSampleParams {
-    /// Person ID/name/alias/email.
     person: String,
     /// From `list_person_samples` or `recheck_identifications`.
     sample_id: String,
@@ -2921,7 +2916,7 @@ impl ServerHandler for Server {
         )
         .with_server_info(Implementation::new("broscribe", env!("CARGO_PKG_VERSION")))
         .with_instructions(
-            "BroScribe. Meeting ID: m- + 6 hex digits. Speaker: S2. \
+            "Meeting ID: m- + 6 hex digits. Speaker: S2. Person lookup: ID/name/alias/email. \
              For search_meetings, search_utterances and \
              list_action_items, use limit (default 20) or page_size (both 1–500). \
              Pages: revision, next_cursor. Reuse page_size with cursor=next_cursor. Restart on cursor_stale. \
@@ -5219,6 +5214,7 @@ mod tests {
                 "initialize instructions grew to {} B (budget <= 650 B)",
                 instructions.len()
             );
+            assert!(instructions.contains("ID/name/alias/email"));
             assert!(instructions.contains("page_size"));
             assert!(instructions.contains("cursor_stale"));
             assert!(instructions.contains("meeting://<id>/transcript.md"));
@@ -5240,7 +5236,7 @@ mod tests {
                 "all registered tools must be listed"
             );
             // Baseline before NBR: tools/list 120,665 B, combined handshake 125,064 B.
-            // 94,573 B tools/list (95,360 B handshake) after search_summaries' `in`.
+            // Keep shared person lookup guidance in initialize, once for all tools.
             assert!(
                 tools_bytes <= 95_000,
                 "tools/list grew to {tools_bytes} B (budget <= 95,000 B; baseline 120,665 B)"
