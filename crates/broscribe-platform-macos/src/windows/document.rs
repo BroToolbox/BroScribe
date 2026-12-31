@@ -4,6 +4,8 @@
 
 mod controls;
 mod focus;
+mod text;
+pub use text::MacDictationTextReader;
 
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
@@ -189,6 +191,14 @@ fn permitted() -> bool {
     !event_input_secure() && unsafe { AXIsProcessTrusted() }
 }
 
+fn application(pid: u32) -> Option<CFRetained<AXUIElement>> {
+    let pid = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    // SAFETY: a positive PID. A missing process fails later queries.
+    let app = unsafe { AXUIElement::new_application(pid) };
+    // SAFETY: setter on our application element only.
+    (unsafe { app.set_messaging_timeout(AX_TIMEOUT) } == AXError::Success).then_some(app)
+}
+
 fn observe(
     purpose: Purpose,
     row: &WindowCandidate,
@@ -216,12 +226,7 @@ fn observe(
         return Err(Denied);
     }
     check()?;
-    // SAFETY: geometry required a positive, representable pid.
-    let app = unsafe { AXUIElement::new_application(row.pid.try_into().map_err(|_| Denied)?) };
-    // SAFETY: setter on our application element only.
-    if unsafe { app.set_messaging_timeout(AX_TIMEOUT) } != AXError::Success {
-        return Err(Denied);
-    }
+    let app = application(row.pid).ok_or(Denied)?;
     check()?;
     let window = one_window(&app, row.pid).ok_or(Denied)?;
     let key = Element::from(window.clone());

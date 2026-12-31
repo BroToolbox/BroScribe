@@ -444,7 +444,10 @@ impl Text {
 }
 
 impl Request {
-    fn check_document(&self) -> Option<()> {
+    /// Repeat the original chooser's identity and visibility checks on
+    /// the worker. Native adapters use this at acquisition, after any
+    /// wait between the method inspection and the actual content call.
+    pub fn confirmed_target(&self) -> Option<Target> {
         let target = &self.scope.target;
         // A method's own checks cannot stand in for the chooser's view of
         // the document. Reapply the exact crop only after checking its area.
@@ -452,7 +455,7 @@ impl Request {
             .probe
             .observe(Some(target.area()?), || self.current())?;
         observed.region = target.region;
-        (observed == *target && self.current()).then_some(())
+        (observed == *target && self.current()).then_some(observed)
     }
 
     fn check(&self, reader: &mut dyn LocalTextReader, method: Method) -> Option<()> {
@@ -469,7 +472,7 @@ impl Request {
 
     fn before_use(&self, reader: &mut dyn LocalTextReader, method: Method) -> Option<()> {
         self.settings_current().then_some(())?;
-        self.check_document()?;
+        self.confirmed_target()?;
         self.check(reader, method)?;
         self.settings_current().then_some(())
     }
@@ -484,7 +487,7 @@ impl Request {
                 return None;
             }
             self.check(reader, method)?;
-            self.check_document()?;
+            self.confirmed_target()?;
             self.settings_current().then_some(())?;
             if !self.scope.allow_local_ocr || !value.trim().is_empty() || method == Method::LocalOcr
             {

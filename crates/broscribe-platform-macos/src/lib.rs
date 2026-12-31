@@ -70,7 +70,7 @@ pub use tap::MacSystemAudioCapture;
 pub use update::MacUpdatePlatform;
 pub use visual::MacVisualTileReader;
 pub use watcher::MacLibraryWatcher;
-pub use windows::MacWindowInspector;
+pub use windows::{MacDictationTextReader, MacWindowInspector};
 
 /// Confirmation dialogs place Cancel before the action on macOS (SYS-151).
 pub fn dialog_button_order() -> broscribe_platform::DialogButtonOrder {
