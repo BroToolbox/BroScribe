@@ -10,7 +10,7 @@ use broscribe_core::schema::{self, Assignment, AutoNameSource, Meeting, Person};
 use broscribe_core::{Error, Library, Result, SpeakerId, ops};
 use serde::Serialize;
 
-use crate::alignment::Setup;
+use crate::alignment::{Candidate, Setup};
 use crate::captions::folded_name;
 use crate::{
     ActivityAligner, ActivityAlignment, ActivityMethod, ActivitySignal, ActivitySource,
@@ -157,11 +157,92 @@ pub fn reader_participant<'a>(
     name: &str,
     evidence: &str,
 ) -> Option<&'a schema::Participant> {
+    prior_link(meeting, name, evidence)
+        .unique()
+        .filter(|row| row.evidence.iter().any(|e| e == evidence))
+}
+
+/// Only a merge marks a row created by naming alone as self. A calendar
+/// or attendance row could already have been self when it gained the tag.
+pub fn merged_into_self(link: &schema::Participant) -> bool {
+    link.is_self
+        && !link.evidence.is_empty()
+        && link
+            .evidence
+            .iter()
+            .all(|e| e == "captions" || e == "ui_activity")
+}
+
+/// Repeated observations of one link are harmless. Never select by row
+/// order when a link was cleared, points elsewhere or has different proof.
+fn prior_link<'a>(
+    meeting: &'a Meeting,
+    name: &str,
+    evidence: &str,
+) -> Candidate<&'a schema::Participant> {
     let name = folded_name(name);
-    meeting.participants.iter().find(|p| {
-        p.evidence.iter().any(|e| e == evidence)
-            && p.name.as_deref().is_some_and(|n| folded_name(n) == name)
-    })
+    if name.is_empty() {
+        return Candidate::Ambiguous;
+    }
+    let mut prior: Option<&schema::Participant> = None;
+    let mut own = None;
+    for row in &meeting.participants {
+        let same_source = row.evidence.iter().any(|e| e == evidence);
+        // A conflict blocks both readers. Otherwise only the source
+        // that made the link can reuse it after a rename.
+        if !same_source
+            && !row
+                .evidence
+                .iter()
+                .any(|e| e == "captions" || e == "ui_activity")
+        {
+            continue;
+        }
+        if !row.name.as_deref().is_some_and(|n| folded_name(n) == name) {
+            continue;
+        }
+        if let Some(first) = prior
+            && (row.person_id != first.person_id
+                || merged_into_self(row) != merged_into_self(first))
+        {
+            return Candidate::Ambiguous;
+        }
+        prior = Some(row);
+        if same_source {
+            own = Some(row);
+        }
+    }
+    own.or(prior).map_or(Candidate::Unknown, Candidate::One)
+}
+
+/// Return the reader's own link for forget checks and the identity it can
+/// support. Explicit self captions bypass remote labels.
+pub fn reader_match<'m, 'p>(
+    meeting: &'m Meeting,
+    remote_name: Option<&str>,
+    evidence: &str,
+    people: &'p [Person],
+    lookup: impl FnOnce() -> Candidate<&'p Person>,
+) -> (Candidate<&'m schema::Participant>, Candidate<&'p Person>) {
+    use Candidate::{Ambiguous, One, Unknown};
+    let prior = remote_name.map_or(Unknown, |name| prior_link(meeting, name, evidence));
+    match prior {
+        Unknown => (Unknown, lookup()),
+        Ambiguous => (Ambiguous, Ambiguous),
+        One(row) if row.evidence.iter().any(|e| e == evidence) => {
+            let person = row
+                .person_id
+                .as_ref()
+                .and_then(|id| people.iter().find(|p| p.id == *id));
+            (prior, person.map_or(Ambiguous, One))
+        }
+        // The other reader can veto a conflicting lookup, but cannot
+        // supply a match. Require independent agreement, even on replay.
+        One(other) => match lookup() {
+            One(p) if other.person_id.as_ref() == Some(&p.id) => (Unknown, One(p)),
+            _ => (Ambiguous, Ambiguous),
+        },
+    }
 }
 
 pub fn activity_participant<'a>(
@@ -309,20 +390,19 @@ impl<'a> EvidenceReader<'a> {
                 if (folded && !fallback.contains(&id)) || !candidates.contains_key(&root) {
                     continue;
                 }
-                let linked = activity_participant(meeting, &naming);
-                let person = match linked {
-                    Some(participant) => participant
-                        .person_id
-                        .as_ref()
-                        .and_then(|id| people.iter().find(|p| p.id == *id)),
-                    None => crate::activity::match_person_deterministic(
-                        &naming.name,
-                        people,
-                        &roster,
-                        &meeting.participants,
-                    ),
-                };
-                let unlinked = linked.is_none().then_some((naming.name.as_str(), false));
+                let (link, matched) =
+                    reader_match(meeting, Some(&naming.name), "ui_activity", people, || {
+                        crate::activity::activity_candidate(
+                            &naming.name,
+                            people,
+                            &roster,
+                            &meeting.participants,
+                        )
+                    });
+                let linked = link.unique();
+                let person = matched.unique();
+                let unlinked =
+                    matches!(link, Candidate::Unknown).then_some((naming.name.as_str(), false));
                 if (linked.is_some() && person.is_none())
                     || !identity_is_current(self.lib, meeting, &roster, unlinked, person)?
                 {
