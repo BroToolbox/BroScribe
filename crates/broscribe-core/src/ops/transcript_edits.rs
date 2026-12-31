@@ -2587,6 +2587,7 @@ fn drop_contaminated_identity(sp: &mut Speaker) {
         conflict.candidate = None;
     }
     if (sp.assignment == Assignment::Auto && sp.auto_source == Some(AutoNameSource::Voice))
+        || (sp.assignment == Assignment::None && sp.has_caption_dispute())
         || (sp.assignment == Assignment::Suggested && sp.live_suggestion_lines.is_none())
     {
         live_speaker::clear_name(sp);

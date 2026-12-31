@@ -1539,7 +1539,10 @@ pub fn apply_resolution(speaker: &mut Speaker, res: &Resolution) -> bool {
     // Keep automatic replacements pending until the caption agrees. A
     // lower score for the original voice does not settle the dispute,
     // but an unrelated weak suggestion cannot veto a caption.
+    // A previous disagreement between two readers did not dispute a
+    // voice. Check a fresh voice match against the current caption.
     let disputed = before.has_caption_dispute()
+        && before.assignment == Assignment::Suggested
         && (res.assignment == Assignment::Auto
             || (res.assignment == Assignment::Suggested
                 && before.suggestion.as_ref().map(|s| &s.person_id) == res.person_id.as_ref()));

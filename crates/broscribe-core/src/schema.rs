@@ -1394,10 +1394,12 @@ impl Speaker {
     }
 
     pub fn has_caption_hold(&self) -> bool {
-        self.caption_review.is_some()
-            && self.assignment == Assignment::Suggested
-            && self.auto_source == Some(AutoNameSource::Voice)
-            && self.suggestion.is_some()
+        (self.caption_review == Some(CaptionReview::Disputed)
+            && self.assignment == Assignment::None)
+            || (self.caption_review.is_some()
+                && self.assignment == Assignment::Suggested
+                && self.auto_source == Some(AutoNameSource::Voice)
+                && self.suggestion.is_some())
     }
 
     /// A voice match strong enough to challenge a caption, including
@@ -1434,7 +1436,8 @@ impl Speaker {
 pub enum CaptionReview {
     /// A strong voice match withheld for a caption check or library repair.
     Pending,
-    /// A qualifying caption disagreed with the automatic voice match.
+    /// A qualifying caption disagreed with a strong voice match (suggested)
+    /// or with an automatic speaking indicator (unnamed).
     Disputed,
 }
 
