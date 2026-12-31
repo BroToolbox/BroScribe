@@ -391,7 +391,23 @@ pub struct Request {
     deadline: Instant,
 }
 
+/// Matches inspections of the same grant, without retaining its authority
+/// or the selected document. A later selection can reuse the same scope.
+pub struct GrantId(Weak<()>);
+
+impl PartialEq for GrantId {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for GrantId {}
+
 impl Request {
+    pub fn grant_id(&self) -> GrantId {
+        GrantId(self.grant.clone())
+    }
+
     pub fn scope(&self) -> &Scope {
         &self.scope
     }

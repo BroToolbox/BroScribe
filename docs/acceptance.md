@@ -129,6 +129,11 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
   one request in the approved area and zero when it moved outside the
   area during the settings check. The shipping host still has no active
   document reader.
+- [x] In a synthetic AppKit scroll view with and without a conventional
+  scrollbar, the text request excluded the partially visible first and
+  last rows. Scrolling after the first preview invalidated it without
+  another text request. A fresh grant read the new range. An overlapping
+  button or overlay scrollbar blocked the read before any text request.
 - [ ] *Verify* overlapping controls and partially hidden text in real
   editors before enabling native reads. Reported ranges can be inaccurate.
 - [ ] *Verify* with the native dictation host that the shortcut, chooser

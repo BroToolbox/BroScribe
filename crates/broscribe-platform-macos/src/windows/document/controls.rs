@@ -70,17 +70,22 @@ pub(super) fn inspect(
     window: &CFRetained<AXUIElement>,
     pid: u32,
     focus_path: &[Element],
+    text: Option<AxRect>,
     check: &dyn Fn() -> Result<(), Stop>,
 ) -> Result<(), Stop> {
     let name = CFString::from_str("AXChildren");
-    let names = focus::control_attributes();
+    let names = focus::control_attributes(text.is_some());
     let key = Element::from(window.clone());
     let verify = |node: &Node, parent: &Node| {
         // AppKit can omit AXWindow on a nested AXGroup under the zoom
         // button. Only off the focus path can the independently checked
         // parent chain supply that missing link. Never accept a mismatch.
-        let nested = node.parent != 0 && !focus_path.contains(&node.key);
-        let owner = focus::parent(&node.object, &key, pid, &names, check, nested)?;
+        let outside = !focus_path.contains(&node.key);
+        let nested = node.parent != 0 && outside;
+        // AX child order cannot establish which sibling is on top.
+        // Only the editor itself and its verified ancestors may overlap.
+        let avoid = text.filter(|_| outside);
+        let owner = focus::parent(&node.object, &key, pid, &names, check, nested, avoid)?;
         if Element::from(owner) != parent.key {
             return Err(Denied);
         }

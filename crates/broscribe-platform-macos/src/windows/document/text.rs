@@ -3,16 +3,23 @@
 
 use super::*;
 use broscribe_platform::visual_context::{
-    LocalTextReader, MAX_TEXT_BYTES, Method, Observation, Request,
+    GrantId, LocalTextReader, MAX_TEXT_BYTES, Method, Observation, Request,
 };
 use objc2_application_services::{AXValue, AXValueType};
 use objc2_core_foundation::CFRange;
 
-/// Worker adapter for dictation only. The shipping host does not install it.
-pub struct MacDictationTextReader;
+mod lines;
 
-// AX uses signed UTF-16 offsets. Never truncate a sample to fit: the omitted
-// tail could contain a credential label. Limit the request before IPC.
+/// Worker adapter for dictation only. The shipping host does not install it.
+#[derive(Default)]
+pub struct MacDictationTextReader {
+    // Keep only geometry and offsets. A later draw must not show an
+    // earlier spelling after scrolling the same editor in the same file.
+    selection: Option<(GrantId, Span)>,
+}
+
+// AX uses signed UTF-16 offsets. Apply the limit to the entire reported
+// range before excluding clipped rows. Never shorten it to fit the budget.
 const MAX_UNITS: isize = 4096;
 
 fn bounded(range: CFRange) -> bool {
@@ -24,17 +31,27 @@ fn bounded(range: CFRange) -> bool {
 #[derive(PartialEq)]
 struct Span {
     editor: AxRect,
+    viewport: AxRect,
+    reported: CFRange,
     range: CFRange,
     bounds: Option<AxRect>,
 }
 
 impl Span {
     fn inside(&self, area: AxRect) -> bool {
-        bounded(self.range)
-            && area.contains_rect(self.editor)
+        bounded(self.reported)
+            && bounded(self.range)
+            && self.range.location >= self.reported.location
+            && self.range.location + self.range.length
+                <= self.reported.location + self.reported.length
+            && area.contains_rect(self.viewport)
             && match self.bounds {
-                Some(rect) => self.range.length > 0 && self.editor.contains_rect(rect),
-                None => self.range.length == 0,
+                Some(rect) => {
+                    self.range.length > 0
+                        && self.editor.contains_rect(rect)
+                        && self.viewport.contains_rect(rect)
+                }
+                None => self.reported.length == 0,
             }
     }
 }
@@ -42,6 +59,7 @@ impl Span {
 struct Sample {
     target: Target,
     field: CFRetained<AXUIElement>,
+    parent: Element,
     span: Span,
 }
 
@@ -52,13 +70,21 @@ fn for_range(field: &AXUIElement, name: &str, mut range: CFRange) -> Option<CFRe
     // SAFETY: AXValue copies the matching CFRange during creation.
     let parameter =
         unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&mut range).cast()) }?;
+    parameterized(field, name, &parameter)
+}
+
+fn parameterized(
+    field: &AXUIElement,
+    name: &str,
+    parameter: &CFType,
+) -> Option<CFRetained<CFType>> {
     let mut result = ptr::null();
-    // SAFETY: AXBoundsForRange and AXStringForRange both take an AXValue
-    // containing a CFRange. The writable result receives a +1 CF object.
+    // SAFETY: the parameter lives through the call. The writable result
+    // receives a +1 CF object, type-checked by the caller.
     let status = unsafe {
         field.copy_parameterized_attribute_value(
             &CFString::from_str(name),
-            &parameter,
+            parameter,
             NonNull::from(&mut result),
         )
     };
@@ -98,6 +124,47 @@ fn decode(value: &CFType, range: CFRange) -> Option<String> {
     (text.len() <= MAX_TEXT_BYTES).then_some(text)
 }
 
+fn layout(field: &AXUIElement, window: &Element, pid: u32) -> Option<(Element, Span)> {
+    let names = [
+        "AXRole",
+        "AXParent",
+        "AXPosition",
+        "AXSize",
+        "AXVisibleCharacterRange",
+    ]
+    .map(CFString::from_str);
+    let attrs = copy_attributes(field, &CFArray::from_retained_objects(&names)).ok()?;
+    if attrs.get(0)?.downcast_ref::<CFString>()? != &*CFString::from_str("AXTextArea") {
+        return None;
+    }
+    let editor = ax_frame(attrs.get(2).as_deref(), attrs.get(3).as_deref())?;
+    let reported = visible_range(attrs.get(4).as_deref()?)?;
+    let container = attrs.get(1)?.downcast::<AXUIElement>().ok()?;
+    let parent = Element::from(container.clone());
+    let viewport = if parent == *window {
+        editor
+    } else {
+        // Only one scroll area between editor and window. Each additional
+        // ancestor could have its own, unaccounted-for clipping rectangle.
+        focus::owned(&container, pid)?;
+        let names = ["AXRole", "AXParent", "AXPosition", "AXSize"].map(CFString::from_str);
+        let attrs = copy_attributes(&container, &CFArray::from_retained_objects(&names)).ok()?;
+        if attrs.get(0)?.downcast_ref::<CFString>()? != &*CFString::from_str("AXScrollArea")
+            || Element::from(attrs.get(1)?.downcast::<AXUIElement>().ok()?) != *window
+        {
+            return None;
+        }
+        ax_frame(attrs.get(2).as_deref(), attrs.get(3).as_deref())?
+    };
+    // AXScrollArea reports the outer frame. A leading inset can signal
+    // a border covering the first or last row, even when its bounds fit.
+    // Require a flush left edge and no horizontal overflow.
+    if editor.x != viewport.x || editor.max_x() > viewport.max_x() {
+        return None;
+    }
+    Some((parent, lines::span(field, editor, viewport, reported)?))
+}
+
 fn sample(request: &Request, method: Method) -> Option<Sample> {
     if method != Method::Accessibility || request.scope().purpose != Purpose::Dictation {
         return None;
@@ -125,50 +192,22 @@ fn sample(request: &Request, method: Method) -> Option<Sample> {
         .ok()?
         .downcast::<AXUIElement>()
         .ok()?;
-    let mut owner = 0;
-    // SAFETY: a writable pid_t and a checked field reference. Bound its IPC.
-    if unsafe { field.pid(NonNull::from(&mut owner)) } != AXError::Success
-        || u32::try_from(owner) != Ok(row.pid)
-        || unsafe { field.set_messaging_timeout(AX_TIMEOUT) } != AXError::Success
-    {
-        return None;
-    }
-    // Only direct text views. A scroll view or another intermediate
-    // container may clip the editor independently of its reported bounds.
+    focus::owned(&field, row.pid)?;
     current()?;
-    let names = [
-        "AXRole",
-        "AXParent",
-        "AXPosition",
-        "AXSize",
-        "AXVisibleCharacterRange",
-    ]
-    .map(CFString::from_str);
-    let attrs = copy_attributes(&field, &CFArray::from_retained_objects(&names)).ok()?;
-    let window = Element::from(window);
-    if attrs.get(0)?.downcast_ref::<CFString>()? != &*CFString::from_str("AXTextArea")
-        || Element::from(attrs.get(1)?.downcast::<AXUIElement>().ok()?) != window
-    {
-        return None;
-    }
-    let editor = ax_frame(attrs.get(2).as_deref(), attrs.get(3).as_deref())?;
-    if !area.contains_rect(editor) {
-        return None;
-    }
-    let range = visible_range(attrs.get(4).as_deref()?)?;
-    current()?;
-    let bounds = if range.length == 0 {
-        None
-    } else {
-        Some(range_bounds(&field, range)?)
-    };
-    let span = Span {
-        editor,
-        range,
-        bounds,
-    };
+    let window_key = Element::from(window.clone());
+    let (parent, span) = layout(&field, &window_key, row.pid)?;
     if !span.inside(area) {
         return None;
+    }
+    if let Some(bounds) = span.bounds {
+        let mut path = vec![Element::from(field.clone()), parent.clone()];
+        if parent != window_key {
+            path.push(window_key.clone());
+        }
+        controls::inspect(&window, row.pid, &path, Some(bounds), &|| {
+            current().ok_or(Stop::Cancelled)
+        })
+        .ok()?;
     }
     // The range queries can block. Repeat the bound file, hierarchy and
     // window stack checks before relying on this sample.
@@ -176,14 +215,21 @@ fn sample(request: &Request, method: Method) -> Option<Sample> {
     current()?;
     // Repeat the shortcut's protection and writability checks after the
     // range queries. The field is the very handle used for the content call.
-    let identity = document_editor(&app, row.pid, &window, &Element::from(field.clone()))?;
+    let identity = document_editor(&app, row.pid, &window_key, &Element::from(field.clone()))?;
     if target.editor.as_ref() != Some(&identity) {
+        return None;
+    }
+    current()?;
+    // Scrolling can move the same text without moving the window.
+    let (latest, position) = layout(&field, &window_key, row.pid)?;
+    if latest != parent || position != span {
         return None;
     }
     current()?;
     Some(Sample {
         target,
         field,
+        parent,
         span,
     })
 }
@@ -192,6 +238,14 @@ impl LocalTextReader for MacDictationTextReader {
     fn inspect(&mut self, request: &Request, method: Method) -> Option<Observation> {
         autoreleasepool(|_| {
             let seen = sample(request, method)?;
+            let id = request.grant_id();
+            if let Some((previous, span)) = &self.selection
+                && *previous == id
+                && *span != seen.span
+            {
+                return None;
+            }
+            self.selection = Some((id, seen.span));
             Some(Observation {
                 target: seen.target,
                 unobscured: true,
@@ -204,30 +258,23 @@ impl LocalTextReader for MacDictationTextReader {
 
     fn read(&mut self, request: &Request, method: Method) -> Option<String> {
         autoreleasepool(|_| {
-            let before = sample(request, method)?;
-            // Settings can block while the focused field, file or window
-            // stack changes. Confirm the selection again after that wait.
+            // Sample after the potentially blocking settings check.
             request.settings_current().then_some(())?;
-            request.confirmed_target()?;
-            // A relayout can move the same range outside the approved
-            // crop. Refresh its position, size and range together.
-            let range = before.span.range;
-            let names = ["AXPosition", "AXSize", "AXVisibleCharacterRange"].map(CFString::from_str);
-            let latest =
-                copy_attributes(&before.field, &CFArray::from_retained_objects(&names)).ok()?;
-            if ax_frame(latest.get(0).as_deref(), latest.get(1).as_deref())? != before.span.editor
-                || visible_range(latest.get(2).as_deref()?)? != range
-                || !request.current()
-                || !permitted()
-            {
+            let before = sample(request, method)?;
+            let (id, span) = self.selection.as_ref()?;
+            if *id != request.grant_id() || *span != before.span {
                 return None;
             }
+            let range = before.span.range;
             if range.length == 0 {
                 return Some(String::new());
             }
             let value = for_range(&before.field, "AXStringForRange", range)?;
             let after = sample(request, method)?;
-            if before.span != after.span || before.target != after.target {
+            if before.span != after.span
+                || before.parent != after.parent
+                || before.target != after.target
+            {
                 return None;
             }
             decode(&value, range)
@@ -267,6 +314,8 @@ mod tests {
         };
         let mut span = Span {
             editor,
+            viewport: editor,
+            reported: CFRange::new(7, 3),
             range: CFRange::new(7, 3),
             bounds: Some(editor),
         };
@@ -278,6 +327,7 @@ mod tests {
         span.bounds = None;
         assert!(!span.inside(editor));
         span.range.length = 0;
+        span.reported.length = 0;
         assert!(span.inside(editor));
         assert!(!span.inside(shifted));
     }
