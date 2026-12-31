@@ -16,12 +16,7 @@ const MAX_CONTROLS: usize = 16;
 // Neither a missing role nor a failed subrole lookup can establish safety.
 fn ordinary_role(value: &CFType, optional: bool) -> bool {
     let Some(name) = value.downcast_ref::<CFString>() else {
-        return optional
-            && (value.downcast_ref::<CFNull>().is_some()
-                || matches!(
-                    crate::ax::attribute_error(value),
-                    Some(AXError::AttributeUnsupported | AXError::NoValue)
-                ));
+        return optional && absent(value);
     };
     if !(3..=128).contains(&name.length()) {
         return false;
@@ -30,6 +25,14 @@ fn ordinary_role(value: &CFType, optional: bool) -> bool {
     name.starts_with("AX")
         && name.bytes().all(|c| c.is_ascii_alphanumeric())
         && !matches!(name.as_str(), "AXSecureTextField" | "AXUnknown")
+}
+
+fn absent(value: &CFType) -> bool {
+    value.downcast_ref::<CFNull>().is_some()
+        || matches!(
+            crate::ax::attribute_error(value),
+            Some(AXError::AttributeUnsupported | AXError::NoValue)
+        )
 }
 
 pub(super) fn path(
@@ -50,8 +53,7 @@ pub(super) fn path(
         return Err(Stop::Denied);
     }
     let mut node = read("AXFocusedUIElement")?;
-    let names = ["AXRole", "AXSubrole", "AXWindow", "AXParent"].map(CFString::from_str);
-    let names = CFArray::from_retained_objects(&names);
+    let names = control_attributes();
     let mut path = Vec::new();
     loop {
         // A pause cannot hide a change already returned by Accessibility.
@@ -71,29 +73,53 @@ pub(super) fn path(
             return Err(Stop::Denied);
         }
         path.push(key);
-        let mut owner = 0;
-        // SAFETY: each element has a checked type and the pid output is writable.
-        if unsafe { node.pid(NonNull::from(&mut owner)) } != AXError::Success
-            || u32::try_from(owner) != Ok(pid)
-            || unsafe { node.set_messaging_timeout(AX_TIMEOUT) } != AXError::Success
-        {
-            return Err(Stop::Denied);
-        }
-        check()?;
-        // A focused child can be a button inside a protected control.
-        // Follow only parents. Never request children, labels or values.
-        let metadata = copy_attributes(&node, &names).map_err(|_| Stop::Denied)?;
-        let at = |i| metadata.get(i).ok_or(Stop::Denied);
-        let element = |i| at(i)?.downcast::<AXUIElement>().map_err(|_| Stop::Denied);
-        if metadata.len() != names.len()
-            || !ordinary_role(&*at(0)?, false)
-            || !ordinary_role(&*at(1)?, true)
-            || Element::from(element(2)?) != *window
-        {
-            return Err(Stop::Denied);
-        }
-        node = element(3)?;
+        node = parent(&node, window, pid, &names, check, false)?;
     }
+}
+
+pub(super) fn control_attributes() -> CFRetained<CFArray<CFString>> {
+    let names = ["AXRole", "AXSubrole", "AXWindow", "AXParent"].map(CFString::from_str);
+    CFArray::from_retained_objects(&names)
+}
+
+pub(super) fn parent(
+    node: &AXUIElement,
+    window: &Element,
+    pid: u32,
+    names: &CFArray<CFString>,
+    check: &dyn Fn() -> Result<(), Stop>,
+    allow_missing_window: bool,
+) -> Result<CFRetained<AXUIElement>, Stop> {
+    let mut owner = 0;
+    // SAFETY: each element has a checked type and the pid output is writable.
+    if unsafe { node.pid(NonNull::from(&mut owner)) } != AXError::Success
+        || u32::try_from(owner) != Ok(pid)
+        || unsafe { node.set_messaging_timeout(AX_TIMEOUT) } != AXError::Success
+    {
+        return Err(Stop::Denied);
+    }
+    check()?;
+    // Never request labels or values.
+    let metadata = copy_attributes(node, names).map_err(|_| Stop::Denied)?;
+    let at = |i| metadata.get(i).ok_or(Stop::Denied);
+    if metadata.len() != names.len()
+        || !ordinary_role(&*at(0)?, false)
+        || !ordinary_role(&*at(1)?, true)
+    {
+        return Err(Stop::Denied);
+    }
+    let reported = at(2)?;
+    if let Ok(owner) = reported.clone().downcast::<AXUIElement>() {
+        if Element::from(owner) != *window {
+            return Err(Stop::Denied);
+        }
+    } else if !allow_missing_window
+        || !absent(&reported)
+        || at(0)?.downcast_ref::<CFString>() != Some(&*CFString::from_str("AXGroup"))
+    {
+        return Err(Stop::Denied);
+    }
+    at(3)?.downcast::<AXUIElement>().map_err(|_| Stop::Denied)
 }
 
 type Interrupt = Arc<dyn Fn() + Send + Sync>;
