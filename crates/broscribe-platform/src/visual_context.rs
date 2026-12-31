@@ -4,8 +4,11 @@
 use crate::{AxRect, WindowInspector};
 use broscribe_core::config::{VisualAppId, VisualContextRequests};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
+
+mod terms;
 
 const MAX_AGE: Duration = Duration::from_secs(3);
 const MIN_INTERVAL: Duration = Duration::from_secs(2);
@@ -229,12 +232,28 @@ impl DocumentArea {
     }
 }
 
+/// Make one per audio interval. All pickers for that interval must share
+/// it, even after a grant is withdrawn or the preferences are reloaded.
+#[derive(Clone, Default)]
+pub struct DictationRead(Arc<AtomicBool>);
+
+impl DictationRead {
+    pub fn spent(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn claim(&self) -> bool {
+        !self.0.swap(true, Ordering::Relaxed)
+    }
+}
+
 /// A selection expires when either the recording interval or the checked
 /// privacy settings change. Neither a picker nor a stalled adapter can
 /// keep either lifetime alive.
 #[derive(Clone)]
 pub struct SessionId {
     capture: Weak<()>,
+    dictation_read: DictationRead,
     policy: Weak<()>,
     settings: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -244,11 +263,13 @@ impl SessionId {
     /// own either lifetime or depend on the UI processing a notification.
     pub fn new(
         capture: Weak<()>,
+        dictation_read: DictationRead,
         policy: Weak<()>,
         settings: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
         Self {
             capture,
+            dictation_read,
             policy,
             settings: Arc::new(settings),
         }
@@ -284,6 +305,12 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// A valid grant can keep presenting its result after spending the
+    /// attempt. Only check this before offering or starting another grant.
+    pub fn can_start(&self) -> bool {
+        self.purpose == Purpose::Meeting || !self.session.dictation_read.spent()
+    }
+
     /// Structural checks only. Still require live consent, permissions and
     /// independent native observations before reading or using a preview.
     pub fn valid(&self) -> bool {
@@ -396,7 +423,24 @@ pub trait LocalTextReader: Send {
 
 struct Text {
     method: Method,
-    value: String,
+    content: Content,
+}
+
+enum Content {
+    Meeting(String),
+    Dictation(Vec<String>),
+}
+
+impl Text {
+    fn preview(&self) -> Preview<'_> {
+        match &self.content {
+            Content::Meeting(value) if !value.trim().is_empty() => {
+                Preview::Ready(self.method, value)
+            }
+            Content::Dictation(terms) if !terms.is_empty() => Preview::Terms(self.method, terms),
+            _ => Preview::Empty,
+        }
+    }
 }
 
 impl Request {
@@ -444,7 +488,13 @@ impl Request {
             self.settings_current().then_some(())?;
             if !self.scope.allow_local_ocr || !value.trim().is_empty() || method == Method::LocalOcr
             {
-                return Some(Text { method, value });
+                // Decide on OCR from the original response. Filtering a
+                // nonempty selection must never authorize a pixel read.
+                let content = match self.scope.purpose {
+                    Purpose::Meeting => Content::Meeting(value),
+                    Purpose::Dictation => Content::Dictation(terms::extract(&value)),
+                };
+                return Some(Text { method, content });
             }
         }
         None
@@ -489,7 +539,10 @@ pub enum Preview<'a> {
     Inactive,
     Pending,
     Empty,
+    /// Only meeting selections can return the original text.
     Ready(Method, &'a str),
+    /// Dictation returns at most eight distinct spelling candidates.
+    Terms(Method, &'a [String]),
 }
 
 /// One owner per app, reused across sessions. A hung adapter can only stall
@@ -544,6 +597,11 @@ impl ContextReader {
     pub fn start(&mut self, selected: &Scope, live: Live<'_>, probe: Arc<DocumentProbe>) -> bool {
         self.revoke();
         if !live.allows(selected) || !probe.row.matches(&selected.target) {
+            return false;
+        }
+        // Spend the single attempt before queuing it. A timeout or pause
+        // must not let another selection read a different document.
+        if selected.purpose == Purpose::Dictation && !selected.session.dictation_read.claim() {
             return false;
         }
         let generation = Arc::new(());
@@ -691,8 +749,7 @@ impl ContextReader {
             return Preview::Inactive;
         };
         match &self.active.insert(next).read {
-            Read::Complete(text, _) if text.value.trim().is_empty() => Preview::Empty,
-            Read::Complete(text, _) => Preview::Ready(text.method, &text.value),
+            Read::Complete(text, _) => text.preview(),
             Read::Pending(..) | Read::Checking(_) => Preview::Pending,
         }
     }

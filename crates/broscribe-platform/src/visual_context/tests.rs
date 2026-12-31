@@ -60,7 +60,12 @@ fn selection(owner: &Arc<()>) -> Scope {
         purpose: Purpose::Meeting,
         allow_local_ocr: true,
         profile: "test".into(),
-        session: SessionId::new(Arc::downgrade(owner), Arc::downgrade(owner), || true),
+        session: SessionId::new(
+            Arc::downgrade(owner),
+            DictationRead::default(),
+            Arc::downgrade(owner),
+            || true,
+        ),
         target: Target {
             app_id: "Example.Slides".into(),
             pid: 7,
@@ -165,7 +170,13 @@ fn expect_preview(reader: &mut ContextReader, scope: &Scope, expected: Option<(M
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
-            Preview::Ready(method, value) => Some((method, value)),
+            Preview::Ready(method, value) if scope.purpose == Purpose::Meeting => {
+                Some((method, value))
+            }
+            Preview::Terms(method, [term]) if scope.purpose == Purpose::Dictation => {
+                Some((method, term.as_str()))
+            }
+            Preview::Terms(..) | Preview::Ready(..) => panic!("unexpected preview for purpose"),
             Preview::Inactive => None,
             Preview::Empty => panic!("unexpected empty preview"),
         };
@@ -180,7 +191,12 @@ fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
     let scope = selection(&owner);
     let other = Arc::new(());
     let changed = Scope {
-        session: SessionId::new(Arc::downgrade(&other), Arc::downgrade(&owner), || true),
+        session: SessionId::new(
+            Arc::downgrade(&other),
+            DictationRead::default(),
+            Arc::downgrade(&owner),
+            || true,
+        ),
         ..scope.clone()
     };
     let allowed = live(&scope);
@@ -282,7 +298,7 @@ fn owner_ids_block_both_purposes_and_revoke_the_preview_until_fresh_consent() {
     assert_eq!(blocked.excluded_apps.len(), 1);
     let mut reader = ContextReader::new(FakeLocalTextReader {
         inspect: visible,
-        read: |_: &Request, _| Some("slide".into()),
+        read: |_: &Request, _| Some("BroScribe".into()),
     })
     .unwrap();
     for purpose in [Purpose::Dictation, Purpose::Meeting] {
@@ -297,10 +313,13 @@ fn owner_ids_block_both_purposes_and_revoke_the_preview_until_fresh_consent() {
         };
         assert!(!reader.start(&scope, denied, probe(&scope)));
         assert!(reader.start(&scope, allowed, probe(&scope)));
-        expect_preview(&mut reader, &scope, Some((Accessibility, "slide")));
+        expect_preview(&mut reader, &scope, Some((Accessibility, "BroScribe")));
         assert!(matches!(reader.preview(denied), Preview::Inactive));
         assert!(matches!(reader.preview(allowed), Preview::Inactive));
+        // The allowed app below belongs to a different activation.
         let mut other = scope;
+        let next = Arc::new(());
+        other.session = selection(&next).session;
         other.target.app_id = "bad\nID".into();
         assert!(!reader.start(&other, live(&other), probe(&other)));
         other.target.app_id = "example.slides.beta".into();
@@ -441,6 +460,79 @@ fn protected_content_detected_only_at_ocr_delivery_ends_the_grant() {
 }
 
 #[test]
+fn filtering_never_turns_a_nonempty_selection_into_ocr_consent() {
+    let owner = Arc::new(());
+    let generation = Arc::new(());
+    let mut scope = selection(&owner);
+    scope.purpose = Purpose::Dictation;
+    scope.target.editor = Some(crate::FocusedControl::new(1u32));
+    let request = Request {
+        probe: probe(&scope),
+        scope,
+        deadline: Instant::now() + MAX_AGE,
+        grant: Arc::downgrade(&generation),
+    };
+    for ax in ["some ordinary words", "Password:\nSamplePhrase", " "] {
+        let mut reads = vec![];
+        let text = request
+            .run(&mut FakeLocalTextReader {
+                inspect: visible,
+                read: |_: &Request, method| {
+                    reads.push(method);
+                    Some(
+                        match method {
+                            Accessibility => ax,
+                            LocalOcr => "the GPUI interface",
+                        }
+                        .into(),
+                    )
+                },
+            })
+            .unwrap();
+        if ax.trim().is_empty() {
+            assert_eq!(reads, [Accessibility, LocalOcr]);
+            assert!(matches!(text.preview(), Preview::Terms(LocalOcr, [term]) if term == "GPUI"));
+        } else {
+            assert_eq!(reads, [Accessibility]);
+            assert!(matches!(text.preview(), Preview::Empty));
+        }
+    }
+}
+
+#[test]
+fn cancelling_a_queued_attempt_and_replacing_the_grant_cannot_repeat_dictation() {
+    let owner = Arc::new(());
+    let mut scope = selection(&owner);
+    scope.purpose = Purpose::Dictation;
+    scope.target.editor = Some(crate::FocusedControl::new(1u32));
+    let mut reader = ContextReader::new(FakeLocalTextReader {
+        inspect: visible,
+        read: |_: &Request, _| None,
+    })
+    .unwrap();
+    assert!(!reader.start(
+        &scope,
+        Live {
+            indicator: None,
+            ..live(&scope)
+        },
+        probe(&scope)
+    ));
+    assert!(scope.can_start());
+    assert!(reader.start(&scope, live(&scope), probe(&scope)));
+    reader.revoke();
+    let policy = Arc::new(());
+    scope.session = SessionId::new(
+        Arc::downgrade(&owner),
+        scope.session.dictation_read.clone(),
+        Arc::downgrade(&policy),
+        || true,
+    );
+    assert!(!scope.can_start());
+    assert!(!reader.start(&scope, live(&scope), probe(&scope)));
+}
+
+#[test]
 fn showing_a_dictation_preview_again_checks_for_missed_edits_without_another_read() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -450,21 +542,24 @@ fn showing_a_dictation_preview_again_checks_for_missed_edits_without_another_rea
     scope.target.editor = Some(crate::FocusedControl::new(1u32));
     let valid = Arc::new(AtomicBool::new(true));
     let current = valid.clone();
-    scope.session = SessionId::new(Arc::downgrade(&owner), Arc::downgrade(&owner), move || {
-        current.load(Ordering::SeqCst)
-    });
+    scope.session = SessionId::new(
+        Arc::downgrade(&owner),
+        DictationRead::default(),
+        Arc::downgrade(&owner),
+        move || current.load(Ordering::SeqCst),
+    );
     let (sent, reads) = mpsc::channel();
     let mut reader = ContextReader::new(FakeLocalTextReader {
         inspect: visible,
         read: move |_: &Request, method| {
             sent.send(method).unwrap();
-            Some("word".into())
+            Some("GPUI".into())
         },
     })
     .unwrap();
     assert!(reader.start(&scope, live(&scope), probe(&scope)));
-    expect_preview(&mut reader, &scope, Some((Accessibility, "word")));
-    expect_preview(&mut reader, &scope, Some((Accessibility, "word")));
+    expect_preview(&mut reader, &scope, Some((Accessibility, "GPUI")));
+    expect_preview(&mut reader, &scope, Some((Accessibility, "GPUI")));
     valid.store(false, Ordering::SeqCst);
     expect_preview(&mut reader, &scope, None);
     valid.store(true, Ordering::SeqCst);
@@ -505,10 +600,10 @@ fn ocr_requires_consent_and_a_successful_empty_read() {
         });
         if empty && allow {
             assert_eq!(reads, [Accessibility, LocalOcr]);
-            assert_eq!(
-                text.map(|t| (t.method, t.value)),
-                Some((LocalOcr, "slide".into()))
-            );
+            assert!(matches!(
+                text.as_ref().map(Text::preview),
+                Some(Preview::Ready(LocalOcr, "slide"))
+            ));
         } else {
             assert_eq!(reads, [Accessibility]);
             assert_eq!(text.is_some(), empty);
@@ -570,7 +665,7 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
     let owner = Arc::new(());
     let mut reader = ContextReader::new(FakeLocalTextReader {
         inspect: visible,
-        read: |_: &Request, _| Some("word".into()),
+        read: |_: &Request, _| Some("GPUI".into()),
     })
     .unwrap();
     for purpose in [Purpose::Dictation, Purpose::Meeting] {
@@ -589,12 +684,12 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
         };
         assert!(!reader.start(&scope, other_only, probe(&scope)));
         assert!(reader.start(&scope, live(&scope), probe(&scope)));
-        expect_preview(&mut reader, &scope, Some((Accessibility, "word")));
+        expect_preview(&mut reader, &scope, Some((Accessibility, "GPUI")));
         assert!(!reader.refresh(live(&scope)));
         let Read::Complete(_, first) = reader.active.as_ref().unwrap().read else {
             panic!()
         };
-        expect_preview(&mut reader, &scope, Some((Accessibility, "word")));
+        expect_preview(&mut reader, &scope, Some((Accessibility, "GPUI")));
         let Read::Complete(_, at) = &mut reader.active.as_mut().unwrap().read else {
             panic!()
         };
@@ -607,7 +702,7 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
     reply
         .send(Some(Text {
             method: Accessibility,
-            value: "late".into(),
+            content: Content::Meeting("late".into()),
         }))
         .unwrap();
     reader.active.as_mut().unwrap().read = Read::Pending(result, Instant::now());
@@ -633,7 +728,7 @@ fn a_timely_read_does_not_extend_the_deadline_or_make_a_late_approval_valid() {
         reply
             .send(Some(Text {
                 method: Accessibility,
-                value: "slide".into(),
+                content: Content::Meeting("slide".into()),
             }))
             .unwrap();
         let deadline = Instant::now() + MAX_AGE - Duration::from_secs(1);
@@ -666,10 +761,12 @@ fn a_settings_edit_during_inspection_or_acquisition_prevents_reads_and_replies()
             let mut scope = selection(&owner);
             let allowed = Arc::new(AtomicBool::new(true));
             let settings = allowed.clone();
-            scope.session =
-                SessionId::new(Arc::downgrade(&owner), Arc::downgrade(&owner), move || {
-                    settings.load(Ordering::SeqCst)
-                });
+            scope.session = SessionId::new(
+                Arc::downgrade(&owner),
+                DictationRead::default(),
+                Arc::downgrade(&owner),
+                move || settings.load(Ordering::SeqCst),
+            );
             let (send, calls) = mpsc::channel();
             let on_inspect = allowed.clone();
             let mut reader = ContextReader::new(FakeLocalTextReader {
@@ -705,7 +802,12 @@ fn ending_capture_or_policy_during_a_read_prevents_ocr_before_ui_cleanup() {
         let owner = Arc::new(());
         let policy = Arc::new(());
         let mut scope = selection(&owner);
-        scope.session = SessionId::new(Arc::downgrade(&owner), Arc::downgrade(&policy), || true);
+        scope.session = SessionId::new(
+            Arc::downgrade(&owner),
+            DictationRead::default(),
+            Arc::downgrade(&policy),
+            || true,
+        );
         let (expire, _keep_alive) = if expire_capture {
             (owner, policy)
         } else {

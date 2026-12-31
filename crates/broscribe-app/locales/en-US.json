@@ -5098,7 +5098,7 @@
   "visual.ask": "Allow BroScribe to read on-screen text?",
   "visual.allowed": "On-screen text access is on",
   "visual.paused": "On-screen text access is paused",
-  "visual.dictation": "One local preview for this dictation. Nothing is saved or sent.",
+  "visual.dictation": "One local preview of terms per dictation. Nothing is saved or sent.",
   "visual.meeting": "Local previews during this meeting. Nothing is saved or sent.",
   "visual.source": "{app} · Window {window} · {area}",
   "visual.whole_window": "Entire window",

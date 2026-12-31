@@ -77,6 +77,16 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
   cover scope and indicator changes, app exclusions, revocation, protected fields, local OCR
   consent, stalled reads, expired replies and refresh limits. No native
   document reader is active in the app.
+- [x] In [synthetic selections](../crates/broscribe-platform/src/visual_context/terms.rs),
+  dictation returns only distinct spelling candidates within the size and
+  count limits. Recognized credential labels suppress the entire result.
+  Filtering a nonempty response never triggers OCR. A pending attempt,
+  a new grant or a second picker cannot read twice in one dictation.
+- [ ] *Verify* the dictation preview on a native desktop before enabling it.
+  Confirm the displayed terms match the authorized selection and disappear
+  on a focus change, interruption or pause. Check an input with no matches
+  and a fresh shortcut after cancellation. Check that the clipboard stays
+  untouched, including when a protected field interrupts acquisition.
 - [x] [GPUI session tests](../crates/broscribe-app/src/visual_session/tests.rs)
   exercise the consent panel with synthetic selections. They cover the
   accessible scope, keyboard and pointer actions, fresh consent after

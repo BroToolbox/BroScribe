@@ -184,7 +184,15 @@ fn controls(cx: &mut TestAppContext) -> (Entity<VisualSession>, &mut VisualTestC
                 protected: false,
             })
         },
-        read: |_: &Request, _: Method| Some("Example text".into()),
+        read: |request: &Request, _: Method| {
+            Some(
+                match request.scope().purpose {
+                    Purpose::Meeting => "Example text",
+                    Purpose::Dictation => "Use BroScribe with the API. BroScribe",
+                }
+                .into(),
+            )
+        },
     })
     .unwrap();
     focus_harness::root_window(cx, 520., 420., |window, cx| {
@@ -370,6 +378,66 @@ fn keyboard_consent_pause_and_revoke_show_the_exact_selection(cx: &mut TestAppCo
     expect_text(&view, scope, visual);
     dialog_gate::click(visual, "visual-stop", Role::Button);
     assert_inactive(&view, live(scope), visual);
+}
+
+#[gpui::test]
+fn dictation_returns_only_terms_and_pause_consumes_no_second_read(cx: &mut TestAppContext) {
+    let (view, visual) = controls(cx);
+    let editor = crate::test_support::fake_target();
+    let choose = |owner: &CaptureOwner| {
+        VisualPicker::new(
+            owner.handle().for_editor(&editor).unwrap(),
+            binding(owner, &owner.lifetime),
+            ENABLED.clone(),
+            || true,
+        )
+        .filter_windows(vec![candidate("org.example.notes", editor.pid, 7)])
+        .select(
+            0,
+            Target {
+                app_id: "org.example.notes".into(),
+                pid: editor.pid,
+                window_id: 7,
+                editor: editor.control.clone(),
+                region: None,
+                ..target()
+            },
+            Area::WholeWindow,
+            false,
+        )
+        .unwrap()
+    };
+    for _ in 0..2 {
+        let owner = capture(&view, Purpose::Dictation, visual);
+        let selection = choose(&owner);
+        let waiting = choose(&owner);
+        let scope = selection.scope();
+        offer(&view, &selection, visual);
+        assert_inactive(&view, live(scope), visual);
+        dialog_gate::click(visual, "visual-change", Role::Button);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !visual.update(|window, cx| {
+            view.update(cx, |this, cx| match this.poll(live(scope), window, cx) {
+                Preview::Pending => false,
+                Preview::Terms(Method::Accessibility, terms) => {
+                    assert_eq!(terms, ["BroScribe", "API"]);
+                    true
+                }
+                _ => panic!("missing dictation terms"),
+            })
+        }) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        dialog_gate::click(visual, "visual-change", Role::Button);
+        assert_inactive(&view, live(scope), visual);
+        assert!(owner.handle().for_editor(&editor).is_none());
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                assert!(!this.offer(&waiting, live(waiting.scope()), window, cx));
+            })
+        });
+    }
 }
 
 #[gpui::test]
