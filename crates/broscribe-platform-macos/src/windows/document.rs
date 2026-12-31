@@ -13,6 +13,7 @@ use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 
 use super::*;
 use crate::ax::{Element, ax_frame, copy_attribute, copy_attributes};
+use crate::dictation::event_input_secure;
 
 const AX_TIMEOUT: f32 = 0.1;
 
@@ -146,7 +147,7 @@ fn file_id(value: &CFType) -> Option<DocumentFingerprint> {
 struct Identity {
     geometry: Geometry,
     window: Element,
-    focus: Element,
+    focus_path: Vec<Element>,
     file: DocumentFingerprint,
 }
 
@@ -156,6 +157,11 @@ enum Stop {
 }
 
 type Inspection = std::result::Result<Identity, Stop>;
+
+fn permitted() -> bool {
+    // SAFETY: checks Accessibility trust without prompting.
+    !event_input_secure() && unsafe { AXIsProcessTrusted() }
+}
 
 fn observe(
     row: &WindowCandidate,
@@ -168,8 +174,7 @@ fn observe(
     // Test the evidence first. A coincident pause must never hide a lost
     // permission or a different window, document or coordinate space.
     let check = || {
-        // SAFETY: checks trust without asking for permission.
-        if !unsafe { AXIsProcessTrusted() } {
+        if !permitted() {
             Err(Denied)
         } else if !current() {
             Err(Cancelled)
@@ -200,7 +205,13 @@ fn observe(
     if standard_frame(&window) != Some(before.frame) {
         return Err(Denied);
     }
-    let focus = focus::element(&app, &key, row.pid, original.map(|id| &id.focus), &check)?;
+    let focus_path = focus::path(
+        &app,
+        &key,
+        row.pid,
+        original.map(|id| id.focus_path.as_slice()),
+        &check,
+    )?;
     let document = || {
         let value = copy_attribute(&window, "AXDocument").ok()?;
         file_id(&value)
@@ -226,12 +237,12 @@ fn observe(
     if document().ok_or(Denied)? != file {
         return Err(Denied);
     }
-    focus::element(&app, &key, row.pid, Some(&focus), &check)?;
+    focus::path(&app, &key, row.pid, Some(&focus_path), &check)?;
     check()?;
     Ok(Identity {
         geometry: before,
         window: key,
-        focus,
+        focus_path,
         file,
     })
 }
@@ -241,7 +252,12 @@ pub(super) fn inspector(
     interrupt: Arc<dyn Fn() + Send + Sync>,
     current: &dyn Fn() -> bool,
 ) -> Option<DocumentInspection> {
-    if !current() || row.pid == 0 || row.pid == std::process::id() || row.window_id == 0 {
+    if !current()
+        || row.pid == 0
+        || row.pid == std::process::id()
+        || row.window_id == 0
+        || !permitted()
+    {
         return None;
     }
     let launch = geometry(row)?.launch;
@@ -366,7 +382,9 @@ mod tests {
                 scale: 2,
             },
             window: Element::from(crate::ax::application(123, AX_TIMEOUT).unwrap()),
-            focus: Element::from(crate::ax::application(123, AX_TIMEOUT).unwrap()),
+            focus_path: vec![Element::from(
+                crate::ax::application(123, AX_TIMEOUT).unwrap(),
+            )],
             file: file_id(&CFString::from_str("file:///Deck.pdf")).unwrap(),
         }
     }
@@ -405,7 +423,7 @@ mod tests {
         let mut replacement = sample();
         replacement.window = Element::from(crate::ax::application(124, AX_TIMEOUT).unwrap());
         let mut refocused = sample();
-        refocused.focus = Element::from(crate::ax::application(124, AX_TIMEOUT).unwrap());
+        refocused.focus_path[0] = Element::from(crate::ax::application(124, AX_TIMEOUT).unwrap());
         let mut relaunched = sample();
         relaunched.geometry.launch.1 += 1;
         let mut moved = sample();

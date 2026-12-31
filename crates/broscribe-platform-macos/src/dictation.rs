@@ -103,6 +103,11 @@ unsafe extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
 }
 
+pub(crate) fn event_input_secure() -> bool {
+    // SAFETY: the no-argument Carbon query only reads session state.
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CarbonChord {
     code: u32,

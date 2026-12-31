@@ -5,46 +5,95 @@
 use super::*;
 use broscribe_platform::visual_context::{AttachDocumentFocus, DesktopSubscription};
 use objc2_application_services::AXObserver;
-use objc2_core_foundation::{CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes};
+use objc2_core_foundation::{CFNull, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-pub(super) fn element(
+// Bound both the number of remote queries and the retained references.
+const MAX_CONTROLS: usize = 16;
+
+// Reject secure fields whether the provider reports a role or a subrole.
+// Neither a missing role nor a failed subrole lookup can establish safety.
+fn ordinary_role(value: &CFType, optional: bool) -> bool {
+    let Some(name) = value.downcast_ref::<CFString>() else {
+        return optional
+            && (value.downcast_ref::<CFNull>().is_some()
+                || matches!(
+                    crate::ax::attribute_error(value),
+                    Some(AXError::AttributeUnsupported | AXError::NoValue)
+                ));
+    };
+    if !(3..=128).contains(&name.length()) {
+        return false;
+    }
+    let name = name.to_string();
+    name.starts_with("AX")
+        && name.bytes().all(|c| c.is_ascii_alphanumeric())
+        && !matches!(name.as_str(), "AXSecureTextField" | "AXUnknown")
+}
+
+pub(super) fn path(
     app: &AXUIElement,
     window: &Element,
     pid: u32,
-    expected: Option<&Element>,
+    expected: Option<&[Element]>,
     check: &dyn Fn() -> Result<(), Stop>,
-) -> Result<Element, Stop> {
-    let read = |element: &AXUIElement, name| {
+) -> Result<Vec<Element>, Stop> {
+    let read = |name| {
         check()?;
-        copy_attribute(element, name)
+        copy_attribute(app, name)
             .ok()
             .and_then(|v| v.downcast::<AXUIElement>().ok())
             .ok_or(Stop::Denied)
     };
-    if Element::from(read(app, "AXFocusedWindow")?) != *window {
+    if Element::from(read("AXFocusedWindow")?) != *window {
         return Err(Stop::Denied);
     }
-    let field = read(app, "AXFocusedUIElement")?;
-    // Reject a change before another cancellation point. A pause while
-    // looking up AXWindow cannot erase a transition we already observed.
-    let key = Element::from(field.clone());
-    if expected.is_some_and(|previous| previous != &key) {
-        return Err(Stop::Denied);
+    let mut node = read("AXFocusedUIElement")?;
+    let names = ["AXRole", "AXSubrole", "AXWindow", "AXParent"].map(CFString::from_str);
+    let names = CFArray::from_retained_objects(&names);
+    let mut path = Vec::new();
+    loop {
+        // A pause cannot hide a change already returned by Accessibility.
+        let key = Element::from(node.clone());
+        if expected.is_some_and(|old| old.get(path.len()) != Some(&key)) {
+            return Err(Stop::Denied);
+        }
+        // standard_frame already checks the window's role and subrole.
+        if key == *window {
+            path.push(key);
+            if expected.is_some_and(|old| old.len() != path.len()) {
+                return Err(Stop::Denied);
+            }
+            return Ok(path);
+        }
+        if path.len() >= MAX_CONTROLS || path.contains(&key) {
+            return Err(Stop::Denied);
+        }
+        path.push(key);
+        let mut owner = 0;
+        // SAFETY: each element has a checked type and the pid output is writable.
+        if unsafe { node.pid(NonNull::from(&mut owner)) } != AXError::Success
+            || u32::try_from(owner) != Ok(pid)
+            || unsafe { node.set_messaging_timeout(AX_TIMEOUT) } != AXError::Success
+        {
+            return Err(Stop::Denied);
+        }
+        check()?;
+        // A focused child can be a button inside a protected control.
+        // Follow only parents. Never request children, labels or values.
+        let metadata = copy_attributes(&node, &names).map_err(|_| Stop::Denied)?;
+        let at = |i| metadata.get(i).ok_or(Stop::Denied);
+        let element = |i| at(i)?.downcast::<AXUIElement>().map_err(|_| Stop::Denied);
+        if metadata.len() != names.len()
+            || !ordinary_role(&*at(0)?, false)
+            || !ordinary_role(&*at(1)?, true)
+            || Element::from(element(2)?) != *window
+        {
+            return Err(Stop::Denied);
+        }
+        node = element(3)?;
     }
-    let mut owner = 0;
-    // SAFETY: the element has a checked type and the pid output is writable.
-    if unsafe { field.pid(NonNull::from(&mut owner)) } != AXError::Success
-        || u32::try_from(owner) != Ok(pid)
-        || unsafe { field.set_messaging_timeout(AX_TIMEOUT) } != AXError::Success
-    {
-        return Err(Stop::Denied);
-    }
-    if key != *window && Element::from(read(&field, "AXWindow")?) != *window {
-        return Err(Stop::Denied);
-    }
-    Ok(key)
 }
 
 type Interrupt = Arc<dyn Fn() + Send + Sync>;
@@ -117,8 +166,7 @@ pub(super) fn prepare(
     interrupt: Interrupt,
     current: &dyn Fn() -> bool,
 ) -> Option<AttachDocumentFocus> {
-    // SAFETY: non-prompting permission check.
-    let ready = || current() && unsafe { AXIsProcessTrusted() };
+    let ready = || current() && permitted();
     if !ready() {
         return None;
     }
@@ -153,4 +201,19 @@ pub(super) fn prepare(
         }
     }
     Some(Box::new(move || pending.attach()))
+}
+
+#[test]
+fn an_optional_subrole_can_be_absent_but_must_not_hide_a_protected_control() {
+    // SAFETY: immutable Core Foundation placeholder for a missing slot.
+    let missing: &CFType = unsafe { objc2_core_foundation::kCFNull }.unwrap();
+    assert!(ordinary_role(missing, true));
+    assert!(!ordinary_role(missing, false));
+    assert!(!ordinary_role(CFBoolean::new(false), true));
+    assert!(ordinary_role(&CFString::from_str("AXButton"), false));
+    for role in ["AXSecureTextField", "AXUnknown", "AXButton\0", ""] {
+        let value = CFString::from_str(role);
+        assert!(!ordinary_role(&value, false));
+        assert!(!ordinary_role(&value, true));
+    }
 }
