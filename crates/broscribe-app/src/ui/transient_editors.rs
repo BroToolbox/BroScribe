@@ -128,6 +128,7 @@ const SURFACES: &[Surface] = &[
     ("views/panel/view.rs", "show_transcript_menu", Menu, 1, Component),
     ("views/panel/view.rs", "present_discard", Confirm, 1, SharedConfirmation),
     ("views/panel/view.rs", "present_journal_resolution", Confirm, 1, SharedConfirmation),
+    ("views/panel/view.rs", "present_partial_rescue", Confirm, 1, SharedConfirmation),
     ("views/panel/view.rs", "sync_titles", Field, 1, In("recording title editor")),
     ("views/people/mod.rs", "ask_forget_from", Confirm, 1, SharedConfirmation),
     ("views/people/mod.rs", "open_row_menu", Menu, 1, Component),

@@ -376,6 +376,14 @@ fn explain_with_override(
     if meeting.processing.status != ProcessingStatus::Done {
         return keep(KeepReason::NotProcessed);
     }
+    // Automatic retention never deletes a partial recording even after its
+    // recovery journal is discarded. Explicit DeleteNow may proceed only once
+    // removal planning proves the recovery journal is absent and no jobs run.
+    if !meeting.processing.missing_audio_gaps.is_empty()
+        && choice != Some(RetentionOverride::DeleteNow)
+    {
+        return keep(KeepReason::NotProcessed);
+    }
     if has_live_jobs {
         return keep(KeepReason::LiveJobs);
     }
@@ -449,6 +457,7 @@ fn delete_after_with_override(
     if rec.handling == Handling::Reference
         || rec.state != RecordingState::Available
         || choice == Some(RetentionOverride::Keep)
+        || !meeting.processing.missing_audio_gaps.is_empty()
     {
         return None;
     }

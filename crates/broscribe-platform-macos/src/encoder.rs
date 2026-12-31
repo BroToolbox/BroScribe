@@ -233,12 +233,40 @@ fn encode(
     if unsafe { writer.status() } != AVAssetWriterStatus::Completed {
         return Err(writer_error(writer, "finish writing"));
     }
+    // Disarm blind path-based removal in `Output::drop` immediately after
+    // AVAssetWriter reports Completed, before any fallible metadata, open,
+    // sync, or observer calls can return an error and unlink a substituted or
+    // newly finished output by name.
+    output.complete = true;
     // The final journal must remain available until this durable file has also
     // passed the caller's independent per-track decode verification.
-    std::fs::File::open(out)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| Error::io_at(out, error))?;
-    output.complete = true;
+    let meta = std::fs::symlink_metadata(out).map_err(|error| Error::io_at(out, error))?;
+    if !meta.file_type().is_file() {
+        return Err(Error::InvalidInput(format!(
+            "{} is not a regular file",
+            out.display()
+        )));
+    }
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(out)
+            .map_err(|error| Error::io_at(out, error))?
+    };
+    if !file
+        .metadata()
+        .map_err(|error| Error::io_at(out, error))?
+        .is_file()
+    {
+        return Err(Error::InvalidInput(format!(
+            "{} is not a regular file",
+            out.display()
+        )));
+    }
+    file.sync_all().map_err(|error| Error::io_at(out, error))?;
+    broscribe_platform::encoder::note_published_output(out, &mut file)?;
     Ok(tracks
         .iter()
         .zip(frames)

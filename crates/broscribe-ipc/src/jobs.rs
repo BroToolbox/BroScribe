@@ -13,6 +13,15 @@ use crate::capture::ChunkCutoff;
 /// rollback) would refuse further arguments; it ignores this and leaves them.
 pub const BATCH_JOBS_ENV: &str = "BROSCRIBE_BATCH_JOBS";
 
+/// Confirmed partial-rescue payload carried by a final recording job when the
+/// user explicitly chose to save remaining audio without one or more missing
+/// created open chunks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PartialRescueInput {
+    pub preview_token: String,
+    pub missing_chunks: Vec<broscribe_core::schema::MissingAudioGap>,
+}
+
 /// Input of [`broscribe_core::queue::RECORD_FINAL_KIND`] and
 /// [`broscribe_core::queue::RECORD_PROVISIONAL_KIND`] jobs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -22,6 +31,10 @@ pub struct RecordJobInput {
     /// Provisional jobs only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutoff: Option<ChunkCutoff>,
+    /// Confirmed partial rescue (final jobs only): saves remaining audio
+    /// without mutating or deleting original journal files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_rescue: Option<PartialRescueInput>,
 }
 
 impl RecordJobInput {

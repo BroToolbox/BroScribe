@@ -205,6 +205,14 @@ impl Mark {
         matches!(self, Self::FullFile { .. })
     }
 
+    /// Byte length recorded by a file mark (`File` or `FullFile`).
+    pub fn byte_len(&self) -> Option<u64> {
+        match self {
+            Self::File { len, .. } | Self::FullFile { len, .. } => Some(*len),
+            _ => None,
+        }
+    }
+
     /// Whether this mark covers every byte of the file (either a `FullFile`
     /// mark, or a legacy `File` mark on a file within the un-sampled 2 MiB
     /// span). A sampled mark on a larger file is insufficient to overwrite.
@@ -254,6 +262,11 @@ pub struct Entry {
     /// Older ledgers omitted false, so absence retains the old fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy: Option<bool>,
+    /// Persisted OS file identity recorded when a recording is published.
+    /// Absent in older ledgers; retiring a superseded recording requires both
+    /// a matching full-content mark and this identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
 }
 
 impl Entry {
@@ -264,6 +277,7 @@ impl Entry {
             mark,
             recording_sha256: None,
             legacy: Some(false),
+            file_id: None,
         }
     }
 
@@ -278,6 +292,14 @@ impl Entry {
 /// Whether `entry` in `ledger` is frozen legacy audio (created by an older
 /// version of BroScribe, or synthesised by migration for pre-existing files).
 pub fn is_legacy_entry(ledger: &Ledger, entry: &Entry) -> bool {
+    // Older captures were marked current but did not record the published
+    // file identity. Session adoption distinguishes them from imports.
+    (entry.kind == Kind::Recording && entry.file_id.is_none() && !ledger.sessions.is_empty())
+        || is_legacy_mark(ledger, entry)
+}
+
+// Older releases recorded creation marks before they recorded physical identities.
+fn is_legacy_mark(ledger: &Ledger, entry: &Entry) -> bool {
     entry
         .legacy
         .unwrap_or(ledger.migrated && matches!(entry.kind, Kind::Recording | Kind::Journal))
@@ -896,6 +918,22 @@ impl Store {
         self.update(owner, |ledger| ledger.put(Entry::new(path, kind, mark)))
     }
 
+    /// Lists `path` for `owner` with both its content `mark` and the published
+    /// destination's OS [`crate::cleanup::FileIdentity`].
+    pub fn record_owned_mark(
+        &self,
+        owner: &Owner,
+        path: &Path,
+        kind: Kind,
+        mark: Mark,
+        identity: crate::cleanup::FileIdentity,
+    ) -> Result<()> {
+        let path = self.relative(path)?;
+        let mut entry = Entry::new(path, kind, mark);
+        entry.file_id = Some(identity.to_journal());
+        self.update(owner, |ledger| ledger.put(entry))
+    }
+
     /// Lists a newly published playback copy with its recording revision and
     /// the mark of the copy itself. The caller holds the library write lock.
     pub fn record_playback(
@@ -954,8 +992,25 @@ impl Store {
         Ok(false)
     }
 
-    /// Creation evidence for this owner's unchanged item.
-    pub fn current_mark(&self, owner: &Owner, path: &Path, kind: Kind) -> Option<Mark> {
+    /// Creation evidence entry (mark and optional published file identity)
+    /// for this owner's unchanged item.
+    pub fn current_entry(&self, owner: &Owner, path: &Path, kind: Kind) -> Option<Entry> {
+        self.matching_entry(owner, path, kind, is_legacy_entry)
+    }
+
+    /// Content evidence for verifying a save, never authority to remove or replace audio.
+    pub fn recording_mark_matches(&self, owner: &Owner, path: &Path) -> bool {
+        self.matching_entry(owner, path, Kind::Recording, is_legacy_mark)
+            .is_some_and(|entry| entry.mark.is_file())
+    }
+
+    fn matching_entry(
+        &self,
+        owner: &Owner,
+        path: &Path,
+        kind: Kind,
+        legacy: fn(&Ledger, &Entry) -> bool,
+    ) -> Option<Entry> {
         if self.awaiting_repair(&self.file(owner)) {
             return None;
         }
@@ -963,10 +1018,16 @@ impl Store {
         ledger.entries.iter().find_map(|entry| {
             (entry.kind == kind
                 && self.resolve(entry) == path
-                && !is_legacy_entry(&ledger, entry)
+                && !legacy(&ledger, entry)
                 && matches!(check(self, entry), Check::Matches))
-            .then(|| entry.mark.clone())
+            .then(|| entry.clone())
         })
+    }
+
+    /// Creation evidence for this owner's unchanged item.
+    pub fn current_mark(&self, owner: &Owner, path: &Path, kind: Kind) -> Option<Mark> {
+        self.current_entry(owner, path, kind)
+            .map(|entry| entry.mark)
     }
 
     /// Reads a meeting's saved sidecar (`captions.jsonl`, `roster.json`) when

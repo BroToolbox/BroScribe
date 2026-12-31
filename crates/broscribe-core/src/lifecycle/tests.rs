@@ -206,7 +206,17 @@ impl Fx {
             ledger::Kind::Journal => ledger::Store::journal(&self.journal_root(), root),
             _ => ledger::Store::library(root),
         };
-        store.record(owner, path, kind).unwrap();
+        if kind == ledger::Kind::Recording
+            && let Ok(file) = fs::File::open(path)
+            && let Ok(id) = cleanup::FileIdentity::from_file(&file)
+            && let Ok(mark) = ledger::full_file_mark(path)
+        {
+            store
+                .record_owned_mark(owner, path, kind, mark, id)
+                .unwrap();
+        } else {
+            store.record(owner, path, kind).unwrap();
+        }
     }
     fn list_meeting(&self, id: &MeetingId, path: &Path, kind: ledger::Kind) {
         self.list(&ledger::Owner::Meeting(id.clone()), path, kind);
@@ -2252,7 +2262,13 @@ fn confirmed_repair_sweeps_only_admitted_temps() {
     age(&replaced_temp);
 
     assert_eq!(
-        sweep_admitted_orphan_temps(&fx.lib, &fx.probe, &approved.orphan_temp_targets).unwrap(),
+        sweep_admitted_orphan_temps(
+            &fx.lib,
+            &fx.data_dir(),
+            &fx.probe,
+            &approved.orphan_temp_targets
+        )
+        .unwrap(),
         1
     );
     assert!(!approved_temp.exists());
@@ -2699,6 +2715,323 @@ fn orphaned_temporaries_are_counted_and_swept_everywhere_the_library_writes() {
     );
 }
 
+/// Interrupted publication before `meeting.json` is written and interrupted
+/// manifest/metadata writes in a recording journal leave atomic temporaries in
+/// unpublished meeting folders and `<data_dir>/journal/<session_id>/`.
+/// `diagnose` and `sweep_orphan_temps` must remove only aged dead-writer
+/// temporaries there while preserving recoverable journal audio, manifest, WAL,
+/// unpublished audio and live/recent temporaries — and removing an abandoned
+/// `.session.json.tmp-*` unblocks clean post-save journal removal.
+#[test]
+fn orphan_temp_sweep_cleans_unpublished_meeting_and_journal_session_without_losing_audio() {
+    let fx = Fx::new();
+    let unpublished = fx.lib.root().join("2026/04/2026-04-17-1000-m-00dead");
+    let unpublished_templates = unpublished.join(crate::paths::MEETING_TEMPLATES_DIR);
+    fs::create_dir_all(&unpublished_templates).unwrap();
+    let unpublished_audio = unpublished.join("audio.m4a");
+    fs::write(&unpublished_audio, b"recoverable unpublished audio").unwrap();
+
+    let session_dir = fx.journal(SESSION);
+    let mic_chunk = session_dir.join("mic/000001.f32");
+    fs::create_dir_all(mic_chunk.parent().unwrap()).unwrap();
+    fs::write(&mic_chunk, b"pcm-mic-samples").unwrap();
+    let wal = session_dir.join(SESSION_WAL);
+    fs::write(&wal, b"wal-bytes").unwrap();
+    let manifest_bytes = fs::read(session_dir.join(SESSION_MANIFEST)).unwrap();
+
+    let lib_ledger = fx.lib.root().join(ledger::LIBRARY_DIR);
+    let journal_ledger = fx
+        .journal_root()
+        .join(ledger::JOURNAL_DIR)
+        .join(ledger::library_key(fx.lib.root()));
+    fs::create_dir_all(&lib_ledger).unwrap();
+    fs::create_dir_all(&journal_ledger).unwrap();
+
+    fx.probe.alive.lock().unwrap().insert(77);
+    let target_dirs = [
+        unpublished.clone(),
+        unpublished_templates,
+        session_dir.clone(),
+        lib_ledger,
+        journal_ledger,
+    ];
+    let mut orphans = Vec::new();
+    let mut kept = Vec::new();
+    for dir in &target_dirs {
+        let orphan = dir.join(".session.json.tmp-999-0000abcd");
+        let live = dir.join(".session.json.tmp-77-0000abcd");
+        let fresh = dir.join(".session.json.tmp-998-0000abcd");
+        for path in [&orphan, &live, &fresh] {
+            fs::write(path, b"{").unwrap();
+        }
+        age(&orphan);
+        age(&live);
+        orphans.push(orphan);
+        kept.extend([live, fresh]);
+    }
+
+    let before = diagnose(&fx.lib, &fx.data_dir(), &fx.probe).unwrap();
+    assert_eq!(before.orphan_temp_files, target_dirs.len());
+    assert_eq!(
+        sweep_orphan_temps(&fx.lib, &fx.data_dir(), &fx.probe).unwrap(),
+        target_dirs.len()
+    );
+    for path in &orphans {
+        assert!(
+            !path.exists(),
+            "orphan should be removed: {}",
+            path.display()
+        );
+    }
+    for path in &kept {
+        assert!(
+            path.exists(),
+            "live/fresh temp must stay: {}",
+            path.display()
+        );
+    }
+    assert_eq!(
+        fs::read(&unpublished_audio).unwrap(),
+        b"recoverable unpublished audio"
+    );
+    assert_eq!(fs::read(&mic_chunk).unwrap(), b"pcm-mic-samples");
+    assert_eq!(fs::read(&wal).unwrap(), b"wal-bytes");
+    assert_eq!(
+        fs::read(session_dir.join(SESSION_MANIFEST)).unwrap(),
+        manifest_bytes
+    );
+    let after = diagnose(&fx.lib, &fx.data_dir(), &fx.probe).unwrap();
+    assert_eq!(after.orphan_temp_files, 0);
+}
+
+#[test]
+fn orphan_temp_sweep_never_scans_foreign_library_or_unattributed_journals() {
+    let fx = Fx::new();
+    let other_lib = Library::open(fx.tmp.path().join("other-lib")).unwrap();
+    let other_canonical = other_lib.root().canonicalize().unwrap();
+
+    // Own journal session (belongs to fx.lib) -> swept.
+    let own_session = fx.journal(SESSION);
+    let own_orphan = own_session.join(".session.json.tmp-999-0000abcd");
+    fs::write(&own_orphan, b"{").unwrap();
+    age(&own_orphan);
+
+    // Foreign library's journal session under the same shared data_dir -> MUST NOT BE TOUCHED.
+    let foreign_session = fx.journal_root().join("foreign-session");
+    fs::create_dir_all(&foreign_session).unwrap();
+    let foreign_manifest = serde_json::json!({
+        "version": SESSION_MANIFEST_VERSION,
+        "session_id": "foreign-session",
+        "state": "stopped",
+        "owner_pid": 4242,
+        "started_at": JOURNAL_START,
+        "meta": { "library_root": other_canonical },
+    });
+    fs::write(
+        foreign_session.join(SESSION_MANIFEST),
+        foreign_manifest.to_string(),
+    )
+    .unwrap();
+    let foreign_orphan = foreign_session.join(".session.json.tmp-999-0000abcd");
+    fs::write(&foreign_orphan, b"foreign-temp").unwrap();
+    age(&foreign_orphan);
+
+    // Unattributed session folder (no manifest and no ledger in fx.lib) -> MUST NOT BE TOUCHED.
+    let unattributed_session = fx.journal_root().join("unattributed-session");
+    fs::create_dir_all(&unattributed_session).unwrap();
+    let unattributed_orphan = unattributed_session.join(".session.json.tmp-999-0000abcd");
+    fs::write(&unattributed_orphan, b"unattributed-temp").unwrap();
+    age(&unattributed_orphan);
+
+    let before = diagnose(&fx.lib, &fx.data_dir(), &fx.probe).unwrap();
+    assert_eq!(before.orphan_temp_files, 1);
+    assert_eq!(
+        sweep_orphan_temps(&fx.lib, &fx.data_dir(), &fx.probe).unwrap(),
+        1
+    );
+    assert!(
+        !own_orphan.exists(),
+        "own library journal orphan temp is swept"
+    );
+    assert_eq!(
+        fs::read(&foreign_orphan).unwrap(),
+        b"foreign-temp",
+        "foreign library journal must never be swept during this library's repair"
+    );
+    assert_eq!(
+        fs::read(&unattributed_orphan).unwrap(),
+        b"unattributed-temp",
+        "unattributed journal must never be swept during this library's repair"
+    );
+}
+
+#[test]
+fn orphan_temp_sweep_ignores_stale_ledger_when_journal_manifest_is_unproven() {
+    let mut removed = Vec::new();
+    for variant in [
+        "foreign",
+        "foreign_future",
+        "mismatched",
+        "missing",
+        "damaged",
+        "own_no_library",
+        "own_no_meta",
+        "own_current",
+    ] {
+        let fx = Fx::new();
+        let other_lib = Library::open(fx.tmp.path().join("other-lib")).unwrap();
+        let session = fx.journal(SESSION);
+
+        // Also keep a second healthy session for library A to prove diagnostics
+        // and repair of other valid journals continue unaffected.
+        let sibling = fx.journal("healthy-sibling");
+        let sibling_tmp = sibling.join(".session.json.tmp-999-0000abce");
+        fs::write(&sibling_tmp, b"sibling-orphan").unwrap();
+        age(&sibling_tmp);
+
+        // Keep library A's stale ledger entry for SESSION, and replace the
+        // original journal folder with a different directory.
+        fs::rename(&session, fx.tmp.path().join("previous-journal")).unwrap();
+        fs::create_dir(&session).unwrap();
+        let manifest = session.join(SESSION_MANIFEST);
+        let mut doc = serde_json::json!({
+            "version": SESSION_MANIFEST_VERSION,
+            "session_id": SESSION,
+            "state": "stopped",
+            "owner_pid": 4242,
+            "started_at": JOURNAL_START,
+            "meta": { "library_root": other_lib.root().canonicalize().unwrap() },
+        });
+        match variant {
+            "foreign_future" => doc["version"] = 999.into(),
+            "mismatched" => doc["session_id"] = "other-session".into(),
+            "own_no_library" => doc["meta"] = serde_json::json!({}),
+            "own_no_meta" => {
+                doc.as_object_mut().unwrap().remove("meta");
+            }
+            "own_current" => {
+                doc["meta"]["library_root"] =
+                    serde_json::json!(fx.lib.root().canonicalize().unwrap());
+            }
+            _ => {}
+        }
+        match variant {
+            "missing" => {}
+            "damaged" => fs::write(&manifest, b"{").unwrap(),
+            _ => fs::write(&manifest, doc.to_string()).unwrap(),
+        }
+        let tmp = session.join(".session.json.tmp-999-0000abcd");
+        fs::write(&tmp, b"replaced-journal-temp").unwrap();
+        age(&tmp);
+
+        let diag = diagnose(&fx.lib, &fx.data_dir(), &fx.probe).unwrap();
+        let expected_count = if variant == "own_current" { 2 } else { 1 };
+        assert_eq!(diag.orphan_temp_files, expected_count, "variant {variant}");
+
+        let swept = sweep_orphan_temps(&fx.lib, &fx.data_dir(), &fx.probe).unwrap();
+        assert_eq!(swept, expected_count, "variant {variant}");
+        assert_eq!(
+            sweep_orphan_temps(&fx.lib, &fx.data_dir(), &fx.probe).unwrap(),
+            0,
+            "second sweep must be an idempotent no-op for variant {variant}"
+        );
+        assert!(
+            !sibling_tmp.exists(),
+            "healthy sibling journal must still be swept in variant {variant}"
+        );
+        if !tmp.is_file() {
+            removed.push(variant);
+        }
+    }
+    assert_eq!(removed, vec!["own_current"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_temp_sweep_refuses_symlinked_templates_and_symlinked_journal_manifest() {
+    use std::os::unix::fs::symlink;
+
+    let fx = Fx::new();
+    let other_lib = Library::open(fx.tmp.path().join("other-lib")).unwrap();
+    let other_dir = other_lib.root().join("2026/04/other-meeting");
+    fs::create_dir_all(&other_dir).unwrap();
+    let other_temp = other_dir.join(".meeting.json.tmp-999-0000abcd");
+    fs::write(&other_temp, b"library-b-temp").unwrap();
+    age(&other_temp);
+
+    // 1. Unpublished meeting folder in A with `templates` symlinked to B -> MUST NOT sweep B.
+    let unpub = fx.lib.root().join("2026/04/unpublished-a");
+    fs::create_dir_all(&unpub).unwrap();
+    symlink(&other_dir, unpub.join(crate::paths::MEETING_TEMPLATES_DIR)).unwrap();
+
+    // 2. Journal session whose `session.json` is a symlink to a valid manifest of A -> MUST NOT sweep.
+    let real_own = fx.journal("real-own");
+    let linked_session = fx.journal_root().join("symlinked-manifest-session");
+    fs::create_dir_all(&linked_session).unwrap();
+    symlink(
+        real_own.join(SESSION_MANIFEST),
+        linked_session.join(SESSION_MANIFEST),
+    )
+    .unwrap();
+    let linked_temp = linked_session.join(".session.json.tmp-999-0000abce");
+    fs::write(&linked_temp, b"symlink-manifest-temp").unwrap();
+    age(&linked_temp);
+
+    let diag = diagnose(&fx.lib, &fx.data_dir(), &fx.probe).unwrap();
+    assert_eq!(diag.orphan_temp_files, 0);
+    assert_eq!(
+        sweep_orphan_temps(&fx.lib, &fx.data_dir(), &fx.probe).unwrap(),
+        0
+    );
+    assert_eq!(fs::read(&other_temp).unwrap(), b"library-b-temp");
+    assert_eq!(fs::read(&linked_temp).unwrap(), b"symlink-manifest-temp");
+}
+
+#[test]
+fn sweep_admitted_orphan_temps_revalidates_journal_ownership_under_lock() {
+    for mutation in ["switch_to_other_library", "remove_manifest"] {
+        let fx = Fx::new();
+        let other_lib = Library::open(fx.tmp.path().join("other-lib")).unwrap();
+        let session = fx.journal(SESSION);
+        let temp = session.join(".session.json.tmp-999-0000abcd");
+        fs::write(&temp, b"journal-temp").unwrap();
+        age(&temp);
+
+        let approved = diagnose(&fx.lib, &fx.data_dir(), &fx.probe).unwrap();
+        assert_eq!(approved.orphan_temp_files, 1);
+
+        // Mutate manifest ownership between lockless preview and locked sweep.
+        let manifest_path = session.join(SESSION_MANIFEST);
+        match mutation {
+            "switch_to_other_library" => {
+                let mut doc: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+                doc["meta"]["library_root"] =
+                    serde_json::json!(other_lib.root().canonicalize().unwrap());
+                fs::write(&manifest_path, doc.to_string()).unwrap();
+            }
+            "remove_manifest" => {
+                fs::remove_file(&manifest_path).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let removed = sweep_admitted_orphan_temps(
+            &fx.lib,
+            &fx.data_dir(),
+            &fx.probe,
+            &approved.orphan_temp_targets,
+        )
+        .unwrap();
+        assert_eq!(removed, 0, "mutation {mutation}");
+        assert_eq!(
+            fs::read(&temp).unwrap(),
+            b"journal-temp",
+            "temp must remain after {mutation}"
+        );
+    }
+}
+
 /// The test-only checkers, which name what they look for.
 fn source_checks(file: &Path) -> bool {
     file.ends_with("broscribe-core/src/cleanup/source_checks.rs")
@@ -3035,6 +3368,7 @@ fn r41_invalid_ledgers_block_preview_commit_and_sharing() {
                 kind,
                 mark,
                 recording_sha256: None,
+                file_id: None,
                 legacy: Some(false),
             });
             if invalid == "version" {
@@ -5559,9 +5893,7 @@ fn r58_recovered_recording_has_its_own_origin_in_a_migrated_ledger() {
         .update(&owner, |ledger| ledger.migrated = true)
         .unwrap();
     fs::write(&audio, b"synthetic new encoding").unwrap();
-    store
-        .record(&owner, &audio, ledger::Kind::Recording)
-        .unwrap();
+    fx.list_meeting(&m.id, &audio, ledger::Kind::Recording);
     assert_eq!(
         ledger::recording_origin(&fx.lib, &dir, &m).unwrap(),
         ledger::RecordingOrigin::CurrentVersion
@@ -6025,4 +6357,153 @@ fn discard_retry_handles_shifted_st_dev_on_live_sidecar_and_rejects_replaced_ino
         }]
     );
     assert_eq!(fs::read(&sidecar).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn journal_root_symlink_is_refused_and_temp_confirmation_binds_inode() {
+    let fx = Fx::new();
+    let outside = tempfile::tempdir().unwrap();
+    let foreign_session = outside.path().join("s-outside");
+    fs::create_dir_all(&foreign_session).unwrap();
+    let foreign_tmp = foreign_session.join(".session.json.tmp-999999-1");
+    fs::write(&foreign_tmp, b"stale").unwrap();
+    // Point `<data_dir>/journal` at `outside` via symlink.
+    fs::create_dir_all(fx.data_dir()).unwrap();
+    let jroot = fx.journal_root();
+    let _ = fs::remove_dir_all(&jroot);
+    std::os::unix::fs::symlink(outside.path(), &jroot).unwrap();
+
+    let sweep = sweep_orphan_temps(&fx.lib, &fx.data_dir(), &fx.probe).unwrap();
+    assert_eq!(sweep, 0);
+    assert!(
+        foreign_tmp.is_file(),
+        "symlinked journal root must not be crossed"
+    );
+
+    // Confirmation record of OrphanTemp must change when inode swaps with same path/len/mtime.
+    let real_file = fx.lib.root().join(".meeting.json.tmp-999999-1");
+    fs::write(&real_file, b"abcd").unwrap();
+    let id1 = cleanup::FileIdentity::from_file(&fs::File::open(&real_file).unwrap()).unwrap();
+    let fixed_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let t1 = OrphanTemp {
+        path: real_file.clone(),
+        modified: fixed_time,
+        len: 4,
+        identity: Some(id1),
+    };
+    let swapped = fx.lib.root().join(".swap-tmp");
+    fs::write(&swapped, b"abcd").unwrap();
+    fs::rename(&swapped, &real_file).unwrap();
+    let id2 = cleanup::FileIdentity::from_file(&fs::File::open(&real_file).unwrap()).unwrap();
+    assert_ne!(id1, id2);
+    let t2 = OrphanTemp {
+        path: real_file,
+        modified: fixed_time,
+        len: 4,
+        identity: Some(id2),
+    };
+    assert_ne!(
+        crate::confirmation::digest(&t1.confirmation_record()).unwrap(),
+        crate::confirmation::digest(&t2.confirmation_record()).unwrap()
+    );
+}
+
+#[test]
+fn journal_only_discard_removes_adopted_partial_journal_and_clears_job_recovery() {
+    let fx = Fx::new();
+    let session = "s-20261230-010203-aaaa";
+    let journal = fx.journal_in(session, "recording", 999_999, JOURNAL_START);
+    let meeting_id = fx.lib.new_meeting_id().unwrap();
+    let job_id = crate::queue::JobId::for_key(crate::queue::RECORD_FINAL_KIND, session);
+    let audio_bytes = b"synthetic-saved-partial-aac";
+
+    let meeting_audio = fx
+        .lib
+        .write(|tx| {
+            let mut m = Meeting::new(
+                meeting_id.clone(),
+                crate::schema::Source::Recording,
+                crate::schema::now(),
+            );
+            m.source_id = Some(format!("recording:{session}"));
+            m.processing.status = ProcessingStatus::Done;
+            let dir = tx.create_meeting_dir(&m)?;
+            let audio = dir.join("audio.m4a");
+            fs::write(&audio, audio_bytes)?;
+            m.recording = Some(crate::schema::Recording {
+                state: crate::schema::RecordingState::Available,
+                handling: crate::schema::Handling::Copy,
+                path: PathBuf::from("audio.m4a"),
+                original_path: None,
+                sha256: crate::schema::sha256_hex(audio_bytes),
+                bytes: audio_bytes.len() as u64,
+                source_sha256: None,
+                sources: Vec::new(),
+                retention_override: None,
+                delete_after: None,
+            });
+            let lib_store = ledger::Store::library(tx.root());
+            lib_store.relocate_meeting(&meeting_id, &dir)?;
+            lib_store.record_mark(
+                &ledger::Owner::Meeting(meeting_id.clone()),
+                &audio,
+                ledger::Kind::Recording,
+                ledger::full_bytes_mark(audio_bytes),
+            )?;
+            lib_store.adopt(session, &meeting_id)?;
+            ledger::Store::journal(&fx.journal_root(), tx.root()).adopt(session, &meeting_id)?;
+            tx.save_recovered_meeting(&m, dir)?;
+
+            let q = crate::queue::Queue::open(tx.root())?;
+            q.enqueue(
+                tx,
+                crate::queue::RECORD_FINAL_KIND,
+                session,
+                serde_json::json!({
+                    "session_id": session,
+                    "journal_dir": journal,
+                }),
+            )?;
+            Ok(audio)
+        })
+        .unwrap();
+
+    let q = crate::queue::Queue::open(fx.lib.root()).unwrap();
+    let lease = q.claim(&fx.lib, &job_id, &fx.probe).unwrap().unwrap();
+    lease
+        .commit(&fx.lib, crate::queue::JobState::Done, |tx, _| {
+            lease.set_partial_rescue_saved_token_in(tx, Some("tok-1".into()))?;
+            lease.record_recovery_state_in(
+                tx,
+                &[cleanup::LeftItem {
+                    path: journal.clone(),
+                    reason: cleanup::Left::UnverifiedChunk,
+                }],
+                false,
+            )?;
+            replace_discard_intent(tx, &fx.journal_root(), session, true)
+        })
+        .unwrap();
+    lease.release(&fx.lib).unwrap();
+
+    let report = discard_session(&fx.lib, &fx.probe, &fx.opts(), session, AGENT_IDLE).unwrap();
+    assert!(report.complete, "{report:?}");
+    assert!(report.left_in_place.is_empty(), "{report:?}");
+    assert!(!journal.exists(), "adopted partial journal must be removed");
+    assert_eq!(
+        fs::read(&meeting_audio).unwrap(),
+        audio_bytes,
+        "saved partial meeting audio must stay untouched"
+    );
+    let job = crate::queue::Queue::open(fx.lib.root())
+        .unwrap()
+        .get(&job_id)
+        .unwrap();
+    assert!(
+        job.recording_recovery.is_empty(),
+        "discarded journal recovery reference must be cleared: {:?}",
+        job.recording_recovery
+    );
+    assert!(job.partial_rescue_saved_token.is_none());
 }

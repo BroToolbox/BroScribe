@@ -3933,7 +3933,7 @@ pub(crate) enum RecordCmd {
         #[arg(long)]
         session: String,
     },
-    /// Discard the journal of a legacy recording that names no library.
+    /// Resolve an unrecovered recording journal (discard or save remaining audio).
     #[command(group(ArgGroup::new("journal_confirmation").required(true).args(["yes", "dry_run"])))]
     ResolveJournal {
         #[arg(value_enum)]
@@ -3947,6 +3947,9 @@ pub(crate) enum RecordCmd {
         /// Show the action without changing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Confirmation token from `--dry-run` (required with `--yes` for `save-partial`).
+        #[arg(long)]
+        expect_preview: Option<String>,
     },
     /// Pause the recording in this session.
     Pause {
@@ -4107,6 +4110,7 @@ pub(crate) enum RecordCmd {
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub(crate) enum JournalResolutionArg {
     Discard,
+    SavePartial,
 }
 
 #[derive(

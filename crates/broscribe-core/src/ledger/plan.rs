@@ -462,7 +462,46 @@ pub fn plan_owner(
                 }
                 Check::Matches => {}
             }
+            let mut recording_identity = None;
             if entry.kind == Kind::Recording {
+                let capture_recording = match meeting {
+                    Some((_, meeting)) => {
+                        cleanup::recording_session(meeting).is_some()
+                            || meeting.source == crate::schema::Source::Recording
+                            || !ledger.sessions.is_empty()
+                    }
+                    None => true,
+                };
+                if capture_recording && !entry.mark.is_full_content() {
+                    removal.leave(&path, Left::Changed);
+                    continue;
+                }
+                if let Some(expected_str) = entry.file_id.as_deref() {
+                    let Some(expected_id) = cleanup::FileIdentity::from_journal(expected_str)
+                    else {
+                        removal.leave(&path, Left::Changed);
+                        continue;
+                    };
+                    let verified = cleanup::StoreRoot::open(store.base()).and_then(|root| {
+                        root.map_or(Ok(false), |root| {
+                            root.verify_or_remove_file(&path, &entry.mark, Some(expected_id), false)
+                        })
+                    });
+                    match verified {
+                        Ok(true) => recording_identity = Some(expected_id),
+                        Ok(false) => {
+                            removal.leave(&path, Left::Changed);
+                            continue;
+                        }
+                        Err(error) => {
+                            removal.failed(&error, &path);
+                            continue;
+                        }
+                    }
+                } else if capture_recording {
+                    removal.leave(&path, Left::Changed);
+                    continue;
+                }
                 if let Some((primary, recording)) = &primary
                     && *primary == path
                 {
@@ -513,6 +552,7 @@ pub fn plan_owner(
                 entry,
                 entry_legacy,
                 &path,
+                recording_identity,
                 scope,
                 probe,
                 journal,
@@ -575,6 +615,7 @@ fn plan_entry(
     entry: &Entry,
     entry_legacy: bool,
     path: &Path,
+    recording_identity: Option<cleanup::FileIdentity>,
     scope: Scope<'_>,
     probe: &dyn ProcessProbe,
     journal: JournalHold<'_>,
@@ -596,8 +637,16 @@ fn plan_entry(
             }
         }
         Kind::Record => removal.file_in(store.base(), path),
-        Kind::Sidecar | Kind::Recording => {
+        Kind::Sidecar => {
             removal.marked_file_in(store.base(), path, &entry.mark);
+        }
+        Kind::Recording => {
+            removal.marked_file_with_identity_in(
+                store.base(),
+                path,
+                &entry.mark,
+                recording_identity,
+            );
         }
         Kind::PlaybackCache => {
             if removal.marked_file_in(store.base(), path, &entry.mark) {
@@ -620,10 +669,19 @@ fn plan_entry(
             }
         }
         Kind::Job => {
-            if plan_job(store.base(), path, entry_legacy, scope, probe, removal) {
+            let mut folders = vec![path.to_owned()];
+            if plan_job(
+                store.base(),
+                path,
+                entry_legacy,
+                scope,
+                probe,
+                removal,
+                &mut folders,
+            ) {
                 taken.jobs += 1;
                 if scope != Scope::Recording {
-                    finish_folders(store.base(), vec![path.to_owned()], removal, taken);
+                    finish_folders(store.base(), folders, removal, taken);
                 }
             }
         }
@@ -640,6 +698,7 @@ fn plan_job(
     scope: Scope<'_>,
     probe: &dyn ProcessProbe,
     removal: &mut Removal,
+    folders: &mut Vec<PathBuf>,
 ) -> bool {
     let queue = match Queue::open_existing(root) {
         Ok(Some(queue)) => queue,
@@ -778,6 +837,25 @@ fn plan_job(
                 removal.marked_file_in(root, &path, mark);
             }
             Ok(JobChild::Owned(mark, _)) => took_copy |= removal.marked_file_in(root, &path, mark),
+            Ok(JobChild::Kept(Left::UnverifiedStaging))
+                if scope != Scope::Recording
+                    && let Some(job) = job.as_ref() =>
+            {
+                match crate::queue::proven_private_output_child(job, &path) {
+                    Ok(Some((child, mark))) => {
+                        took_copy |= removal.marked_file_in(root, &child, mark);
+                        folders.push(path);
+                    }
+                    Ok(None) => match crate::queue::proven_protected_stage_mark(job, &path) {
+                        Ok(Some(mark)) => {
+                            took_copy |= removal.marked_file_in(root, &path, mark);
+                        }
+                        Ok(None) => removal.leave(&path, Left::UnverifiedStaging),
+                        Err(error) => removal.failed(&error, &path),
+                    },
+                    Err(error) => removal.failed(&error, &path),
+                }
+            }
             Ok(JobChild::Kept(reason)) => removal.leave(&path, reason),
             Err(error) => removal.failed(&error, &path),
         }

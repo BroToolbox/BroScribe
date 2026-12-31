@@ -51,6 +51,7 @@ pub enum DetectEvent {
         app_name: String,
         bundle_id: Option<String>,
         title: Option<String>,
+        generation: u64,
     },
     /// The meeting asked about ended before an answer; withdraw the prompt.
     AskExpired { app_id: String },
@@ -117,6 +118,8 @@ enum AppState {
     Asking {
         released_at: Option<Instant>,
         pending: Pending,
+        /// Monotonic generation of this prompt, incremented on every transition into `Asking`.
+        generation: u64,
     },
     Active {
         released_at: Option<Instant>,
@@ -207,6 +210,8 @@ pub struct OpenDetection {
     pub title: Option<String>,
     pub policy: Policy,
     pub sample: Option<PolicySample>,
+    /// Generation of the open `Asking` prompt (`None` when `Active`).
+    pub generation: Option<u64>,
 }
 
 /// What a linked calendar occurrence says about the app's rule.
@@ -251,6 +256,8 @@ pub struct DetectionMachine {
     states: HashMap<String, AppState>,
     /// `config.toml` does not load, so the app policies are only a fail-safe cap.
     config_unreadable: bool,
+    /// Monotonic counter issuing a distinct generation for every `Asking` prompt.
+    next_ask_generation: u64,
 }
 
 impl DetectionMachine {
@@ -273,6 +280,16 @@ impl DetectionMachine {
         self.states
             .get(app_id)
             .map_or(DetectState::Idle, AppState::public)
+    }
+
+    /// The generation of `app_id`'s open `Asking` prompt, or `None` when not
+    /// asking. Advances on every transition into `Asking` so a delayed answer
+    /// for an earlier call cannot act on a newer prompt.
+    pub fn asking_generation(&self, app_id: &str) -> Option<u64> {
+        match self.states.get(app_id) {
+            Some(AppState::Asking { generation, .. }) => Some(*generation),
+            _ => None,
+        }
     }
 
     /// Whether `app_id` is currently latched quiet for an ongoing mic hold.
@@ -349,15 +366,26 @@ impl DetectionMachine {
             .states
             .iter()
             .filter_map(|(app_id, state)| match state {
-                AppState::Active { pending, .. } | AppState::Asking { pending, .. } => {
-                    Some(OpenDetection {
-                        app_id: app_id.clone(),
-                        state: state.public(),
-                        title: pending.title.clone(),
-                        policy: pending.policy,
-                        sample: pending.sample.clone(),
-                    })
-                }
+                AppState::Active { pending, .. } => Some(OpenDetection {
+                    app_id: app_id.clone(),
+                    state: state.public(),
+                    title: pending.title.clone(),
+                    policy: pending.policy,
+                    sample: pending.sample.clone(),
+                    generation: None,
+                }),
+                AppState::Asking {
+                    pending,
+                    generation,
+                    ..
+                } => Some(OpenDetection {
+                    app_id: app_id.clone(),
+                    state: state.public(),
+                    title: pending.title.clone(),
+                    policy: pending.policy,
+                    sample: pending.sample.clone(),
+                    generation: Some(*generation),
+                }),
                 _ => None,
             })
             .collect();
@@ -403,6 +431,7 @@ impl DetectionMachine {
             let state = self.states.entry(rule.id.clone()).or_insert(AppState::Idle);
             if let Some(event) = advance(
                 state,
+                &mut self.next_ask_generation,
                 now,
                 timing,
                 rule,
@@ -494,6 +523,7 @@ impl DetectionMachine {
             | AppState::Asking {
                 released_at,
                 pending,
+                ..
             }) = state
             else {
                 continue;
@@ -515,15 +545,18 @@ impl DetectionMachine {
                 }
                 (Policy::Ask, false, Policy::Auto) => {
                     pending.policy = Policy::Ask;
+                    let generation = next_ask_generation(&mut self.next_ask_generation);
                     events.push(DetectEvent::AskUser {
                         app_id,
                         app_name: pending.app_name.clone(),
                         bundle_id: pending.bundle_id.clone(),
                         title: pending.title.clone(),
+                        generation,
                     });
                     AppState::Asking {
                         released_at,
                         pending,
+                        generation,
                     }
                 }
                 (Policy::Auto, true, _) => {
@@ -597,6 +630,7 @@ impl DetectionMachine {
         let AppState::Asking {
             released_at,
             pending,
+            ..
         } = state
         else {
             return Vec::new();
@@ -646,8 +680,15 @@ impl DetectionMachine {
     }
 }
 
+fn next_ask_generation(counter: &mut u64) -> u64 {
+    *counter = counter.checked_add(1).unwrap_or(1);
+    *counter
+}
+
+#[allow(clippy::too_many_arguments)]
 fn advance(
     state: &mut AppState,
+    ask_generation: &mut u64,
     now: Instant,
     timing: Timing,
     rule: &AppRule,
@@ -766,15 +807,18 @@ fn advance(
                     Some(event)
                 }
                 Policy::Ask => {
+                    let generation = next_ask_generation(ask_generation);
                     let event = DetectEvent::AskUser {
                         app_id: rule.id.clone(),
                         app_name: pending.app_name.clone(),
                         bundle_id: pending.bundle_id.clone(),
                         title: pending.title.clone(),
+                        generation,
                     };
                     *state = AppState::Asking {
                         released_at: None,
                         pending,
+                        generation,
                     };
                     Some(event)
                 }
@@ -1014,6 +1058,7 @@ mod tests {
                     title: None,
                     policy: Policy::Ask,
                     sample: None,
+                    generation: Some(1),
                 },
                 OpenDetection {
                     app_id: "teams".into(),
@@ -1021,6 +1066,7 @@ mod tests {
                     title: None,
                     policy: Policy::Auto,
                     sample: None,
+                    generation: None,
                 },
             ]
         );
@@ -1775,5 +1821,39 @@ policy_without_titles = "off"
             !tl.machine.has_open_apps(),
             "Ignored only watches mic_held and must not force 1 Hz OS window reads"
         );
+    }
+
+    #[test]
+    fn asking_generation_advances_on_each_prompt_and_clears_when_not_asking() {
+        let mut tl = Timeline::new();
+        tl.overrides.insert("zoom".into(), Policy::Ask);
+        assert_eq!(tl.machine.asking_generation("zoom"), None);
+
+        // Call 1 asks -> generation 1.
+        let e1 = tl.at(0, "zoom", Some(held(TitleState::NotRequired)));
+        assert!(matches!(&e1[..], [DetectEvent::AskUser { .. }]));
+        let gen1 = tl.machine.asking_generation("zoom").expect("gen 1");
+
+        // Call 1 ends after debounce -> AskExpired, generation clears.
+        let _ = tl.at(10, "zoom", None);
+        let exp = tl.at(30, "zoom", None);
+        assert!(matches!(&exp[..], [DetectEvent::AskExpired { .. }]));
+        assert_eq!(tl.machine.asking_generation("zoom"), None);
+
+        // Cooldown passes -> Call 2 asks -> strictly distinct generation 2.
+        let e2 = tl.at(65, "zoom", Some(held(TitleState::NotRequired)));
+        assert!(matches!(&e2[..], [DetectEvent::AskUser { .. }]));
+        let gen2 = tl.machine.asking_generation("zoom").expect("gen 2");
+        assert_ne!(gen1, gen2);
+
+        // Reclassify Asking -> Auto clears generation; Auto -> Ask issues generation 3.
+        tl.overrides.insert("zoom".into(), Policy::Auto);
+        let _ = tl.machine.reclassify(&tl.rules, &tl.overrides, |_| true);
+        assert_eq!(tl.machine.asking_generation("zoom"), None);
+        tl.overrides.insert("zoom".into(), Policy::Ask);
+        let _ = tl.machine.reclassify(&tl.rules, &tl.overrides, |_| true);
+        let gen3 = tl.machine.asking_generation("zoom").expect("gen 3");
+        assert_ne!(gen2, gen3);
+        assert_ne!(gen1, gen3);
     }
 }

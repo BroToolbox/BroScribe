@@ -3206,7 +3206,11 @@ mod tests {
                 let [prompt] = state.pending_notifications.as_slice() else {
                     panic!("expected a single Record/Ignore prompt");
                 };
-                assert_eq!(prompt.id, "ask-teams");
+                assert!(
+                    prompt.id.starts_with("ask-teams-"),
+                    "unexpected prompt id {}",
+                    prompt.id
+                );
                 let actions: Vec<_> = prompt
                     .actions
                     .iter()

@@ -4840,6 +4840,18 @@ mod tests {
             m.source = broscribe_core::schema::Source::Recording;
             m.source_id = Some(format!("recording:{session}"));
         });
+        let path = audio(fx, id);
+        let file_id = cleanup::FileIdentity::from_file(&fs::File::open(&path).unwrap()).unwrap();
+        let mark = ledger::full_file_mark(&path).unwrap();
+        ledger::Store::library(fx.lib.root())
+            .record_owned_mark(
+                &ledger::Owner::Meeting(id.clone()),
+                &path,
+                ledger::Kind::Recording,
+                mark,
+                file_id,
+            )
+            .unwrap();
     }
 
     fn journal(root: &Path, lib: &Library, id: &MeetingId, session: &str, state: &str) -> PathBuf {

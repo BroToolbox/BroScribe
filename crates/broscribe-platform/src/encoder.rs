@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::Result;
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::fakes::{FakeEncodedDecoder, FakeEncoder};
+pub use broscribe_core::fsutil::note_published_output;
 
 /// A pull source of mono f32 PCM.
 pub trait PcmSource: Send {

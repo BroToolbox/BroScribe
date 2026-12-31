@@ -211,10 +211,11 @@ fn plan_track(
     // Group into runs.
     let mut groups: Vec<Vec<ChunkEntry>> = Vec::new();
     for chunk in chunks {
-        let continues = groups
-            .last()
-            .and_then(|g| g.last())
-            .is_some_and(|prev| prev.segment == chunk.segment && !chunk.after_gap);
+        let continues = groups.last().and_then(|g| g.last()).is_some_and(|prev| {
+            prev.segment == chunk.segment
+                && !chunk.after_gap
+                && chunk.seq == prev.seq.saturating_add(1)
+        });
         match groups.last_mut() {
             Some(group) if continues => group.push(chunk.clone()),
             _ => groups.push(vec![chunk.clone()]),

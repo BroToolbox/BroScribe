@@ -338,4 +338,69 @@ The redesigned desktop app, with removals limited to files BroScribe created,
   FAT32 and exFAT, junction guards, the named-pipe QoS, the updater
   and the uninstall script) and Linux (native playback and file-watcher events).
 
+## Recording, recovery, library and updater checks (pre-release candidate)
+
+Synthetic temporary-directory checks on Linux x64 (with fake platform capture,
+fake models, synthetic tones and FFmpeg AAC encoding where installed) cover
+two-track start/stop separation, stale Record/Ignore notification fencing
+(including resumed detections and auto-record fallbacks), conservative `io`
+refusal for unreadable or non-regular open chunks, recoverable
+`journal_open_chunk_missing` refusal and confirmed partial rescue (read-only
+preview bound to manifest/WAL/checkpoints/remaining-chunk full marks with
+closed-chunk and zero-truncated-checkpoint coherence, worker revalidation,
+`verify_final_save` on partial resume, gap disclosure in
+`meeting.json`/`meeting.md` without leaking local tokens or inventing unknown
+durations, preservation of originals and `.live` sidecars across
+restart/prune/retention, bound preview/confirm/snapshot-verified journal-only
+discard after partial save or refused upgrade following
+`Owner::Session -> Owner::Meeting` (preserving returned audio on any change),
+explicit audio-only deletion after proven journal discard while keeping
+automatic retention protection, gap-preserving timeline alignment across
+omitted middle chunks, repeatable same-inode retry after `Stopped` refusal and
+checkpoint-covered new-inode copy recovery without removal ownership,
+progressive partial upgrades without per-track/per-chunk or legacy
+empty-coverage regression via `partial_rescue_regression`, authoritative
+preservation of saved user work including deleted bookmarks, confirmed speakers,
+groups, and summaries/marked actions, strict 1-to-1 manual text/attribution
+validation with resulting-fingerprint uniqueness and conservative refusal of
+structural splits/merges via `recording_upgrade_edits_ambiguous` before any
+sample migration or publication, 2-sample live-identity reconciliation, and
+non-masking Activity/Panel diagnostics), full-content and publication-identity
+(`Entry::file_id`) cleanup of killed private encoder output folders, superseded
+partial AAC copies, explicit recording deletions, and sealed recovery stages
+after verified full saves, single-pass per-track spectral and temporal
+fingerprint verification, double-interrupted final save and discard
+idempotency, data-dir-anchored orphan temporary sweeping and inode-bound repair
+previews in unpublished meeting and journal session folders, post-save and
+post-discard retention, multi-library isolation and SQLite index rebuilds, and
+synthetic update interruption and rollback preserving a saved library.
+`CHANGELOG.md` reconciles `0.5.0` and `0.6.0` against the local Git tags
+(`v0.5.0` = `986be34`, `v0.6.0` = `5ca434a`).
+
+The physical, native-OS and packaged-release checks below remain open and are
+**not** satisfied by synthetic tests:
+
+- [ ] macOS Apple Silicon physical recording trial (headset and speakers,
+  English test calls in Teams, Meet and Zoom): measure per-source start
+  latency, first captured sample, stop request, save confirmation, and
+  reopened two-track playback; test simultaneous speech, Bluetooth switch,
+  mic channel change, live preview failure, UI close, sleep/wake, and call end
+  (resolving the open failure note in [design.md](design.md#L2495)).
+- [ ] GPUI interactive review of Activity and Recording Panel for missing open
+  chunks (distinct **Try again**, **Save remaining…** preview dialog + cancel +
+  stale state before confirm, **Discard…** confirmation, readable warning, and
+  clearing of the warning after full recovery).
+- [ ] Repeat critical physical capture, device-switch, preview-interruption
+  and playback checks on Windows and Linux with real audio hardware.
+- [ ] Native desktop notification delivery, hidden-preview rendering, and late
+  Record/Ignore activation across app/daemon restarts on macOS, Windows and
+  Linux.
+- [ ] Real packaged-app update, interrupted replacement recovery, rollback
+  (including cross-protocol recovery and WAL compaction before rolling back to
+  pre-WAL builds), permissions/service-registration check, and a fresh
+  playable recording after recovery on an isolated prior-release installation
+  for each target platform.
+- [ ] Physical power-loss / real-fsync durability checks (debug tests run with
+  `test-no-fsync`).
+
 See [release.md](release.md#publication-checklist) for the publication checklist.

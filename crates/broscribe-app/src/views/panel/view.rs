@@ -13,12 +13,51 @@ use crate::ui::kit::Switch;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use broscribe_ipc::JournalResolution;
 use broscribe_ipc::recording_words::{
-    JOURNAL_LIBRARY_UNKNOWN, journal_library_issue, visible_meeting_title,
+    JOURNAL_LIBRARY_UNKNOWN, JOURNAL_OPEN_CHUNK_MISSING, journal_library_issue,
+    visible_meeting_title,
 };
 use gpui::Focusable as _;
 use gpui::base::ElementExt as _;
 use gpui::component::Sizable as _;
 use gpui::component::WindowExt as _;
+
+fn format_partial_preview_summary(locale: Locale, value: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(gaps) = value["missing_chunks"].as_array() {
+        for gap in gaps {
+            let track = i18n::t_in(
+                locale,
+                match gap["track"].as_str() {
+                    Some("mic") => Key::PanelJournalTrackMic,
+                    Some("system") => Key::PanelJournalTrackSystem,
+                    _ => Key::PanelJournalTrackAudio,
+                },
+            );
+            let at_s = format!("{:.1}", gap["at_s"].as_f64().unwrap_or(0.0));
+            let line = match gap["known_min_duration_s"].as_f64() {
+                Some(min_s) => {
+                    let min_s = format!("{min_s:.1}");
+                    i18n::fmt_in(
+                        locale,
+                        Key::PanelJournalMissingGapMin,
+                        &[("track", track), ("at", &at_s), ("min", &min_s)],
+                    )
+                }
+                None => i18n::fmt_in(
+                    locale,
+                    Key::PanelJournalMissingGapUnknown,
+                    &[("track", track), ("at", &at_s)],
+                ),
+            };
+            parts.push(line);
+        }
+    }
+    if parts.is_empty() {
+        i18n::t_in(locale, Key::PanelJournalMissingGeneric).into()
+    } else {
+        parts.join(" ")
+    }
+}
 
 fn meeting_title_in(locale: Locale, title: Option<&str>) -> &str {
     visible_meeting_title(title, true)
@@ -2151,14 +2190,45 @@ impl RecordingPanel {
 
     fn can_resolve_journal(&self, session: &str, cx: &App) -> bool {
         self.can_resolve_journal_issue(session, cx)
-            && self
-                .model(cx)
-                .journal_issues
-                .iter()
-                .any(|issue| issue.session_id == session && issue.code == JOURNAL_LIBRARY_UNKNOWN)
+            && self.model(cx).journal_issues.iter().any(|issue| {
+                issue.session_id == session
+                    && matches!(
+                        issue.code.as_str(),
+                        JOURNAL_LIBRARY_UNKNOWN | JOURNAL_OPEN_CHUNK_MISSING
+                    )
+            })
     }
 
-    fn present_journal_resolution(
+    fn can_resolve_open_chunk(&self, session: &str, cx: &App) -> bool {
+        self.can_resolve_journal_issue(session, cx)
+            && self.model(cx).journal_issues.iter().any(|issue| {
+                issue.session_id == session && issue.code == JOURNAL_OPEN_CHUNK_MISSING
+            })
+    }
+
+    fn retry_open_chunk_journal(
+        &mut self,
+        session: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_resolve_open_chunk(&session, cx) {
+            return;
+        }
+        let call = Call::RecordRetry {
+            session_id: session.clone(),
+            request_id: RequestId::random(),
+        };
+        self.submit(
+            ControlKey::new(Control::ResolveJournal, Some(&session)),
+            call,
+            window,
+            cx,
+            |_, _, _, _, _| ControlStatus::done(Key::PanelRetrying),
+        );
+    }
+
+    fn present_partial_rescue(
         &mut self,
         session: String,
         library_revision: Option<u64>,
@@ -2166,7 +2236,7 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_resolve_journal(&session, cx) {
+        if !self.can_resolve_open_chunk(&session, cx) {
             return;
         }
         self.refresh_library_match_now(window, cx);
@@ -2187,80 +2257,249 @@ impl RecordingPanel {
             cx.notify();
             return;
         };
-        let data_dir = &self.state.read(cx).paths().data_dir;
-        let folder = broscribe_core::lifecycle::session_dir(
-            &broscribe_core::lifecycle::journal_root(data_dir),
-            &session,
-        )
-        .ok();
-        let panel = cx.weak_entity();
-        let target = session.clone();
-        kit::confirm_dialog(
-            opener,
+        let target_session = session.clone();
+        let target_lib = library_root.clone();
+        self.submit(
+            ControlKey::new(Control::ResolveJournal, Some(&session)),
+            Call::RecordResolveJournalPreview {
+                session_id: session,
+                resolution: JournalResolution::SavePartial,
+                library_root,
+            },
             window,
             cx,
-            move |cx| {
-                let title = i18n::t(Key::ActivityDiscardTitlePlain, cx);
-                let action = i18n::t(Key::ActivityDiscardConfirm, cx);
-                let mut spec = kit::ConfirmSpec::new(
-                    kit::confirm_line("legacy-journal-confirmation", title),
-                    "legacy-journal-body",
-                    "legacy-journal-footer",
-                    "legacy-journal-cancel",
-                    kit::confirm_line("legacy-journal-confirm", action),
-                );
-                spec.warning = Some(kit::confirm_line(
-                    "legacy-journal-effect",
-                    folder.as_ref().map_or_else(
-                        || i18n::t(Key::PanelJournalOldAudio, cx).into(),
-                        |path| {
-                            i18n::fmt(
-                                Key::PanelJournalFolder,
-                                &[("folder", &path.display().to_string())],
-                                cx,
-                            )
-                        },
-                    ),
-                ));
-                spec.caveat = Some(kit::confirm_line(
-                    "legacy-journal-session",
-                    i18n::fmt(Key::PanelJournalSession, &[("session", &target)], cx),
-                ));
-                Some(spec)
-            },
-            |_, _| true,
-            move |window, cx| {
-                let _ = panel.update(cx, |this, cx| {
-                    this.refresh_library_match_now(window, cx);
-                    if !this.can_resolve_journal(&session, cx)
-                        || !this.library_link_is_current(library_revision, cx)
-                        || this.journal_library(cx) != Some(library_root.as_path())
-                    {
-                        return;
-                    }
-                    this.submit(
-                        ControlKey::new(Control::ResolveJournal, Some(&session)),
-                        Call::RecordResolveJournal {
-                            session_id: session.clone(),
-                            request_id: RequestId::random(),
-                            resolution: JournalResolution::Discard,
-                            library_root: library_root.clone(),
-                            confirmed: true,
-                        },
-                        window,
-                        cx,
-                        move |_, value, _, _, _| {
-                            if value["status"] == "left_in_place" {
-                                legacy_discard_status(&value)
-                            } else {
-                                ControlStatus::done(Key::PanelJournalDiscard)
+            move |this, value, _, window, cx| {
+                let Some(preview_token) = value["preview_token"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                else {
+                    return ControlStatus::Failed(Key::FeedbackAgentOtherLibrary.into());
+                };
+                let gap_summary = format_partial_preview_summary(i18n::locale(cx), &value);
+                let panel = cx.weak_entity();
+                let confirm_session = target_session.clone();
+                let confirm_lib = target_lib.clone();
+                let label_session = target_session.clone();
+                kit::confirm_dialog(
+                    opener,
+                    window,
+                    cx,
+                    move |cx| {
+                        let title = i18n::t(Key::PanelJournalSaveRemainingTitle, cx);
+                        let action = i18n::t(Key::PanelJournalSaveRemainingConfirm, cx);
+                        let mut spec = kit::ConfirmSpec::new(
+                            kit::confirm_line("partial-rescue-confirmation", title),
+                            "partial-rescue-body",
+                            "partial-rescue-footer",
+                            "partial-rescue-cancel",
+                            kit::confirm_line("partial-rescue-confirm", action),
+                        );
+                        spec.warning = Some(kit::confirm_line(
+                            "partial-rescue-effect",
+                            format!(
+                                "{gap_summary} {}",
+                                i18n::t(Key::PanelJournalOriginalsKept, cx)
+                            ),
+                        ));
+                        spec.caveat = Some(kit::confirm_line(
+                            "partial-rescue-session",
+                            i18n::fmt(Key::PanelJournalSession, &[("session", &label_session)], cx),
+                        ));
+                        Some(spec)
+                    },
+                    |_, _| true,
+                    move |window, cx| {
+                        let _ = panel.update(cx, |this, cx| {
+                            this.refresh_library_match_now(window, cx);
+                            if !this.can_resolve_open_chunk(&confirm_session, cx)
+                                || !this.library_link_is_current(library_revision, cx)
+                                || this.journal_library(cx) != Some(confirm_lib.as_path())
+                            {
+                                return;
                             }
-                        },
-                    );
-                });
-                true
+                            this.submit(
+                                ControlKey::new(Control::ResolveJournal, Some(&confirm_session)),
+                                Call::RecordResolveJournal {
+                                    session_id: confirm_session.clone(),
+                                    request_id: RequestId::random(),
+                                    resolution: JournalResolution::SavePartial,
+                                    library_root: confirm_lib.clone(),
+                                    confirmed: true,
+                                    expect_preview: Some(preview_token.clone()),
+                                },
+                                window,
+                                cx,
+                                move |_, value, _, _, _| {
+                                    if value["status"] == "already_saved" {
+                                        ControlStatus::done(Key::PanelJournalSaveRemainingAlready)
+                                    } else {
+                                        ControlStatus::done(Key::PanelJournalSaveRemainingQueued)
+                                    }
+                                },
+                            );
+                        });
+                        true
+                    },
+                );
+                let _ = this;
+                ControlStatus::done(Key::PanelJournalOriginalsKept)
             },
         );
+    }
+
+    fn present_journal_resolution(
+        &mut self,
+        session: String,
+        library_revision: Option<u64>,
+        opener: gpui::FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_resolve_journal(&session, cx) {
+            return;
+        }
+        let is_missing_open_chunk =
+            self.model(cx).journal_issues.iter().any(|issue| {
+                issue.session_id == session && issue.code == JOURNAL_OPEN_CHUNK_MISSING
+            });
+        self.refresh_library_match_now(window, cx);
+        if self.library_link_revision(cx) != library_revision {
+            return;
+        }
+        let Some(library_root) = library_revision
+            .and_then(|_| self.journal_library(cx))
+            .map(std::path::Path::to_path_buf)
+        else {
+            self.controls.insert(
+                ControlKey::new(Control::ResolveJournal, Some(&session)),
+                ControlState {
+                    status: ControlStatus::Failed(Key::FeedbackAgentOtherLibrary.into()),
+                    generation: self.generation,
+                },
+            );
+            cx.notify();
+            return;
+        };
+        let dialog_session = session.clone();
+        let dialog_lib = library_root.clone();
+        let open_dialog = move |this: &mut Self,
+                                expect_preview: Option<String>,
+                                warning: Option<Key>,
+                                window: &mut Window,
+                                cx: &mut Context<Self>| {
+            let data_dir = &this.state.read(cx).paths().data_dir;
+            let folder = broscribe_core::lifecycle::session_dir(
+                &broscribe_core::lifecycle::journal_root(data_dir),
+                &dialog_session,
+            )
+            .ok();
+            let panel = cx.weak_entity();
+            let target = dialog_session.clone();
+            let confirm_session = dialog_session.clone();
+            let confirm_lib = dialog_lib.clone();
+            kit::confirm_dialog(
+                opener.clone(),
+                window,
+                cx,
+                move |cx| {
+                    let title = i18n::t(Key::ActivityDiscardTitlePlain, cx);
+                    let action = i18n::t(Key::ActivityDiscardConfirm, cx);
+                    let mut spec = kit::ConfirmSpec::new(
+                        kit::confirm_line("legacy-journal-confirmation", title),
+                        "legacy-journal-body",
+                        "legacy-journal-footer",
+                        "legacy-journal-cancel",
+                        kit::confirm_line("legacy-journal-confirm", action),
+                    );
+                    let warning_text = if let Some(key) = warning {
+                        i18n::t(key, cx).into()
+                    } else {
+                        folder.as_ref().map_or_else(
+                            || i18n::t(Key::PanelJournalOldAudio, cx).into(),
+                            |path| {
+                                i18n::fmt(
+                                    Key::PanelJournalFolder,
+                                    &[("folder", &path.display().to_string())],
+                                    cx,
+                                )
+                            },
+                        )
+                    };
+                    spec.warning = Some(kit::confirm_line("legacy-journal-effect", warning_text));
+                    spec.caveat = Some(kit::confirm_line(
+                        "legacy-journal-session",
+                        i18n::fmt(Key::PanelJournalSession, &[("session", &target)], cx),
+                    ));
+                    Some(spec)
+                },
+                |_, _| true,
+                move |window, cx| {
+                    let _ = panel.update(cx, |this, cx| {
+                        this.refresh_library_match_now(window, cx);
+                        if !this.can_resolve_journal(&confirm_session, cx)
+                            || !this.library_link_is_current(library_revision, cx)
+                            || this.journal_library(cx) != Some(confirm_lib.as_path())
+                        {
+                            return;
+                        }
+                        this.submit(
+                            ControlKey::new(Control::ResolveJournal, Some(&confirm_session)),
+                            Call::RecordResolveJournal {
+                                session_id: confirm_session.clone(),
+                                request_id: RequestId::random(),
+                                resolution: JournalResolution::Discard,
+                                library_root: confirm_lib.clone(),
+                                confirmed: true,
+                                expect_preview: expect_preview.clone(),
+                            },
+                            window,
+                            cx,
+                            move |_, value, _, _, _| {
+                                if value["status"] == "left_in_place" {
+                                    legacy_discard_status(&value)
+                                } else {
+                                    ControlStatus::done(Key::PanelJournalDiscard)
+                                }
+                            },
+                        );
+                    });
+                    true
+                },
+            );
+        };
+        if is_missing_open_chunk {
+            self.submit(
+                ControlKey::new(Control::ResolveJournal, Some(&session)),
+                Call::RecordResolveJournalPreview {
+                    session_id: session.clone(),
+                    resolution: JournalResolution::Discard,
+                    library_root: library_root.clone(),
+                },
+                window,
+                cx,
+                move |this, value, _, window, cx| {
+                    let Some(preview_token) = value["preview_token"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                    else {
+                        return ControlStatus::Failed(Key::FeedbackAgentOtherLibrary.into());
+                    };
+                    let warning = if value["originals_preserved"] == true {
+                        None
+                    } else if value["already_saved_meeting_id"].is_string() {
+                        Some(Key::PanelJournalDiscardSavedWarning)
+                    } else {
+                        Some(Key::PanelJournalDiscardMissingWarning)
+                    };
+                    open_dialog(this, Some(preview_token), warning, window, cx);
+                    ControlStatus::done(Key::ActivityCleanupNothingRemoved)
+                },
+            );
+            return;
+        }
+        open_dialog(self, None, None, window, cx);
     }
 
     pub(super) fn is_library_matched(&self) -> bool {

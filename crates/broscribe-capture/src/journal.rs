@@ -175,6 +175,12 @@ pub struct ChunkEntry {
     /// chunk only while that file and its content checkpoint still match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_id: Option<String>,
+    /// Original OS file identity preserved across crash recovery even when
+    /// `owned` and `file_id` are cleared on an unverified open chunk, so a
+    /// subsequent retry can verify a same-inode byte restoration without
+    /// granting removal ownership over an unverified file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_file_id: Option<String>,
     /// Content mark taken through the writer's (or recovery's verified)
     /// handle. Only an owned chunk with a matching mark is ever removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -597,7 +603,16 @@ fn apply_wal_if_matching(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(WalOutcome::None),
         Err(e) => return Err(Error::io_at(&wal_path, e)),
     };
-    let Some(verified) = broscribe_core::lifecycle::verify_wal_prefix(&wal_bytes) else {
+    apply_wal_bytes_if_matching(&wal_path, &wal_bytes, manifest_bytes, manifest)
+}
+
+fn apply_wal_bytes_if_matching(
+    wal_path: &Path,
+    wal_bytes: &[u8],
+    manifest_bytes: &[u8],
+    manifest: &mut SessionManifest,
+) -> Result<WalOutcome> {
+    let Some(verified) = broscribe_core::lifecycle::verify_wal_prefix(wal_bytes) else {
         return Ok(WalOutcome::None);
     };
     let Ok(WalRecord::Header {
@@ -610,7 +625,7 @@ fn apply_wal_if_matching(
     if session_id != manifest.session_id {
         return Ok(WalOutcome::None);
     }
-    let mark = full_bytes_mark(&wal_bytes);
+    let mark = full_bytes_mark(wal_bytes);
     if base_sha256 != broscribe_core::schema::sha256_hex(manifest_bytes) {
         return Ok(WalOutcome::StaleOwned(mark));
     }
@@ -790,6 +805,7 @@ pub(crate) fn validate_sample_rates(manifest: &SessionManifest) -> Result<()> {
 
 pub use broscribe_ipc::recording_words::{
     JOURNAL_LIBRARY_MISMATCH as LIBRARY_MISMATCH, JOURNAL_LIBRARY_UNKNOWN as LIBRARY_UNKNOWN,
+    JOURNAL_OPEN_CHUNK_MISSING as OPEN_CHUNK_MISSING,
 };
 
 /// Refuse ambiguous or foreign journals before repairing or publishing them.
@@ -810,6 +826,15 @@ pub fn check_library(manifest: &SessionManifest, canonical_root: &Path) -> Resul
 /// Whether repeating a sweep against the same library cannot recover this journal.
 pub fn library_blocked(code: &str) -> bool {
     matches!(code, LIBRARY_UNKNOWN | LIBRARY_MISMATCH)
+}
+
+/// Whether this journal failure waits for an explicit user action (or later
+/// restart/retry) rather than periodic automatic background retry sweeps.
+pub fn needs_user_resolution(code: &str) -> bool {
+    matches!(
+        code,
+        LIBRARY_UNKNOWN | LIBRARY_MISMATCH | OPEN_CHUNK_MISSING
+    )
 }
 
 /// Writes `session.json` atomically: a temp file created exclusively under a
@@ -928,11 +953,42 @@ fn removed(dir: &Path) -> bool {
 
 /// Brings the journal of a session whose writer died into the `stopped`
 /// state: sizes open chunks from whole samples, trims torn bytes only from
-/// verified chunks, drops missing chunks and closes an open pause.
-/// Idempotent; a `stopped` session is returned unchanged.
+/// verified chunks, drops never-created legacy entries (`file_id: None` with
+/// no checkpoint proof), refuses missing created open chunks with a
+/// recoverable I/O error (keeping `session.wal` and `.open-checkpoint` intact
+/// so a temporarily unavailable chunk can be recovered once it returns) and
+/// closes an open pause. Idempotent; a `stopped` session is returned unchanged.
 pub fn recover(dir: &Path) -> Result<SessionManifest> {
     let (manifest, wal_mark) = load_manifest_with_wal(dir)?;
     recover_manifest(dir, manifest, wal_mark)
+}
+
+fn open_chunk_was_created(dir: &Path, track: Track, chunk: &ChunkEntry) -> Result<bool> {
+    if chunk.file_id.is_some() {
+        return Ok(true);
+    }
+    let proof = dir
+        .join(track.as_str())
+        .join(broscribe_core::cleanup::OPEN_CHUNK_PROOF);
+    let meta = match fs::symlink_metadata(&proof) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io_at(&proof, e)),
+    };
+    if !meta.file_type().is_file() {
+        return Err(Error::io_at(
+            &proof,
+            std::io::Error::other("open chunk checkpoint path is not a regular file"),
+        ));
+    }
+    let mut header = [0u8; 16];
+    let mut file = File::open(&proof).map_err(|e| Error::io_at(&proof, e))?;
+    match file.read_exact(&mut header) {
+        Ok(()) => Ok(header[..8] == chunk.seq.to_le_bytes()
+            && u64::from_le_bytes(header[8..16].try_into().expect("checkpoint length")) > 0),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(Error::io_at(&proof, e)),
+    }
 }
 
 fn recover_manifest(
@@ -956,6 +1012,60 @@ fn recover_manifest(
         }
         return Ok(manifest);
     }
+    // Check that every created open chunk is a reachable regular file before
+    // mutating any file or retiring `session.wal`: a temporarily unavailable
+    // chunk must not be silently dropped into silence, and an ambiguous
+    // non-regular replacement (directory, symlink, etc.) must fail
+    // conservatively as `Error::Io` without enabling partial rescue or
+    // touching WAL/originals.
+    let mut missing_open: Option<PathBuf> = None;
+    for track in Track::ALL {
+        for chunk in &manifest.track(track).chunks {
+            if chunk.frames.is_none() {
+                let path = chunk_path(dir, track, chunk.seq);
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        if !meta.file_type().is_file() {
+                            return Err(Error::io_at(
+                                &path,
+                                std::io::Error::other(
+                                    "open recording chunk path is not a regular file",
+                                ),
+                            ));
+                        }
+                        let file = File::open(&path).map_err(|e| Error::io_at(&path, e))?;
+                        if !file
+                            .metadata()
+                            .map_err(|e| Error::io_at(&path, e))?
+                            .is_file()
+                        {
+                            return Err(Error::io_at(
+                                &path,
+                                std::io::Error::other(
+                                    "open recording chunk path is not a regular file",
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if open_chunk_was_created(dir, track, chunk)? {
+                            missing_open.get_or_insert(path);
+                        }
+                    }
+                    Err(e) => return Err(Error::io_at(&path, e)),
+                }
+            }
+        }
+    }
+    if let Some(path) = missing_open {
+        return Err(Error::Service {
+            code: OPEN_CHUNK_MISSING,
+            message: format!(
+                "created open recording chunk is missing at {}; originals were left untouched",
+                path.display()
+            ),
+        });
+    }
     let session_identity = broscribe_core::cleanup::FileIdentity::from_dir(dir).ok();
     for track in Track::ALL {
         let journal = manifest.track_mut(track);
@@ -964,16 +1074,36 @@ fn recover_manifest(
             if chunk.frames.is_none() {
                 let path = chunk_path(dir, track, chunk.seq);
                 let meta = match fs::symlink_metadata(&path) {
-                    Ok(m) => m,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Ok(m) => {
+                        if !m.file_type().is_file() {
+                            return Err(Error::io_at(
+                                &path,
+                                std::io::Error::other(
+                                    "open recording chunk path is not a regular file",
+                                ),
+                            ));
+                        }
+                        m
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && !open_chunk_was_created(dir, track, &chunk)? =>
+                    {
+                        continue;
+                    }
                     Err(e) => return Err(Error::io_at(&path, e)),
                 };
+                if chunk.original_file_id.is_none() && chunk.owned {
+                    chunk.original_file_id = chunk.file_id.clone();
+                }
                 // A crash can leave audio ahead of its checkpoint. Recover
                 // its usable frames but retain any file we cannot verify.
                 let frames = match recover_created_chunk(&path, &chunk, &meta, session_identity)? {
                     Some((frames, mark, checkpoint_mark)) => {
                         chunk.mark = Some(mark);
-                        journal.checkpoint_mark = Some(checkpoint_mark);
+                        if let Some(cp) = checkpoint_mark {
+                            journal.checkpoint_mark = Some(cp);
+                        }
                         frames
                     }
                     None => {
@@ -1015,13 +1145,14 @@ fn recover_manifest(
     Ok(manifest)
 }
 
-/// Recover the original open file once its checkpointed prefix is verified.
+/// Recover the original open file once its checkpointed prefix is verified
+/// (or it is an untouched 0-byte chunk matching its recorded `file_id`).
 fn recover_created_chunk(
     path: &Path,
     chunk: &ChunkEntry,
     meta: &fs::Metadata,
     session_identity: Option<broscribe_core::cleanup::FileIdentity>,
-) -> Result<Option<(u64, Mark, Mark)>> {
+) -> Result<Option<(u64, Mark, Option<Mark>)>> {
     let Some(expected) = chunk
         .file_id
         .as_deref()
@@ -1033,10 +1164,19 @@ fn recover_created_chunk(
     if !meta.is_file() {
         return Ok(None);
     }
-    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
-        Err(e) => return Err(Error::io_at(path, e)),
+    let needs_trim = !meta.len().is_multiple_of(4);
+    let mut file = if needs_trim {
+        match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+            Err(e) => return Err(Error::io_at(path, e)),
+        }
+    } else {
+        match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+            Err(e) => return Err(Error::io_at(path, e)),
+        }
     };
     let actual = broscribe_core::cleanup::FileIdentity::from_file(&file)
         .map_err(|e| Error::io_at(path, e))?;
@@ -1048,6 +1188,35 @@ fn recover_created_chunk(
     }
     let proof = path.with_file_name(broscribe_core::cleanup::OPEN_CHUNK_PROOF);
     let mut stamp = [0; 48];
+    let len = file.metadata().map_err(|e| Error::io_at(path, e))?.len();
+    if len == 0 {
+        // A genuinely empty open chunk has no checkpoint claiming audio for
+        // this sequence number; if `.open-checkpoint` is unreadable,
+        // non-regular, or records `prefix_len > 0` for `chunk.seq`, the chunk
+        // was truncated after audio was written and must stay unverified.
+        match fs::symlink_metadata(&proof) {
+            Ok(m) if m.file_type().is_file() => {
+                let Ok(mut f) = File::open(&proof) else {
+                    return Ok(None);
+                };
+                if f.read_exact(&mut stamp).is_err() {
+                    return Ok(None);
+                }
+                let prefix_len =
+                    u64::from_le_bytes(stamp[8..16].try_into().expect("checkpoint length"));
+                if stamp[..8] == chunk.seq.to_le_bytes() && prefix_len > 0 {
+                    return Ok(None);
+                }
+            }
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Ok(None),
+        }
+        if needs_trim {
+            broscribe_core::fsutil::sync_file(&file).map_err(|e| Error::io_at(path, e))?;
+        }
+        return Ok(Some((0, full_bytes_mark(&[]), None)));
+    }
     if !broscribe_core::cleanup::regular_file(&proof).unwrap_or(false)
         || File::open(proof)
             .and_then(|mut proof| proof.read_exact(&mut stamp))
@@ -1057,7 +1226,6 @@ fn recover_created_chunk(
         return Ok(None);
     }
     let prefix_len = u64::from_le_bytes(stamp[8..16].try_into().expect("checkpoint length"));
-    let len = file.metadata().map_err(|e| Error::io_at(path, e))?.len();
     if prefix_len == 0 || !prefix_len.is_multiple_of(4) || prefix_len > len {
         return Ok(None);
     }
@@ -1072,12 +1240,838 @@ fn recover_created_chunk(
     }
     let frames = len / 4;
     if !len.is_multiple_of(4) {
+        if !needs_trim {
+            return Ok(None);
+        }
         file.set_len(frames * 4)
             .map_err(|e| Error::io_at(path, e))?;
         bytes.truncate((frames * 4) as usize);
+        broscribe_core::fsutil::sync_file(&file).map_err(|e| Error::io_at(path, e))?;
     }
-    broscribe_core::fsutil::sync_file(&file).map_err(|e| Error::io_at(path, e))?;
-    Ok(Some((frames, full_bytes_mark(&bytes), bytes_mark(&stamp))))
+    Ok(Some((
+        frames,
+        full_bytes_mark(&bytes),
+        Some(bytes_mark(&stamp)),
+    )))
+}
+
+/// Captures the exact on-disk state of a recovery/partial journal (directory
+/// identity, currently absent listed chunks, and every regular file's OS
+/// identity and full-file content mark) without mutating disk, returning both
+/// the proof to persist in `DiscardIntent` and its 64-hex preview token.
+pub fn capture_discard_proof(
+    dir: &Path,
+    session_id: &str,
+    library_root: &Path,
+) -> Result<(broscribe_core::cleanup::DiscardJournalProof, String)> {
+    let manifest = load_manifest(dir)?;
+    if manifest.session_id != session_id {
+        return Err(Error::Schema(format!(
+            "journal manifest session {} does not match {session_id}",
+            manifest.session_id
+        )));
+    }
+    check_library(&manifest, library_root)?;
+    let dir_id =
+        broscribe_core::cleanup::FileIdentity::from_dir(dir).map_err(|e| Error::io_at(dir, e))?;
+    let mut missing_paths = Vec::new();
+    for track in Track::ALL {
+        for chunk in &manifest.track(track).chunks {
+            let rel = PathBuf::from(track.as_str()).join(format!("{:06}.f32", chunk.seq));
+            let full = dir.join(&rel);
+            if !broscribe_core::cleanup::present(&full)?
+                && (chunk.frames.is_some() || open_chunk_was_created(dir, track, chunk)?)
+            {
+                missing_paths.push(rel);
+            }
+        }
+    }
+    missing_paths.sort();
+    missing_paths.dedup();
+
+    let mut files = Vec::new();
+    let mut record_file = |rel: PathBuf, full: &Path| -> Result<()> {
+        let meta = fs::symlink_metadata(full).map_err(|e| Error::io_at(full, e))?;
+        if !meta.file_type().is_file() {
+            return Err(Error::io_at(
+                full,
+                std::io::Error::other("journal entry is not a regular file"),
+            ));
+        }
+        let mut file = File::open(full).map_err(|e| Error::io_at(full, e))?;
+        if !file
+            .metadata()
+            .map_err(|e| Error::io_at(full, e))?
+            .is_file()
+        {
+            return Err(Error::io_at(
+                full,
+                std::io::Error::other("journal entry is not a regular file"),
+            ));
+        }
+        let file_id = broscribe_core::cleanup::FileIdentity::from_file(&file)
+            .map_err(|e| Error::io_at(full, e))?;
+        let mark = broscribe_core::ledger::full_handle_mark(full, &mut file)?;
+        files.push(broscribe_core::cleanup::DiscardJournalFile {
+            rel_path: rel,
+            file_id,
+            mark,
+        });
+        Ok(())
+    };
+    let mut entries = broscribe_core::cleanup::entries(dir)?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let name = entry.file_name();
+        let full = dir.join(&name);
+        let meta = fs::symlink_metadata(&full).map_err(|e| Error::io_at(&full, e))?;
+        if meta.file_type().is_dir() && matches!(name.to_str(), Some("mic" | "system")) {
+            let mut sub_entries = broscribe_core::cleanup::entries(&full)?;
+            sub_entries.sort_by_key(fs::DirEntry::file_name);
+            for sub in sub_entries {
+                let leaf = sub.file_name();
+                let sub_full = full.join(&leaf);
+                record_file(PathBuf::from(&name).join(&leaf), &sub_full)?;
+            }
+        } else {
+            record_file(PathBuf::from(&name), &full)?;
+        }
+    }
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let proof = broscribe_core::cleanup::DiscardJournalProof {
+        session_id: session_id.to_owned(),
+        library_root: library_root.to_path_buf(),
+        dir_id,
+        missing_paths,
+        files,
+    };
+    let token = proof.token()?;
+    Ok((proof, token))
+}
+
+fn read_checkpoint_for_seq(path: &Path, seq: u64) -> Option<(u64, [u8; 32])> {
+    let proof = path.with_file_name(broscribe_core::cleanup::OPEN_CHUNK_PROOF);
+    let mut stamp = [0u8; 48];
+    if !broscribe_core::cleanup::regular_file(&proof).unwrap_or(false)
+        || File::open(&proof)
+            .and_then(|mut f| f.read_exact(&mut stamp))
+            .is_err()
+        || stamp[..8] != seq.to_le_bytes()
+    {
+        return None;
+    }
+    let prefix_len = u64::from_le_bytes(stamp[8..16].try_into().expect("checkpoint length"));
+    (prefix_len > 0 && prefix_len.is_multiple_of(4))
+        .then(|| (prefix_len, stamp[16..].try_into().expect("digest")))
+}
+
+fn open_verified_regular_chunk(path: &Path, expected_len: u64) -> Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() && meta.len() == expected_len => {
+            Ok(Some(File::open(path).map_err(|e| Error::io_at(path, e))?))
+        }
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io_at(path, e)),
+    }
+}
+
+/// Re-evaluates a previously recovered open chunk on disk against an already
+/// saved partial chunk's frame count and full-file digest when the user
+/// restored the exact original bytes to the exact original inode after an
+/// earlier regressive recovery wrote `Stopped`.
+pub fn verify_restored_same_inode_chunk(
+    dir: &Path,
+    track: Track,
+    chunk: &ChunkEntry,
+    prior: &broscribe_core::schema::SavedPartialChunk,
+) -> Result<Option<Mark>> {
+    let Some(expected_sha) = prior.sha256.as_deref() else {
+        return Ok(None);
+    };
+    let Some(expected_id) = chunk
+        .original_file_id
+        .as_deref()
+        .or(chunk.file_id.as_deref())
+        .and_then(broscribe_core::cleanup::FileIdentity::from_journal)
+    else {
+        return Ok(None);
+    };
+    let path = chunk_path(dir, track, chunk.seq);
+    let expected_len = prior.frames.saturating_mul(4);
+    let Some(mut file) = open_verified_regular_chunk(&path, expected_len)? else {
+        return Ok(None);
+    };
+    let dir_id =
+        broscribe_core::cleanup::FileIdentity::from_dir(dir).map_err(|e| Error::io_at(dir, e))?;
+    let actual_id = broscribe_core::cleanup::FileIdentity::from_file(&file)
+        .map_err(|e| Error::io_at(&path, e))?;
+    if !actual_id.matches_persisted(expected_id, dir_id) {
+        return Ok(None);
+    }
+    if expected_len > 0 {
+        let Some((prefix_len, digest)) = read_checkpoint_for_seq(&path, chunk.seq) else {
+            return Ok(None);
+        };
+        if prefix_len > expected_len {
+            return Ok(None);
+        }
+        let mut prefix = vec![0u8; prefix_len as usize];
+        file.read_exact(&mut prefix)
+            .map_err(|e| Error::io_at(&path, e))?;
+        if digest != Sha256::digest(&prefix)[..] {
+            return Ok(None);
+        }
+    }
+    let full_mark = broscribe_core::ledger::full_handle_mark(&path, &mut file)?;
+    let expected_mark = Mark::FullFile {
+        len: expected_len,
+        sha256: expected_sha.to_owned(),
+    };
+    Ok((full_mark == expected_mark).then_some(full_mark))
+}
+
+/// Verifies a previously missing open chunk returned on its recorded original
+/// inode using the original identity and `.open-checkpoint` prefix proof rules,
+/// without mutating disk or granting removal authority.
+pub fn verify_restored_original_open_chunk(
+    dir: &Path,
+    track: Track,
+    chunk: &ChunkEntry,
+) -> Result<Option<(u64, Mark)>> {
+    let Some(expected_id) = chunk
+        .original_file_id
+        .as_deref()
+        .or(chunk.file_id.as_deref())
+        .and_then(broscribe_core::cleanup::FileIdentity::from_journal)
+    else {
+        return Ok(None);
+    };
+    let path = chunk_path(dir, track, chunk.seq);
+    let Some((prefix_len, digest)) = read_checkpoint_for_seq(&path, chunk.seq)
+        .filter(|(len, _)| *len > 0 && len.is_multiple_of(4))
+    else {
+        return Ok(None);
+    };
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io_at(&path, e)),
+    };
+    let mut file = File::open(&path).map_err(|e| Error::io_at(&path, e))?;
+    let len = file.metadata().map_err(|e| Error::io_at(&path, e))?.len();
+    if len != meta.len() || len < prefix_len || !len.is_multiple_of(4) {
+        return Ok(None);
+    }
+    let dir_id =
+        broscribe_core::cleanup::FileIdentity::from_dir(dir).map_err(|e| Error::io_at(dir, e))?;
+    let actual_id = broscribe_core::cleanup::FileIdentity::from_file(&file)
+        .map_err(|e| Error::io_at(&path, e))?;
+    if !actual_id.matches_persisted(expected_id, dir_id) {
+        return Ok(None);
+    }
+    let mut prefix = vec![0u8; prefix_len as usize];
+    file.read_exact(&mut prefix)
+        .map_err(|e| Error::io_at(&path, e))?;
+    if digest != Sha256::digest(&prefix)[..] {
+        return Ok(None);
+    }
+    let full_mark = broscribe_core::ledger::full_handle_mark(&path, &mut file)?;
+    Ok((full_mark.byte_len() == Some(len)).then_some((len / 4, full_mark)))
+}
+
+/// Verifies that a regular chunk file restored onto a new inode (for example
+/// by copying from a backup) is covered in full by its track's 48-byte
+/// `.open-checkpoint` digest. Proves content integrity only; never grants
+/// ownership or removal rights over the copied file. Bind each subsequent
+/// read to the same bytes that passed the checkpoint check.
+pub fn verify_checkpoint_covered_copy(
+    dir: &Path,
+    track: Track,
+    seq: u64,
+    expected_frames: u64,
+) -> Result<Option<Mark>> {
+    let expected_len = expected_frames.saturating_mul(4);
+    let path = chunk_path(dir, track, seq);
+    let Some((prefix_len, digest)) = read_checkpoint_for_seq(&path, seq) else {
+        return Ok(None);
+    };
+    if expected_frames == 0 || prefix_len != expected_len {
+        return Ok(None);
+    }
+    let Some(mut file) = open_verified_regular_chunk(&path, expected_len)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::with_capacity(expected_len as usize);
+    (&mut file)
+        .take(expected_len)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::io_at(&path, e))?;
+    Ok(
+        (bytes.len() as u64 == expected_len && digest == Sha256::digest(&bytes)[..])
+            .then(|| full_bytes_mark(&bytes)),
+    )
+}
+
+/// Read-only preview of a confirmed partial rescue for a recording journal
+/// missing one or more created open chunks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartialRescuePreview {
+    pub session_id: String,
+    pub preview_token: String,
+    pub missing_chunks: Vec<broscribe_core::schema::MissingAudioGap>,
+    pub recoverable_frames: u64,
+    pub recoverable_duration_s: f64,
+    pub tracks_present: Vec<broscribe_core::schema::TrackRole>,
+}
+
+/// In-memory partial recovery result produced without mutating any file on
+/// disk (`session.json`, `session.wal`, `.open-checkpoint`, and `.f32` files
+/// all remain untouched).
+#[derive(Clone, Debug)]
+pub struct PartialRescueRecovered {
+    pub manifest: SessionManifest,
+    pub preview: PartialRescuePreview,
+    pub chunks: Vec<broscribe_core::schema::SavedPartialChunk>,
+}
+
+fn full_mark_sha256(mark: &Mark) -> Option<String> {
+    match mark {
+        Mark::FullFile { sha256, .. } => Some(sha256.clone()),
+        Mark::File { sha256, .. } if mark.is_full_content() => Some(sha256.clone()),
+        _ => None,
+    }
+}
+
+fn track_role(track: Track) -> broscribe_core::schema::TrackRole {
+    match track {
+        Track::Mic => broscribe_core::schema::TrackRole::Mic,
+        Track::System => broscribe_core::schema::TrackRole::System,
+    }
+}
+
+type FileEvidence = (broscribe_core::cleanup::FileIdentity, Mark);
+
+fn read_regular_file_evidence(path: &Path) -> Result<(Vec<u8>, FileEvidence)> {
+    let meta = fs::symlink_metadata(path).map_err(|e| Error::io_at(path, e))?;
+    if !meta.file_type().is_file() {
+        return Err(Error::io_at(
+            path,
+            std::io::Error::other("recording journal path is not a regular file"),
+        ));
+    }
+    let mut file = File::open(path).map_err(|e| Error::io_at(path, e))?;
+    let file_meta = file.metadata().map_err(|e| Error::io_at(path, e))?;
+    if !file_meta.is_file() {
+        return Err(Error::io_at(
+            path,
+            std::io::Error::other("recording journal path is not a regular file"),
+        ));
+    }
+    let identity = broscribe_core::cleanup::FileIdentity::from_file(&file)
+        .map_err(|e| Error::io_at(path, e))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| Error::io_at(path, e))?;
+    let mark = full_bytes_mark(&bytes);
+    Ok((bytes, (identity, mark)))
+}
+
+fn read_checkpoint_evidence(
+    dir: &Path,
+    track: Track,
+) -> Result<(Option<[u8; 48]>, Option<FileEvidence>)> {
+    let proof = dir
+        .join(track.as_str())
+        .join(broscribe_core::cleanup::OPEN_CHUNK_PROOF);
+    let meta = match fs::symlink_metadata(&proof) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(e) => return Err(Error::io_at(&proof, e)),
+    };
+    if !meta.file_type().is_file() {
+        return Err(Error::io_at(
+            &proof,
+            std::io::Error::other("open chunk checkpoint path is not a regular file"),
+        ));
+    }
+    let (bytes, evidence) = read_regular_file_evidence(&proof)?;
+    let stamp = (bytes.len() == 48).then(|| {
+        let mut stamp = [0u8; 48];
+        stamp.copy_from_slice(&bytes);
+        stamp
+    });
+    Ok((stamp, Some(evidence)))
+}
+
+/// Strictly read-only check of whether a recording journal belonging to
+/// `canonical_library` is currently missing one or more created open chunks
+/// (even if zero recoverable audio remains, so Discard remains available).
+/// Ambiguous non-regular or unreadable open chunks fail conservatively with
+/// `Error::Io`.
+pub fn has_missing_created_open_chunk(dir: &Path, canonical_library: &Path) -> Result<bool> {
+    let (manifest, _) = load_manifest_with_wal(dir)?;
+    check_library(&manifest, canonical_library)?;
+    if manifest.state != SessionState::Recording {
+        return Ok(false);
+    }
+    let mut missing = false;
+    for track in Track::ALL {
+        for chunk in &manifest.track(track).chunks {
+            if chunk.frames.is_none() {
+                let path = chunk_path(dir, track, chunk.seq);
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        if !meta.file_type().is_file() {
+                            return Err(Error::io_at(
+                                &path,
+                                std::io::Error::other(
+                                    "open recording chunk path is not a regular file",
+                                ),
+                            ));
+                        }
+                        let file = File::open(&path).map_err(|e| Error::io_at(&path, e))?;
+                        if !file
+                            .metadata()
+                            .map_err(|e| Error::io_at(&path, e))?
+                            .is_file()
+                        {
+                            return Err(Error::io_at(
+                                &path,
+                                std::io::Error::other(
+                                    "open recording chunk path is not a regular file",
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if open_chunk_was_created(dir, track, chunk)? {
+                            missing = true;
+                        }
+                    }
+                    Err(e) => return Err(Error::io_at(&path, e)),
+                }
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// Inspects a recording journal strictly read-only to build a confirmation
+/// preview for saving remaining audio without missing created open chunks.
+///
+/// Binds `preview_token` to the journal directory identity, `session.json` and
+/// `session.wal` identities and full-file marks, `.open-checkpoint` identities
+/// and marks, the missing chunk descriptors, AND the OS identity and full-file
+/// mark of every remaining chunk on disk so any change between preview and
+/// worker execution fails with `preview_changed`. Any ambiguous read/metadata
+/// error fails conservatively.
+pub fn inspect_partial_rescue(
+    dir: &Path,
+    canonical_library: &Path,
+) -> Result<PartialRescuePreview> {
+    Ok(build_partial_rescue(dir, canonical_library)?.preview)
+}
+
+/// Re-verifies the exact confirmed `expected_token` strictly read-only and
+/// builds an in-memory partial [`SessionManifest`] with the missing created
+/// open chunks omitted, leaving all journal files untouched on disk.
+///
+/// Library ownership mismatches (`LIBRARY_MISMATCH` / `LIBRARY_UNKNOWN`) are
+/// preserved; any divergence from the previewed state (returned chunk,
+/// additional absence, byte change in closed/open chunk, checkpoint/manifest/
+/// WAL/directory mutation, lost read permission, or zero remaining audio)
+/// fails with `preview_changed`.
+pub fn recover_partial_in_memory(
+    dir: &Path,
+    canonical_library: &Path,
+    expected_token: &str,
+) -> Result<PartialRescueRecovered> {
+    match build_partial_rescue(dir, canonical_library) {
+        Ok(recovered) => {
+            if recovered.preview.preview_token != expected_token {
+                return Err(broscribe_core::confirmation::changed());
+            }
+            Ok(recovered)
+        }
+        Err(
+            error @ Error::Service {
+                code: LIBRARY_MISMATCH | LIBRARY_UNKNOWN,
+                ..
+            },
+        ) => Err(error),
+        Err(_) => Err(broscribe_core::confirmation::changed()),
+    }
+}
+
+fn build_partial_rescue(dir: &Path, canonical_library: &Path) -> Result<PartialRescueRecovered> {
+    #[derive(serde::Serialize)]
+    struct RemainingEvidence {
+        track: broscribe_core::schema::TrackRole,
+        seq: u64,
+        identity: broscribe_core::cleanup::FileIdentity,
+        mark: Mark,
+    }
+    #[derive(serde::Serialize)]
+    struct PartialTokenPayload<'a> {
+        session_id: &'a str,
+        canonical_library: &'a Path,
+        dir_identity: broscribe_core::cleanup::FileIdentity,
+        manifest_evidence: FileEvidence,
+        wal_evidence: Option<FileEvidence>,
+        checkpoint_evidence: [Option<FileEvidence>; 2],
+        missing_chunks: &'a [broscribe_core::schema::MissingAudioGap],
+        remaining_chunks: &'a [RemainingEvidence],
+    }
+
+    let dir_identity =
+        broscribe_core::cleanup::FileIdentity::from_dir(dir).map_err(|e| Error::io_at(dir, e))?;
+    let manifest_path = dir.join(MANIFEST_FILE);
+    let (manifest_bytes, manifest_evidence) = read_regular_file_evidence(&manifest_path)?;
+    let mut manifest: SessionManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| Error::Schema(format!("{}: {e}", manifest_path.display())))?;
+    if manifest.version != MANIFEST_VERSION {
+        return Err(Error::Schema(format!(
+            "{}: unsupported journal version {}",
+            manifest_path.display(),
+            manifest.version
+        )));
+    }
+    let wal_path = dir.join(WAL_FILE);
+    let wal_evidence = match fs::symlink_metadata(&wal_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(Error::io_at(
+                    &wal_path,
+                    std::io::Error::other("journal WAL path is not a regular file"),
+                ));
+            }
+            let (wal_bytes, evidence) = read_regular_file_evidence(&wal_path)?;
+            match apply_wal_bytes_if_matching(
+                &wal_path,
+                &wal_bytes,
+                &manifest_bytes,
+                &mut manifest,
+            )? {
+                WalOutcome::Matched(_) | WalOutcome::StaleOwned(_) => {}
+                WalOutcome::None => {
+                    return Err(Error::Schema(format!(
+                        "{}: journal WAL header is invalid or does not match this session",
+                        wal_path.display()
+                    )));
+                }
+            }
+            Some(evidence)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Error::io_at(&wal_path, e)),
+    };
+    validate_sample_rates(&manifest)?;
+    check_library(&manifest, canonical_library)?;
+    if manifest.state != SessionState::Recording {
+        return Err(Error::Service {
+            code: "journal_not_missing_open_chunk",
+            message: "The recording journal is already stopped; run normal recovery instead."
+                .into(),
+        });
+    }
+    let time_map = manifest.time_map();
+
+    let mut checkpoint_stamps: [Option<[u8; 48]>; 2] = [None, None];
+    let mut checkpoint_evidence: [Option<FileEvidence>; 2] = [None, None];
+    for track in Track::ALL {
+        let (stamp, evidence) = read_checkpoint_evidence(dir, track)?;
+        checkpoint_stamps[track.index()] = stamp;
+        checkpoint_evidence[track.index()] = evidence;
+    }
+
+    let mut missing_chunks = Vec::new();
+    let mut remaining_chunks = Vec::new();
+    let mut recovered_chunks = Vec::new();
+    let mut tracks_present = Vec::new();
+    let mut any_missing_open = false;
+
+    for track in Track::ALL {
+        let rates: std::collections::HashMap<u32, u32> = manifest
+            .track(track)
+            .segments
+            .iter()
+            .map(|seg| (seg.index, seg.sample_rate))
+            .collect();
+        let last_seq = manifest.track(track).chunks.last().map(|c| c.seq);
+        let role = track_role(track);
+        let journal = manifest.track_mut(track);
+        let mut kept = Vec::with_capacity(journal.chunks.len());
+        let mut track_has_audio = false;
+
+        let mut gap = false;
+        for mut chunk in journal.chunks.drain(..) {
+            let path = chunk_path(dir, track, chunk.seq);
+            let open_known_min = |seq: u64, segment: u32| {
+                checkpoint_stamps[track.index()].and_then(|stamp| {
+                    if stamp[..8] != seq.to_le_bytes() {
+                        return None;
+                    }
+                    let prefix_len =
+                        u64::from_le_bytes(stamp[8..16].try_into().expect("checkpoint length"));
+                    let rate = rates.get(&segment).copied().unwrap_or(0);
+                    (prefix_len > 0 && prefix_len.is_multiple_of(4) && rate > 0)
+                        .then(|| (prefix_len / 4) as f64 / f64::from(rate))
+                })
+            };
+            if chunk.frames.is_none() {
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if open_chunk_was_created(dir, track, &chunk)? {
+                            any_missing_open = true;
+                            missing_chunks.push(broscribe_core::schema::MissingAudioGap {
+                                track: role,
+                                seq: chunk.seq,
+                                at_s: time_map.recording_s(chunk.host_start_ns),
+                                at_end: Some(chunk.seq) == last_seq,
+                                known_min_duration_s: open_known_min(chunk.seq, chunk.segment),
+                            });
+                            gap = true;
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(Error::io_at(&path, e)),
+                };
+                if !meta.file_type().is_file() {
+                    return Err(Error::io_at(
+                        &path,
+                        std::io::Error::other("open recording chunk path is not a regular file"),
+                    ));
+                }
+                let mut file = File::open(&path).map_err(|e| Error::io_at(&path, e))?;
+                let file_meta = file.metadata().map_err(|e| Error::io_at(&path, e))?;
+                if !file_meta.is_file() {
+                    return Err(Error::io_at(
+                        &path,
+                        std::io::Error::other("open recording chunk path is not a regular file"),
+                    ));
+                }
+                let identity = broscribe_core::cleanup::FileIdentity::from_file(&file)
+                    .map_err(|e| Error::io_at(&path, e))?;
+                let full_mark = broscribe_core::ledger::full_handle_mark(&path, &mut file)?;
+                remaining_chunks.push(RemainingEvidence {
+                    track: role,
+                    seq: chunk.seq,
+                    identity,
+                    mark: full_mark.clone(),
+                });
+                let len = file_meta.len();
+                let frames = len / 4;
+                // In-memory recovery only: keep chunk usable without mutating
+                // disk; never treat as verified unless identity + checkpoint
+                // match cleanly.
+                let expected = chunk
+                    .file_id
+                    .as_deref()
+                    .filter(|_| chunk.owned)
+                    .and_then(broscribe_core::cleanup::FileIdentity::from_journal);
+                let id_matches =
+                    expected.is_some_and(|exp| identity.matches_persisted(exp, dir_identity));
+                let verified_in_mem = if !id_matches {
+                    false
+                } else if len == 0 {
+                    checkpoint_stamps[track.index()].is_none_or(|stamp| {
+                        let prefix_len =
+                            u64::from_le_bytes(stamp[8..16].try_into().expect("checkpoint length"));
+                        !(stamp[..8] == chunk.seq.to_le_bytes() && prefix_len > 0)
+                    })
+                } else if let Some(stamp) = checkpoint_stamps[track.index()] {
+                    let prefix_len =
+                        u64::from_le_bytes(stamp[8..16].try_into().expect("checkpoint length"));
+                    if stamp[..8] == chunk.seq.to_le_bytes()
+                        && prefix_len > 0
+                        && prefix_len.is_multiple_of(4)
+                        && prefix_len <= len
+                        && len.is_multiple_of(4)
+                    {
+                        let mut prefix = vec![0u8; prefix_len as usize];
+                        file.rewind().map_err(|e| Error::io_at(&path, e))?;
+                        file.read_exact(&mut prefix)
+                            .map_err(|e| Error::io_at(&path, e))?;
+                        stamp[16..] == Sha256::digest(&prefix)[..]
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if len == 0 && !verified_in_mem {
+                    // Truncated or replaced 0-byte open chunk after a non-empty
+                    // checkpoint: disclose as missing rather than silently
+                    // treating it as a verified empty chunk.
+                    any_missing_open = true;
+                    missing_chunks.push(broscribe_core::schema::MissingAudioGap {
+                        track: role,
+                        seq: chunk.seq,
+                        at_s: time_map.recording_s(chunk.host_start_ns),
+                        at_end: Some(chunk.seq) == last_seq,
+                        known_min_duration_s: open_known_min(chunk.seq, chunk.segment),
+                    });
+                    gap = true;
+                    continue;
+                }
+                if frames > 0 {
+                    track_has_audio = true;
+                }
+                let sha256 = if verified_in_mem {
+                    chunk.mark = Some(full_mark.clone());
+                    full_mark_sha256(&full_mark)
+                } else {
+                    chunk.owned = false;
+                    chunk.file_id = None;
+                    chunk.mark = None;
+                    None
+                };
+                chunk.frames = Some(frames);
+                chunk.recovered = true;
+                chunk.after_gap |= std::mem::take(&mut gap);
+                recovered_chunks.push(broscribe_core::schema::SavedPartialChunk {
+                    track: role,
+                    seq: chunk.seq,
+                    frames,
+                    sha256,
+                });
+                kept.push(chunk);
+            } else {
+                let meta = fs::symlink_metadata(&path).map_err(|e| Error::io_at(&path, e))?;
+                if !meta.file_type().is_file() {
+                    return Err(Error::io_at(
+                        &path,
+                        std::io::Error::other("recording chunk path is not a regular file"),
+                    ));
+                }
+                let mut file = File::open(&path).map_err(|e| Error::io_at(&path, e))?;
+                let file_meta = file.metadata().map_err(|e| Error::io_at(&path, e))?;
+                if !file_meta.is_file() {
+                    return Err(Error::io_at(
+                        &path,
+                        std::io::Error::other("recording chunk path is not a regular file"),
+                    ));
+                }
+                let identity = broscribe_core::cleanup::FileIdentity::from_file(&file)
+                    .map_err(|e| Error::io_at(&path, e))?;
+                let full_mark = broscribe_core::ledger::full_handle_mark(&path, &mut file)?;
+                remaining_chunks.push(RemainingEvidence {
+                    track: role,
+                    seq: chunk.seq,
+                    identity,
+                    mark: full_mark.clone(),
+                });
+                let frames = chunk.frames.unwrap_or(0);
+                if frames > 0
+                    && let Some(mark) = &chunk.mark
+                {
+                    if !mark.is_file() {
+                        return Err(Error::Schema(format!(
+                            "{} has an invalid chunk mark",
+                            path.display()
+                        )));
+                    }
+                    let mark_ok = if mark.is_full_file() {
+                        *mark == full_mark
+                    } else {
+                        mark.matches_handle(&path, &mut file)?
+                    };
+                    if !mark_ok {
+                        let rate = rates.get(&chunk.segment).copied().unwrap_or(0);
+                        missing_chunks.push(broscribe_core::schema::MissingAudioGap {
+                            track: role,
+                            seq: chunk.seq,
+                            at_s: time_map.recording_s(chunk.host_start_ns),
+                            at_end: Some(chunk.seq) == last_seq,
+                            known_min_duration_s: (rate > 0)
+                                .then(|| frames as f64 / f64::from(rate)),
+                        });
+                        gap = true;
+                        continue;
+                    }
+                }
+                if frames > 0 {
+                    track_has_audio = true;
+                }
+                chunk.after_gap |= std::mem::take(&mut gap);
+                recovered_chunks.push(broscribe_core::schema::SavedPartialChunk {
+                    track: role,
+                    seq: chunk.seq,
+                    frames,
+                    sha256: chunk.mark.as_ref().and_then(full_mark_sha256),
+                });
+                kept.push(chunk);
+            }
+        }
+        journal.chunks = kept;
+        if track_has_audio {
+            tracks_present.push(role);
+        }
+    }
+
+    if !any_missing_open {
+        return Err(Error::Service {
+            code: "journal_not_missing_open_chunk",
+            message: "No created open recording chunk is missing; run normal recovery instead."
+                .into(),
+        });
+    }
+
+    let last_ns = manifest.last_host_ns();
+    for pause in &mut manifest.pauses {
+        if pause.to_ns.is_none() {
+            pause.to_ns = Some(last_ns.max(pause.from_ns));
+        }
+    }
+    for pause in &mut manifest.track_pauses {
+        pause.to_ns.get_or_insert(last_ns.max(pause.from_ns));
+    }
+    manifest.state = SessionState::Stopped;
+    let end_ns = *manifest.stopped_ns.get_or_insert(last_ns);
+    if manifest.stop_reason.is_none() {
+        manifest.stop_reason = Some("recovered_partial".into());
+    }
+    manifest.stopped_at = Some(manifest.host_wall_time(end_ns).unwrap_or_else(Utc::now));
+
+    let timeline = crate::timeline::Timeline::plan(
+        dir,
+        &manifest,
+        &crate::timeline::TimelineOptions::default(),
+    )?;
+    if timeline.frames == 0 {
+        return Err(Error::Service {
+            code: "no_recoverable_audio",
+            message: "No recoverable audio remains in this recording. You can discard it.".into(),
+        });
+    }
+
+    let preview_token = broscribe_core::confirmation::digest(&PartialTokenPayload {
+        session_id: &manifest.session_id,
+        canonical_library,
+        dir_identity,
+        manifest_evidence,
+        wal_evidence,
+        checkpoint_evidence,
+        missing_chunks: &missing_chunks,
+        remaining_chunks: &remaining_chunks,
+    })?;
+
+    let preview = PartialRescuePreview {
+        session_id: manifest.session_id.clone(),
+        preview_token,
+        missing_chunks,
+        recoverable_frames: timeline.frames,
+        recoverable_duration_s: timeline.duration_s(),
+        tracks_present,
+    };
+    Ok(PartialRescueRecovered {
+        manifest,
+        preview,
+        chunks: recovered_chunks,
+    })
 }
 
 /// Removes the `session.wal` this writer created at `path`, only while the
@@ -1341,6 +2335,10 @@ pub struct JournalWriter {
     wal_chain: Option<String>,
     wal_entries: usize,
     pending_wal_ops: Vec<WalRecord>,
+    /// Empty chunks dropped from the in-memory manifest whose on-disk files
+    /// may only be unlinked AFTER the manifest or WAL durably persists their
+    /// removal (never leaving a published `file_id` pointing at a missing file).
+    pending_empty_removals: Vec<(PathBuf, File)>,
     wal_line_buf: Vec<u8>,
     open: [Option<OpenChunk>; 2],
     proofs: [Option<File>; 2],
@@ -1442,6 +2440,7 @@ impl JournalWriter {
             wal_chain: None,
             wal_entries: 0,
             pending_wal_ops: Vec::new(),
+            pending_empty_removals: Vec::new(),
             wal_line_buf: Vec::new(),
             open: [None, None],
             proofs: [None, None],
@@ -1564,6 +2563,9 @@ impl JournalWriter {
         if result.is_ok() {
             self.manifest_sha256 = next_sha256;
             self.pending_wal_ops.clear();
+            for (empty_path, empty_file) in self.pending_empty_removals.drain(..) {
+                remove_created(&empty_path, &empty_file);
+            }
             self.wal_entries = 0;
             self.wal_chain = None;
             let wal_path = self.dir.join(WAL_FILE);
@@ -1597,7 +2599,7 @@ impl JournalWriter {
     /// `sync_file_data`, avoiding an O(N) `session.json` rewrite + temp-file +
     /// directory sync on every 5-second chunk turnover. Falls back cleanly to a
     /// full [`Self::save`] if an unexpected pre-existing `session.wal` is found.
-    fn append_wal(&mut self, open_record: &WalRecord) -> Result<()> {
+    fn append_wal_tracked(&mut self, open_record: &WalRecord, published: &mut bool) -> Result<()> {
         let wal_path = self.dir.join(WAL_FILE);
         let mut created_now = false;
         if self.wal_file.is_none() {
@@ -1612,7 +2614,7 @@ impl JournalWriter {
                     created_now = true;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return self.save();
+                    return self.save_tracked(published);
                 }
                 Err(e) => return Err(Error::io_at(&wal_path, e)),
             }
@@ -1667,9 +2669,15 @@ impl JournalWriter {
                 if let Some(wal) = self.wal_file.take() {
                     remove_owned_wal(&wal_path, wal);
                 }
+                if wal_path.exists() {
+                    *published = true;
+                }
             } else {
                 // Keep the owned handle so the next durable compaction unlinks
                 // it cleanly instead of stranding an orphaned `session.wal`.
+                // Because bytes may have reached the retained WAL, the open
+                // chunk entry may already be visible to crash recovery.
+                *published = true;
                 if let Some(wal) = self.wal_file.take() {
                     self.stale_wal = Some(wal);
                 }
@@ -1678,8 +2686,12 @@ impl JournalWriter {
             }
             return Err(err);
         }
+        *published = true;
         self.wal_chain = next_chain;
         self.pending_wal_ops.clear();
+        for (empty_path, empty_file) in self.pending_empty_removals.drain(..) {
+            remove_created(&empty_path, &empty_file);
+        }
         self.unwritten_since = None;
         self.wal_entries += 1;
         self.stats.manifest_writes += 1;
@@ -1954,6 +2966,10 @@ impl JournalWriter {
                 return Err(Error::io_at(&path, e));
             }
         };
+        if let Err(e) = broscribe_core::fsutil::sync_dir(path.parent().expect("track dir")) {
+            remove_created(&path, &file);
+            return Err(e);
+        }
         let after_gap = std::mem::take(&mut self.next_after_gap[t]);
         let entry = ChunkEntry {
             seq,
@@ -1964,6 +2980,7 @@ impl JournalWriter {
             recovered: false,
             owned: true,
             file_id: Some(file_id),
+            original_file_id: None,
             mark: None,
         };
         let wal_open = (seq > 0
@@ -1974,17 +2991,30 @@ impl JournalWriter {
             entry: entry.clone(),
         });
         self.manifest.track_mut(track).chunks.push(entry);
+        let mut published = false;
         let persist = match &wal_open {
-            Some(record) => self.append_wal(record),
-            None => self.save(),
+            Some(record) => self.append_wal_tracked(record, &mut published),
+            None => self.save_tracked(&mut published),
         };
+        let max_frames = ((self.manifest.chunk_seconds * f64::from(rate)).round() as u64).max(1);
         if let Err(e) = persist {
             self.manifest.track_mut(track).chunks.pop();
             self.next_after_gap[t] = after_gap;
-            remove_created(&path, &file);
+            if published {
+                // The manifest rename or WAL append may already have exposed
+                // this open chunk's `file_id` to crash recovery. Never install
+                // an unconfirmed chunk as writable (`self.open[t]` stays None);
+                // advance `next_seq`, force compaction on the next write, and
+                // retain the empty file on disk until a durable `save_tracked`
+                // confirms it is no longer referenced before unlinking it.
+                self.next_seq[t] = seq + 1;
+                self.wal_entries = WAL_COMPACT_INTERVAL;
+                self.pending_empty_removals.push((path, file));
+            } else {
+                remove_created(&path, &file);
+            }
             return Err(e);
         }
-        let max_frames = ((self.manifest.chunk_seconds * f64::from(rate)).round() as u64).max(1);
         if self.keep_audio {
             self.open_audio[t] = Vec::with_capacity(max_frames as usize);
         }
@@ -2037,10 +3067,12 @@ impl JournalWriter {
         let audio = std::mem::take(&mut self.open_audio[t]);
         let journal = self.manifest.track_mut(track);
         if open.frames == 0 {
-            // Nothing was written: forget the chunk entirely.
+            // Nothing was written: forget the chunk in the manifest, but defer
+            // unlinking the empty file until the manifest or WAL durably
+            // persists its removal so crash recovery never sees a published
+            // `file_id` pointing at a missing file.
             journal.chunks.retain(|c| c.seq != open.seq);
-            remove_created(&open.path, &open.file);
-            self.next_seq[t] = open.seq;
+            self.pending_empty_removals.push((open.path, open.file));
             self.pending_wal_ops.push(WalRecord::RemoveEmptyChunk {
                 track,
                 seq: open.seq,
@@ -2700,6 +3732,7 @@ mod tests {
             recovered: false,
             owned: true,
             file_id: None,
+            original_file_id: None,
             mark: None,
         });
         write_manifest(&dir, &crashed).unwrap();
@@ -3542,6 +4575,7 @@ mod tests {
                 recovered: false,
                 owned: true,
                 file_id: None,
+                original_file_id: None,
                 mark: None,
             },
         }]);
@@ -3562,6 +4596,7 @@ mod tests {
                 recovered: false,
                 owned: true,
                 file_id: None,
+                original_file_id: None,
                 mark: None,
             },
         }]);
@@ -3824,5 +4859,230 @@ mod tests {
             Some("2026-11-25T09:10:00Z".parse().unwrap()),
             "recovered stopped_at must use started_at + host endpoint rather than Utc::now()"
         );
+    }
+
+    #[test]
+    fn missing_open_chunk_refuses_recovery_keeping_wal_and_recovers_after_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let lib_dir = root.path().join("lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let canonical_lib = lib_dir.canonicalize().unwrap();
+        let journals = root.path().join("journal");
+        let mut w = JournalWriter::create(
+            &journals,
+            "missing-open-tail",
+            SessionMeta {
+                library_root: Some(canonical_lib.clone()),
+                ..Default::default()
+            },
+            1.0,
+            std::process::id(),
+        )
+        .unwrap();
+        w.defer_close_writes(std::time::Duration::from_secs(60));
+        for track in Track::ALL {
+            w.begin_segment(track, 0, None, 100, 0).unwrap();
+            w.append(track, 0, &ramp(100, 1.0)).unwrap();
+            w.append(track, 1_000_000_000, &ramp(60, 2.0)).unwrap();
+        }
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+
+        let sys_tail = chunk_path(&dir, Track::System, 1);
+        let away = root.path().join("temporarily-away");
+        let wal = dir.join(WAL_FILE);
+        let proof = dir
+            .join("system")
+            .join(broscribe_core::cleanup::OPEN_CHUNK_PROOF);
+        assert!(wal.is_file());
+        assert!(proof.is_file());
+
+        // Move the open system chunk away temporarily: recovery must fail with a
+        // recoverable I/O error and keep session.json (Recording), WAL and proof intact.
+        fs::rename(&sys_tail, &away).unwrap();
+        let first = recover_orphans(&journals, &canonical_lib).unwrap();
+        assert!(first.recovered.is_empty());
+        assert_eq!(first.failed.len(), 1);
+        assert!(!first.failed[0].corrupt());
+        assert!(wal.is_file(), "WAL must remain intact for retry");
+        assert!(
+            proof.is_file(),
+            "checkpoint proof must remain intact for retry"
+        );
+        assert_eq!(load_manifest(&dir).unwrap().state, SessionState::Recording);
+
+        // Restore the original open system chunk: recovery now recovers all frames.
+        fs::rename(&away, &sys_tail).unwrap();
+        let recovered = recover(&dir).unwrap();
+        assert_eq!(recovered.state, SessionState::Stopped);
+        assert!(!wal.exists());
+        assert_eq!(recovered.mic.chunks.len(), 2);
+        assert_eq!(recovered.system.chunks.len(), 2);
+        assert_eq!(recovered.system.chunks[1].frames, Some(60));
+        assert!(recovered.system.chunks[1].mark.is_some());
+        assert_eq!(
+            read_chunk(&dir, Track::System, &recovered.system.chunks[1]).unwrap(),
+            ramp(60, 2.0)
+        );
+    }
+
+    #[test]
+    fn empty_open_chunk_survives_manifest_dir_sync_error_and_defers_close_unlink() {
+        // 1. Directory sync error after manifest rename publishes an empty
+        //    system chunk: keep the empty file so crash recovery still recovers
+        //    all intact mic audio idempotently.
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        for track in Track::ALL {
+            w.begin_segment(track, 0, None, 16_000, 0).unwrap();
+        }
+        w.append(Track::Mic, 0, &[0.2; 8_000]).unwrap();
+        let dir = w.dir().to_owned();
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(MANIFEST_FILE));
+        assert!(w.append(Track::System, 0, &[0.25; 4]).is_err());
+        drop(w);
+
+        assert!(chunk_path(&dir, Track::Mic, 0).is_file());
+        assert!(chunk_path(&dir, Track::System, 0).is_file());
+        for _ in 0..2 {
+            let recovered = recover(&dir).unwrap();
+            let mic_frames: u64 = recovered
+                .track(Track::Mic)
+                .chunks
+                .iter()
+                .map(|c| c.frames.unwrap_or(0))
+                .sum();
+            assert_eq!(mic_frames, 8_000);
+        }
+
+        // 2. Closing an empty open chunk must not unlink its file before
+        //    manifest/WAL persistence succeeds; once `finish` saves durably,
+        //    the empty file is cleaned up.
+        let root2 = tempfile::tempdir().unwrap();
+        let mut w2 = writer(root2.path());
+        for track in Track::ALL {
+            w2.begin_segment(track, 0, None, 16_000, 0).unwrap();
+        }
+        w2.append(Track::Mic, 0, &[0.2; 8_000]).unwrap();
+        let dir2 = w2.dir().to_owned();
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(MANIFEST_FILE));
+        assert!(w2.append(Track::System, 0, &[0.25; 4]).is_err());
+        let empty_sys = chunk_path(&dir2, Track::System, 0);
+        assert!(empty_sys.is_file());
+        // Inject a pre-rename error during `finish` so persistence fails after `close()`.
+        broscribe_core::fsutil::fail_next_rename_for(Some(MANIFEST_FILE));
+        assert!(w2.close(Track::System).is_ok());
+        assert!(
+            empty_sys.is_file(),
+            "empty chunk file must remain on disk until removal is persisted"
+        );
+        assert!(w2.save().is_err());
+        assert!(
+            empty_sys.is_file(),
+            "failed manifest save must not unlink the empty chunk"
+        );
+        // Dropping without durable save still recovers cleanly.
+        drop(w2);
+        let recovered2 = recover(&dir2).unwrap();
+        let mic_frames2: u64 = recovered2
+            .track(Track::Mic)
+            .chunks
+            .iter()
+            .map(|c| c.frames.unwrap_or(0))
+            .sum();
+        assert_eq!(mic_frames2, 8_000);
+    }
+
+    #[test]
+    fn partial_rescue_preview_binds_originals_and_detects_all_mutations() {
+        let root = tempfile::tempdir().unwrap();
+        let lib_dir = tempfile::tempdir().unwrap();
+        let lib_root = lib_dir.path().canonicalize().unwrap();
+        let mut w = JournalWriter::create(
+            root.path(),
+            "s-partial-preview",
+            SessionMeta {
+                library_root: Some(lib_root.clone()),
+                ..SessionMeta::default()
+            },
+            2.0,
+            std::process::id(),
+        )
+        .unwrap();
+        for track in Track::ALL {
+            w.begin_segment(track, 0, None, 16_000, 0).unwrap();
+            w.append(track, 0, &vec![0.15; 32_000]).unwrap();
+        }
+        w.append(Track::Mic, 2_000_000_000, &vec![0.2; 16_000])
+            .unwrap();
+        w.append(Track::System, 2_000_000_000, &vec![0.25; 19_200])
+            .unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+
+        let sys_open = chunk_path(&dir, Track::System, 1);
+        let sys_backup = root.path().join("sys-open.bak");
+        fs::rename(&sys_open, &sys_backup).unwrap();
+
+        // Standard recovery refuses with OPEN_CHUNK_MISSING without touching files.
+        let manifest_before = fs::read(dir.join(MANIFEST_FILE)).unwrap();
+        let wal_before = fs::read(dir.join(WAL_FILE)).ok();
+        let err = recover_orphans(root.path(), &lib_root).unwrap();
+        assert_eq!(err.failed.len(), 1);
+        assert_eq!(err.failed[0].error.code(), OPEN_CHUNK_MISSING);
+        assert_eq!(fs::read(dir.join(MANIFEST_FILE)).unwrap(), manifest_before);
+        assert_eq!(fs::read(dir.join(WAL_FILE)).ok(), wal_before);
+
+        // Read-only preview reports exact gap with checkpoint minimum and leaves disk untouched.
+        let preview = inspect_partial_rescue(&dir, &lib_root).unwrap();
+        assert_eq!(preview.missing_chunks.len(), 1);
+        assert_eq!(
+            preview.missing_chunks[0].track,
+            broscribe_core::schema::TrackRole::System
+        );
+        assert!(preview.missing_chunks[0].at_end);
+        assert!(
+            preview.missing_chunks[0]
+                .known_min_duration_s
+                .is_some_and(|s| (s - 1.2).abs() < 0.05)
+        );
+        assert_eq!(fs::read(dir.join(MANIFEST_FILE)).unwrap(), manifest_before);
+        assert_eq!(fs::read(dir.join(WAL_FILE)).ok(), wal_before);
+
+        // Matching token recovers in memory; mutating 1 byte of a closed chunk invalidates token.
+        let recovered = recover_partial_in_memory(&dir, &lib_root, &preview.preview_token).unwrap();
+        assert_eq!(recovered.manifest.state, SessionState::Stopped);
+        let closed_mic = chunk_path(&dir, Track::Mic, 0);
+        let mut closed_bytes = fs::read(&closed_mic).unwrap();
+        let orig_byte = closed_bytes[100];
+        closed_bytes[100] ^= 0x01;
+        fs::write(&closed_mic, &closed_bytes).unwrap();
+        assert_eq!(
+            recover_partial_in_memory(&dir, &lib_root, &preview.preview_token)
+                .unwrap_err()
+                .code(),
+            broscribe_core::confirmation::CHANGED_CODE
+        );
+        closed_bytes[100] = orig_byte;
+        fs::write(&closed_mic, &closed_bytes).unwrap();
+
+        // Restoring the missing chunk invalidates the partial token with preview_changed.
+        fs::rename(&sys_backup, &sys_open).unwrap();
+        assert_eq!(
+            recover_partial_in_memory(&dir, &lib_root, &preview.preview_token)
+                .unwrap_err()
+                .code(),
+            broscribe_core::confirmation::CHANGED_CODE
+        );
+
+        // Without checkpoint, known_min_duration_s is None (never invented).
+        let mic_open = chunk_path(&dir, Track::Mic, 1);
+        let _ = fs::remove_file(
+            dir.join("mic")
+                .join(broscribe_core::cleanup::OPEN_CHUNK_PROOF),
+        );
+        fs::remove_file(&mic_open).unwrap();
+        let no_cp = inspect_partial_rescue(&dir, &lib_root).unwrap();
+        assert_eq!(no_cp.missing_chunks[0].known_min_duration_s, None);
     }
 }

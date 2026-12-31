@@ -1812,18 +1812,27 @@ impl RecordingPanel {
             .journal_issues
             .iter()
             .filter_map(|issue| {
+                if issue.code == JOURNAL_OPEN_CHUNK_MISSING {
+                    return Some((
+                        issue.session_id.clone(),
+                        false,
+                        true,
+                        i18n::t_in(locale, Key::PanelJournalMissingOpenChunk),
+                    ));
+                }
                 journal_library_issue(&issue.code)?;
                 let unknown = issue.code == JOURNAL_LIBRARY_UNKNOWN;
                 Some((
                     issue.session_id.clone(),
                     unknown,
+                    false,
                     library_blocked_text_in(unknown, locale),
                 ))
             })
             .collect();
         issues
             .into_iter()
-            .map(|(session, unknown, words)| {
+            .map(|(session, unknown, missing_open_chunk, words)| {
                 let mut row =
                     kit::stack()
                         .w_full()
@@ -1839,7 +1848,86 @@ impl RecordingPanel {
                             ),
                             cx,
                         ));
-                if unknown {
+                if missing_open_chunk {
+                    let enabled = self.can_resolve_journal_issue(&session, cx);
+                    let library_revision = self.library_link_revision(cx);
+                    let retry_id = SharedString::from(format!("open-chunk-retry-{session}"));
+                    let retry_target = session.clone();
+                    let retry = kit::wrapping_action(
+                        Button::new(retry_id).small(),
+                        i18n::t_in(locale, Key::PanelJournalTryAgain),
+                        kit::CONTROL_SM,
+                    )
+                    .outline()
+                    .map(|button| kit::disable_action(button, !enabled, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.retry_open_chunk_journal(retry_target.clone(), window, cx);
+                    }));
+
+                    let partial_id =
+                        SharedString::from(format!("open-chunk-save-partial-{session}"));
+                    let partial_opener = window
+                        .use_keyed_state(partial_id.clone(), cx, |_, cx| cx.focus_handle())
+                        .read(cx)
+                        .clone();
+                    let partial_focus = partial_opener.clone();
+                    let partial_target = session.clone();
+                    let save_partial = kit::wrapping_action(
+                        Button::new(partial_id).small(),
+                        i18n::t_in(locale, Key::PanelJournalSaveRemaining),
+                        kit::CONTROL_SM,
+                    )
+                    .outline()
+                    .track_focus(&partial_opener)
+                    .map(|button| kit::disable_action(button, !enabled, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.present_partial_rescue(
+                            partial_target.clone(),
+                            library_revision,
+                            partial_focus.clone(),
+                            window,
+                            cx,
+                        );
+                    }));
+
+                    let discard_id = SharedString::from(format!("open-chunk-discard-{session}"));
+                    let discard_opener = window
+                        .use_keyed_state(discard_id.clone(), cx, |_, cx| cx.focus_handle())
+                        .read(cx)
+                        .clone();
+                    let discard_focus = discard_opener.clone();
+                    let discard_target = session.clone();
+                    let discard = kit::wrapping_action(
+                        Button::new(discard_id).small(),
+                        i18n::t_in(locale, Key::ActivityDiscardConfirm),
+                        kit::CONTROL_SM,
+                    )
+                    .danger()
+                    .outline()
+                    .track_focus(&discard_opener)
+                    .map(|button| kit::disable_action(button, !enabled, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.present_journal_resolution(
+                            discard_target.clone(),
+                            library_revision,
+                            discard_focus.clone(),
+                            window,
+                            cx,
+                        );
+                    }));
+
+                    row = row
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(retry)
+                                .child(save_partial)
+                                .child(discard),
+                        )
+                        .children(self.status_for(Control::ResolveJournal, &session, cx));
+                } else if unknown {
                     let enabled = self.can_resolve_journal_issue(&session, cx);
                     let library_revision = self.library_link_revision(cx);
                     let id = SharedString::from(format!("legacy-journal-discard-{session}"));

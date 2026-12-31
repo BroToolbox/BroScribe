@@ -1450,6 +1450,12 @@ pub fn answered_cause_in(locale: Locale, code: &str) -> Option<&'static str> {
         "lease_lost" => Key::FeedbackCauseLease,
         "inference" => Key::FeedbackCauseInference,
         "internal" => Key::FeedbackCauseInternal,
+        broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS => {
+            Key::FeedbackAgentUpgradeEditsAmbiguous
+        }
+        broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION => {
+            Key::FeedbackAgentPartialRescueRegression
+        }
         _ => return None,
     };
     Some(i18n::t_in(locale, key))
@@ -1483,6 +1489,12 @@ pub(crate) fn answer_in(locale: Locale, code: &str, message: &str) -> String {
         "invalid_manifest" => Key::FeedbackCauseManifest,
         "account_exists" => Key::FeedbackCauseAccount,
         "model_cache_has_other_files" if locale != Locale::EnUs => Key::FeedbackCauseCacheBusy,
+        broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS => {
+            Key::FeedbackAgentUpgradeEditsAmbiguous
+        }
+        broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION => {
+            Key::FeedbackAgentPartialRescueRegression
+        }
         _ => return refusal_text_in(locale, message),
     };
     i18n::t_in(locale, key).to_owned()
@@ -1527,6 +1539,12 @@ pub(crate) fn known_refusal(message: &str) -> Option<Key> {
     use broscribe_core::publication;
     let message = refusal_body(message);
     Some(match message {
+        broscribe_core::activity::RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE => {
+            Key::FeedbackAgentUpgradeEditsAmbiguous
+        }
+        broscribe_core::activity::PARTIAL_RESCUE_REGRESSION_CAUSE => {
+            Key::FeedbackAgentPartialRescueRegression
+        }
         publication::PROVIDER_APPROVAL_CHANGED | publication::TEMPLATE_PROVIDER_CHANGED => {
             Key::FeedbackCauseProviderChanged
         }

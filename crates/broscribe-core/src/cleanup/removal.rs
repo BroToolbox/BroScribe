@@ -1109,6 +1109,21 @@ impl Contents {
         Ok(Self { version, value })
     }
 
+    // A file in the first track can change while we hash the second track.
+    // Recheck the whole snapshot before any child is removed. During unlink
+    // folder times will change from our own writes, so this check belongs here.
+    fn capture_unchanged(&self, dir: &Dir) -> bool {
+        let Content::Folder(children) = &self.value else {
+            return false;
+        };
+        children.iter().all(|(name, child)| match child.value {
+            Content::Folder(_) => dir
+                .child(name)
+                .is_ok_and(|sub| child.capture_unchanged(&sub)),
+            _ => dir.entry(name).is_ok_and(|stamp| stamp == child.version),
+        }) && dir.stamp().is_ok_and(|stamp| stamp == self.version)
+    }
+
     fn remove(&self, parent: &Dir, path: &Path, capture: bool) -> Result<bool> {
         let name = path.file_name().expect("contained leaf");
         if let Content::Folder(children) = &self.value {
@@ -1397,6 +1412,199 @@ fn load_capture_wal(
     Ok(Some(wal_mark))
 }
 
+/// One regular file inside a journal folder bound into a discard confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscardJournalFile {
+    pub rel_path: PathBuf,
+    pub file_id: FileIdentity,
+    pub mark: crate::ledger::Mark,
+}
+
+/// Confirmed snapshot of a recovery/partial journal persisted in `DiscardIntent`
+/// and revalidated under the library lock and cleanup fence before removing any
+/// file (both on the initial attempt and on retries).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscardJournalProof {
+    pub session_id: String,
+    pub library_root: PathBuf,
+    pub dir_id: FileIdentity,
+    pub missing_paths: Vec<PathBuf>,
+    pub files: Vec<DiscardJournalFile>,
+}
+
+impl DiscardJournalProof {
+    pub fn token(&self) -> Result<String> {
+        crate::confirmation::digest(self)
+    }
+}
+
+/// Revalidates `proof` against the live journal folder under the cleanup fence.
+/// Returns `Ok(None)` when the folder matches the confirmed state (or a strict
+/// subset of confirmed files on retry, with every confirmed-missing path still
+/// absent), `Ok(Some(diverged_path))` when a missing file returned or any file
+/// was added, removed before the first pass, or changed in identity/content,
+/// and `Err` when inspection itself failed.
+pub(crate) fn verify_discard_proof(
+    journal_root: &Path,
+    journal: &Path,
+    proof: &DiscardJournalProof,
+    resuming: bool,
+) -> Result<Option<PathBuf>> {
+    let Some(store) = StoreRoot::open(journal_root)? else {
+        return Ok(Some(journal.to_path_buf()));
+    };
+    let checked = match store.recheck(journal, fs::Metadata::is_dir) {
+        Ok(Some(path)) => path,
+        Ok(None) => return Ok((!resuming).then(|| journal.to_path_buf())),
+        Err((path, _)) => return Ok(Some(path)),
+    };
+    let store_id = store
+        .identity()
+        .map_err(|e| Error::io_at(journal_root, e))?;
+    let root_dir = Dir::open(&checked).map_err(|e| Error::io_at(journal, e))?;
+    let live_dir_id = root_dir
+        .stamp()
+        .map_err(|e| Error::io_at(journal, e))?
+        .identity();
+    if !live_dir_id.matches_persisted(proof.dir_id, store_id) {
+        return Ok(Some(journal.to_path_buf()));
+    }
+    for rel in &proof.missing_paths {
+        let full = checked.join(rel);
+        if super::present(&full)? {
+            return Ok(Some(journal.join(rel)));
+        }
+    }
+    let mut expected: std::collections::BTreeMap<&Path, &DiscardJournalFile> = proof
+        .files
+        .iter()
+        .map(|entry| (entry.rel_path.as_path(), entry))
+        .collect();
+    let mut check_leaf = |parent: &Dir, full: &Path, rel: &Path, ver: Stamp| -> Option<PathBuf> {
+        let shown = journal.join(rel);
+        if ver.kind != Kind::File {
+            return Some(shown);
+        }
+        let Some(spec) = expected.remove(rel) else {
+            return Some(shown);
+        };
+        if !ver.identity().matches_persisted(spec.file_id, live_dir_id)
+            || hash_file_for(parent, full, ver, true).ok().as_ref() != Some(&spec.mark)
+        {
+            return Some(shown);
+        }
+        None
+    };
+    let mut entries = super::entries(&checked)?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let name = entry.file_name();
+        let rel = PathBuf::from(&name);
+        let full = checked.join(&name);
+        let shown = journal.join(&rel);
+        let version = root_dir.entry(&name).map_err(|e| Error::io_at(&shown, e))?;
+        if version.kind == Kind::Folder && matches!(name.to_str(), Some("mic" | "system")) {
+            let sub = root_dir.child(&name).map_err(|e| Error::io_at(&shown, e))?;
+            let mut sub_entries = super::entries(&full)?;
+            sub_entries.sort_by_key(fs::DirEntry::file_name);
+            for sub_entry in sub_entries {
+                let leaf = sub_entry.file_name();
+                let sub_rel = rel.join(&leaf);
+                let sub_ver = sub
+                    .entry(&leaf)
+                    .map_err(|e| Error::io_at(&journal.join(&sub_rel), e))?;
+                if let Some(bad) = check_leaf(&sub, &full.join(&leaf), &sub_rel, sub_ver) {
+                    return Ok(Some(bad));
+                }
+            }
+            continue;
+        }
+        if let Some(bad) = check_leaf(&root_dir, &full, &rel, version) {
+            return Ok(Some(bad));
+        }
+    }
+    if !resuming && !expected.is_empty() {
+        let missing = expected
+            .keys()
+            .next()
+            .map(|rel| journal.join(rel))
+            .unwrap_or_else(|| journal.to_path_buf());
+        return Ok(Some(missing));
+    }
+    Ok(None)
+}
+
+fn snapshot_diverges_from_proof(
+    journal_root: &Path,
+    journal: &Path,
+    contents: &Contents,
+    proof: &DiscardJournalProof,
+) -> Result<Option<PathBuf>> {
+    let Some(store) = StoreRoot::open(journal_root)? else {
+        return Ok(Some(journal.to_path_buf()));
+    };
+    let store_id = store
+        .identity()
+        .map_err(|e| Error::io_at(journal_root, e))?;
+    let live_dir_id = contents.version.identity();
+    if !live_dir_id.matches_persisted(proof.dir_id, store_id) {
+        return Ok(Some(journal.to_path_buf()));
+    }
+    let expected: std::collections::BTreeMap<&Path, &DiscardJournalFile> = proof
+        .files
+        .iter()
+        .map(|entry| (entry.rel_path.as_path(), entry))
+        .collect();
+    let missing: std::collections::BTreeSet<&Path> =
+        proof.missing_paths.iter().map(PathBuf::as_path).collect();
+    fn check(
+        journal: &Path,
+        prefix: &Path,
+        node: &Contents,
+        live_dir_id: FileIdentity,
+        expected: &std::collections::BTreeMap<&Path, &DiscardJournalFile>,
+        missing: &std::collections::BTreeSet<&Path>,
+    ) -> Option<PathBuf> {
+        match &node.value {
+            Content::Folder(children) => children.iter().find_map(|(name, child)| {
+                let rel = if prefix.as_os_str().is_empty() {
+                    PathBuf::from(name)
+                } else {
+                    prefix.join(name)
+                };
+                check(journal, &rel, child, live_dir_id, expected, missing)
+            }),
+            Content::File(mark) => {
+                let shown = journal.join(prefix);
+                if missing.contains(prefix) {
+                    return Some(shown);
+                }
+                let Some(spec) = expected.get(prefix) else {
+                    return Some(shown);
+                };
+                if !node
+                    .version
+                    .identity()
+                    .matches_persisted(spec.file_id, live_dir_id)
+                    || (mark.is_full_file() && *mark != spec.mark)
+                {
+                    return Some(shown);
+                }
+                None
+            }
+            Content::Link(_) | Content::Ledger { .. } => Some(journal.join(prefix)),
+        }
+    }
+    Ok(check(
+        journal,
+        Path::new(""),
+        contents,
+        live_dir_id,
+        &expected,
+        &missing,
+    ))
+}
+
 /// Session metadata a capture journal may hold beside its audio.
 pub const CAPTURE_METADATA: [&str; 6] = [
     crate::lifecycle::SESSION_MANIFEST,
@@ -1528,7 +1736,10 @@ impl CaptureWalk {
         })
     }
 
-    /// A chunk file: verified only when its identity and content mark match.
+    /// A chunk file: verified only when its identity and content mark match
+    /// (or, for an unclosed open chunk during explicit discard of an
+    /// unrecovered journal, when its persisted identity and `.open-checkpoint`
+    /// prefix SHA-256 prove it was written by this capture).
     #[allow(clippy::too_many_arguments)]
     fn chunk(
         &mut self,
@@ -1548,6 +1759,16 @@ impl CaptureWalk {
                 return Ok(Some(Contents {
                     version,
                     value: Content::File(mark.clone()),
+                }));
+            }
+            if version.kind == Kind::File
+                && let Some(track) = listed
+                && open_checkpoint_matches_open_chunk(folder, track, version, session_identity)
+                && let Ok(mark) = hash_file(folder, at, version)
+            {
+                return Ok(Some(Contents {
+                    version,
+                    value: Content::File(mark),
                 }));
             }
             self.left.push((path.to_owned(), Left::Changed));
@@ -1582,6 +1803,20 @@ impl CaptureWalk {
                     value: Content::File(mark.clone()),
                 }));
             }
+            Some(chunk)
+                if name.is_some_and(|leaf| {
+                    open_chunk_checkpoint_valid(folder, chunk, version, session_identity, leaf)
+                }) =>
+            {
+                if let Ok(mark) = hash_file_for(folder, at, version, true) {
+                    self.eligible.push((path.to_owned(), mark.clone(), version));
+                    return Ok(Some(Contents {
+                        version,
+                        value: Content::File(mark),
+                    }));
+                }
+                Left::Changed
+            }
             Some(_) => Left::Changed,
         };
         self.left.push((path.to_owned(), why));
@@ -1589,9 +1824,137 @@ impl CaptureWalk {
     }
 }
 
+fn read_open_checkpoint_stamp(folder: &Dir) -> std::io::Result<Option<([u8; 48], Stamp)>> {
+    let (mut file, stamp) = match folder.read_file(std::ffi::OsStr::new(super::OPEN_CHUNK_PROOF)) {
+        Ok(opened) => opened,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if stamp.kind != Kind::File || stamp.len != 48 {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "open chunk checkpoint is not a 48-byte regular file",
+        ));
+    }
+    let mut buf = [0u8; 48];
+    file.read_exact(&mut buf)?;
+    Ok(Some((buf, stamp)))
+}
+
+fn open_chunk_checkpoint_valid(
+    folder: &Dir,
+    chunk: &CaptureChunk,
+    version: Stamp,
+    session_identity: FileIdentity,
+    chunk_name: &str,
+) -> bool {
+    use sha2::{Digest as _, Sha256};
+
+    if !chunk.owned || chunk.frames.is_some() || chunk.mark.is_some() || version.kind != Kind::File
+    {
+        return false;
+    }
+    let Some(expected) = chunk
+        .file_id
+        .as_deref()
+        .and_then(FileIdentity::from_journal)
+    else {
+        return false;
+    };
+    if !version
+        .identity()
+        .matches_persisted(expected, session_identity)
+    {
+        return false;
+    }
+    let checkpoint = read_open_checkpoint_stamp(folder);
+    if version.len == 0 {
+        return match checkpoint {
+            Ok(None) => true,
+            Ok(Some((stamp, _))) => {
+                let prefix_len = u64::from_le_bytes(stamp[8..16].try_into().expect("prefix len"));
+                !(stamp[..8] == chunk.seq.to_le_bytes() && prefix_len > 0)
+            }
+            Err(_) => false,
+        };
+    }
+    let Ok(Some((stamp, _))) = checkpoint else {
+        return false;
+    };
+    if stamp[..8] != chunk.seq.to_le_bytes() {
+        return false;
+    }
+    let prefix_len = u64::from_le_bytes(stamp[8..16].try_into().expect("prefix len"));
+    if prefix_len == 0 || !prefix_len.is_multiple_of(4) || prefix_len > version.len {
+        return false;
+    }
+    let Ok((mut file, opened)) = folder.read_file(std::ffi::OsStr::new(chunk_name)) else {
+        return false;
+    };
+    if opened != version {
+        return false;
+    }
+    let mut hasher = Sha256::new();
+    let mut remaining = prefix_len;
+    let mut buf = [0u8; 8192];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let Ok(n) = file.read(&mut buf[..want]) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    stamp[16..] == hasher.finalize()[..]
+}
+
+fn open_checkpoint_matches_open_chunk(
+    folder: &Dir,
+    track: &CaptureTrack,
+    proof_version: Stamp,
+    session_identity: FileIdentity,
+) -> bool {
+    let Ok(Some((stamp, opened))) = read_open_checkpoint_stamp(folder) else {
+        return false;
+    };
+    if opened != proof_version {
+        return false;
+    }
+    let seq = u64::from_le_bytes(stamp[..8].try_into().expect("checkpoint seq"));
+    let prefix_len = u64::from_le_bytes(stamp[8..16].try_into().expect("prefix len"));
+    if prefix_len == 0 || !prefix_len.is_multiple_of(4) {
+        return false;
+    }
+    let Some(chunk) = track.chunks.iter().find(|c| {
+        c.seq == seq && c.owned && c.file_id.is_some() && c.frames.is_none() && c.mark.is_none()
+    }) else {
+        return false;
+    };
+    let chunk_name = format!("{seq:06}.f32");
+    match folder.entry(std::ffi::OsStr::new(&chunk_name)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => true,
+        Ok(chunk_version) => {
+            open_chunk_checkpoint_valid(folder, chunk, chunk_version, session_identity, &chunk_name)
+        }
+        Err(_) => false,
+    }
+}
+
 struct ExpectedFile<'a> {
     mark: &'a crate::ledger::Mark,
     version: Option<Stamp>,
+    identity: Option<FileIdentity>,
+}
+
+#[derive(Clone, Debug)]
+struct CaptureProofCheck {
+    journal_root: PathBuf,
+    journal: PathBuf,
+    proof: DiscardJournalProof,
+    resuming: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1624,6 +1987,7 @@ pub struct Removal {
     untouched: bool,
     left: Vec<(PathBuf, Left)>,
     library_root: Option<PathBuf>,
+    capture_proof: Option<CaptureProofCheck>,
 }
 
 /// Why something a removal could take stays where it is. The removal still
@@ -1725,6 +2089,7 @@ impl Removal {
             untouched: true,
             left: Vec::new(),
             library_root: None,
+            capture_proof: None,
         }
     }
 
@@ -1814,6 +2179,87 @@ impl Removal {
         }
     }
 
+    /// Binds a planned capture folder snapshot (`item.contents`) directly to
+    /// `proof` and re-verifies the live journal folder under the cleanup fence,
+    /// closing any TOCTOU window between pre-check, `plan_capture`, and the
+    /// start of destructive removal after `store_pending`.
+    pub(crate) fn bind_capture_proof(
+        &mut self,
+        journal_root: &Path,
+        journal: &Path,
+        session_id: &str,
+        library_root: &Path,
+        proof: &DiscardJournalProof,
+        resuming: bool,
+    ) -> Result<()> {
+        if proof.session_id != session_id
+            || super::path_identity(&proof.library_root) != super::path_identity(library_root)
+        {
+            self.leave(journal, Left::Changed);
+            self.doubt(journal, Doubt::RetainedCapture);
+            return Ok(());
+        }
+        if let Some(item) = self.items.iter().find(|item| item.path == journal)
+            && let Some(contents) = &item.contents
+            && let Some(diverged) =
+                snapshot_diverges_from_proof(journal_root, journal, contents, proof)?
+        {
+            self.leave(&diverged, Left::Changed);
+            self.doubt(journal, Doubt::RetainedCapture);
+            return Ok(());
+        }
+        match verify_discard_proof(journal_root, journal, proof, resuming) {
+            Ok(None) => {
+                self.capture_proof = Some(CaptureProofCheck {
+                    journal_root: journal_root.to_path_buf(),
+                    journal: journal.to_path_buf(),
+                    proof: proof.clone(),
+                    resuming,
+                });
+                Ok(())
+            }
+            Ok(Some(diverged)) => {
+                self.leave(&diverged, Left::Changed);
+                self.doubt(journal, Doubt::RetainedCapture);
+                Ok(())
+            }
+            Err(error) => {
+                self.failed(&error, journal);
+                Ok(())
+            }
+        }
+    }
+
+    fn recheck_capture_proof(&self) -> Option<(PathBuf, Doubt)> {
+        let check = self.capture_proof.as_ref()?;
+        match verify_discard_proof(
+            &check.journal_root,
+            &check.journal,
+            &check.proof,
+            check.resuming,
+        ) {
+            Ok(None)
+                if self
+                    .items
+                    .iter()
+                    .find(|item| item.path == check.journal)
+                    .and_then(|item| item.contents.as_ref())
+                    .is_some_and(|snapshot| {
+                        Dir::open(&check.journal).is_ok_and(|dir| snapshot.capture_unchanged(&dir))
+                    })
+                    && check
+                        .proof
+                        .missing_paths
+                        .iter()
+                        .all(|rel| !super::present_or_unknown(&check.journal.join(rel))) =>
+            {
+                None
+            }
+            Ok(_) => Some((check.journal.clone(), Doubt::RetainedCapture)),
+            Err(error) => Some((failed_path(&error, &check.journal), error_doubt(&error))),
+        }
+    }
+
     /// Post-save cleanup has no user discard intent to resume.
     pub(crate) fn remove_saved_capture(&self, tx: &WriteTx<'_>) -> Result<bool> {
         Ok(self.is_proven()
@@ -1864,6 +2310,18 @@ impl Removal {
         path: &Path,
         expected: &crate::ledger::Mark,
     ) -> bool {
+        self.marked_file_with_identity_in(root, path, expected, None)
+    }
+
+    /// Like [`Self::marked_file_in`], also binding the snapshot's opened OS
+    /// file identity to `identity` when provided (anchored to the store root).
+    pub(crate) fn marked_file_with_identity_in(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        expected: &crate::ledger::Mark,
+        identity: Option<FileIdentity>,
+    ) -> bool {
         self.add_in(
             root,
             path,
@@ -1871,6 +2329,7 @@ impl Removal {
             Some(ExpectedFile {
                 mark: expected,
                 version: None,
+                identity,
             }),
         )
     }
@@ -2014,6 +2473,7 @@ impl Removal {
                 Some(ExpectedFile {
                     mark: &mark,
                     version: Some(version),
+                    identity: None,
                 }),
             );
         }
@@ -2163,12 +2623,32 @@ impl Removal {
             }
         };
         if let Some(expected) = expected {
+            let identity_ok = match expected.identity {
+                None => true,
+                Some(expected_id) => match store.as_ref() {
+                    Some(store) => match store.identity() {
+                        Ok(root_id) => contents
+                            .version
+                            .identity()
+                            .matches_persisted(expected_id, root_id),
+                        Err(error) => {
+                            self.failed(&Error::io_at(&store.path, error), path);
+                            return false;
+                        }
+                    },
+                    None => contents
+                        .version
+                        .identity()
+                        .matches_persisted(expected_id, parent.1.identity()),
+                },
+            };
             match &contents.value {
                 Content::File(actual)
                     if actual == expected.mark
                         && expected
                             .version
-                            .is_none_or(|version| contents.version == version) => {}
+                            .is_none_or(|version| contents.version == version)
+                        && identity_ok => {}
                 _ => {
                     self.leave(path, Left::Changed);
                     return false;
@@ -2215,15 +2695,7 @@ impl Removal {
     /// A failure to look while planning: what it names (an I/O error's
     /// path), else `fallback`, could not be read.
     pub fn failed(&mut self, error: &Error, fallback: &Path) {
-        let path = failed_path(error, fallback);
-        let why = match error {
-            Error::Io { source, .. } if source.kind() == ErrorKind::InvalidData => {
-                Doubt::OwnerUnknown
-            }
-            Error::Schema(_) | Error::Decode(_) => Doubt::Damaged,
-            _ => Doubt::Unreadable,
-        };
-        self.doubt(path, why);
+        self.doubt(failed_path(error, fallback), error_doubt(error));
     }
 
     /// Every item is proven.
@@ -2373,6 +2845,8 @@ impl How {
 pub struct StoreRoot {
     path: PathBuf,
     canonical: PathBuf,
+    #[serde(skip)]
+    identity: Option<FileIdentity>,
 }
 
 /// A playback file opened through its store and checked against the ledger.
@@ -2581,7 +3055,7 @@ impl PreparedFile {
         let Some(scratch) = self.scratch.as_mut() else {
             return Err(Error::Internal("prepared file already published".into()));
         };
-        if crate::ledger::handle_mark(label, scratch.as_file_mut())? != self.mark {
+        if !self.mark.matches_handle(label, scratch.as_file_mut())? {
             return Err(super::unproven(label, "changed while copying"));
         }
         let scratch = self.scratch.take().expect("checked above");
@@ -2638,7 +3112,7 @@ impl PreparedFile {
         let Some(scratch) = self.scratch.as_mut() else {
             return Err(Error::Internal("prepared file already published".into()));
         };
-        if crate::ledger::handle_mark(dest, scratch.as_file_mut())? != self.mark {
+        if !self.mark.matches_handle(dest, scratch.as_file_mut())? {
             return Err(super::unproven(dest, "changed while copying"));
         }
         let scratch = self.scratch.take().expect("checked above");
@@ -2893,9 +3367,13 @@ fn validate_export_file_name(name: &std::ffi::OsStr) -> Result<()> {
 
 impl StoreRoot {
     pub fn open(path: &Path) -> Result<Option<Self>> {
-        Ok(super::canonical_if_present(path)?.map(|canonical| Self {
-            path: path.to_owned(),
-            canonical,
+        Ok(super::canonical_if_present(path)?.map(|canonical| {
+            let identity = FileIdentity::from_dir(&canonical).ok();
+            Self {
+                path: path.to_owned(),
+                canonical,
+                identity,
+            }
         }))
     }
 
@@ -3349,6 +3827,133 @@ impl StoreRoot {
         }))
     }
 
+    /// Filters `dirs` to existing non-symlink directories strictly contained
+    /// within `root` (never crossing symlinks at any component).
+    pub(crate) fn contained_dirs(root: &Path, dirs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+        Self::filter_contained_dirs(root, dirs, false)
+    }
+
+    /// Like [`Self::contained_dirs`], also admitting `root` itself once
+    /// revalidated as the same directory (for library roots that hold direct
+    /// atomic writes). Descendants still use the strict symlink-free check.
+    pub(crate) fn contained_dirs_with_root(
+        root: &Path,
+        dirs: Vec<PathBuf>,
+    ) -> Result<Vec<PathBuf>> {
+        Self::filter_contained_dirs(root, dirs, true)
+    }
+
+    fn filter_contained_dirs(
+        root: &Path,
+        dirs: Vec<PathBuf>,
+        allow_root: bool,
+    ) -> Result<Vec<PathBuf>> {
+        let Some(store) = Self::open(root)? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for dir in dirs {
+            if matches!(store.recheck_dir(&dir, allow_root), Ok(Some(_))) {
+                out.push(dir);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Revalidates `dir` as a non-symlink directory contained in this store,
+    /// admitting `self.path` itself only when `allow_root` is true and the
+    /// opened root still resolves to the exact same directory identity.
+    pub(crate) fn recheck_dir(
+        &self,
+        dir: &Path,
+        allow_root: bool,
+    ) -> Result<Option<PathBuf>, (PathBuf, Doubt)> {
+        if allow_root && dir == self.path {
+            self.recheck_root_dir()
+        } else {
+            self.recheck(dir, fs::Metadata::is_dir)
+        }
+    }
+
+    fn recheck_root_dir(&self) -> Result<Option<PathBuf>, (PathBuf, Doubt)> {
+        if !self.root_present()? {
+            return Ok(None);
+        }
+        match super::canonical_if_present(&self.path) {
+            Ok(Some(resolved)) if resolved == self.canonical => {}
+            Ok(Some(_)) => return Err((self.path.clone(), Doubt::NotRegular)),
+            Ok(None) => return Ok(None),
+            Err(_) => return Err((self.path.clone(), Doubt::Unreadable)),
+        }
+        if !store_component(&self.canonical, fs::Metadata::is_dir)
+            .map_err(|doubt| (self.path.clone(), doubt))?
+        {
+            return Ok(None);
+        }
+        let Some(expected_id) = self.identity else {
+            return Err((self.path.clone(), Doubt::NotRegular));
+        };
+        match FileIdentity::from_dir(&self.canonical) {
+            Ok(actual_id) if actual_id == expected_id => Ok(Some(self.canonical.clone())),
+            Ok(_) => Err((self.path.clone(), Doubt::NotRegular)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(_) => Err((self.path.clone(), Doubt::Unreadable)),
+        }
+    }
+
+    /// Removes dead-writer atomic-write temporaries directly inside `dir` only
+    /// while `dir` and every removed file remain strictly inside this store
+    /// without crossing symlinks. `allow_root` permits sweeping direct
+    /// children of `self.path` itself once the root is revalidated unchanged.
+    pub(crate) fn sweep_orphan_temps_in(
+        &self,
+        dir: &Path,
+        allow_root: bool,
+        probe: &dyn crate::process::ProcessProbe,
+        min_age: std::time::Duration,
+    ) -> Result<usize> {
+        let Some(checked_dir) = (match self.recheck_dir(dir, allow_root) {
+            Ok(found) => found,
+            Err(_) => return Ok(0),
+        }) else {
+            return Ok(0);
+        };
+        let mut removed = 0;
+        for path in crate::fsutil::orphan_temps(&checked_dir, probe, min_age)? {
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            if !matches!(
+                self.recheck_dir(dir, allow_root),
+                Ok(Some(ref current)) if current == &checked_dir
+            ) {
+                break;
+            }
+            let candidate = dir.join(name);
+            if let Ok(true) = self.remove_regular_file(&candidate) {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Removes a previously previewed orphan temporary inside this store only
+    /// when every path component stays free of symlinks and the file still
+    /// matches `expected_id`.
+    pub(crate) fn remove_pinned_orphan_temp(
+        &self,
+        path: &Path,
+        expected_id: Option<FileIdentity>,
+    ) -> Result<bool> {
+        let Some(pinned) = (match self.prepare_pinned_removal(path, expected_id, false) {
+            Ok(pinned) => pinned,
+            Err(_) => return Ok(false),
+        }) else {
+            return Ok(false);
+        };
+        pinned.unlink()
+    }
+
     /// Remove an ordinary file (never following symlinks) through its open parent.
     pub fn remove_regular_file(&self, path: &Path) -> Result<bool> {
         let checked = match self.recheck(path, fs::Metadata::is_file) {
@@ -3568,18 +4173,28 @@ fn remove_inner<T>(
         .split_at(removal.record_after.unwrap_or(removal.items.len()));
     let mut files = 0;
     let mut left = Vec::new();
-    let result = match prepare(tx) {
-        Ok(prepared) => {
-            left = unlink_items(tx, items, &mut files)?;
-            if left.is_empty() {
-                record(tx, prepared)
-            } else {
-                Ok(())
-            }
-        }
-        Err(e) => Err(e),
-    };
     let mut rollback_untouched = false;
+    let result = if let Some(item) = removal.recheck_capture_proof() {
+        left.push(item);
+        tx.index_unmark_batch(&newly_marked);
+        if was_untouched {
+            removal.untouched = true;
+            rollback_untouched = true;
+        }
+        Ok(())
+    } else {
+        match prepare(tx) {
+            Ok(prepared) => {
+                left = unlink_items(tx, items, &mut files)?;
+                if left.is_empty() {
+                    record(tx, prepared)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
     if let Err(e) = result {
         tracing::warn!(target = %removal.target, code = e.code(), "a removal's record change failed");
         left.push((failed_path(&e, &removal.record), Doubt::NotUpdated));
@@ -3631,6 +4246,14 @@ fn remove_inner<T>(
         message: format!("Couldn't save removal progress ({PENDING_FILE}). {error}"),
     });
     Ok(progress)
+}
+
+fn error_doubt(error: &Error) -> Doubt {
+    match error {
+        Error::Io { source, .. } if source.kind() == ErrorKind::InvalidData => Doubt::OwnerUnknown,
+        Error::Schema(_) | Error::Decode(_) => Doubt::Damaged,
+        _ => Doubt::Unreadable,
+    }
 }
 
 fn pending_write_error(error: Error) -> Error {
@@ -4105,6 +4728,9 @@ fn store_pending(
             entry.untouched &= old.untouched;
         }
         entry.inherit_bindings(old);
+        if rollback_untouched {
+            entry.capture_files = None;
+        }
         if !rewrite && pending_entry_unchanged(old, &entry) {
             return Ok(old.clone());
         }

@@ -40,9 +40,7 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
-use crate::cleanup::{
-    self, DamagedMeetingOwner, Doubt, PendingEntry, Removal, Removed, Target, remove_file,
-};
+use crate::cleanup::{self, DamagedMeetingOwner, Doubt, PendingEntry, Removal, Removed, Target};
 use crate::config::MeetingDeleteActions;
 use crate::index::Index;
 use crate::ledger::{self, Ledger, Mark, Owner, Scope, Stores, Taken};
@@ -373,6 +371,10 @@ struct DiscardIntent {
     capture: Option<Mark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     live_sidecar: Option<(cleanup::FileIdentity, Mark)>,
+    /// Confirmed journal state (absences, file identities, and full marks)
+    /// bound at preview/confirm time for missing-chunk or post-partial discard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_proof: Option<cleanup::DiscardJournalProof>,
 }
 
 /// `<journal_root>/.discard/<session>.json`.
@@ -385,7 +387,7 @@ pub fn discard_intent_path(journal_root: &Path, session_id: &str) -> Result<Path
 
 /// Records the intent durably (fsynced) before anything else of a discard.
 pub fn write_discard_intent(journal_root: &Path, session_id: &str) -> Result<()> {
-    write_discard(journal_root, session_id, false, None)
+    write_discard(journal_root, session_id, false, None, None)
 }
 
 /// Binds the active Discard to the decision file present at admission.
@@ -397,12 +399,12 @@ pub fn write_active_discard_intent(
     if discard_requested(lib.root(), journal_root, session_id)? {
         return Ok(());
     }
-    write_discard(journal_root, session_id, false, Some(lib.root()))
+    write_discard(journal_root, session_id, false, Some(lib.root()), None)
 }
 
 /// Commit a discard of the journal itself, without touching any library.
 pub fn write_legacy_discard_intent(journal_root: &Path, session_id: &str) -> Result<()> {
-    write_discard(journal_root, session_id, true, None)
+    write_discard(journal_root, session_id, true, None, None)
 }
 
 /// An explicit new discard can replace a marker whose old dismissal
@@ -413,11 +415,25 @@ pub fn replace_discard_intent(
     session_id: &str,
     journal_only: bool,
 ) -> Result<()> {
+    replace_discard_intent_with_proof(tx, journal_root, session_id, journal_only, None)
+}
+
+/// Like [`replace_discard_intent`], also persisting the confirmed journal
+/// state snapshot (`journal_proof`) so cleanup planning and retries refuse if
+/// missing audio returns or any file changes before unlink.
+pub fn replace_discard_intent_with_proof(
+    tx: &crate::library::WriteTx<'_>,
+    journal_root: &Path,
+    session_id: &str,
+    journal_only: bool,
+    journal_proof: Option<cleanup::DiscardJournalProof>,
+) -> Result<()> {
     write_discard(
         journal_root,
         session_id,
         journal_only,
         (!journal_only).then(|| tx.root()),
+        journal_proof,
     )?;
     cleanup::retire_unidentified_discard(tx, journal_root, session_id)
 }
@@ -427,6 +443,7 @@ fn write_discard(
     session_id: &str,
     journal_only: bool,
     library: Option<&Path>,
+    journal_proof: Option<cleanup::DiscardJournalProof>,
 ) -> Result<()> {
     let path = discard_intent_path(journal_root, session_id)?;
     let journal = session_dir(journal_root, session_id)?;
@@ -449,6 +466,7 @@ fn write_discard(
         journal_only,
         capture,
         live_sidecar,
+        journal_proof,
     };
     let bytes = serde_json::to_vec(&intent)
         .map_err(|e| Error::Internal(format!("serializing discard intent: {e}")))?;
@@ -896,6 +914,10 @@ pub fn finish_manifestless_journal(
 }
 
 /// A journal-only intent cannot authorize related jobs or a meeting.
+/// Follows a proven `Owner::Session -> Owner::Meeting` adoption when a partial
+/// rescue saved a meeting while retaining the capture journal, while failing
+/// closed on unreadable or awaiting-repair ledgers and never planning removal
+/// of the saved meeting, its audio, or unrelated jobs.
 fn plan_journal_only_discard(
     removal: &mut Removal,
     library: &Library,
@@ -905,31 +927,77 @@ fn plan_journal_only_discard(
     resuming: bool,
 ) {
     let store = ledger::Store::journal(journal_root, library.root());
-    let file = store.file(owner);
-    let listed = match store.read(owner) {
-        Ok(value) if !store.awaiting_repair(&file) => value,
-        _ => {
+    let find_matching =
+        |target_owner: &Owner| -> Result<Option<(ledger::Ledger, ledger::Entry)>, PathBuf> {
+            let file = store.file(target_owner);
+            if store.awaiting_repair(&file) {
+                return Err(file);
+            }
+            let listed = match store.read(target_owner) {
+                Ok(value) => value,
+                Err(_) => return Err(file),
+            };
+            let Some(ledger) = listed else {
+                return Ok(None);
+            };
+            let Some(entry) = ledger
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.kind == ledger::Kind::Journal && store.resolve(entry) == journal
+                })
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            Ok(Some((ledger, entry)))
+        };
+
+    let matched = match find_matching(owner) {
+        Ok(Some(found)) => Some(found),
+        Err(file) => {
             removal.doubt(file, Doubt::RestoreLedger);
             return;
         }
+        Ok(None) => {
+            // Partial rescue adopts the journal ledger under Owner::Meeting
+            // while recording `meeting: Some(id)` in the library session ledger.
+            let lib_store = ledger::Store::library(library.root());
+            let lib_file = lib_store.file(owner);
+            if lib_store.awaiting_repair(&lib_file) {
+                removal.doubt(lib_file, Doubt::RestoreLedger);
+                return;
+            }
+            let meeting_id = match lib_store.read(owner) {
+                Ok(Some(session_ledger)) => session_ledger.meeting,
+                Ok(None) => None,
+                Err(_) => {
+                    removal.doubt(lib_file, Doubt::RestoreLedger);
+                    return;
+                }
+            };
+            if let Some(meeting_id) = meeting_id {
+                match find_matching(&Owner::Meeting(meeting_id)) {
+                    Ok(found) => found,
+                    Err(file) => {
+                        removal.doubt(file, Doubt::RestoreLedger);
+                        return;
+                    }
+                }
+            } else {
+                None
+            }
+        }
     };
-    let Some(ledger) = listed.as_ref() else {
+    let Some((ledger, entry)) = matched else {
         removal.leave(journal, cleanup::Left::LegacyAudio);
         return;
     };
-    let Some(entry) = ledger
-        .entries
-        .iter()
-        .find(|entry| entry.kind == ledger::Kind::Journal && store.resolve(entry) == journal)
-    else {
-        removal.leave(journal, cleanup::Left::LegacyAudio);
-        return;
-    };
-    if ledger::is_legacy_entry(ledger, entry) {
+    if ledger::is_legacy_entry(&ledger, &entry) {
         removal.leave(journal, cleanup::Left::LegacyAudio);
         return;
     }
-    match ledger::check(&store, entry) {
+    match ledger::check(&store, &entry) {
         ledger::Check::Matches => {}
         ledger::Check::Changed if resuming => {}
         ledger::Check::Missing | ledger::Check::Changed => {
@@ -1590,19 +1658,29 @@ fn session_candidate(lib: &Library, dir: &Path, session_id: &str) -> Result<Opti
 }
 
 /// Capture identity as written in the manifest. A foreign library is an
-/// explicit non-match. An existing journal without identity needs repair.
+/// explicit non-match. An existing journal without identity, behind a symlink,
+/// or holding a non-regular manifest needs repair.
 fn library_journal_start(
     library: &Path,
     dir: &Path,
     session_id: &str,
 ) -> Result<Option<DateTime<chrono::Utc>>> {
-    let path = dir.join(SESSION_MANIFEST);
-    let Some(bytes) = cleanup::read_if_present(&path)? else {
-        return if cleanup::present(dir)? {
-            Err(cleanup::unproven(&path, "the capture manifest is missing"))
-        } else {
-            Ok(None)
+    if let Some(parent) = dir.parent() {
+        let Some(parent_store) = cleanup::StoreRoot::open(parent)? else {
+            return Ok(None);
         };
+        match parent_store.recheck(dir, fs::Metadata::is_dir) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(None),
+            Err((bad, why)) => return Err(cleanup::unproven(&bad, why.words())),
+        }
+    }
+    let Some(store) = cleanup::StoreRoot::open(dir)? else {
+        return Ok(None);
+    };
+    let path = dir.join(SESSION_MANIFEST);
+    let Some(bytes) = store.read_regular_file_optional(&path)? else {
+        return Err(cleanup::unproven(&path, "the capture manifest is missing"));
     };
     let manifest: ManifestStart =
         serde_json::from_slice(&bytes).map_err(|e| cleanup::unproven(&path, e))?;
@@ -2290,6 +2368,31 @@ pub fn plan_recording_removal_with_preflight(
             removal.failed(&error, &record);
         }
         return (removal, Taken::default());
+    }
+    if !meeting.processing.missing_audio_gaps.is_empty()
+        && let Some(session) = recording_session(meeting)
+    {
+        match stores
+            .journal
+            .as_ref()
+            .map(|j| session_dir(j.base(), session))
+        {
+            Some(Ok(journal_dir)) => match cleanup::present(&journal_dir) {
+                Ok(false) => {}
+                Ok(true) => {
+                    removal.doubt(&journal_dir, Doubt::RecordingInUse);
+                    return (removal, Taken::default());
+                }
+                Err(_) => {
+                    removal.doubt(&journal_dir, Doubt::Damaged);
+                    return (removal, Taken::default());
+                }
+            },
+            Some(Err(_)) | None => {
+                removal.doubt(dir.join(crate::paths::MEETING_JSON), Doubt::RecordingInUse);
+                return (removal, Taken::default());
+            }
+        }
     }
     let saved_hold = meeting_journal_hold(meeting.processing.status == ProcessingStatus::Done);
     let requested = recording.retention_override == Some(schema::RetentionOverride::DeleteNow);
@@ -3501,29 +3604,88 @@ impl DeleteReport {
 /// folder may be another machine's, in flight).
 const ORPHAN_TEMP_MIN_AGE: Duration = Duration::from_secs(10 * 60);
 
-/// The folders written atomically besides [`Library::temp_dirs`] and
-/// [`Queue::temp_dirs`]: the deletion markers and the discard intents
-/// (under the library lock), and the user's templates
-/// (`<data_dir>/templates`, [`crate::templates::save_user`], written under
-/// no lock: only the writer-alive and age rule keeps their writes in
-/// flight).
-fn lifecycle_temp_dirs(root: &Path, data_dir: &Path) -> [PathBuf; 3] {
-    [
-        root.join(DELETING_DIR),
-        journal_root(data_dir).join(DISCARD_DIR),
-        crate::templates::dir(data_dir),
-    ]
+/// Trusted roots and strictly contained non-symlink folders written atomically
+/// besides [`Library::temp_dirs`] and [`Queue::temp_dirs`]: the deletion
+/// markers, the discard intents and journal ledger for this library, recording
+/// journal session folders currently proven by a supported regular
+/// `session.json` manifest ([`library_journal_start`]) to belong to `root`
+/// (`<data_dir>/journal/<session_id>`, never falling back to stale ledger
+/// entries and never scanning foreign or unproven journals sharing `data_dir`),
+/// and the user's templates (`<data_dir>/templates`).
+fn lifecycle_temp_roots(root: &Path, data_dir: &Path) -> Result<Vec<(PathBuf, Vec<PathBuf>)>> {
+    let journal = journal_root(data_dir);
+    let mut data_dirs = Vec::new();
+    // Validate `journal` (including `.profiles/<id>` for isolated profiles)
+    // anchored to `data_dir` before enumerating it so a symlink at
+    // `<data_dir>/journal` or an intermediate profile component can never
+    // cross into another profile.
+    let journal_contained = cleanup::StoreRoot::open(data_dir)?
+        .is_some_and(|store| matches!(store.recheck(&journal, fs::Metadata::is_dir), Ok(Some(_))));
+    if journal_contained {
+        data_dirs.push(journal.join(DISCARD_DIR));
+        data_dirs.push(
+            journal
+                .join(ledger::JOURNAL_DIR)
+                .join(ledger::library_key(root)),
+        );
+        let mut sessions = Vec::new();
+        for entry in cleanup::entries(&journal)? {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !is_session_id(name) {
+                continue;
+            }
+            let kind = entry
+                .file_type()
+                .map_err(|e| Error::io_at(&entry.path(), e))?;
+            // inspected: the entry's own type, already read
+            if !kind.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            match library_journal_start(root, &path, name) {
+                Ok(Some(_started_at)) => sessions.push(path),
+                Ok(None) => {
+                    // Proven to belong to another library (or gone since listing): skip.
+                }
+                Err(error) => {
+                    // Missing, damaged, mismatched, non-regular, or unsupported-version manifest:
+                    // keep unproven session untouched and continue scanning other directories.
+                    tracing::debug!(
+                        session = name,
+                        code = error.code(),
+                        "skipping unproven journal folder during orphan temp scan"
+                    );
+                }
+            }
+        }
+        sessions.sort();
+        data_dirs.extend(sessions);
+    }
+    data_dirs.push(crate::templates::dir(data_dir));
+    let mut groups = Vec::new();
+    let root_dirs = cleanup::StoreRoot::contained_dirs(root, vec![root.join(DELETING_DIR)])?;
+    if !root_dirs.is_empty() {
+        groups.push((root.to_path_buf(), root_dirs));
+    }
+    let contained_data = cleanup::StoreRoot::contained_dirs(data_dir, data_dirs)?;
+    if !contained_data.is_empty() {
+        groups.push((data_dir.to_path_buf(), contained_data));
+    }
+    Ok(groups)
 }
 
 /// Removes the atomic-write temporaries ([`fsutil::orphan_temps`]: a writer
 /// no longer alive, at least ten minutes old) everywhere the library and
 /// `data_dir` are written atomically: [`Library::temp_dirs`] and the
-/// lifecycle's own folders (the deletion markers, the discard intents under
-/// `data_dir`'s journal and `data_dir`'s templates) under the library lock,
-/// and [`Queue::temp_dirs`] under the queue lock too. Writes in flight (a
-/// live writer, this process, a recent file) and every other file stay.
-/// Returns how many were removed. For the agent's periodic maintenance and
-/// `library repair`.
+/// lifecycle's own folders (the deletion markers, the discard intents,
+/// journal ledgers and proven session folders under `data_dir`'s journal, and
+/// `data_dir`'s templates) under the library lock, and [`Queue::temp_dirs`]
+/// under the queue lock too, never crossing symlinks. Writes in flight (a live
+/// writer, this process, a recent file) and every other file stay. Returns how
+/// many were removed. For the agent's periodic maintenance and `library repair`.
 pub fn sweep_orphan_temps(
     lib: &Library,
     data_dir: &Path,
@@ -3531,8 +3693,13 @@ pub fn sweep_orphan_temps(
 ) -> Result<usize> {
     lib.write(|tx| {
         let mut removed = tx.sweep_orphan_temps(probe, ORPHAN_TEMP_MIN_AGE)?;
-        for dir in lifecycle_temp_dirs(tx.root(), data_dir) {
-            removed += fsutil::sweep_orphan_temps(&dir, probe, ORPHAN_TEMP_MIN_AGE)?;
+        for (trusted_root, dirs) in lifecycle_temp_roots(tx.root(), data_dir)? {
+            let Some(store) = cleanup::StoreRoot::open(&trusted_root)? else {
+                continue;
+            };
+            for dir in dirs {
+                removed += store.sweep_orphan_temps_in(&dir, false, probe, ORPHAN_TEMP_MIN_AGE)?;
+            }
         }
         if let Some(queue) = Queue::open_existing(tx.root())? {
             removed += queue.sweep_orphan_temps(tx, probe, ORPHAN_TEMP_MIN_AGE)?;
@@ -3548,32 +3715,81 @@ pub struct OrphanTemp {
     path: PathBuf,
     modified: std::time::SystemTime,
     len: u64,
+    #[serde(skip)]
+    identity: Option<cleanup::FileIdentity>,
 }
 
-fn orphan_temp_targets(dir: &Path, probe: &dyn ProcessProbe) -> Result<Vec<OrphanTemp>> {
+/// Private confirmation representation of an [`OrphanTemp`], binding the
+/// file's OS identity into preview digests without exposing it in public JSON.
+#[derive(Clone, Debug, Serialize)]
+pub struct OrphanTempConfirmation<'a> {
+    path: &'a Path,
+    modified: std::time::SystemTime,
+    len: u64,
+    identity: Option<cleanup::FileIdentity>,
+}
+
+impl OrphanTemp {
+    /// Returns the identity-bound representation used only for confirmation
+    /// preview digests (`--expect-preview`).
+    pub fn confirmation_record(&self) -> OrphanTempConfirmation<'_> {
+        OrphanTempConfirmation {
+            path: &self.path,
+            modified: self.modified,
+            len: self.len,
+            identity: self.identity,
+        }
+    }
+}
+
+fn orphan_temp_targets_in(
+    store: &cleanup::StoreRoot,
+    dir: &Path,
+    allow_root: bool,
+    probe: &dyn ProcessProbe,
+) -> Result<Vec<OrphanTemp>> {
+    let Some(checked_dir) = (match store.recheck_dir(dir, allow_root) {
+        Ok(found) => found,
+        Err(_) => return Ok(Vec::new()),
+    }) else {
+        return Ok(Vec::new());
+    };
     let mut targets = Vec::new();
-    for path in fsutil::orphan_temps(dir, probe, ORPHAN_TEMP_MIN_AGE)? {
+    for path in fsutil::orphan_temps(&checked_dir, probe, ORPHAN_TEMP_MIN_AGE)? {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let candidate = dir.join(name);
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => meta, // inspected: metadata already read
             Ok(_) => continue,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(Error::io_at(&path, error)),
         };
+        let identity = match store.regular_file_info(&candidate) {
+            Ok(Some((id, _))) => Some(id),
+            Ok(None) | Err(_) => continue,
+        };
         // inspected: no time, never judged old enough to remove
         if let Ok(modified) = meta.modified() {
             targets.push(OrphanTemp {
-                path,
+                path: candidate,
                 modified,
                 len: meta.len(),
+                identity,
             });
         }
     }
     Ok(targets)
 }
 
-/// Remove still-matching orphan temps from the admitted preview.
+/// Remove still-matching orphan temps from the admitted preview after
+/// revalidating under the library and queue locks that each directory still
+/// belongs to this library without crossing symlinks and each file keeps its
+/// previewed identity, timestamp and length.
 pub fn sweep_admitted_orphan_temps(
     lib: &Library,
+    data_dir: &Path,
     probe: &dyn ProcessProbe,
     targets: &[OrphanTemp],
 ) -> Result<usize> {
@@ -3586,16 +3802,40 @@ pub fn sweep_admitted_orphan_temps(
             .as_ref()
             .map(Queue::lock_for_maintenance)
             .transpose()?;
+        let mut allowed = HashMap::<PathBuf, (PathBuf, bool)>::new();
+        for dir in tx.library().temp_dirs()? {
+            let allow_root = dir == tx.root();
+            allowed.insert(dir, (tx.root().to_path_buf(), allow_root));
+        }
+        if let Some(queue) = &queue {
+            for dir in queue.temp_dirs()? {
+                allowed.insert(dir, (tx.root().to_path_buf(), false));
+            }
+        }
+        for (trusted_root, dirs) in lifecycle_temp_roots(tx.root(), data_dir)? {
+            for dir in dirs {
+                allowed.insert(dir, (trusted_root.clone(), false));
+            }
+        }
         let mut dirs = BTreeMap::<_, Vec<_>>::new();
         for target in targets {
             if let Some(dir) = target.path.parent() {
-                dirs.entry(dir).or_default().push(target);
+                dirs.entry(dir.to_path_buf()).or_default().push(target);
             }
         }
         let mut removed = 0;
         for (dir, approved) in dirs {
-            for current in orphan_temp_targets(dir, probe)? {
-                if approved.contains(&&current) && remove_file(&current.path)? {
+            let Some((trusted_root, allow_root)) = allowed.get(&dir) else {
+                continue;
+            };
+            let Some(store) = cleanup::StoreRoot::open(trusted_root)? else {
+                continue;
+            };
+            for current in orphan_temp_targets_in(&store, &dir, *allow_root, probe)? {
+                if approved.contains(&&current)
+                    && matches!(store.recheck_dir(&dir, *allow_root), Ok(Some(_)))
+                    && store.remove_pinned_orphan_temp(&current.path, current.identity)?
+                {
                     removed += 1;
                 }
             }
@@ -4009,6 +4249,27 @@ pub fn discard_session(
     )
 }
 
+/// The same check at preview, confirmation and cleanup. Scheduled retries
+/// need the journal even when no worker currently holds the lease.
+pub fn journal_finalization_busy(
+    lib: &Library,
+    probe: &dyn ProcessProbe,
+    journal: &Path,
+    session: &str,
+) -> Result<bool> {
+    let Some(queue) = Queue::open_existing(lib.root())? else {
+        return Ok(false);
+    };
+    let id = JobId::for_key(crate::queue::RECORD_FINAL_KIND, session);
+    match queue.get(&id) {
+        Ok(job) => Ok(queue.holder_now(&job, probe).live()
+            || (job.claimable_state()
+                && lib.matches_recording_job_journal(&job, session, journal))),
+        Err(Error::NotFound(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// A pending discard with a request check under the library writer lock.
 pub fn discard_session_checked(
     lib: &Library,
@@ -4046,6 +4307,8 @@ pub fn discard_session_checked(
         let root = tx.root().to_owned();
         cleanup::fenced(&root, || {
             let mut review = None;
+            let mut journal_only = false;
+            let mut partial = None;
             let mut meetings = Vec::new();
             let mut unpublished = Vec::new();
             let mut voiceprints = Vec::new();
@@ -4162,7 +4425,49 @@ pub fn discard_session_checked(
                 } else {
                     None
                 };
+                let resuming_discard = previous.as_ref().is_some_and(|entry| !entry.untouched);
                 if bound.journal_only {
+                    journal_only = true;
+                    if let Some(proof) = &bound.journal_proof {
+                        if proof.session_id != session_id
+                            || cleanup::path_identity(&proof.library_root)
+                                != cleanup::path_identity(&root)
+                            || (journal_present && mark.is_none())
+                        {
+                            removal.doubt(&journal, retained);
+                            return Ok(removal);
+                        }
+                        if journal_finalization_busy(lib, probe, &journal, session_id)? {
+                            removal.doubt(&journal, Doubt::RecordingInUse);
+                            return Ok(removal);
+                        }
+                        let store = ledger::Store::library(&root);
+                        if store.awaiting_repair(&store.file(&session)) {
+                            removal.doubt(store.file(&session), Doubt::RestoreLedger);
+                            return Ok(removal);
+                        }
+                        let Some(id) = store.read(&session)?.and_then(|ledger| ledger.meeting)
+                        else {
+                            removal.doubt(store.file(&session), Doubt::RestoreLedger);
+                            return Ok(removal);
+                        };
+                        let meeting = lib.load_meeting(&id)?;
+                        if meeting.id != id
+                            || cleanup::recording_session(&meeting) != Some(session_id)
+                            || meeting.processing.status != ProcessingStatus::Done
+                            || bound
+                                .capture
+                                .as_ref()
+                                .and_then(capture_identity)
+                                .is_none_or(|(_, start, _)| start != meeting.started_at)
+                        {
+                            removal.doubt(&journal, retained);
+                            return Ok(removal);
+                        }
+                        if !meeting.processing.missing_audio_gaps.is_empty() {
+                            partial = Some(meeting);
+                        }
+                    }
                     if let Some(mark) = mark {
                         plan_journal_only_discard(
                             &mut removal,
@@ -4176,6 +4481,16 @@ pub fn discard_session_checked(
                             removal.doubt(&journal, retained);
                         }
                         removal.fence_capture(&journal, mark, files);
+                    }
+                    if journal_present && let Some(proof) = &bound.journal_proof {
+                        removal.bind_capture_proof(
+                            journal_root,
+                            &journal,
+                            session_id,
+                            tx.root(),
+                            proof,
+                            resuming_discard,
+                        )?;
                     }
                     removal.file_in(journal_root, &intent);
                     removal.file_in(journal_root, &fence);
@@ -4282,6 +4597,16 @@ pub fn discard_session_checked(
                 } else {
                     removal.exclude(&journal);
                 }
+                if journal_present && let Some(proof) = &bound.journal_proof {
+                    removal.bind_capture_proof(
+                        journal_root,
+                        &journal,
+                        session_id,
+                        tx.root(),
+                        proof,
+                        resuming_discard,
+                    )?;
+                }
                 report.jobs_cancelled = taken.iter().map(|t| t.jobs).sum();
                 report.unpublished_removed = unpublished.len();
                 let ids = meetings.iter().chain(&unpublished).cloned().collect();
@@ -4373,7 +4698,29 @@ pub fn discard_session_checked(
             }
             report.left_in_place = planned.get().left_items();
             report.meetings_deleted = meetings.len();
+            let job_id = JobId::for_key(crate::queue::RECORD_FINAL_KIND, session_id);
+            let mut clear_receipt = !journal_only && report.saved_meeting.is_none();
             let removed = cleanup::remove(tx, planned, |tx| {
+                // Journal gone, intent and fence still durable. A retry can
+                // finish the record update even if the previous save tore.
+                if journal_only {
+                    if let Some(meeting) = partial.as_mut() {
+                        meeting.processing.partial_rescue_token = None;
+                        meeting.processing.partial_rescue_chunks.clear();
+                        tx.save_meeting(meeting)?;
+                    }
+                    clear_receipt = match Queue::open_existing(tx.root())? {
+                        Some(queue) => queue.clear_discarded_journal_recovery(
+                            tx,
+                            &job_id,
+                            &journal,
+                            partial.as_ref().map(|m| &m.id),
+                            probe,
+                        )?,
+                        None => true,
+                    };
+                    return Ok(());
+                }
                 if !models.is_empty() {
                     learning::request_all(tx, models)?;
                 }
@@ -4397,6 +4744,16 @@ pub fn discard_session_checked(
             report
                 .left_in_place
                 .retain(|item| cleanup::present_or_unknown(&item.path));
+            if removed.is_deleted()
+                && clear_receipt
+                && let Err(error) = crate::activity::CleanupReceipt::RecordingRecovery
+                    .clear_for_job(tx.library(), job_id.as_str())
+            {
+                tracing::warn!(
+                    code = error.code(),
+                    "discard completed; could not clear obsolete recording recovery Activity receipt"
+                );
+            }
             Ok(removed)
         })
     })?;
@@ -4597,14 +4954,24 @@ pub fn diagnose(
         }
     }
     out.unpublished_meetings = unpublished.into_iter().collect();
-    let mut temp_dirs = lib.temp_dirs()?;
-    temp_dirs.extend(lifecycle_temp_dirs(root, data_dir));
+    let mut groups = Vec::new();
+    let mut lib_dirs = lib.temp_dirs()?;
     if let Some(queue) = Queue::open_existing(root)? {
-        temp_dirs.extend(queue.temp_dirs()?);
+        lib_dirs.extend(queue.temp_dirs()?);
     }
-    for dir in temp_dirs {
-        out.orphan_temp_targets
-            .extend(orphan_temp_targets(&dir, probe)?);
+    if !lib_dirs.is_empty() {
+        groups.push((root.to_path_buf(), lib_dirs));
+    }
+    groups.extend(lifecycle_temp_roots(root, data_dir)?);
+    for (trusted_root, dirs) in groups {
+        let Some(store) = cleanup::StoreRoot::open(&trusted_root)? else {
+            continue;
+        };
+        for dir in dirs {
+            let allow_root = trusted_root == root && dir == root;
+            out.orphan_temp_targets
+                .extend(orphan_temp_targets_in(&store, &dir, allow_root, probe)?);
+        }
     }
     out.orphan_temp_files = out.orphan_temp_targets.len();
     Ok(out)

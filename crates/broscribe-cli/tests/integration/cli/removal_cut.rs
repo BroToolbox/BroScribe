@@ -2163,6 +2163,21 @@ fn r86_delete_now_preview_reports_recording_outcome() {
             )
         })
         .unwrap();
+    {
+        use broscribe_core::cleanup::FileIdentity;
+        use broscribe_core::ledger::{Kind, Owner, Store, full_file_mark};
+        let file_id = FileIdentity::from_file(&std::fs::File::open(&audio).unwrap()).unwrap();
+        let mark = full_file_mark(&audio).unwrap();
+        Store::library(lib.root())
+            .record_owned_mark(
+                &Owner::Meeting(id.clone()),
+                &audio,
+                Kind::Recording,
+                mark,
+                file_id,
+            )
+            .unwrap();
+    }
     let lease = queue
         .claim(&lib, &job, &FakeProcessProbe::new(100))
         .unwrap()
@@ -2180,8 +2195,11 @@ fn r86_delete_now_preview_reports_recording_outcome() {
         std::fs::copy(entry.path(), backup.join(entry.file_name())).unwrap();
     }
 
-    // Missing primary with failed final save -> already_absent.
-    std::fs::remove_file(&audio).unwrap();
+    // Missing primary with failed final save -> already_absent (keep original
+    // inode aside so we can compare a new-inode copy against restoring the
+    // original physical file).
+    let original_audio = f.tmp.path().join("original-audio.m4a");
+    std::fs::rename(&audio, &original_audio).unwrap();
     lib.write(|tx| {
         tx.update_meeting(&id, |m| {
             m.recording.as_mut().unwrap().state = RecordingState::Missing;
@@ -2195,9 +2213,18 @@ fn r86_delete_now_preview_reports_recording_outcome() {
         "{missing_plan}"
     );
 
-    // Restoring the folder brings back the owned primary -> removed.
+    // Restoring a new-inode copy of the folder must NOT authorize deletion -> left_in_place.
     std::fs::rename(&folder, f.tmp.path().join("before-restore")).unwrap();
     std::fs::rename(&backup, &folder).unwrap();
+    let copied_plan = f.json(&["retention", "delete-now", id.as_str(), "--dry-run"]);
+    assert_eq!(
+        copied_plan["recording_outcome"], "left_in_place",
+        "{copied_plan}"
+    );
+    assert_eq!(copied_plan["audio_stays"], true, "{copied_plan}");
+
+    // Restoring the exact original physical file brings back the owned primary -> removed.
+    std::fs::rename(&original_audio, &audio).unwrap();
     let restored_plan = f.json(&["retention", "delete-now", id.as_str(), "--dry-run"]);
     assert_eq!(
         restored_plan["recording_outcome"], "removed",

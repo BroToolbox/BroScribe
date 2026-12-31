@@ -112,3 +112,55 @@ pub fn apply_session_decisions(
         .collect();
     apply_records(&lib, meeting, records)
 }
+
+/// Like [`apply_session_decisions`], falling back to remapping `prior_live`
+/// records through `timeline` when the `.live/<session>.json` sidecar is
+/// absent (for example, an older partial rescue saved before sidecars were
+/// preserved across partial rescues).
+pub fn apply_session_or_existing_decisions(
+    tx: &mut WriteTx<'_>,
+    meeting: &mut Meeting,
+    session_id: &str,
+    prior_live: &[LiveAttribution],
+    timeline: &Timeline,
+) -> Result<()> {
+    match check_sidecar(tx.root(), session_id)? {
+        SidecarCheck::Owned { .. } => apply_session_decisions(tx, meeting, session_id, timeline),
+        SidecarCheck::Foreign {
+            contents: Err(error @ Error::Schema(_)),
+            ..
+        } => Err(error),
+        _ => {
+            if prior_live.is_empty() {
+                return Ok(());
+            }
+            let lib = tx.library().clone();
+            let records: Vec<LiveAttribution> = prior_live
+                .iter()
+                .map(|d| {
+                    let mapped = map_range(timeline, &d.range);
+                    let user_override = d.user_override
+                        || meeting
+                            .live_attributions
+                            .iter()
+                            .any(|a| a.decision == d.decision && a.user_override);
+                    LiveAttribution {
+                        turn_id: d.turn_id.clone(),
+                        decision: d.decision,
+                        action: d.action,
+                        person_id: d.person_id.clone(),
+                        range: d.range.clone(),
+                        from_s: mapped.map(|m| m.0),
+                        to_s: mapped.map(|m| m.1),
+                        supported: Vec::new(),
+                        outcome: d.outcome,
+                        at: d.at,
+                        user_override,
+                        forget_fence: d.forget_fence.clone(),
+                    }
+                })
+                .collect();
+            apply_records(&lib, meeting, records)
+        }
+    }
+}

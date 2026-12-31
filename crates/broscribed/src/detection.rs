@@ -74,12 +74,19 @@ impl Daemon {
                     tokio::spawn(async move { d.auto_record(params, AutoStart::Detected).await });
                 }
             }
-            DetectEvent::AskUser { app_id, title, .. } => {
+            DetectEvent::AskUser {
+                app_id,
+                title,
+                generation,
+                ..
+            } => {
                 if !self.shared.is_recording() {
                     let d = self.clone();
                     let params = detected_start(app_id, title);
-                    let _ = tokio::task::spawn_blocking(move || d.ask_to_record_if_asking(params))
-                        .await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        d.ask_to_record_if_asking_generation(params, Some(generation))
+                    })
+                    .await;
                 }
             }
             DetectEvent::AskExpired { app_id } => {

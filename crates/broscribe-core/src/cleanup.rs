@@ -43,7 +43,7 @@ pub(crate) use removal::copy_exclusive_tracked;
 #[cfg(test)]
 pub(crate) use removal::set_copy_exclusive_failpoint;
 pub const OPEN_CHUNK_PROOF: &str = ".open-checkpoint";
-pub use removal::CAPTURE_METADATA;
+pub use removal::{CAPTURE_METADATA, DiscardJournalFile, DiscardJournalProof};
 #[cfg(any(test, feature = "test-support"))]
 pub use source_checks::*;
 
@@ -698,7 +698,15 @@ pub enum JobArtifact {
 impl JobArtifact {
     pub const HINTS_FILE: &str = "hints.json";
     pub const MEETING_ID_FILE: &str = "meeting-id";
+    pub const PRIVATE_OUTPUT_PREFIX: &str = ".broscribe-out-";
     const AUDIO_PREFIX: &str = "audio.";
+
+    /// The expected output file name inside a private encoder output folder
+    /// (`.broscribe-out-audio.<token>.<ext>` -> `audio.<token>.<ext>`).
+    pub fn private_output_target(name: &str) -> Option<&str> {
+        name.strip_prefix(Self::PRIVATE_OUTPUT_PREFIX)
+            .filter(|target| target.starts_with(Self::AUDIO_PREFIX))
+    }
 
     pub fn classify(name: &str) -> Option<Self> {
         let target = crate::fsutil::atomic_temp_target(name).map_or(name, |(target, _)| target);

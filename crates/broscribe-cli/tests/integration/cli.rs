@@ -4114,8 +4114,18 @@ fn unpublished_record(f: &Fixture, s: &str) -> (PathBuf, PathBuf, PathBuf) {
         store
             .record(&Owner::Meeting(reserved.clone()), &output, Kind::Folder)
             .unwrap();
+        let file_id =
+            broscribe_core::cleanup::FileIdentity::from_file(&std::fs::File::open(&audio).unwrap())
+                .unwrap();
+        let mark = broscribe_core::ledger::full_file_mark(&audio).unwrap();
         store
-            .record(&Owner::Meeting(reserved), &audio, Kind::Recording)
+            .record_owned_mark(
+                &Owner::Meeting(reserved),
+                &audio,
+                Kind::Recording,
+                mark,
+                file_id,
+            )
             .unwrap();
     }
     life::write_discard_intent(&journals, s).unwrap();

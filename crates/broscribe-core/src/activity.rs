@@ -494,6 +494,29 @@ pub fn model_missing_id(stored: &str) -> Option<&str> {
 pub const RECORDING_REPLACED: &str =
     "The recording file was replaced. Put the original back, or import the new one.";
 
+/// Durable, path-free, text-free cause when upgrading a saved partial
+/// recording cannot match manual transcript edits to the new segmentation.
+pub const RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE: &str = "Couldn't apply the recovered audio automatically because manual transcript edits no longer match the new segmentation. The saved version and original recording files were kept intact. Review or restore the edited lines, then try saving again.";
+
+/// Durable, path-free cause when a partial rescue would not improve upon an
+/// already saved partial meeting.
+pub const PARTIAL_RESCUE_REGRESSION_CAUSE: &str = "The remaining recording audio would not recover more than the already saved partial version. Nothing was changed and original files stay on disk.";
+
+/// Whether a failed finalization job's stored error is specifically a terminal
+/// partial-upgrade refusal (matching both the worker's full durable cause
+/// strings and their canonical short error codes).
+pub fn is_partial_upgrade_refusal(error: Option<&str>) -> bool {
+    let Some(error) = error.map(unwrap_stored_error) else {
+        return false;
+    };
+    error == "partial_rescue_regression"
+        || error == "recording_upgrade_edits_ambiguous"
+        || error == crate::confirmation::CHANGED_CODE
+        || error.starts_with(PARTIAL_RESCUE_REGRESSION_CAUSE)
+        || error.starts_with(RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE)
+        || error.starts_with("The preview changed. Review it before confirming again.")
+}
+
 /// Plain, path-free cause for a failed queue job's stored error.
 pub fn failed_job_cause(kind: &str, error: Option<&str>) -> Option<&'static str> {
     const RECORDING_FOLDER_CONFLICT: &str = "A meeting folder already uses this recording's ID. Move the conflicting folder out of the library, then try saving again.";
@@ -503,6 +526,14 @@ pub fn failed_job_cause(kind: &str, error: Option<&str>) -> Option<&'static str>
     let error = unwrap_stored_error(error?);
     if error.is_empty() {
         return None;
+    }
+    if error == "recording_upgrade_edits_ambiguous"
+        || error.starts_with(RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE)
+    {
+        return Some(RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE);
+    }
+    if error == "partial_rescue_regression" || error.starts_with(PARTIAL_RESCUE_REGRESSION_CAUSE) {
+        return Some(PARTIAL_RESCUE_REGRESSION_CAUSE);
     }
     if error.starts_with(RECORDING_FOLDER_CONFLICT) {
         return Some(RECORDING_FOLDER_CONFLICT);
@@ -838,11 +869,50 @@ pub enum CleanupReceipt {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReceiptRetainedItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    line: String,
+}
+
+impl ReceiptRetainedItem {
+    fn from_left_item(item: &crate::cleanup::LeftItem) -> Self {
+        Self {
+            // Only valid UTF-8 paths serialize to JSON; keep non-UTF-8 paths as
+            // `None` so writing never regresses and reading treats them as uncertain.
+            path: item.path.to_str().map(PathBuf::from),
+            line: crate::cleanup::LeftItem::details(std::slice::from_ref(item)),
+        }
+    }
+
+    fn is_present_or_unknown(&self) -> bool {
+        self.path
+            .as_deref()
+            .is_none_or(crate::cleanup::present_or_unknown)
+    }
+
+    fn detail_line(&self) -> std::borrow::Cow<'_, str> {
+        if !self.line.is_empty() {
+            std::borrow::Cow::Borrowed(&self.line)
+        } else if let Some(path) = &self.path {
+            std::borrow::Cow::Owned(path.display().to_string())
+        } else {
+            std::borrow::Cow::Borrowed("")
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReceiptRecord {
     at: DateTime<FixedOffset>,
     words: String,
     #[serde(default)]
     details: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retained: Vec<ReceiptRetainedItem>,
 }
 
 #[derive(Deserialize)]
@@ -991,8 +1061,59 @@ impl CleanupReceipt {
                 at: crate::schema::now(),
                 words,
                 details: crate::cleanup::LeftItem::details(retained),
+                job_id: None,
+                retained: Vec::new(),
             },
         )
+    }
+
+    /// Publishes a cleanup receipt associated with a specific job ID so a
+    /// subsequent clean completion of that job can withdraw its own stale
+    /// receipt without erasing another session's warning.
+    pub fn publish_for_job(
+        self,
+        lib: &Library,
+        job_id: &str,
+        mut words: String,
+        retained: &[crate::cleanup::LeftItem],
+    ) -> Result<()> {
+        if !retained.is_empty() {
+            words.push_str(" Some files stayed in place. See Copy details.");
+        }
+        let retained_items = if matches!(self, Self::RecordingRecovery) {
+            retained
+                .iter()
+                .map(ReceiptRetainedItem::from_left_item)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.write(
+            lib,
+            &ReceiptRecord {
+                at: crate::schema::now(),
+                words,
+                details: crate::cleanup::LeftItem::details(retained),
+                job_id: Some(job_id.to_owned()),
+                retained: retained_items,
+            },
+        )
+    }
+
+    /// Clears this receipt only when it belongs to `job_id`, preserving any
+    /// warning written by another session.
+    pub fn clear_for_job(self, lib: &Library, job_id: &str) -> Result<()> {
+        let path = self.path(lib);
+        let _lock = lib
+            .cleanup_data_dir()
+            .map(|_| lock_activity_dir(&path))
+            .transpose()?;
+        if let Some((record, _)) = self.read_path(&path)
+            && record.job_id.as_deref() == Some(job_id)
+        {
+            crate::cleanup::remove_file(&path)?;
+        }
+        Ok(())
     }
 
     /// Records a notice after the caller has committed its work.
@@ -1022,6 +1143,8 @@ impl CleanupReceipt {
                 at: crate::schema::now(),
                 words,
                 details,
+                job_id: None,
+                retained: Vec::new(),
             },
         ) {
             tracing::warn!(
@@ -1079,7 +1202,13 @@ impl CleanupReceipt {
             .map(
                 |StoredScheduledReceipt(at, words, details, interrupted, _)| {
                     (
-                        ReceiptRecord { at, words, details },
+                        ReceiptRecord {
+                            at,
+                            words,
+                            details,
+                            job_id: None,
+                            retained: Vec::new(),
+                        },
                         matches!(self, Self::ScheduledStorage) && interrupted,
                     )
                 },
@@ -1095,14 +1224,39 @@ impl CleanupReceipt {
     fn add_row(
         self,
         id: &str,
-        record: ReceiptRecord,
+        mut record: ReceiptRecord,
         interrupted: bool,
         at: DateTime<FixedOffset>,
         snapshot: &mut ActivitySnapshot,
     ) {
+        if matches!(self, Self::RecordingRecovery)
+            && record.job_id.is_some()
+            && !record.retained.is_empty()
+        {
+            let live: Vec<_> = record
+                .retained
+                .iter()
+                .filter(|item| item.is_present_or_unknown())
+                .collect();
+            if live.is_empty() {
+                return;
+            }
+            let live_details = live
+                .iter()
+                .map(|item| item.detail_line())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !live_details.is_empty() {
+                record.details = live_details;
+            }
+        }
         let started_at = record.at;
-        let problem =
+        let dismissible_problem =
             matches!(self, Self::ScheduledStorage) && (interrupted || !record.details.is_empty());
+        let durable_recovery =
+            matches!(self, Self::RecordingRecovery) && !record.details.is_empty();
+        let problem = dismissible_problem || durable_recovery;
         let expires_at = (!problem).then(|| done_today_expiry(started_at));
         if expires_at.is_some_and(|expires_at| expires_at <= at) {
             return;
@@ -1145,7 +1299,7 @@ impl CleanupReceipt {
             failure_attempt: None,
             needs_model: false,
             holds_only_copy: false,
-            actions: problem
+            actions: dismissible_problem
                 .then(|| {
                     ActivityAction::cli(
                         ActivityVerb::Cancel,
@@ -1545,6 +1699,7 @@ fn queue_activity<'a>(
     let mut items = Vec::new();
     let mut generation_failures = HashMap::new();
     let mut job_details = HashMap::new();
+    let mut cleanup_details = HashMap::new();
     let mut suppressed_failures = HashMap::new();
     let mut suppressed_import_paths: HashMap<PathBuf, DateTime<FixedOffset>> = HashMap::new();
     let mut session_meetings: HashMap<String, MeetingId> = HashMap::new();
@@ -1578,7 +1733,22 @@ fn queue_activity<'a>(
         }
         let holder = queue.holder(&job, probe, at);
         let held = holder.running();
-        let state = state(&job, held);
+        let live_recording_recovery: Vec<_> = if job.kind == RECORD_FINAL_KIND {
+            job.recording_recovery
+                .iter()
+                .filter(|item| crate::cleanup::present_or_unknown(&item.path))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let has_recording_recovery = !live_recording_recovery.is_empty();
+        let state = match state(&job, held) {
+            ActivityState::DoneRecently if has_recording_recovery => {
+                ActivityState::DoneWithProblems
+            }
+            other => other,
+        };
         if state == ActivityState::Failed && job.failure_dismissed() {
             suppressed_failures.insert(job.id.to_string(), job.failure_attempt());
             if is_import_kind(&job.kind)
@@ -1657,6 +1827,23 @@ fn queue_activity<'a>(
             RecordingSessionLookup::Unavailable
         };
         let session_gone = matches!(session_lookup, RecordingSessionLookup::Gone);
+        if job.kind == RECORD_FINAL_KIND
+            && state == ActivityState::Failed
+            && !holds_only_copy
+            && session_gone
+            && is_partial_upgrade_refusal(job.error.as_deref())
+            && session_id.as_deref().is_some_and(|session| {
+                meeting.is_some_and(|m| {
+                    m.processing.status == ProcessingStatus::Done
+                        && !m.processing.missing_audio_gaps.is_empty()
+                        && m.processing.partial_rescue_token.is_none()
+                        && crate::cleanup::recording_session(m) == Some(session)
+                })
+            })
+        {
+            suppressed_failures.insert(job.id.to_string(), job.failure_attempt());
+            continue;
+        }
         let session_info = match session_lookup {
             RecordingSessionLookup::Stopped(info) => Some(info),
             RecordingSessionLookup::Unavailable | RecordingSessionLookup::Gone => None,
@@ -1789,7 +1976,13 @@ fn queue_activity<'a>(
                     }
                 }
             }
-            ActivityState::DoneWithProblems => "Finished with problems".into(),
+            ActivityState::DoneWithProblems => {
+                if has_recording_recovery {
+                    "Saved with recovery files left in place. See Copy details.".into()
+                } else {
+                    "Finished with problems".into()
+                }
+            }
             ActivityState::Stopped => "Stopped".into(),
             ActivityState::DoneRecently => "Done".into(),
         };
@@ -1827,6 +2020,19 @@ fn queue_activity<'a>(
                 format!("{words}.")
             };
             format!("{prefix} {explanation}")
+        } else {
+            words
+        };
+        let words = if state == ActivityState::Failed && has_recording_recovery {
+            let suffix =
+                "Previous encoded audio or original files stayed in place. See Copy details.";
+            if words.contains("Copy details") {
+                words
+            } else if words.ends_with(['.', '!', '?']) {
+                format!("{words} {suffix}")
+            } else {
+                format!("{words}. {suffix}")
+            }
         } else {
             words
         };
@@ -1893,6 +2099,20 @@ fn queue_activity<'a>(
                     discard_name,
                     frozen,
                 ),
+            );
+        }
+        if has_recording_recovery {
+            cleanup_details.insert(
+                job.id.to_string(),
+                CleanupDetails {
+                    text: crate::cleanup::LeftItem::details(&live_recording_recovery),
+                    target_name: meeting
+                        .and_then(|m| m.title.clone())
+                        .or_else(|| target.clone()),
+                    target: None,
+                    interruption_warning: None,
+                    folder: None,
+                },
             );
         }
         let import_path = is_import_kind(&job.kind)
@@ -1974,12 +2194,12 @@ fn queue_activity<'a>(
         next_lease_check,
         generation_failures,
         job_details,
+        cleanup_details,
         suppressed_failures,
         suppressed_import_paths,
         queue_unreadable: false,
         unreadable_job_ids,
         session_meetings,
-        ..ActivitySnapshot::default()
     }
 }
 
@@ -3963,4 +4183,55 @@ fn p3a_discard_status_batch_unreadable_pending_falls_back_conservatively() {
     // Without a physical discard intent, discard_fenced preserves the
     // discard_from_status(..., false, Vec::new()) fallback (false).
     assert!(!batch.discard_fenced("s-unknown"));
+}
+
+#[cfg(unix)]
+#[test]
+fn recording_recovery_receipt_preserves_non_utf8_paths_without_serialization_failure() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = Library::open(tmp.path().join("library"))
+        .unwrap()
+        .with_cleanup_profile(&tmp.path().join("data"));
+    let non_utf8 = tmp.path().join(OsStr::from_bytes(b"kept-\xff.wav"));
+    let absent = tmp.path().join("removed-journal");
+    CleanupReceipt::RecordingRecovery
+        .publish_for_job(
+            &lib,
+            "record-final:s-non-utf8",
+            "Saved the recording without audio that could not be verified.".into(),
+            &[
+                crate::cleanup::LeftItem {
+                    path: absent.clone(),
+                    reason: crate::cleanup::Left::UnverifiedChunk,
+                },
+                crate::cleanup::LeftItem {
+                    path: non_utf8,
+                    reason: crate::cleanup::Left::Changed,
+                },
+            ],
+        )
+        .unwrap();
+    struct DeadProbe;
+    impl ProcessProbe for DeadProbe {
+        fn is_alive(&self, _pid: u32) -> bool {
+            false
+        }
+        fn current_pid(&self) -> u32 {
+            1
+        }
+    }
+
+    let snap = snapshot(&lib, &DeadProbe, crate::schema::now()).unwrap();
+    let row = snap
+        .items
+        .iter()
+        .find(|item| item.id == "recording-recovery")
+        .expect("non-UTF-8 path must stay conservatively reported");
+    assert_eq!(row.state, ActivityState::DoneWithProblems);
+    let details = &snap.cleanup_details["recording-recovery"].text;
+    assert!(!details.contains(&absent.display().to_string()));
+    assert!(details.contains("kept-"));
 }

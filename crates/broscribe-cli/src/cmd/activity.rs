@@ -424,11 +424,17 @@ mod tests {
             })
             .unwrap();
         std::fs::write(&path, b"fake").unwrap();
+        let file_id =
+            broscribe_core::cleanup::FileIdentity::from_file(&std::fs::File::open(&path).unwrap())
+                .unwrap();
+        let mark = broscribe_core::ledger::full_file_mark(&path).unwrap();
         broscribe_core::ledger::Store::library(lib.root())
-            .record(
+            .record_owned_mark(
                 &broscribe_core::ledger::Owner::Meeting(meeting.id.clone()),
                 &path,
                 broscribe_core::ledger::Kind::Recording,
+                mark,
+                file_id,
             )
             .unwrap();
         let id = broscribe_core::ops::enqueue_playback_cache(&lib, &meeting.id, &sha256).unwrap();

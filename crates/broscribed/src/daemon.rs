@@ -45,10 +45,11 @@ use broscribe_ipc::{
     AgentBuild, AgentPing, AutoStopApp, Call, CaptureAccess, CaptureEngine, CaptureEvents,
     CaptureNotice, CaptureOutputs, CaptureWarning, DaemonState, Event, IndexState, IpcError,
     JobsState, JournalIssue, JournalResolution, NoticeKind, NotificationButton,
-    NotificationRequest, OrphanRecovery, PROTOCOL_VERSION, ParticipantAction, PreviewState,
-    RecordAutoStopParams, RecordJobInput, RecordStartParams, RecordingState, RecordingStatus,
-    Request, RequestState, Response, SAVED_RECORDINGS_MAX, SavedRecording, SessionConfig,
-    SessionHandle, StoppedRecording, StoppedRecordingState, StoppedSession, SystemCalendarAction,
+    NotificationRequest, OrphanRecovery, PROTOCOL_VERSION, PartialRescueInput, ParticipantAction,
+    PreviewState, RecordAutoStopParams, RecordJobInput, RecordStartParams, RecordingState,
+    RecordingStatus, Request, RequestState, Response, SAVED_RECORDINGS_MAX, SavedRecording,
+    SessionConfig, SessionHandle, StoppedRecording, StoppedRecordingState, StoppedSession,
+    SystemCalendarAction,
 };
 use broscribe_platform::CalendarProvider;
 use chrono::{DateTime, FixedOffset};
@@ -321,6 +322,9 @@ enum Pending {
         /// The same ask without the event title, when it has one.
         untitled: Option<NotificationRequest>,
         created: Instant,
+        /// The detector's `Asking` generation when this prompt was admitted
+        /// (`None` only when no detector or app is bound, as in unit tests).
+        ask_generation: Option<u64>,
     },
     /// The notice, its age, and the notice without the meeting title
     /// when it has one.
@@ -1586,6 +1590,7 @@ impl Daemon {
         self.shared.bus.close();
     }
 
+    #[cfg(test)]
     pub(crate) fn expire_prompt(&self, app: &str) {
         let mut pending = lock(&self.shared.pending);
         pending.retain(|id, p| {
@@ -1605,19 +1610,33 @@ impl Daemon {
         });
     }
 
-    /// Withdraws a pending ask prompt for `app` only if the detector is no
-    /// longer in `DetectState::Asking`, serialized under `s.detector → s.pending`
-    /// so a delayed `AskExpired` from an earlier `ask → auto → ask` reload can
-    /// never remove a newer valid prompt.
+    /// Withdraws pending ask prompts for `app` that do not match the
+    /// detector's current `Asking` generation, serialized under
+    /// `s.detector → s.pending` so a delayed `AskExpired` from an earlier
+    /// call or `ask → auto → ask` reload removes stale prompts without
+    /// dropping a newer valid prompt.
     pub(crate) fn expire_prompt_if_not_asking(&self, app: &str) {
         let detector = lock(&self.shared.detector);
-        if detector
-            .as_ref()
-            .is_some_and(|det| det.state(app) == broscribe_detect::DetectState::Asking)
-        {
-            return;
-        }
-        self.expire_prompt(app);
+        let current_generation = detector.as_ref().and_then(|det| det.asking_generation(app));
+        let mut pending = lock(&self.shared.pending);
+        pending.retain(|id, p| {
+            let retain = match p {
+                Pending::AskRecord {
+                    params,
+                    ask_generation,
+                    ..
+                } if params.app.as_deref() == Some(app) => {
+                    current_generation.is_some() && *ask_generation == current_generation
+                }
+                _ => true,
+            };
+            if !retain {
+                self.shared
+                    .bus
+                    .publish(Event::NotificationDismissed { id: id.clone() });
+            }
+            retain
+        });
     }
 
     /// What a new subscriber receives first: the state, pending prompts,
@@ -1665,18 +1684,55 @@ impl Daemon {
     /// concurrent `reload` / `poll` / `ignore` transitions so an `AskExpired`
     /// can never be overtaken by a stale prompt.
     pub fn ask_to_record_if_asking(&self, params: RecordStartParams) -> Option<String> {
-        let (id, notification, untitled) = self.build_ask_prompt(&params);
-        let inserted = {
+        self.ask_to_record_if_asking_generation(params, None)
+    }
+
+    /// Rebuilds the ask parameters from the detector's current open `Asking`
+    /// entry for `app_id` under the detector lock, so a delayed `auto_record`
+    /// fallback can never attach an earlier call's stale title to a newer
+    /// call's generation.
+    pub fn ask_current_asking_detection(&self, app_id: Option<&str>) -> Option<String> {
+        let app_id = app_id?;
+        let current = {
+            let detector = lock(&self.shared.detector);
+            detector
+                .as_ref()?
+                .open_detections()
+                .into_iter()
+                .find(|open| {
+                    open.app_id == app_id && open.state == broscribe_detect::DetectState::Asking
+                })?
+        };
+        let params = crate::detection::detected_start(current.app_id, current.title);
+        self.ask_to_record_if_asking_generation(params, current.generation)
+    }
+
+    /// Like [`Self::ask_to_record_if_asking`], additionally requiring that the
+    /// detector's current `Asking` generation still matches `expected_generation`
+    /// so a delayed `AskUser` event from an earlier call cannot attach its stale
+    /// title to a newer call's generation.
+    pub fn ask_to_record_if_asking_generation(
+        &self,
+        params: RecordStartParams,
+        expected_generation: Option<u64>,
+    ) -> Option<String> {
+        let (candidate_id, notification, untitled) = self.build_ask_prompt(&params);
+        let (id, inserted) = {
             let detector = lock(&self.shared.detector);
             if self.shared.is_recording() {
                 return None;
             }
-            if let (Some(det), Some(app)) = (detector.as_ref(), params.app.as_deref())
-                && det.state(app) != broscribe_detect::DetectState::Asking
-            {
-                return None;
-            }
-            self.insert_ask_prompt(&id, params, notification, untitled)
+            let ask_generation = match (detector.as_ref(), params.app.as_deref()) {
+                (Some(det), Some(app)) => {
+                    let generation = det.asking_generation(app)?;
+                    if expected_generation.is_some_and(|want| want != generation) {
+                        return None;
+                    }
+                    Some(generation)
+                }
+                _ => None,
+            };
+            self.insert_ask_prompt(candidate_id, params, notification, untitled, ask_generation)
         };
         if inserted {
             self.shared.launch_accessory();
@@ -1688,7 +1744,11 @@ impl Daemon {
         &self,
         params: &RecordStartParams,
     ) -> (String, NotificationRequest, Option<NotificationRequest>) {
-        let id = format!("ask-{}", params.app.as_deref().unwrap_or("unknown"));
+        let nonce: u64 = rand::random();
+        let id = format!(
+            "ask-{}-{nonce:016x}",
+            params.app.as_deref().unwrap_or("unknown")
+        );
         let app_name = meeting_app_name(&self.shared, params);
         let show_title = config_or_default_shared(&self.shared.cfg.data_dir)
             .notifications
@@ -1701,36 +1761,55 @@ impl Daemon {
 
     fn insert_ask_prompt(
         &self,
-        id: &str,
+        id: String,
         params: RecordStartParams,
         notification: NotificationRequest,
         untitled: Option<NotificationRequest>,
-    ) -> bool {
+        ask_generation: Option<u64>,
+    ) -> (String, bool) {
         let mut pending = lock(&self.shared.pending);
-        if pending.contains_key(id) {
-            return false;
+        if let Some(existing_id) = pending
+            .iter()
+            .find_map(|(existing_id, prompt)| match prompt {
+                Pending::AskRecord {
+                    params: asked,
+                    ask_generation: existing_gen,
+                    ..
+                } if asked.app == params.app && *existing_gen == ask_generation => {
+                    Some(existing_id.clone())
+                }
+                _ => None,
+            })
+        {
+            return (existing_id, false);
         }
-        // The detected call answers the calendar reminder: one prompt.
-        pending.retain(|id, p| {
-            let reminder = matches!(p, Pending::CalendarReminder { .. });
-            if reminder {
-                self.shared
-                    .bus
-                    .publish(Event::NotificationDismissed { id: id.clone() });
+        // The detected call answers any waiting calendar reminder, and a new
+        // generation for the same app supersedes any stale earlier prompt.
+        pending.retain(|existing_id, p| {
+            let dismiss = matches!(p, Pending::CalendarReminder { .. })
+                || matches!(
+                    p,
+                    Pending::AskRecord { params: asked, .. } if asked.app == params.app
+                );
+            if dismiss {
+                self.shared.bus.publish(Event::NotificationDismissed {
+                    id: existing_id.clone(),
+                });
             }
-            !reminder
+            !dismiss
         });
         pending.insert(
-            id.to_owned(),
+            id.clone(),
             Pending::AskRecord {
                 params,
                 notification: notification.clone(),
                 untitled,
                 created: Instant::now(),
+                ask_generation,
             },
         );
         self.shared.bus.publish(Event::Notification(notification));
-        true
+        (id, true)
     }
 
     /// A client connection: install admissions it acquires are bound to it
@@ -2011,15 +2090,63 @@ impl Daemon {
                 kick_queue(&s);
                 out
             }
+            Call::RecordResolveJournalPreview {
+                session_id,
+                resolution,
+                library_root,
+            } => {
+                blocking(move || {
+                    preview_journal_resolution(&s, &session_id, resolution, &library_root)
+                })
+                .await
+            }
             Call::RecordResolveJournal {
                 session_id,
                 resolution: JournalResolution::Discard,
                 library_root,
                 confirmed,
+                expect_preview,
                 ..
             } => {
-                blocking(move || discard_legacy_journal(&s, &session_id, &library_root, confirmed))
-                    .await
+                blocking(move || {
+                    discard_legacy_journal(
+                        &s,
+                        &session_id,
+                        &library_root,
+                        confirmed,
+                        expect_preview.as_deref(),
+                    )
+                })
+                .await
+            }
+            Call::RecordResolveJournal {
+                session_id,
+                resolution: JournalResolution::SavePartial,
+                library_root,
+                confirmed,
+                expect_preview,
+                ..
+            } => {
+                let out = blocking({
+                    let s = Arc::clone(&s);
+                    move || {
+                        save_partial_journal(
+                            &s,
+                            &session_id,
+                            &library_root,
+                            confirmed,
+                            expect_preview.as_deref(),
+                        )
+                    }
+                })
+                .await;
+                if out
+                    .as_ref()
+                    .is_ok_and(|value| value["status"].as_str() == Some("queued"))
+                {
+                    kick_queue(&s);
+                }
+                out
             }
             call @ (Call::InstallAcquire
             | Call::ShutdownAcquire
@@ -2222,11 +2349,20 @@ impl Daemon {
                                     "notification {notification_id}"
                                 ))));
                             }
-                            (Some(Pending::AskRecord { params, .. }), "record") => {
+                            (
+                                Some(Pending::AskRecord {
+                                    params,
+                                    ask_generation,
+                                    ..
+                                }),
+                                "record",
+                            ) => {
                                 if let (Some(d), Some(app)) =
                                     (detector.as_mut(), params.app.as_deref())
                                 {
-                                    if d.state(app) != broscribe_detect::DetectState::Asking {
+                                    if ask_generation.is_none()
+                                        || d.asking_generation(app) != ask_generation
+                                    {
                                         s.bus.publish(Event::NotificationDismissed {
                                             id: notification_id,
                                         });
@@ -2242,10 +2378,28 @@ impl Daemon {
                                 });
                                 PendingWork::AskRecord(params)
                             }
-                            (Some(Pending::AskRecord { params, .. }), "ignore") => {
+                            (
+                                Some(Pending::AskRecord {
+                                    params,
+                                    ask_generation,
+                                    ..
+                                }),
+                                "ignore",
+                            ) => {
                                 if let (Some(d), Some(app)) =
                                     (detector.as_mut(), params.app.as_deref())
                                 {
+                                    if ask_generation.is_none()
+                                        || d.asking_generation(app) != ask_generation
+                                    {
+                                        s.bus.publish(Event::NotificationDismissed {
+                                            id: notification_id,
+                                        });
+                                        return Err(IpcError::new(
+                                            MEETING_ENDED,
+                                            "this detection prompt has expired",
+                                        ));
+                                    }
                                     d.answer(app, broscribe_detect::Answer::Ignore);
                                 }
                                 s.bus.publish(Event::NotificationDismissed {
@@ -2880,13 +3034,501 @@ fn discard_recording(s: &Arc<Shared>, session_id: &str) -> Result<Value, IpcErro
     Ok(discarded())
 }
 
-/// Discard a journal that predates library identity. The open library,
-/// the manifest and capture ownership are rechecked before writing anything.
+/// Finds an already-saved recording meeting (`Done`) for `session_id`, either
+/// via the final job's recorded meeting ID or by scanning folders matching the
+/// session's start minute.
+fn find_saved_session_meeting(
+    lib: &Library,
+    journal_dir: &std::path::Path,
+    session_id: &str,
+    started_at: chrono::DateTime<chrono::Utc>,
+) -> broscribe_core::Result<Option<schema::Meeting>> {
+    if let Some(meeting) = lifecycle::published_session_meeting(lib, journal_dir, session_id)? {
+        return Ok(Some(meeting));
+    }
+    let source_id = format!("recording:{session_id}");
+    let prefix = started_at.format("%Y-%m-%d-%H%M").to_string();
+    let mut skipped = Vec::new();
+    for dir in lib.scan_meeting_folders(&mut skipped)? {
+        let matches_prefix = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with(&prefix));
+        if !matches_prefix {
+            continue;
+        }
+        if let Ok(meeting) = lib.load_meeting_at(&dir)
+            && meeting.source == schema::Source::Recording
+            && meeting.source_id.as_deref() == Some(source_id.as_str())
+            && meeting.started_at == started_at
+            && meeting.processing.status == schema::ProcessingStatus::Done
+        {
+            return Ok(Some(meeting));
+        }
+    }
+    Ok(None)
+}
+
+/// Strictly read-only preview for resolving an unrecovered recording journal
+/// (`SavePartial` for `journal_open_chunk_missing`, or `Discard` for
+/// `journal_library_unknown` / `journal_open_chunk_missing`). Mutates nothing.
+fn preview_journal_resolution(
+    s: &Arc<Shared>,
+    session_id: &str,
+    resolution: JournalResolution,
+    library_root: &std::path::Path,
+) -> Result<Value, IpcError> {
+    s.lib
+        .require_confirmed_profile_location()
+        .map_err(IpcError::from)?;
+    if library_root != s.lib.root() {
+        return Err(IpcError::new(
+            "library_changed",
+            "BroScribe Agent is using a different library.",
+        ));
+    }
+    let root = s.cfg.journal_root();
+    let dir = lifecycle::session_dir(&root, session_id).map_err(IpcError::from)?;
+    let _journal_ops = lock(&s.journal_ops);
+    let _reserved = {
+        let session = lock(&s.session);
+        s.admit_capture(&session, "Recording recovery")?
+    };
+    if lock(&s.stopping_sessions).contains(session_id)
+        || lifecycle::discard_fenced(s.lib.root(), &root, session_id)
+    {
+        return Err(lifecycle::stale_session(session_id).into());
+    }
+    let manifest_path = dir.join(journal::MANIFEST_FILE);
+    match std::fs::symlink_metadata(&manifest_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(lifecycle::stale_session(session_id).into());
+        }
+        Err(e) => return Err(Error::io_at(&manifest_path, e).into()),
+    }
+    let manifest = journal::load_manifest(&dir).map_err(IpcError::from)?;
+    if manifest.session_id != session_id {
+        return Err(lifecycle::stale_session(session_id).into());
+    }
+    if manifest.state == journal::SessionState::Recording
+        && manifest.owner_pid != s.probe.current_pid()
+        && s.probe.is_alive(manifest.owner_pid)
+    {
+        return Err(Error::LibraryBusy(
+            "Another process may still be writing this recording.".into(),
+        )
+        .into());
+    }
+    match resolution {
+        JournalResolution::SavePartial => {
+            journal::check_library(&manifest, s.lib.root()).map_err(IpcError::from)?;
+            let preview =
+                journal::inspect_partial_rescue(&dir, s.lib.root()).map_err(IpcError::from)?;
+            let already_saved =
+                find_saved_session_meeting(&s.lib, &dir, session_id, manifest.started_at)
+                    .map_err(IpcError::from)?;
+            Ok(json!({
+                "session_id": preview.session_id,
+                "resolution": JournalResolution::SavePartial,
+                "library": s.lib.root(),
+                "journal_dir": dir,
+                "preview_token": preview.preview_token,
+                "missing_chunks": preview.missing_chunks,
+                "recoverable_duration_s": preview.recoverable_duration_s,
+                "tracks_present": preview.tracks_present,
+                "already_saved_meeting_id": already_saved.map(|m| m.id),
+                "originals_preserved": true,
+            }))
+        }
+        JournalResolution::Discard => {
+            let already_saved =
+                find_saved_session_meeting(&s.lib, &dir, session_id, manifest.started_at)
+                    .map_err(IpcError::from)?;
+            let preview_token = match journal::check_library(&manifest, s.lib.root()) {
+                Err(error) if error.code() == journal::LIBRARY_UNKNOWN => None,
+                Err(error) => return Err(error.into()),
+                Ok(()) => {
+                    require_discard_journal_eligible(
+                        &s.lib,
+                        s.probe.as_ref(),
+                        &dir,
+                        session_id,
+                        already_saved.as_ref(),
+                    )
+                    .map_err(IpcError::from)?;
+                    Some(
+                        journal::capture_discard_proof(&dir, session_id, s.lib.root())
+                            .map_err(IpcError::from)?
+                            .1,
+                    )
+                }
+            };
+            let legacy =
+                lifecycle::journal_is_frozen_legacy(&s.lib, &root, session_id).unwrap_or(false);
+            let mut out = json!({
+                "session_id": session_id,
+                "resolution": JournalResolution::Discard,
+                "library": s.lib.root(),
+                "journal_dir": dir,
+                "legacy_audio": legacy,
+                "already_saved_meeting_id": already_saved.map(|m| m.id),
+                "originals_preserved": legacy,
+            });
+            if let Some(token) = preview_token {
+                out["preview_token"] = json!(token);
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Confirms and enqueues a partial rescue final job for a recording journal
+/// missing one or more created open chunks. Revalidates the exact
+/// `expect_preview` token (covering manifest, WAL, checkpoints, directory
+/// identity, missing chunks, and every remaining chunk's identity and full
+/// content hash) under daemon and library write locks without modifying any
+/// journal file on disk.
+fn save_partial_journal(
+    s: &Arc<Shared>,
+    session_id: &str,
+    library_root: &std::path::Path,
+    confirmed: bool,
+    expect_preview: Option<&str>,
+) -> Result<Value, IpcError> {
+    if !confirmed {
+        return Err(IpcError::new(
+            "confirmation_required",
+            "Confirm saving the remaining audio first.",
+        ));
+    }
+    let Some(expected_token) = expect_preview.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Err(IpcError::new(
+            "confirmation_required",
+            "Preview saving the remaining audio and pass expect_preview first.",
+        ));
+    };
+    s.lib
+        .require_confirmed_profile_location()
+        .map_err(IpcError::from)?;
+    if library_root != s.lib.root() {
+        return Err(IpcError::new(
+            "library_changed",
+            "BroScribe Agent is using a different library.",
+        ));
+    }
+    let root = s.cfg.journal_root();
+    let dir = lifecycle::session_dir(&root, session_id).map_err(IpcError::from)?;
+    let _journal_ops = lock(&s.journal_ops);
+    let _reserved = {
+        let session = lock(&s.session);
+        s.admit_capture(&session, "Recording recovery")?
+    };
+    let (mutated, value) = s
+        .lib
+        .write(|tx| {
+            if library_root != tx.root() {
+                return Err(Error::Service {
+                    code: "library_changed",
+                    message: "BroScribe Agent is using a different library.".into(),
+                });
+            }
+            if lock(&s.stopping_sessions).contains(session_id)
+                || lifecycle::discard_fenced(tx.root(), &root, session_id)
+            {
+                return Err(lifecycle::stale_session(session_id));
+            }
+            let manifest_path = dir.join(journal::MANIFEST_FILE);
+            match std::fs::symlink_metadata(&manifest_path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(lifecycle::stale_session(session_id));
+                }
+                Err(_) => return Err(broscribe_core::confirmation::changed()),
+            }
+            let manifest = match journal::load_manifest(&dir) {
+                Ok(m) => m,
+                Err(Error::Io { .. } | Error::Schema(_)) => {
+                    return Err(broscribe_core::confirmation::changed());
+                }
+                Err(e) => return Err(e),
+            };
+            if manifest.session_id != session_id {
+                return Err(lifecycle::stale_session(session_id));
+            }
+            journal::check_library(&manifest, tx.root())?;
+            if manifest.state == journal::SessionState::Recording
+                && manifest.owner_pid != s.probe.current_pid()
+                && s.probe.is_alive(manifest.owner_pid)
+            {
+                return Err(Error::LibraryBusy(
+                    "Another process may still be writing this recording.".into(),
+                ));
+            }
+            let recovered = journal::recover_partial_in_memory(&dir, tx.root(), expected_token)?;
+            let queue = Queue::open(tx.root())?;
+            let id = JobId::for_key(RECORD_FINAL_KIND, session_id);
+            if let Some(meeting) = find_saved_session_meeting(
+                tx.library(),
+                &dir,
+                session_id,
+                recovered.manifest.started_at,
+            )? {
+                if meeting.processing.missing_audio_gaps.is_empty() {
+                    verify_saved_partial_publication(
+                        tx,
+                        session_id,
+                        recovered.manifest.started_at,
+                        &meeting.id,
+                    )?;
+                    return Ok((
+                        false,
+                        json!({
+                            "status": "already_saved",
+                            "session_id": session_id,
+                            "meeting_id": meeting.id,
+                            "originals_preserved": true,
+                        }),
+                    ));
+                }
+                if meeting.processing.partial_rescue_token.as_deref() == Some(expected_token)
+                    && meeting.processing.missing_audio_gaps == recovered.preview.missing_chunks
+                {
+                    verify_saved_partial_publication(
+                        tx,
+                        session_id,
+                        recovered.manifest.started_at,
+                        &meeting.id,
+                    )?;
+                    return Ok((
+                        false,
+                        json!({
+                            "status": "already_saved",
+                            "session_id": session_id,
+                            "meeting_id": meeting.id,
+                            "preview_token": expected_token,
+                            "missing_chunks": recovered.preview.missing_chunks,
+                            "originals_preserved": true,
+                        }),
+                    ));
+                }
+                if !schema::partial_rescue_is_strict_improvement(
+                    &meeting.processing.missing_audio_gaps,
+                    &recovered.preview.missing_chunks,
+                    meeting.duration_s,
+                    recovered.preview.recoverable_duration_s,
+                ) || !schema::partial_rescue_chunks_preserved(
+                    &meeting.processing.partial_rescue_chunks,
+                    &recovered.chunks,
+                ) {
+                    return Err(Error::Service {
+                        code: broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION,
+                        message: broscribe_core::activity::PARTIAL_RESCUE_REGRESSION_CAUSE.into(),
+                    });
+                }
+            }
+            let input = RecordJobInput {
+                session_id: session_id.to_owned(),
+                journal_dir: dir.clone(),
+                cutoff: None,
+                partial_rescue: Some(PartialRescueInput {
+                    preview_token: expected_token.to_owned(),
+                    missing_chunks: recovered.preview.missing_chunks.clone(),
+                }),
+            };
+            let input_val = serde_json::to_value(&input)
+                .map_err(|e| Error::Internal(format!("serializing partial rescue job: {e}")))?;
+            let queued_new = match queue.get(&id) {
+                Ok(job) => {
+                    if !tx
+                        .library()
+                        .matches_recording_job_journal(&job, session_id, &dir)
+                    {
+                        return Err(recording_job_conflict());
+                    }
+                    if !tx.library().can_run_job(&job) {
+                        return Err(Error::LibraryBusy(format!(
+                            "{} belongs to another or unknown profile",
+                            job.id
+                        )));
+                    }
+                    if !final_job_is_finished(&job) && job.state != JobState::Failed {
+                        let same_token = job
+                            .input
+                            .get("partial_rescue")
+                            .and_then(|v| v.get("preview_token"))
+                            .and_then(Value::as_str)
+                            == Some(expected_token);
+                        if same_token {
+                            false
+                        } else {
+                            return Err(Error::LibraryBusy(
+                                "A recording job for this session is already active.".into(),
+                            ));
+                        }
+                    } else {
+                        queue.restart_finished(tx, RECORD_FINAL_KIND, session_id, input_val)?;
+                        true
+                    }
+                }
+                Err(Error::NotFound(_)) => {
+                    queue.enqueue(tx, RECORD_FINAL_KIND, session_id, input_val)?;
+                    true
+                }
+                Err(e) => return Err(e),
+            };
+            Ok((
+                queued_new,
+                json!({
+                    "status": "queued",
+                    "session_id": session_id,
+                    "job_id": id.as_str(),
+                    "preview_token": expected_token,
+                    "missing_chunks": recovered.preview.missing_chunks,
+                    "originals_preserved": true,
+                }),
+            ))
+        })
+        .map_err(IpcError::from)?;
+    if mutated {
+        s.publish_state();
+    }
+    Ok(value)
+}
+
+/// Verifies that an already-saved recording (`meeting.json`, `meeting.md`,
+/// search index, and published AAC file digest/ledger mark) is genuinely
+/// intact on disk before `save_partial_journal` may report `"already_saved"`.
+/// Never touches the original journal; returns `recording_save_unverified` on
+/// any missing or corrupted publication artifact.
+fn verify_saved_partial_publication(
+    tx: &mut broscribe_core::WriteTx<'_>,
+    session_id: &str,
+    started_at: chrono::DateTime<chrono::Utc>,
+    id: &broscribe_core::MeetingId,
+) -> broscribe_core::Result<()> {
+    use broscribe_core::{
+        activity::{FINAL_SAVE_AUDIO_MISSING, FINAL_SAVE_KEPT_CAPTURE},
+        cleanup,
+        index::Index,
+        ledger::{Owner, Store},
+        ops,
+        paths::{MEETING_JSON, MEETING_MD},
+        render::{MeetingMdIdentity, is_pending_meeting_md, read_meeting_md_identity},
+        schema::{Handling, ProcessingStatus, RecordingState, Source},
+    };
+    let blocked = |reason: &str| Error::Service {
+        code: "recording_save_unverified",
+        message: format!("{FINAL_SAVE_KEPT_CAPTURE} {reason}"),
+    };
+    let meeting_problem =
+        || blocked("The saved meeting could not be verified. Restore it and try again.");
+    let dir = tx.meeting_dir(id).map_err(|_| meeting_problem())?;
+    let meeting = tx
+        .library()
+        .load_meeting_at(&dir)
+        .map_err(|_| meeting_problem())?;
+    if !cleanup::regular_file(&dir.join(MEETING_JSON)).map_err(|_| meeting_problem())?
+        || meeting.id != *id
+        || meeting.source != Source::Recording
+        || meeting.source_id.as_deref() != Some(&format!("recording:{session_id}"))
+        || meeting.started_at != started_at
+        || meeting.processing.status != ProcessingStatus::Done
+    {
+        return Err(meeting_problem());
+    }
+    let md = dir.join(MEETING_MD);
+    let md_problem = || {
+        blocked(
+            "The saved meeting.md could not be verified. Check the meeting folder and try again.",
+        )
+    };
+    let missing_md = !cleanup::present(&md).map_err(|_| md_problem())?;
+    let own_pending_md = !missing_md
+        && cleanup::regular_file(&md).map_err(|_| md_problem())?
+        && is_pending_meeting_md(&md, id, meeting.started_at).map_err(|_| md_problem())?;
+    if missing_md || own_pending_md {
+        tx.save_meeting(&meeting).map_err(|_| md_problem())?;
+    }
+    if !cleanup::regular_file(&md).map_err(|_| md_problem())?
+        || !read_meeting_md_identity(&md)
+            .is_ok_and(|found| found == Some(MeetingMdIdentity::of(&meeting)))
+    {
+        return Err(md_problem());
+    }
+    let index_problem = || {
+        blocked(
+            "The search index still needs repair. Choose Repair index in Library and try again.",
+        )
+    };
+    Index::repair_meeting(tx, &meeting, &dir).map_err(|_| index_problem())?;
+    let audio_problem = || blocked(FINAL_SAVE_AUDIO_MISSING);
+    if let Some(recording) = &meeting.recording {
+        if recording.state == RecordingState::Deleted {
+            return Ok(());
+        }
+        if recording.handling != Handling::Reference
+            && recording.path.components().count() == 1
+            && recording.path.file_name().is_some()
+        {
+            let path = dir.join(&recording.path);
+            let store = Store::library(tx.root());
+            let owner = Owner::Meeting(id.clone());
+            if !store.awaiting_repair(&store.file(&owner)) {
+                let _ = store.relocate_meeting(id, &dir);
+            }
+            if store.recording_mark_matches(&owner, &path)
+                && cleanup::StoreRoot::open(tx.root()).is_ok_and(|root| {
+                    root.is_some_and(|root| {
+                        matches!(root.recording_matches(&path, recording), Ok(true))
+                    })
+                })
+            {
+                if recording.state == RecordingState::Missing {
+                    let mut index = Index::open(tx.root()).map_err(|_| index_problem())?;
+                    if !ops::restore_recording_available(tx, &mut index, id, recording)
+                        .map_err(|_| index_problem())?
+                    {
+                        return Err(audio_problem());
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    Err(audio_problem())
+}
+
+fn require_discard_journal_eligible(
+    lib: &Library,
+    probe: &dyn ProcessProbe,
+    dir: &std::path::Path,
+    session_id: &str,
+    saved_meeting: Option<&schema::Meeting>,
+) -> broscribe_core::Result<()> {
+    let missing_open = journal::has_missing_created_open_chunk(dir, lib.root())?;
+    let partial_saved = saved_meeting.is_some_and(|m| !m.processing.missing_audio_gaps.is_empty());
+    if !missing_open && !partial_saved {
+        return Err(lifecycle::stale_session(session_id));
+    }
+    if lifecycle::journal_finalization_busy(lib, probe, dir, session_id)? {
+        return Err(Error::LibraryBusy(
+            "Wait for the queued or running recording job to finish, then preview the discard again.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Discard a journal that predates library identity (`journal_library_unknown`),
+/// an unrecovered journal missing a created open chunk, or the journal of a
+/// saved partial meeting. The open library, manifest, proof token and capture
+/// ownership are rechecked before writing anything.
 fn discard_legacy_journal(
     s: &Arc<Shared>,
     session_id: &str,
     library_root: &std::path::Path,
     confirmed: bool,
+    expect_preview: Option<&str>,
 ) -> Result<Value, IpcError> {
     if !confirmed {
         return Err(IpcError::new(
@@ -2910,13 +3552,11 @@ fn discard_legacy_journal(
     let mut discard_write_attempted = false;
     let discarded = s.lib.write(|tx| {
         let manifest = journal::load_manifest(&dir)?;
-        if manifest.session_id != session_id || lock(&s.stopping_sessions).contains(session_id) {
+        if manifest.session_id != session_id
+            || lock(&s.stopping_sessions).contains(session_id)
+            || lifecycle::discard_fenced(tx.root(), &root, session_id)
+        {
             return Err(lifecycle::stale_session(session_id));
-        }
-        match journal::check_library(&manifest, tx.root()) {
-            Err(error) if error.code() == journal::LIBRARY_UNKNOWN => {}
-            Err(error) => return Err(error),
-            Ok(()) => return Err(lifecycle::stale_session(session_id)),
         }
         if manifest.state == journal::SessionState::Recording
             && manifest.owner_pid != s.probe.current_pid()
@@ -2926,8 +3566,46 @@ fn discard_legacy_journal(
                 "Another process may still be writing this recording.".into(),
             ));
         }
+        let (journal_only, proof) = match journal::check_library(&manifest, tx.root()) {
+            Err(error) if error.code() == journal::LIBRARY_UNKNOWN => (true, None),
+            Err(error) => return Err(error),
+            Ok(()) => {
+                let saved_meeting = find_saved_session_meeting(
+                    tx.library(),
+                    &dir,
+                    session_id,
+                    manifest.started_at,
+                )?;
+                require_discard_journal_eligible(
+                    tx.library(),
+                    s.probe.as_ref(),
+                    &dir,
+                    session_id,
+                    saved_meeting.as_ref(),
+                )?;
+                let Some(expected_token) = expect_preview.map(str::trim).filter(|t| !t.is_empty())
+                else {
+                    return Err(Error::Service {
+                        code: "confirmation_required",
+                        message: "Preview discarding this recording journal and pass expect_preview first.".into(),
+                    });
+                };
+                let (captured_proof, live_token) =
+                    match journal::capture_discard_proof(&dir, session_id, tx.root()) {
+                        Ok(pair) => pair,
+                        Err(Error::Io { .. } | Error::Schema(_)) => {
+                            return Err(broscribe_core::confirmation::changed());
+                        }
+                        Err(e) => return Err(e),
+                    };
+                if live_token != expected_token {
+                    return Err(broscribe_core::confirmation::changed());
+                }
+                (saved_meeting.is_some(), Some(captured_proof))
+            }
+        };
         discard_write_attempted = true;
-        lifecycle::replace_discard_intent(tx, &root, session_id, true)
+        lifecycle::replace_discard_intent_with_proof(tx, &root, session_id, journal_only, proof)
     });
     if let Err(error) = discarded {
         // A failed sync or write may have already published the discard intent.
@@ -3883,6 +4561,22 @@ fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> Refre
     outcome
 }
 
+fn resolved_partial_upgrade_refusal(
+    queue: &Queue,
+    probe: &dyn broscribe_core::process::ProcessProbe,
+    job: &Job,
+    meeting: &schema::Meeting,
+) -> bool {
+    job.kind == RECORD_FINAL_KIND
+        && job.state == JobState::Failed
+        && !queue.is_held(job, probe)
+        && broscribe_core::activity::is_partial_upgrade_refusal(job.error.as_deref())
+        && meeting.processing.status == schema::ProcessingStatus::Done
+        && !meeting.processing.missing_audio_gaps.is_empty()
+        && meeting.processing.partial_rescue_token.is_none()
+        && broscribe_core::cleanup::recording_session(meeting) == Some(job.key.as_str())
+}
+
 fn unfinished_final_job_in(
     s: &Shared,
     queue: &broscribe_core::Result<Option<Queue>>,
@@ -3894,6 +4588,17 @@ fn unfinished_final_job_in(
             Ok(job) => {
                 !final_job_is_finished(&job)
                     && s.lib.matches_recording_job_journal(&job, session, dir)
+                    && !(journal_gone(dir)
+                        && matches!(
+                            lifecycle::published_session_meeting(&s.lib, dir, session),
+                            Ok(Some(meeting))
+                                if resolved_partial_upgrade_refusal(
+                                    queue,
+                                    s.probe.as_ref(),
+                                    &job,
+                                    &meeting,
+                                )
+                        ))
             }
             Err(Error::NotFound(_)) => false,
             Err(_) => true,
@@ -3962,6 +4667,8 @@ pub(crate) fn recording_saved_as(
 /// Call under the library write lock. The worker verifies the published files.
 fn verification_meeting(
     lib: &Library,
+    queue: &Queue,
+    probe: &dyn broscribe_core::process::ProcessProbe,
     job: &Job,
     dir: &std::path::Path,
 ) -> broscribe_core::Result<Option<schema::Meeting>> {
@@ -3975,7 +4682,8 @@ fn verification_meeting(
     {
         return Ok(None);
     }
-    lifecycle::published_session_meeting(lib, dir, session)
+    Ok(lifecycle::published_session_meeting(lib, dir, session)?
+        .filter(|meeting| !resolved_partial_upgrade_refusal(queue, probe, job, meeting)))
 }
 
 /// Batched equivalent of [`verification_meeting`] reusing pre-opened queue,
@@ -3983,6 +4691,7 @@ fn verification_meeting(
 fn verification_meeting_in(
     lib: &Library,
     queue: &Queue,
+    probe: &dyn broscribe_core::process::ProcessProbe,
     discards: &DiscardStatusBatch,
     meetings: &TolerantMeetingLookup<'_>,
     job: &Job,
@@ -3997,7 +4706,10 @@ fn verification_meeting_in(
     {
         return Ok(None);
     }
-    lifecycle::published_session_meeting_in(lib, queue, meetings, dir, session)
+    Ok(
+        lifecycle::published_session_meeting_in(lib, queue, meetings, dir, session)?
+            .filter(|meeting| !resolved_partial_upgrade_refusal(queue, probe, job, meeting)),
+    )
 }
 
 fn verification_stopped(
@@ -4059,9 +4771,15 @@ pub(crate) fn restore_final_verifications(
                 let Ok(job) = queue.get(&JobId::for_key(RECORD_FINAL_KIND, id)) else {
                     continue;
                 };
-                let Ok(Some(meeting)) =
-                    verification_meeting_in(&s.lib, &queue, &discards, &meetings, &job, &dir)
-                else {
+                let Ok(Some(meeting)) = verification_meeting_in(
+                    &s.lib,
+                    &queue,
+                    s.probe.as_ref(),
+                    &discards,
+                    &meetings,
+                    &job,
+                    &dir,
+                ) else {
                     continue;
                 };
                 to_insert.push(verification_stopped(&job, meeting, state.clone()));
@@ -4261,12 +4979,54 @@ pub(crate) fn set_stopped_states(
 fn retry_recording(s: &Shared, session_id: &str) -> Result<Value, IpcError> {
     let journal_dir =
         lifecycle::session_dir(&s.cfg.journal_root(), session_id).map_err(IpcError::from)?;
-    // No final job can run over a journal whose recovery failed: a damaged
-    // one stays for repair, another is recovered again by the next sweep.
-    if let Some(issue) = lock(&s.journal_issues)
+    // A journal missing a created open chunk can be retried explicitly after
+    // restoring the missing file: trigger a full recovery sweep immediately.
+    // Other unresolved journal issues keep their existing refusal behavior.
+    let existing_issue = lock(&s.journal_issues)
         .iter()
         .find(|i| i.session_id == session_id)
-    {
+        .cloned();
+    if let Some(issue) = existing_issue {
+        if issue.code == journal::OPEN_CHUNK_MISSING {
+            let swept = sweep_orphans(s).map_err(IpcError::from)?;
+            if swept.is_none() {
+                return Err(IpcError::new(
+                    IpcError::BUSY,
+                    "BroScribe Agent is busy; try again once capture stops.",
+                ));
+            }
+            if let Some(still) = lock(&s.journal_issues)
+                .iter()
+                .find(|i| i.session_id == session_id)
+                .cloned()
+            {
+                if still.code == journal::OPEN_CHUNK_MISSING {
+                    return Err(IpcError::new(
+                        journal::OPEN_CHUNK_MISSING,
+                        broscribe_ipc::recording_words::journal_open_chunk_missing_guidance(),
+                    ));
+                }
+                return Err(IpcError::new(
+                    still.code,
+                    "this recording's journal could not be recovered; original files were left untouched",
+                ));
+            }
+            let id = JobId::for_key(RECORD_FINAL_KIND, session_id);
+            let queue = Queue::open(s.lib.root()).map_err(IpcError::from)?;
+            match queue.get(&id) {
+                Ok(job) if !final_job_is_finished(&job) => {
+                    return Ok(json!({
+                        "session_id": session_id,
+                        "job_id": id.as_str(),
+                        "recovered": true,
+                    }));
+                }
+                Ok(_) | Err(Error::NotFound(_)) => {
+                    return Err(lifecycle::stale_session(session_id).into());
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         return Err(IpcError::new(
             IpcError::NOT_RETRYABLE,
             if issue.corrupt {
@@ -4286,6 +5046,7 @@ fn retry_recording(s: &Shared, session_id: &str) -> Result<Value, IpcError> {
         session_id: session_id.to_owned(),
         journal_dir: journal_dir.clone(),
         cutoff: None,
+        partial_rescue: None,
     })
     .map_err(|e| IpcError::new("internal", e.to_string()))?;
     let job = s
@@ -4317,8 +5078,14 @@ fn retry_recording(s: &Shared, session_id: &str) -> Result<Value, IpcError> {
             match queue.get(&id) {
                 Ok(job) => {
                     if missing {
-                        let meeting = verification_meeting(tx.library(), &job, &journal_dir)?
-                            .ok_or_else(|| lifecycle::stale_session(session_id))?;
+                        let meeting = verification_meeting(
+                            tx.library(),
+                            &queue,
+                            s.probe.as_ref(),
+                            &job,
+                            &journal_dir,
+                        )?
+                        .ok_or_else(|| lifecycle::stale_session(session_id))?;
                         verify = Some(verification_stopped(
                             &job,
                             meeting,
@@ -5141,8 +5908,11 @@ impl Daemon {
                         AutoStart::Answered => d.shared.notify(answered_start_ended(
                             meeting_app_name(&d.shared, &params).as_deref(),
                         )),
-                        // Not ended if its rule of now is to ask.
-                        AutoStart::Detected => drop(d.ask_to_record_if_asking(params)),
+                        // Not ended if its rule of now is to ask: rebuild from
+                        // the current Asking detection and fence by generation.
+                        AutoStart::Detected => {
+                            drop(d.ask_current_asking_detection(params.app.as_deref()))
+                        }
                     })
                     .await;
                     return;
@@ -5452,6 +6222,7 @@ fn stop_selected(
             session_id: stopped.session_id.clone(),
             journal_dir: stopped.journal_dir,
             cutoff: None,
+            partial_rescue: None,
         };
         enqueue_record(s, RECORD_FINAL_KIND, &stopped.session_id, &input)
     });
@@ -5553,12 +6324,7 @@ fn resume_detections(s: &Arc<Shared>) {
                 tokio::spawn(async move { daemon.auto_record(params, AutoStart::Detected).await });
             }
             broscribe_detect::DetectState::Asking => {
-                let asked = lock(&s.pending)
-                    .values()
-                    .any(|p| matches!(p, Pending::AskRecord { params: asked, .. } if asked.app == params.app));
-                if !asked {
-                    daemon.ask_to_record_if_asking(params);
-                }
+                daemon.ask_to_record_if_asking_generation(params, open.generation);
             }
             _ => {}
         }
@@ -5656,9 +6422,10 @@ fn sweep_orphans_locked(
     let mut issues: Vec<JournalIssue> = Vec::new();
     let mut seen_sessions: HashSet<String> = HashSet::new();
     for failure in &failed {
-        if !lifecycle::is_legacy_discard(&root, &failure.session_id).unwrap_or(false)
-            || !discards.discard_fenced(&failure.session_id)
-        {
+        let suppress_discarded = discards.discard_fenced(&failure.session_id)
+            && (failure.code == journal::OPEN_CHUNK_MISSING
+                || lifecycle::is_legacy_discard(&root, &failure.session_id).unwrap_or(false));
+        if !suppress_discarded {
             seen_sessions.insert(failure.session_id.clone());
             issues.push(JournalIssue {
                 session_id: failure.session_id.clone(),
@@ -5682,7 +6449,7 @@ fn sweep_orphans_locked(
 
     let issues_need_retry = issues
         .iter()
-        .any(|i| !i.corrupt && !journal::library_blocked(&i.code));
+        .any(|i| !i.corrupt && !journal::needs_user_resolution(&i.code));
     let issues_changed = record_journal_issues(s, issues);
     Ok(Some(Swept {
         retry: issues_need_retry || reconcile.retry,
@@ -5865,6 +6632,7 @@ fn process_now(s: &Shared, session_id: &str) -> Result<Value, IpcError> {
         session_id: session_id.clone(),
         journal_dir,
         cutoff: Some(cutoff),
+        partial_rescue: None,
     };
     let job = enqueue_record(s, RECORD_PROVISIONAL_KIND, &key, &input)
         .map_err(IpcError::from)?
@@ -5924,6 +6692,7 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> QueuedRecovery {
             session_id: o.session_id.clone(),
             journal_dir: o.journal_dir.clone(),
             cutoff: None,
+            partial_rescue: None,
         };
         let value = match serde_json::to_value(input) {
             Ok(v) => v,
@@ -6026,7 +6795,9 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> QueuedRecovery {
                         &o.journal_dir,
                     ) =>
                 {
-                    if !final_job_is_finished(&job) {
+                    let failed_partial =
+                        job.state == JobState::Failed && job.input.get("partial_rescue").is_some();
+                    if !final_job_is_finished(&job) && !failed_partial {
                         Ok(false)
                     } else {
                         queue
@@ -7192,9 +7963,11 @@ pub(crate) mod tests {
             title: Some("Synthetic sprint review".into()),
             ..Default::default()
         });
-        assert_eq!(first.as_deref(), Some("ask-zoom"));
-        assert_eq!(duplicate, first);
-        assert_eq!(second.as_deref(), Some("ask-teams"));
+        let first = first.expect("first ask prompt");
+        let second = second.expect("second ask prompt");
+        assert!(first.starts_with("ask-zoom-"), "{first}");
+        assert_eq!(duplicate.as_deref(), Some(first.as_str()));
+        assert!(second.starts_with("ask-teams-"), "{second}");
         let events = daemon.subscription_snapshot();
         let Event::State(state) = &events[0] else {
             panic!("snapshot begins with state")
@@ -7208,7 +7981,7 @@ pub(crate) mod tests {
             asks.iter()
                 .map(|notice| notice.id.as_str())
                 .collect::<Vec<_>>(),
-            ["ask-zoom", "ask-teams"]
+            [first.as_str(), second.as_str()]
         );
         assert_eq!(
             asks[0].body,
@@ -14900,6 +15673,7 @@ pub(crate) mod tests {
                 resolution: JournalResolution::Discard,
                 library_root: target.to_path_buf(),
                 confirmed,
+                expect_preview: None,
             })
         };
         for (session, target, confirmed, code) in [
@@ -16110,10 +16884,10 @@ pub(crate) mod tests {
         // While zoom is still `Asking`, `ask_to_record_if_asking` admits the prompt,
         // and a delayed `expire_prompt_if_not_asking` leaves the valid prompt intact.
         let params = crate::detection::detected_start("zoom".into(), Some("Zoom Meeting".into()));
-        assert_eq!(
-            d.ask_to_record_if_asking(params.clone()).as_deref(),
-            Some("ask-zoom")
-        );
+        let prompt_id = d
+            .ask_to_record_if_asking(params.clone())
+            .expect("zoom ask prompt");
+        assert!(prompt_id.starts_with("ask-zoom-"), "{prompt_id}");
         assert_eq!(d.state().pending_notifications.len(), 1);
         d.expire_prompt_if_not_asking("zoom");
         assert_eq!(
@@ -16146,13 +16920,13 @@ pub(crate) mod tests {
 
         let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
         let params = crate::detection::detected_start("zoom".into(), Some("Zoom Meeting".into()));
-        assert_eq!(
-            d.ask_to_record_if_asking(params.clone()).as_deref(),
-            Some("ask-zoom")
-        );
+        let prompt_id = d
+            .ask_to_record_if_asking(params.clone())
+            .expect("zoom ask prompt");
+        assert!(prompt_id.starts_with("ask-zoom-"), "{prompt_id}");
         let resp = d
             .handle(Request::new(Call::NotificationAction {
-                notification_id: "ask-zoom".into(),
+                notification_id: prompt_id,
                 action: "ignore".into(),
             }))
             .await;
@@ -16202,6 +16976,267 @@ pub(crate) mod tests {
         assert_eq!(err.code, MEETING_ENDED);
         assert!(d.state().pending_notifications.is_empty());
         assert!(!d.shared.is_recording());
+        assert!(lock(&engine.started).is_empty());
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stale_ask_notifications_from_earlier_call_cannot_record_or_ignore_next_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let d = daemon(tmp.path(), engine.clone());
+        write_config(tmp.path(), "[detect.policies]\nzoom = \"ask\"\n");
+
+        let zoom_user = broscribe_platform::MicUser {
+            pid: 42,
+            bundle_id: Some("us.zoom.xos".into()),
+            responsible_pid: Some(42),
+            responsible_bundle_id: Some("us.zoom.xos".into()),
+        };
+        let mic = Arc::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+            zoom_user.clone(),
+        ]));
+        struct SharedMic(Arc<broscribe_platform::fakes::FakeMicUsageMonitor>);
+        impl broscribe_platform::MicUsageMonitor for SharedMic {
+            fn mic_users(&self) -> broscribe_platform::Result<Vec<broscribe_platform::MicUser>> {
+                self.0.mic_users()
+            }
+        }
+        let clock = Arc::new(broscribe_detect::FakeClock::default());
+        struct SharedClock(Arc<broscribe_detect::FakeClock>);
+        impl broscribe_detect::Clock for SharedClock {
+            fn now(&self) -> Instant {
+                self.0.now()
+            }
+            fn wall(&self) -> std::time::SystemTime {
+                self.0.wall()
+            }
+        }
+        d.start_detection(
+            Box::new(SharedMic(mic.clone())),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(SharedClock(clock.clone())),
+        )
+        .unwrap();
+
+        // Call 1 in Zoom triggers AskUser and publishes prompt_call_1.
+        let e1 = crate::detection::poll(&d.shared).unwrap().unwrap();
+        assert!(e1.iter().any(|e| matches!(
+            e,
+            broscribe_detect::DetectEvent::AskUser { app_id, .. } if app_id == "zoom"
+        )));
+        let params1 = crate::detection::detected_start("zoom".into(), Some("Call 1".into()));
+        let prompt_call_1 = d
+            .ask_to_record_if_asking(params1.clone())
+            .expect("call 1 ask prompt");
+        assert!(prompt_call_1.starts_with("ask-zoom-"), "{prompt_call_1}");
+        // Snapshot replay keeps the exact same prompt ID for the open call.
+        assert_eq!(
+            d.ask_to_record_if_asking(params1),
+            Some(prompt_call_1.clone())
+        );
+
+        // Call 1 ends (mic released past 20 s debounce) -> AskExpired withdraws prompt_call_1.
+        mic.set(Vec::new());
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        clock.advance(Duration::from_secs(21));
+        let exp = crate::detection::poll(&d.shared).unwrap().unwrap();
+        assert!(exp.iter().any(|e| matches!(
+            e,
+            broscribe_detect::DetectEvent::AskExpired { app_id } if app_id == "zoom"
+        )));
+        d.expire_prompt_if_not_asking("zoom");
+        assert!(d.state().pending_notifications.is_empty());
+
+        // Cooldown (30 s) elapses and Call 2 starts in Zoom -> distinct prompt_call_2.
+        clock.advance(Duration::from_secs(35));
+        mic.set(vec![zoom_user]);
+        let e2 = crate::detection::poll(&d.shared).unwrap().unwrap();
+        assert!(e2.iter().any(|e| matches!(
+            e,
+            broscribe_detect::DetectEvent::AskUser { app_id, .. } if app_id == "zoom"
+        )));
+        let params2 = crate::detection::detected_start("zoom".into(), Some("Call 2".into()));
+        let prompt_call_2 = d
+            .ask_to_record_if_asking(params2)
+            .expect("call 2 ask prompt");
+        assert!(prompt_call_2.starts_with("ask-zoom-"), "{prompt_call_2}");
+        assert_ne!(
+            prompt_call_1, prompt_call_2,
+            "consecutive calls for the same app must get distinct notification IDs"
+        );
+
+        // Delayed Record action from Call 1 must fail and must NOT record Call 2.
+        let err_record = d
+            .handle(Request::new(Call::NotificationAction {
+                notification_id: prompt_call_1.clone(),
+                action: "record".into(),
+            }))
+            .await
+            .outcome
+            .unwrap_err();
+        assert_eq!(err_record.code, "not_found");
+        assert!(!d.shared.is_recording());
+        assert!(lock(&engine.started).is_empty());
+
+        // Delayed Ignore action from Call 1 must fail and must NOT silence Call 2.
+        let err_ignore = d
+            .handle(Request::new(Call::NotificationAction {
+                notification_id: prompt_call_1,
+                action: "ignore".into(),
+            }))
+            .await
+            .outcome
+            .unwrap_err();
+        assert_eq!(err_ignore.code, "not_found");
+        assert_eq!(
+            lock(&d.shared.detector).as_ref().unwrap().state("zoom"),
+            broscribe_detect::DetectState::Asking
+        );
+        assert_eq!(
+            d.state()
+                .pending_notifications
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
+            [prompt_call_2.as_str()]
+        );
+
+        // Call 2's own prompt still works normally.
+        d.handle(Request::new(Call::NotificationAction {
+            notification_id: prompt_call_2,
+            action: "ignore".into(),
+        }))
+        .await
+        .outcome
+        .unwrap();
+        assert_eq!(
+            lock(&d.shared.detector).as_ref().unwrap().state("zoom"),
+            broscribe_detect::DetectState::Ignored
+        );
+        assert!(d.state().pending_notifications.is_empty());
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stale_pending_ask_from_earlier_generation_cannot_ignore_or_record_next_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let d = daemon(tmp.path(), engine.clone());
+        write_config(tmp.path(), "[detect.policies]\nzoom = \"ask\"\n");
+
+        let zoom_user = broscribe_platform::MicUser {
+            pid: 42,
+            bundle_id: Some("us.zoom.xos".into()),
+            responsible_pid: Some(42),
+            responsible_bundle_id: Some("us.zoom.xos".into()),
+        };
+        let mic = Arc::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+            zoom_user.clone(),
+        ]));
+        struct SharedMic(Arc<broscribe_platform::fakes::FakeMicUsageMonitor>);
+        impl broscribe_platform::MicUsageMonitor for SharedMic {
+            fn mic_users(&self) -> broscribe_platform::Result<Vec<broscribe_platform::MicUser>> {
+                self.0.mic_users()
+            }
+        }
+        let clock = Arc::new(broscribe_detect::FakeClock::default());
+        struct SharedClock(Arc<broscribe_detect::FakeClock>);
+        impl broscribe_detect::Clock for SharedClock {
+            fn now(&self) -> Instant {
+                self.0.now()
+            }
+            fn wall(&self) -> std::time::SystemTime {
+                self.0.wall()
+            }
+        }
+        d.start_detection(
+            Box::new(SharedMic(mic.clone())),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(SharedClock(clock.clone())),
+        )
+        .unwrap();
+
+        // Call 1 enters Asking (gen 1) and inserts prompt_1.
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        let prompt_1 = d
+            .ask_to_record_if_asking(crate::detection::detected_start(
+                "zoom".into(),
+                Some("Call 1".into()),
+            ))
+            .expect("call 1 prompt");
+
+        // Call 1 expires and Call 2 enters Asking (gen 2) BEFORE Call 1's AskExpired
+        // handler runs, leaving stale prompt_1 still in `s.pending`.
+        mic.set(Vec::new());
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        clock.advance(Duration::from_secs(21));
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        clock.advance(Duration::from_secs(35));
+        mic.set(vec![zoom_user.clone()]);
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        assert_eq!(
+            lock(&d.shared.detector).as_ref().unwrap().state("zoom"),
+            broscribe_detect::DetectState::Asking
+        );
+
+        // Answering Ignore on stale prompt_1 must be rejected as MEETING_ENDED,
+        // dismiss prompt_1, and leave Call 2 in Asking.
+        let err = d
+            .handle(Request::new(Call::NotificationAction {
+                notification_id: prompt_1,
+                action: "ignore".into(),
+            }))
+            .await
+            .outcome
+            .unwrap_err();
+        assert_eq!(err.code, MEETING_ENDED);
+        assert_eq!(
+            lock(&d.shared.detector).as_ref().unwrap().state("zoom"),
+            broscribe_detect::DetectState::Asking
+        );
+        assert!(d.state().pending_notifications.is_empty());
+
+        // Now publish Call 2's prompt (gen 2), advance to Call 3 (gen 3) without
+        // expiring gen 2, and verify both `expire_prompt_if_not_asking` and
+        // `ask_to_record_if_asking` evict the stale gen-2 prompt and preserve gen 3.
+        let prompt_2 = d
+            .ask_to_record_if_asking(crate::detection::detected_start(
+                "zoom".into(),
+                Some("Call 2".into()),
+            ))
+            .expect("call 2 prompt");
+        mic.set(Vec::new());
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        clock.advance(Duration::from_secs(21));
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        clock.advance(Duration::from_secs(35));
+        mic.set(vec![zoom_user]);
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+
+        // A delayed `expire_prompt_if_not_asking` drops stale prompt_2 even though
+        // the detector is already Asking for Call 3 (gen 3).
+        d.expire_prompt_if_not_asking("zoom");
+        assert!(d.state().pending_notifications.is_empty());
+
+        // Publishing Call 3 gives a fresh ID and a delayed `expire_prompt_if_not_asking`
+        // keeps Call 3's valid prompt intact.
+        let prompt_3 = d
+            .ask_to_record_if_asking(crate::detection::detected_start(
+                "zoom".into(),
+                Some("Call 3".into()),
+            ))
+            .expect("call 3 prompt");
+        assert_ne!(prompt_2, prompt_3);
+        d.expire_prompt_if_not_asking("zoom");
+        assert_eq!(
+            d.state()
+                .pending_notifications
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
+            [prompt_3.as_str()]
+        );
         assert!(lock(&engine.started).is_empty());
         d.finish().await;
     }
@@ -16272,9 +17307,9 @@ policy = "ask"
         let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
         let params =
             crate::detection::detected_start("custom-call".into(), Some("Custom Call".into()));
-        assert_eq!(
-            d.ask_to_record_if_asking(params).as_deref(),
-            Some("ask-custom-call")
+        assert!(
+            d.ask_to_record_if_asking(params)
+                .is_some_and(|id| id.starts_with("ask-custom-call-"))
         );
         assert!(d.shared.has_detection_ask());
         std::fs::remove_file(d.shared.cfg.data_dir.join("detect.toml")).unwrap();
@@ -16302,9 +17337,9 @@ policy = "ask"
         let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
         let zoom_params =
             crate::detection::detected_start("zoom".into(), Some("Zoom Meeting".into()));
-        assert_eq!(
-            d.ask_to_record_if_asking(zoom_params).as_deref(),
-            Some("ask-zoom")
+        assert!(
+            d.ask_to_record_if_asking(zoom_params)
+                .is_some_and(|id| id.starts_with("ask-zoom-"))
         );
         assert!(d.shared.has_detection_ask());
 
@@ -16987,6 +18022,534 @@ policy = "ask"
         assert_eq!(
             broscribe_core::cleanup::journal_metadata_mark(&captions_path).as_ref(),
             Some(&baseline_mark)
+        );
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ask_user_event_with_stale_generation_never_attaches_old_title_to_new_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let d = daemon(tmp.path(), engine);
+        write_config(
+            tmp.path(),
+            "[notifications]\nshow_meeting_title = true\n\n[detect.policies]\nzoom = \"ask\"\n",
+        );
+
+        let zoom_user = broscribe_platform::MicUser {
+            pid: 99,
+            bundle_id: Some("us.zoom.xos".into()),
+            responsible_pid: Some(99),
+            responsible_bundle_id: Some("us.zoom.xos".into()),
+        };
+        let mic = Arc::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+            zoom_user.clone(),
+        ]));
+        struct SharedMic(Arc<broscribe_platform::fakes::FakeMicUsageMonitor>);
+        impl broscribe_platform::MicUsageMonitor for SharedMic {
+            fn mic_users(&self) -> broscribe_platform::Result<Vec<broscribe_platform::MicUser>> {
+                self.0.mic_users()
+            }
+        }
+        let clock = Arc::new(broscribe_detect::FakeClock::default());
+        struct SharedClock(Arc<broscribe_detect::FakeClock>);
+        impl broscribe_detect::Clock for SharedClock {
+            fn now(&self) -> Instant {
+                self.0.now()
+            }
+            fn wall(&self) -> std::time::SystemTime {
+                self.0.wall()
+            }
+        }
+        d.start_detection(
+            Box::new(SharedMic(mic.clone())),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(SharedClock(clock.clone())),
+        )
+        .unwrap();
+
+        // Call 1 enters Asking (generation 1).
+        let events1 = crate::detection::poll(&d.shared).unwrap().unwrap();
+        let gen1 = events1
+            .iter()
+            .find_map(|e| match e {
+                broscribe_detect::DetectEvent::AskUser {
+                    app_id, generation, ..
+                } if app_id == "zoom" => Some(*generation),
+                _ => None,
+            })
+            .expect("call 1 AskUser generation");
+
+        // Call 1 ends and Call 2 enters Asking (generation 2) before Call 1's
+        // delayed `spawn_blocking` prompt publication runs.
+        mic.set(Vec::new());
+        let _ = crate::detection::poll(&d.shared).unwrap();
+        clock.advance(Duration::from_secs(21));
+        let _ = crate::detection::poll(&d.shared).unwrap();
+        clock.advance(Duration::from_secs(35));
+        mic.set(vec![zoom_user]);
+        let events2 = crate::detection::poll(&d.shared).unwrap().unwrap();
+        let gen2 = events2
+            .iter()
+            .find_map(|e| match e {
+                broscribe_detect::DetectEvent::AskUser {
+                    app_id, generation, ..
+                } if app_id == "zoom" => Some(*generation),
+                _ => None,
+            })
+            .expect("call 2 AskUser generation");
+        assert!(gen2 > gen1);
+
+        // Delayed Call 1 publication carrying stale `gen1` must be dropped.
+        let call1_params =
+            crate::detection::detected_start("zoom".into(), Some("Call 1 Title".into()));
+        assert!(
+            d.ask_to_record_if_asking_generation(call1_params, Some(gen1))
+                .is_none()
+        );
+
+        // Call 2 publication carrying `gen2` succeeds with Call 2's title.
+        let call2_params =
+            crate::detection::detected_start("zoom".into(), Some("Call 2 Title".into()));
+        let prompt2 = d
+            .ask_to_record_if_asking_generation(call2_params, Some(gen2))
+            .expect("call 2 prompt");
+        assert!(
+            d.state()
+                .pending_notifications
+                .iter()
+                .any(|n| n.id == prompt2 && n.body.contains("Call 2 Title"))
+        );
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resolve_journal_partial_rescue_preview_confirm_retry_and_discard() {
+        struct JournalEngine;
+        impl CaptureEngine for JournalEngine {
+            fn start(
+                &self,
+                _: SessionConfig,
+                _: CaptureOutputs,
+            ) -> broscribe_core::Result<Box<dyn SessionHandle>> {
+                Err(Error::Internal("unused".into()))
+            }
+            fn recover_orphans(
+                &self,
+                root: &std::path::Path,
+                library_root: &std::path::Path,
+            ) -> broscribe_core::Result<OrphanRecovery> {
+                let rec = journal::recover_orphans(root, library_root)?;
+                Ok(OrphanRecovery {
+                    recovered: rec
+                        .recovered
+                        .into_iter()
+                        .map(|s| StoppedSession {
+                            session_id: s.manifest.session_id,
+                            journal_dir: s.dir,
+                        })
+                        .collect(),
+                    failed: rec
+                        .failed
+                        .into_iter()
+                        .map(|f| {
+                            let corrupt = f.corrupt();
+                            broscribe_ipc::OrphanFailure {
+                                session_id: f
+                                    .dir
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                                journal_dir: f.dir,
+                                code: f.error.code().to_owned(),
+                                corrupt,
+                            }
+                        })
+                        .collect(),
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig::new(
+            tmp.path().join("library"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+            WorkerCommand::new("/bin/false"),
+        );
+        cfg.data_dir_overridden = true;
+        let d = Daemon::new(
+            cfg,
+            Arc::new(JournalEngine),
+            Arc::new(broscribe_platform::fakes::FakeProcessProbe::new(
+                std::process::id(),
+            )),
+            Arc::new(
+                broscribe_core::maintenance::ModeLease::acquire(
+                    &tmp.path().join("data"),
+                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        d.shared.startup_pending.store(false, Ordering::Release);
+        let root = d.shared.cfg.journal_root();
+        let library = d.shared.lib.root().to_path_buf();
+        let session = "s-20261229-190001-part";
+        let mut w = journal::JournalWriter::create(
+            &root,
+            session,
+            journal::SessionMeta {
+                library_root: Some(library.clone()),
+                ..journal::SessionMeta::default()
+            },
+            2.0,
+            999_999,
+        )
+        .unwrap();
+        for track in journal::Track::ALL {
+            w.begin_segment(track, 0, None, 16_000, 0).unwrap();
+            w.append(track, 0, &vec![0.15; 32_000]).unwrap();
+        }
+        w.append(journal::Track::Mic, 2_000_000_000, &vec![0.2; 16_000])
+            .unwrap();
+        w.append(journal::Track::System, 2_000_000_000, &vec![0.25; 19_200])
+            .unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+        let sys_open = journal::chunk_path(&dir, journal::Track::System, 1);
+        let sys_backup = tmp.path().join("sys-open-daemon.bak");
+        std::fs::rename(&sys_open, &sys_backup).unwrap();
+
+        sweep_orphans(&d.shared).unwrap();
+        assert!(
+            d.state()
+                .journal_issues
+                .iter()
+                .any(|i| { i.session_id == session && i.code == journal::OPEN_CHUNK_MISSING })
+        );
+
+        // Preview returns missing chunk and token without mutating journal.
+        let preview = d
+            .handle(call(Call::RecordResolveJournalPreview {
+                session_id: session.into(),
+                resolution: JournalResolution::SavePartial,
+                library_root: library.clone(),
+            }))
+            .await
+            .outcome
+            .unwrap();
+        let token = preview["preview_token"].as_str().unwrap().to_owned();
+        assert_eq!(preview["originals_preserved"], true);
+        assert_eq!(preview["missing_chunks"].as_array().unwrap().len(), 1);
+
+        // Missing confirmation or token is refused; wrong token yields preview_changed.
+        assert_eq!(
+            d.handle(call(Call::RecordResolveJournal {
+                session_id: session.into(),
+                request_id: broscribe_ipc::RequestId::random(),
+                resolution: JournalResolution::SavePartial,
+                library_root: library.clone(),
+                confirmed: true,
+                expect_preview: None,
+            }))
+            .await
+            .outcome
+            .unwrap_err()
+            .code,
+            "confirmation_required"
+        );
+        assert_eq!(
+            d.handle(call(Call::RecordResolveJournal {
+                session_id: session.into(),
+                request_id: broscribe_ipc::RequestId::random(),
+                resolution: JournalResolution::SavePartial,
+                library_root: library.clone(),
+                confirmed: true,
+                expect_preview: Some("wrong-token".into()),
+            }))
+            .await
+            .outcome
+            .unwrap_err()
+            .code,
+            broscribe_core::confirmation::CHANGED_CODE
+        );
+
+        // Retry while still missing returns journal_open_chunk_missing without mutating disk.
+        assert_eq!(
+            d.handle(call(Call::RecordRetry {
+                session_id: session.into(),
+                request_id: broscribe_ipc::RequestId::random(),
+            }))
+            .await
+            .outcome
+            .unwrap_err()
+            .code,
+            journal::OPEN_CHUNK_MISSING
+        );
+
+        // Valid confirmation queues once; repeating is idempotent.
+        let queued1 = d
+            .handle(call(Call::RecordResolveJournal {
+                session_id: session.into(),
+                request_id: broscribe_ipc::RequestId::random(),
+                resolution: JournalResolution::SavePartial,
+                library_root: library.clone(),
+                confirmed: true,
+                expect_preview: Some(token.clone()),
+            }))
+            .await
+            .outcome
+            .unwrap();
+        let queued2 = d
+            .handle(call(Call::RecordResolveJournal {
+                session_id: session.into(),
+                request_id: broscribe_ipc::RequestId::random(),
+                resolution: JournalResolution::SavePartial,
+                library_root: library.clone(),
+                confirmed: true,
+                expect_preview: Some(token),
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(queued1["status"], "queued");
+        assert_eq!(queued1["job_id"], queued2["job_id"]);
+
+        // Restoring the missing chunk lets RecordRetry recover cleanly.
+        std::fs::rename(&sys_backup, &sys_open).unwrap();
+        let retried = d
+            .handle(call(Call::RecordRetry {
+                session_id: session.into(),
+                request_id: broscribe_ipc::RequestId::random(),
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(retried["recovered"], true);
+        assert!(d.state().journal_issues.is_empty());
+        d.finish().await;
+    }
+
+    #[tokio::test]
+    async fn save_partial_journal_allows_strict_improvement_and_refuses_regression() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        d.shared.startup_pending.store(false, Ordering::Release);
+        let root = d.shared.cfg.journal_root();
+        let library = d.shared.lib.root().to_path_buf();
+        let session = "s-20261229-190002-prog";
+        let mut w = journal::JournalWriter::create(
+            &root,
+            session,
+            journal::SessionMeta {
+                library_root: Some(library.clone()),
+                ..journal::SessionMeta::default()
+            },
+            2.0,
+            999_999,
+        )
+        .unwrap();
+        for track in journal::Track::ALL {
+            w.begin_segment(track, 0, None, 16_000, 0).unwrap();
+            w.append(track, 0, &vec![0.15; 32_000]).unwrap();
+        }
+        w.append(journal::Track::Mic, 2_000_000_000, &vec![0.2; 19_200])
+            .unwrap();
+        w.append(journal::Track::System, 2_000_000_000, &vec![0.25; 19_200])
+            .unwrap();
+        let dir = w.dir().to_owned();
+        let started_at = journal::load_manifest(&dir).unwrap().started_at;
+        std::mem::forget(w);
+
+        let mic_open = journal::chunk_path(&dir, journal::Track::Mic, 1);
+        let sys_open = journal::chunk_path(&dir, journal::Track::System, 1);
+        let mic_bak = tmp.path().join("mic-open-daemon-prog.bak");
+        let sys_bak = tmp.path().join("sys-open-daemon-prog.bak");
+        std::fs::rename(&mic_open, &mic_bak).unwrap();
+        std::fs::rename(&sys_open, &sys_bak).unwrap();
+
+        sweep_orphans(&d.shared).unwrap();
+        let p2 = d
+            .handle(call(Call::RecordResolveJournalPreview {
+                session_id: session.into(),
+                resolution: JournalResolution::SavePartial,
+                library_root: library.clone(),
+            }))
+            .await
+            .outcome
+            .unwrap();
+        let tok2 = p2["preview_token"].as_str().unwrap().to_owned();
+        let gaps2: Vec<schema::MissingAudioGap> =
+            serde_json::from_value(p2["missing_chunks"].clone()).unwrap();
+        assert_eq!(gaps2.len(), 2);
+
+        // Simulate saved 2-gap partial meeting + Done job on disk.
+        let meeting_id = d.shared.lib.new_meeting_id().unwrap();
+        d.shared
+            .lib
+            .write(|tx| {
+                let mut m = schema::Meeting::new(
+                    meeting_id.clone(),
+                    schema::Source::Recording,
+                    started_at.fixed_offset(),
+                );
+                m.source_id = Some(format!("recording:{session}"));
+                m.duration_s = 2.0;
+                m.processing.status = schema::ProcessingStatus::Done;
+                m.processing.missing_audio_gaps = gaps2.clone();
+                m.processing.partial_rescue_token = Some(tok2.clone());
+                m.processing.partial_rescue_chunks =
+                    journal::recover_partial_in_memory(&dir, tx.root(), &tok2)?.chunks;
+                let mdir = tx.create_meeting_dir(&m)?;
+                let audio_bytes = b"synthetic-partial-aac-bytes";
+                let audio_path = mdir.join("audio.m4a");
+                std::fs::write(&audio_path, audio_bytes)?;
+                m.recording = Some(schema::Recording {
+                    state: schema::RecordingState::Available,
+                    handling: schema::Handling::Copy,
+                    path: std::path::PathBuf::from("audio.m4a"),
+                    original_path: None,
+                    sha256: schema::sha256_hex(audio_bytes),
+                    bytes: audio_bytes.len() as u64,
+                    source_sha256: None,
+                    sources: Vec::new(),
+                    retention_override: None,
+                    delete_after: None,
+                });
+                let ledger = broscribe_core::ledger::Store::library(tx.root());
+                let owner = broscribe_core::ledger::Owner::Meeting(meeting_id.clone());
+                ledger.relocate_meeting(&meeting_id, &mdir)?;
+                ledger.record_mark(
+                    &owner,
+                    &audio_path,
+                    broscribe_core::ledger::Kind::Recording,
+                    broscribe_core::ledger::full_bytes_mark(audio_bytes),
+                )?;
+                tx.save_recovered_meeting(&m, mdir)?;
+                let q = Queue::open(tx.root())?;
+                let jid = q.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    json!({
+                        "session_id": session,
+                        "journal_dir": dir,
+                        "cutoff": null,
+                        "partial_rescue": {
+                            "preview_token": tok2,
+                            "missing_chunks": gaps2,
+                        }
+                    }),
+                )?;
+                q.set_state(tx, &jid, JobState::Done, None)?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Exact same 2-gap token returns already_saved.
+        let same2 = d
+            .handle(call(Call::RecordResolveJournal {
+                session_id: session.into(),
+                request_id: broscribe_ipc::RequestId::random(),
+                resolution: JournalResolution::SavePartial,
+                library_root: library.clone(),
+                confirmed: true,
+                expect_preview: Some(tok2.clone()),
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(same2["status"], "already_saved");
+
+        // Restore mic tail (2 gaps -> 1 gap): must queue upgrade, NOT already_saved.
+        std::fs::rename(&mic_bak, &mic_open).unwrap();
+        let p1 = d
+            .handle(call(Call::RecordResolveJournalPreview {
+                session_id: session.into(),
+                resolution: JournalResolution::SavePartial,
+                library_root: library.clone(),
+            }))
+            .await
+            .outcome
+            .unwrap();
+        let tok1 = p1["preview_token"].as_str().unwrap().to_owned();
+        let gaps1: Vec<schema::MissingAudioGap> =
+            serde_json::from_value(p1["missing_chunks"].clone()).unwrap();
+        assert_eq!(gaps1.len(), 1);
+        let q1 = d
+            .handle(call(Call::RecordResolveJournal {
+                session_id: session.into(),
+                request_id: broscribe_ipc::RequestId::random(),
+                resolution: JournalResolution::SavePartial,
+                library_root: library.clone(),
+                confirmed: true,
+                expect_preview: Some(tok1.clone()),
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(q1["status"], "queued");
+
+        // Simulate 1-gap meeting saved (duration 3.2s) and Done job.
+        d.shared
+            .lib
+            .write(|tx| {
+                let mut m = tx.library().load_meeting(&meeting_id)?;
+                m.duration_s = 3.2;
+                m.processing.missing_audio_gaps = gaps1.clone();
+                m.processing.partial_rescue_token = Some(tok1.clone());
+                tx.save_meeting(&m)?;
+                let q = Queue::open(tx.root())?;
+                let jid = JobId::for_key(RECORD_FINAL_KIND, session);
+                q.set_state(tx, &jid, JobState::Done, None)?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Exact same 1-gap token returns already_saved.
+        let same1 = d
+            .handle(call(Call::RecordResolveJournal {
+                session_id: session.into(),
+                request_id: broscribe_ipc::RequestId::random(),
+                resolution: JournalResolution::SavePartial,
+                library_root: library.clone(),
+                confirmed: true,
+                expect_preview: Some(tok1),
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(same1["status"], "already_saved");
+
+        // Move mic tail back offline (1 gap -> 2 gaps regression): refused with partial_rescue_regression.
+        std::fs::rename(&mic_open, &mic_bak).unwrap();
+        let p_reg = d
+            .handle(call(Call::RecordResolveJournalPreview {
+                session_id: session.into(),
+                resolution: JournalResolution::SavePartial,
+                library_root: library.clone(),
+            }))
+            .await
+            .outcome
+            .unwrap();
+        let tok_reg = p_reg["preview_token"].as_str().unwrap().to_owned();
+        let err = d
+            .handle(call(Call::RecordResolveJournal {
+                session_id: session.into(),
+                request_id: broscribe_ipc::RequestId::random(),
+                resolution: JournalResolution::SavePartial,
+                library_root: library.clone(),
+                confirmed: true,
+                expect_preview: Some(tok_reg),
+            }))
+            .await
+            .outcome
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION
         );
         d.finish().await;
     }

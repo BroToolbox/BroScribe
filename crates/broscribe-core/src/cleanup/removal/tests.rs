@@ -1248,3 +1248,106 @@ fn persisted_capture_removal_handles_shifted_st_dev_and_rejects_tampering() {
     );
     assert_eq!(fs::read(&outside).unwrap(), [7u8; 16]);
 }
+
+#[test]
+#[cfg(unix)]
+fn root_orphan_sweep_keeps_strict_recheck_and_refuses_swapped_root() {
+    use std::time::{Duration, SystemTime};
+
+    struct DeadProbe;
+    impl crate::process::ProcessProbe for DeadProbe {
+        fn is_alive(&self, _pid: u32) -> bool {
+            false
+        }
+        fn current_pid(&self) -> u32 {
+            4242
+        }
+    }
+
+    let age = |path: &Path| {
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("library");
+    let sub = root.join("sub");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+
+    let store = StoreRoot::open(&root).unwrap().unwrap();
+    // Strict `recheck` and `contained_dirs` still refuse empty path and the root itself.
+    assert!(store.recheck(&root, fs::Metadata::is_dir).is_err());
+    assert!(store.recheck(Path::new(""), fs::Metadata::is_file).is_err());
+    assert!(store.remove_regular_file(&root).is_err());
+    assert_eq!(
+        StoreRoot::contained_dirs(&root, vec![root.clone(), sub.clone(), root.join("linked")])
+            .unwrap(),
+        vec![sub.clone()]
+    );
+    assert_eq!(
+        StoreRoot::contained_dirs_with_root(
+            &root,
+            vec![root.clone(), sub.clone(), root.join("linked")]
+        )
+        .unwrap(),
+        vec![root.clone(), sub.clone()]
+    );
+
+    // Direct orphan in `root` is swept when `allow_root == true`, never when `false`.
+    let orphan = root.join(".library.json.tmp-999-0000abcd");
+    fs::write(&orphan, b"{").unwrap();
+    age(&orphan);
+    assert_eq!(
+        store
+            .sweep_orphan_temps_in(&root, false, &DeadProbe, Duration::from_secs(600))
+            .unwrap(),
+        0
+    );
+    assert!(orphan.exists());
+    assert_eq!(
+        store
+            .sweep_orphan_temps_in(&root, true, &DeadProbe, Duration::from_secs(600))
+            .unwrap(),
+        1
+    );
+    assert!(!orphan.exists());
+
+    // Swapping `root` with a symlink blocks root revalidation and preserves target orphans.
+    let outside_orphan = outside.join(".library.json.tmp-999-0000abcd");
+    fs::write(&outside_orphan, b"keep-symlink-target").unwrap();
+    age(&outside_orphan);
+    let moved = tmp.path().join("moved-original");
+    fs::rename(&root, &moved).unwrap();
+    std::os::unix::fs::symlink(&outside, &root).unwrap();
+    assert!(store.recheck_dir(&root, true).is_err());
+    assert_eq!(
+        store
+            .sweep_orphan_temps_in(&root, true, &DeadProbe, Duration::from_secs(600))
+            .unwrap(),
+        0
+    );
+    assert_eq!(fs::read(&outside_orphan).unwrap(), b"keep-symlink-target");
+
+    // Swapping `root` with a brand-new real directory (different inode) also blocks revalidation.
+    fs::remove_file(&root).unwrap();
+    fs::create_dir(&root).unwrap();
+    let swapped_dir_orphan = root.join(".library.json.tmp-999-0000abcd");
+    fs::write(&swapped_dir_orphan, b"keep-new-dir").unwrap();
+    age(&swapped_dir_orphan);
+    assert!(store.recheck_dir(&root, true).is_err());
+    assert_eq!(
+        store
+            .sweep_orphan_temps_in(&root, true, &DeadProbe, Duration::from_secs(600))
+            .unwrap(),
+        0
+    );
+    assert_eq!(fs::read(&swapped_dir_orphan).unwrap(), b"keep-new-dir");
+}

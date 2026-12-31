@@ -1595,14 +1595,16 @@ impl Library {
 
     /// The folders the library writes atomically into, where interrupted
     /// writes leave temporaries ([`fsutil::orphan_temps`]): the library
-    /// root (the re-resolution checkpoint), each meeting folder and its
+    /// root (the re-resolution checkpoint), each meeting folder (including
+    /// unpublished ones left before `meeting.json` is written) and its
     /// `templates/`, each `people/<id>/`, the forget tombstones
-    /// (`people/.forgotten`), the live-decision sidecars (`.live/`) and
-    /// `.index/`, all written under the library lock. Read only: takes no
-    /// lock and creates nothing (listed folders may be missing).
+    /// (`people/.forgotten`), the live-decision sidecars (`.live/`),
+    /// the library ledgers (`.ledger/`) and `.index/`, all written under
+    /// the library lock. Read only: takes no lock and creates nothing
+    /// (listed folders may be missing).
     pub fn temp_dirs(&self) -> Result<Vec<PathBuf>> {
         let mut dirs = vec![self.root.clone()];
-        for dir in self.list_meeting_dirs()? {
+        for dir in self.list_meeting_folders()? {
             dirs.push(dir.join(paths::MEETING_TEMPLATES_DIR));
             dirs.push(dir);
         }
@@ -1610,8 +1612,9 @@ impl Library {
         dirs.extend(subdirs(&self.people_dir())?);
         dirs.push(self.root.join(crate::ops::FORGOTTEN_DIR));
         dirs.push(self.root.join(crate::live_identity::LIVE_DIR));
+        dirs.push(self.root.join(crate::ledger::LIBRARY_DIR));
         dirs.push(self.root.join(paths::INDEX_DIR));
-        Ok(dirs)
+        crate::cleanup::StoreRoot::contained_dirs_with_root(&self.root, dirs)
     }
 }
 
@@ -2919,9 +2922,13 @@ impl WriteTx<'_> {
         probe: &dyn ProcessProbe,
         min_age: Duration,
     ) -> Result<usize> {
+        let Some(store) = crate::cleanup::StoreRoot::open(self.lib.root())? else {
+            return Ok(0);
+        };
         let mut removed = 0;
         for dir in self.lib.temp_dirs()? {
-            removed += fsutil::sweep_orphan_temps(&dir, probe, min_age)?;
+            let allow_root = dir == self.lib.root();
+            removed += store.sweep_orphan_temps_in(&dir, allow_root, probe, min_age)?;
         }
         Ok(removed)
     }

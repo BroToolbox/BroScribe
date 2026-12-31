@@ -42,6 +42,10 @@ impl FileIdentity {
         ))
     }
 
+    pub fn to_journal(self) -> String {
+        format!("{:x}-{:x}", self.0, u128::from_le_bytes(self.1))
+    }
+
     pub fn from_file(file: &File) -> io::Result<Self> {
         native::stamp(file).map(Stamp::identity)
     }
