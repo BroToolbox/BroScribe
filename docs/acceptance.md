@@ -40,6 +40,29 @@ observed on a real system stays open here and *verify* in the design document.
 - [ ] With AT-SPI or XRes unavailable, a read-only field or an editor owned
   by another user, check that X11 offers manual paste for unprotected input.
 
+## Meeting-app speaker identification
+
+The [reader tests](../crates/broscribe-readers/src/rules/conformance.rs)
+map synthetic app controls through AX, AT-SPI or UI Automation for each
+supported rule on that platform. They replay the resulting journal against
+one 12-second remote turn. This checks the evidence and eligibility for
+automatic naming, suggestions and Off. It does not measure live accuracy.
+
+- [x] Zoom's banner and active tile identify the same person. Together
+  they contribute exactly 12 seconds.
+- [x] Webex's speaking marker and Discord's speaking class each give a
+  direct cue in their own scene. A muted participant with a speaking marker
+  contributes only presence, even with a stale Webex banner.
+- [x] Teams, Slack and each supported Meet browser show a single remote
+  participant without a speaking cue. Presence alone is eligible only
+  for a suggestion. All scenes exclude a configured self alias.
+- [ ] *Verify* each rule separately in a consenting test call. Record the
+  OS, app or browser version and locale. Check the names and intervals
+  with captions on and off, when two people talk at once and when the
+  active tile changes late. Check that conflicting cues leave the words
+  intact and an unsupported identity open for review. Test visual fallback
+  separately from accessibility. Keep call content out of the report.
+
 ## Local document context
 
 - [x] The [Privacy switches](../crates/broscribe-app/src/views/settings/privacy.rs)
