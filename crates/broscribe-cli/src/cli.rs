@@ -1939,7 +1939,10 @@ pub(crate) enum SettingsCmd {
         #[arg(long, requires = "recorded")]
         expect_providers: Option<String>,
     },
-    /// Report or set how meeting-app speaking indicators name speakers without captions.
+    /// Report or set how meeting-app activity helps identify speakers.
+    ///
+    /// In automatic mode, BroScribe checks speaking indicators against captions
+    /// when available. Presence alone can only suggest a name.
     SpeakerActivity { value: Option<UiSpeakerNamingArg> },
     /// Report or set in-memory visual/OCR fallback for meeting-app tiles.
     VisualFallback { value: Option<OnOff> },

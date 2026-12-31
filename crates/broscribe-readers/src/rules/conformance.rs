@@ -3,7 +3,8 @@
 //! every platform it claims ([`CLAIMS`]), is fed representative native
 //! fields through that platform's own mapper ([`Mapper::snapshot`]), then
 //! through the real extraction ([`RuleEngine`], [`ReaderRule::read_call`]):
-//! roster, captions and active speaker; missing, unreadable (incomplete) and
+//! roster, captions, active speaker and activity journal replay against
+//! synthetic speech; missing, unreadable (incomplete) and
 //! unlisted-locale scenes; call state with its identity, hidden windows and
 //! document scope; and every selector of the rule must match something the
 //! platform mapped.
@@ -16,7 +17,7 @@
 //! negatives, never observed labels.
 
 use crate::rules::{CallReading, ReaderRule, RuleEngine, builtin_rules, reader_for_app};
-use crate::{CaptionEvent, ReaderEvent, RosterMember};
+use crate::{ActivityMethod, ActivitySignal, CaptionEvent, ReaderEvent, RosterMember};
 use broscribe_platform::{AxNode, AxScopePolicy, AxTree};
 
 /// A platform whose reader maps native accessibility fields.
@@ -644,6 +645,7 @@ struct Matrix<'a> {
 impl Matrix<'_> {
     fn run(mut self) {
         self.content();
+        self.activity();
         self.call();
         self.coverage();
     }
@@ -682,6 +684,106 @@ impl Matrix<'_> {
         let mut ui = vec![roster, captions];
         ui.extend(spec.extra.iter().cloned());
         ui
+    }
+
+    /// Only accessibility cues here. No pixels, captions or known voices
+    /// can supply a missing name or turn a visible tile into a speaking one.
+    fn activity(&mut self) {
+        use ActivitySignal::{Active, Present, Speaking};
+        let spec = &self.spec;
+        match self.rule.id.as_str() {
+            "zoom" => self.check_activity(spec.extra.clone(), &[Speaking, Active]),
+            "webex" => {
+                // A tile alone, then a muted tile with a stale banner.
+                let tile = Element::group(vec![
+                    Element::text(SPEAKER),
+                    Element::group(Vec::new()).id("speaking-indicator"),
+                ])
+                .id("video-tile-1");
+                self.check_activity(vec![tile], &[Speaking]);
+                self.check_activity(self.spec.extra.clone(), &[Present]);
+            }
+            "discord" => {
+                let row = Element::group(vec![
+                    Element::text(SPEAKER),
+                    Element::group(Vec::new()).classes(&["speaking"]),
+                ]);
+                self.check_activity(vec![spec.roster.clone().with(vec![row])], &[Speaking]);
+                self.check_activity(self.spec.extra.clone(), &[Present]);
+            }
+            "slack" => {
+                let row = (spec.item)(1).with(vec![Element::text(SPEAKER)]);
+                self.check_activity(vec![spec.roster.clone().with(vec![row])], &[Present]);
+            }
+            _ => self.check_activity(spec.extra.clone(), &[Present]),
+        }
+    }
+
+    fn check_activity(&mut self, ui: Vec<Element>, signals: &[ActivitySignal]) {
+        use crate::activity::eligible_activity_mode;
+        use crate::alignment::Setup;
+        use broscribe_core::config::UiSpeakerNaming::{Auto, Off, Suggest};
+        use broscribe_core::schema::{Meeting, Segment, Source, Speaker, now};
+        use broscribe_core::{MeetingId, SpeakerId};
+
+        let scene = self.at(&format!("activity {signals:?}"));
+        let tree = self.snapshot(self.spec.shell.scene(ui));
+        assert!(!tree.truncated(), "{scene}");
+        let id = SpeakerId::new(1).unwrap();
+        let speaker = Speaker::new(id, "system");
+        let mut meeting = Meeting::new(MeetingId::random(), Source::Import, now());
+        meeting.duration_s = 20.;
+        meeting.segments = vec![Segment::new(1, "system", Some(id), 4., 16., "synthetic")];
+
+        // Checkpoints extend the same intervals. Neither they nor a
+        // simultaneous banner and tile can add seconds to the single turn.
+        let replay = |aliases| {
+            let mut reader = RuleEngine::new(self.rule.clone());
+            reader.set_self_aliases(aliases);
+            let mut events = Vec::new();
+            for second in (0..=20).step_by(2) {
+                events.extend(reader.read(&tree, f64::from(second)));
+            }
+            events.extend(reader.close_intervals());
+            let mut journal = Vec::new();
+            for event in events {
+                serde_json::to_writer(&mut journal, &event).unwrap();
+                journal.push(b'\n');
+            }
+            crate::evidence::align_activity(Some(&journal), &meeting, Setup::Headphones, &[])
+                .unwrap()
+                .namings
+        };
+        let names = replay(Vec::new());
+        let [name] = names.as_slice() else {
+            panic!("{scene}: expected one candidate, got {names:?}");
+        };
+        assert_eq!(name.name, SPEAKER, "{scene}");
+        assert_eq!(name.speaker_id, id, "{scene}");
+        assert_eq!(name.ranges, [[4., 16.]], "{scene}");
+        assert_eq!(name.overlap_s, 12., "{scene}");
+        let expected = signals
+            .iter()
+            .map(|&s| (s, [ActivityMethod::Accessibility].into()))
+            .collect();
+        assert_eq!(name.cues, expected, "{scene}");
+        let mode = if signals == [ActivitySignal::Present] {
+            Suggest
+        } else {
+            Auto
+        };
+        assert_eq!(
+            eligible_activity_mode(&speaker, name, Auto),
+            Some(mode),
+            "{scene}"
+        );
+        assert_eq!(
+            eligible_activity_mode(&speaker, name, Suggest),
+            Some(Suggest),
+            "{scene}"
+        );
+        assert_eq!(eligible_activity_mode(&speaker, name, Off), None, "{scene}");
+        assert!(replay(vec![SPEAKER.into()]).is_empty(), "{scene}: self");
     }
 
     fn content(&mut self) {
