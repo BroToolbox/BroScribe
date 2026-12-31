@@ -4311,13 +4311,14 @@ impl MeetingView {
         }
         self.full_reload_pending = false;
         self.translation.loaded();
-        if self.data.as_ref().is_some_and(|old| {
-            result.as_ref().ok().is_none_or(|new| {
-                old.meeting_dir != new.meeting_dir
-                    || old.meeting_json_version.is_none()
-                    || old.meeting_json_version != new.meeting_json_version
+        if self.passages.active()
+            && self.data.as_ref().is_some_and(|old| {
+                result.as_ref().ok().is_none_or(|new| {
+                    old.meeting_dir != new.meeting_dir
+                        || !broscribe_core::passages::same_inputs(&old.meeting, &new.meeting)
+                })
             })
-        }) {
+        {
             self.clear_passages(window, cx);
         }
         let data = match result {

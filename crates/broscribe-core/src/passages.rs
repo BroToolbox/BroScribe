@@ -99,9 +99,25 @@ fn revision(library_key: &str, m: &Meeting) -> Result<String> {
     sha256_json(&(
         VERSION,
         library_key,
+        publication::TranscriptRevision::capture(m)?,
+        recording_inputs(m),
+    ))
+    .map_err(|_| Error::Internal("cannot identify passage review inputs".into()))
+}
+
+/// Keep an open review across a background summary update without hashing
+/// the entire transcript on the UI thread.
+pub fn same_inputs(a: &Meeting, b: &Meeting) -> bool {
+    recording_inputs(a) == recording_inputs(b)
+        && a.speaker_namespace == b.speaker_namespace
+        && a.speakers == b.speakers
+        && publication::same_transcript_inputs(a, b)
+}
+
+fn recording_inputs(m: &Meeting) -> impl Serialize + PartialEq + '_ {
+    (
         &m.id,
         m.created_at,
-        publication::TranscriptRevision::capture(m)?,
         &m.recording,
         m.duration_s,
         &m.tracks,
@@ -109,6 +125,5 @@ fn revision(library_key: &str, m: &Meeting) -> Result<String> {
         &m.processing.missing_audio_gaps,
         m.processing.status,
         &m.models.vad,
-    ))
-    .map_err(|_| Error::Internal("cannot identify passage review inputs".into()))
+    )
 }

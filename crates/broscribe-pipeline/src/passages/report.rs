@@ -41,7 +41,9 @@ pub fn review_passages(
                 .speaker
                 .map(|s| ops::effective_speaker(meeting, s))
         };
-        matches!((speaker(a), speaker(b)), (Some(a), Some(b)) if a != b)
+        // A line-only correction can split an otherwise unnamed voice.
+        matches!((speaker(a), speaker(b)), (Some(x), Some(y))
+            if x != y || attribution[a].person_id != attribution[b].person_id)
     };
     let mut candidates = Vec::new();
     for (track, mut indices) in tracks {
@@ -176,10 +178,9 @@ pub fn review_passages(
 fn select_passages(
     mut report: PassageReport,
     meeting: &Meeting,
-    mut candidates: Vec<Passage>,
+    candidates: Vec<Passage>,
 ) -> PassageReport {
     // Give each signal a chance before a frequent one fills all five slots.
-    candidates.sort_by(|a, b| a.start.total_cmp(&b.start));
     let mut groups = BTreeMap::<_, Vec<Passage>>::new();
     for passage in candidates {
         let reason = passage.reason;
@@ -191,19 +192,28 @@ fn select_passages(
             .or_default() += 1;
         groups.entry(reason).or_default().push(passage);
     }
-    // Two neighboring suggestions can play almost the same clip. Prefer a
-    // fresh listening position within each reason when one is available.
+    // Start with a long signal, then spread the five listens across the
+    // meeting. Measure from the nearest selected interval, not its start.
     while !groups.is_empty() && report.passages.len() < 5 {
         for group in groups.values_mut() {
+            let distance = |p: &Passage| {
+                report
+                    .passages
+                    .iter()
+                    .map(|q| (q.start - p.end).max(p.start - q.end).max(0.))
+                    .fold(f64::INFINITY, f64::min)
+            };
             let next = group
                 .iter()
-                .position(|p| {
-                    report
-                        .passages
-                        .iter()
-                        .all(|other| p.end + 2. <= other.start || other.end + 2. <= p.start)
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    distance(a)
+                        .total_cmp(&distance(b))
+                        .then_with(|| (a.end - a.start).total_cmp(&(b.end - b.start)))
+                        .then_with(|| b.start.total_cmp(&a.start))
                 })
-                .unwrap_or(0);
+                .expect("nonempty reason group")
+                .0;
             report.passages.push(group.remove(next));
             if report.passages.len() == 5 {
                 break;
@@ -348,6 +358,19 @@ mod tests {
             .push(SpeakerGroup::new(a, [b], GroupOrigin::User));
         assert!(!report.matches(&m));
         assert_eq!(review(&m, &[]).passages.len(), 1);
+        m.utterance_people.push(schema::UtterancePerson {
+            track: "remote".into(),
+            start: 4.,
+            end: 4.3,
+            text_sha256: schema::sha256_hex(b"No"),
+            person_id: broscribe_core::PersonId::random(),
+            at: schema::now(),
+            live_decision: None,
+        });
+        assert_eq!(
+            review(&m, &[]).passages[1].reason,
+            PassageReason::ShortReply
+        );
     }
 
     #[test]
@@ -356,11 +379,12 @@ mod tests {
         let mut line = Segment::new(0, "remote", None, 0., 10., "No, no.");
         line.speech_overlap = (0..8).map(|i| [i as f64, i as f64 + 0.5]).collect();
         m.segments.push(line);
-        let report = review(&m, &[[9.8, 10.1], [13., 13.12]]);
+        let report = review(&m, &[[9.8, 10.1], [23., 23.12]]);
         assert_eq!(report.counts["remote"][&PassageReason::Overlap], 8);
         assert_eq!(report.counts["remote"][&PassageReason::PossibleOmission], 1);
         assert_eq!(report.passages.len(), 5);
-        assert_eq!(report.passages[2].start, 3.);
-        assert_eq!(report.passages.last().unwrap().start, 13.);
+        assert_eq!(report.passages[0].start, 0.);
+        assert_eq!(report.passages[3].start, 7.);
+        assert_eq!(report.passages.last().unwrap().start, 23.);
     }
 }
