@@ -29,7 +29,7 @@ use crate::ax::{
     set_timeout,
 };
 
-use super::IsSecureEventInputEnabled;
+use super::event_input_secure;
 
 const TRANSIENT: &str = "org.nspasteboard.TransientType";
 const CONCEALED: &str = "org.nspasteboard.ConcealedType";
@@ -80,11 +80,6 @@ fn on_main<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     let mut result = None;
     DispatchQueue::main().exec_sync(|| result = Some(f()));
     result.expect("main queue call completed")
-}
-
-fn event_input_secure() -> bool {
-    // SAFETY: the no-argument Carbon query only reads session state.
-    unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
 const AX_TIMEOUT: f32 = 0.05;

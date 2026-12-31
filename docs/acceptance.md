@@ -162,6 +162,17 @@ observed on a real system stays open here and *verify* in the design document.
   attached. GPUI tests decline a failed attachment and cancel on a
   focus change during attachment. The observer remains attached
   during preview and is released on expiry even with a stale selection.
+- [x] An isolated AppKit window reported a secure role, secure subrole
+  or protected parent without changing the focused button. All three
+  blocked initial selection and ended existing selections. Pausing just
+  after either sample did not hide protection on the button or its parent.
+  An ordinary button with an absent subrole passed. A changed parent,
+  even in the same window, ended the selection. A chain exceeding the
+  16-control bound was declined.
+- [ ] *Verify* real secure fields, Secure Event Input transitions and
+  protected content away from the focused control. Include a password
+  manager overlay and controls outside the selected area. Confirm that
+  no values or pixels are read before the independent area check.
 - [ ] *Verify* real app and display changes while the worker is busy.
   Switch apps and back, then change the display configuration and
   restore it between checks. Try a click that activates the app and
