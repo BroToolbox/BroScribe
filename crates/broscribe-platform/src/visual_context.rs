@@ -504,6 +504,7 @@ impl Request {
 struct Job {
     request: Request,
     work: Work,
+    done: Option<futures::channel::oneshot::Sender<()>>,
 }
 
 enum Work {
@@ -549,6 +550,7 @@ pub enum Preview<'a> {
 /// this worker. Neither submitting, checking nor dropping waits for it.
 pub struct ContextReader {
     active: Option<Grant>,
+    update: Option<(futures::channel::oneshot::Receiver<()>, Instant)>,
     // The worker owns the slot. Its exit disconnects even a queued reply.
     next: Weak<Mutex<Option<Job>>>,
     wake: mpsc::SyncSender<()>,
@@ -570,7 +572,12 @@ impl ContextReader {
             .spawn(move || {
                 for () in incoming {
                     // Release the slot before even the first native probe.
-                    let Some(Job { request, work }) = queue.lock().unwrap().take() else {
+                    let Some(Job {
+                        request,
+                        work,
+                        done,
+                    }) = queue.lock().unwrap().take()
+                    else {
                         continue;
                     };
                     match work {
@@ -584,10 +591,16 @@ impl ContextReader {
                             }
                         }
                     }
+                    // Wake only after the reply was sent or disconnected.
+                    // Neither the notification nor a timeout authorizes use.
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
                 }
             })?;
         Ok(Self {
             active: None,
+            update: None,
             next,
             wake,
         })
@@ -618,7 +631,7 @@ impl ContextReader {
     }
 
     fn submit(
-        &self,
+        &mut self,
         scope: &Scope,
         generation: &Arc<()>,
         probe: &Arc<DocumentProbe>,
@@ -630,7 +643,7 @@ impl ContextReader {
     }
 
     fn enqueue(
-        &self,
+        &mut self,
         scope: &Scope,
         generation: &Arc<()>,
         probe: &Arc<DocumentProbe>,
@@ -643,7 +656,16 @@ impl ContextReader {
             grant: Arc::downgrade(generation),
             deadline,
         };
-        *self.next.upgrade()?.lock().unwrap() = Some(Job { request, work });
+        let done = (scope.purpose == Purpose::Dictation).then(|| {
+            let (done, ready) = futures::channel::oneshot::channel();
+            self.update = Some((ready, deadline));
+            done
+        });
+        *self.next.upgrade()?.lock().unwrap() = Some(Job {
+            request,
+            work,
+            done,
+        });
         // A full channel already has a wake for the latest selection.
         if let Err(mpsc::TrySendError::Disconnected(())) = self.wake.try_send(()) {
             return None;
@@ -654,9 +676,20 @@ impl ContextReader {
     /// Also used for pause and loss of authority. Resuming requires start.
     pub fn revoke(&mut self) {
         self.active = None;
+        self.update = None;
         if let Some(queue) = self.next.upgrade() {
             queue.lock().unwrap().take();
         }
+    }
+
+    /// After a pending dictation preview, request one redraw on completion,
+    /// disconnection or the original deadline, whichever comes first.
+    /// A redraw must supply fresh evidence and call preview again.
+    pub fn take_dictation_update(
+        &mut self,
+    ) -> Option<(futures::channel::oneshot::Receiver<()>, Duration)> {
+        let (ready, deadline) = self.update.take()?;
+        Some((ready, deadline.saturating_duration_since(Instant::now())))
     }
 
     fn take_authorized(&mut self, live: Live<'_>) -> Option<Grant> {
@@ -693,7 +726,7 @@ impl ContextReader {
         true
     }
 
-    fn advance(&self, mut grant: Grant) -> Option<Grant> {
+    fn advance(&mut self, mut grant: Grant) -> Option<Grant> {
         let (text, first_shown, deadline) = match grant.read {
             Read::Pending(ref result, deadline) => match result.try_recv() {
                 Ok(Some(text)) if Instant::now() < deadline => (text, None, deadline),
@@ -711,6 +744,7 @@ impl ContextReader {
                 }
                 grant.read = match result {
                     Ok(at) if now.duration_since(at) < MAX_HANDOFF => {
+                        self.update = None;
                         Read::Complete(p.text, p.first_shown.unwrap_or(now))
                     }
                     Err(mpsc::TryRecvError::Empty) => Read::Checking(p),

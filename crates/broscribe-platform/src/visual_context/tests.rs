@@ -558,7 +558,24 @@ fn showing_a_dictation_preview_again_checks_for_missed_edits_without_another_rea
     })
     .unwrap();
     assert!(reader.start(&scope, live(&scope), probe(&scope)));
-    expect_preview(&mut reader, &scope, Some((Accessibility, "GPUI")));
+    // Both acquisition and verification must wake the panel on their
+    // own. Neither notification is an approval to display anything.
+    let wait = |reader: &mut ContextReader| {
+        let (mut ready, remaining) = reader.take_dictation_update().unwrap();
+        assert!(reader.take_dictation_update().is_none());
+        let end = Instant::now() + remaining;
+        while ready.try_recv().unwrap().is_none() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait(&mut reader);
+    assert!(matches!(reader.preview(live(&scope)), Preview::Pending));
+    wait(&mut reader);
+    assert!(
+        matches!(reader.preview(live(&scope)), Preview::Terms(Accessibility, [term]) if term == "GPUI")
+    );
+    assert!(reader.take_dictation_update().is_none());
     expect_preview(&mut reader, &scope, Some((Accessibility, "GPUI")));
     valid.store(false, Ordering::SeqCst);
     expect_preview(&mut reader, &scope, None);
@@ -858,6 +875,7 @@ fn denying_host_evidence_invalidates_the_worker_before_discarding_its_job() {
         let (wake, _pending) = mpsc::sync_channel(1);
         let mut reader = ContextReader {
             active: None,
+            update: None,
             next: Arc::downgrade(&queue),
             wake,
         };

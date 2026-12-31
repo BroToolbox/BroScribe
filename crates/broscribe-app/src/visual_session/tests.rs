@@ -174,6 +174,13 @@ fn live(scope: &Scope) -> Live<'_> {
 }
 
 fn controls(cx: &mut TestAppContext) -> (Entity<VisualSession>, &mut VisualTestContext) {
+    controls_with_text(cx, "Use BroScribe with the API. BroScribe")
+}
+
+fn controls_with_text<'a>(
+    cx: &'a mut TestAppContext,
+    text: &'static str,
+) -> (Entity<VisualSession>, &'a mut VisualTestContext) {
     let reader = ContextReader::new(FakeLocalTextReader {
         inspect: |request: &Request, _: Method| {
             Some(Observation {
@@ -184,11 +191,11 @@ fn controls(cx: &mut TestAppContext) -> (Entity<VisualSession>, &mut VisualTestC
                 protected: false,
             })
         },
-        read: |request: &Request, _: Method| {
+        read: move |request: &Request, _: Method| {
             Some(
                 match request.scope().purpose {
                     Purpose::Meeting => "Example text",
-                    Purpose::Dictation => "Use BroScribe with the API. BroScribe",
+                    Purpose::Dictation => text,
                 }
                 .into(),
             )
@@ -380,63 +387,112 @@ fn keyboard_consent_pause_and_revoke_show_the_exact_selection(cx: &mut TestAppCo
     assert_inactive(&view, live(scope), visual);
 }
 
+struct EditorHost {
+    scope: Scope,
+    focused: Cell<bool>,
+}
+
+impl DictationHost for EditorHost {
+    fn live(&self, _: &Window, _: &App) -> Option<Live<'_>> {
+        self.focused.get().then(|| live(&self.scope))
+    }
+}
+
 #[gpui::test]
-fn dictation_returns_only_terms_and_pause_consumes_no_second_read(cx: &mut TestAppContext) {
-    let (view, visual) = controls(cx);
-    let editor = crate::test_support::fake_target();
-    let choose = |owner: &CaptureOwner| {
-        VisualPicker::new(
-            owner.handle().for_editor(&editor).unwrap(),
-            binding(owner, &owner.lifetime),
-            ENABLED.clone(),
-            || true,
-        )
-        .filter_windows(vec![candidate("org.example.notes", editor.pid, 7)])
-        .select(
-            0,
-            Target {
-                app_id: "org.example.notes".into(),
-                pid: editor.pid,
-                window_id: 7,
-                editor: editor.control.clone(),
-                region: None,
-                ..target()
-            },
-            Area::WholeWindow,
-            false,
-        )
-        .unwrap()
-    };
-    for _ in 0..2 {
-        let owner = capture(&view, Purpose::Dictation, visual);
-        let selection = choose(&owner);
-        let waiting = choose(&owner);
-        let scope = selection.scope();
-        offer(&view, &selection, visual);
-        assert_inactive(&view, live(scope), visual);
-        dialog_gate::click(visual, "visual-change", Role::Button);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !visual.update(|window, cx| {
-            view.update(cx, |this, cx| match this.poll(live(scope), window, cx) {
-                Preview::Pending => false,
-                Preview::Terms(Method::Accessibility, terms) => {
-                    assert_eq!(terms, ["BroScribe", "API"]);
-                    true
+fn dictation_displays_only_terms_until_revoked_or_focus_changes(cx: &mut TestAppContext) {
+    // The local reader wakes the panel from a real worker thread.
+    cx.executor().allow_parking();
+    for (input, expected) in [
+        (
+            "Use BroScribe with the API. BroScribe",
+            "Terms from the selection · BroScribe · API",
+        ),
+        ("Backup codes ABCXYZ", "No terms to preview."),
+    ] {
+        let (view, visual) = controls_with_text(cx, input);
+        let editor = crate::test_support::fake_target();
+        let choose = |owner: &CaptureOwner| {
+            VisualPicker::new(
+                owner.handle().for_editor(&editor).unwrap(),
+                binding(owner, &owner.lifetime),
+                ENABLED.clone(),
+                || true,
+            )
+            .filter_windows(vec![candidate("org.example.notes", editor.pid, 7)])
+            .select(
+                0,
+                Target {
+                    app_id: "org.example.notes".into(),
+                    pid: editor.pid,
+                    window_id: 7,
+                    editor: editor.control.clone(),
+                    region: None,
+                    ..target()
+                },
+                Area::WholeWindow,
+                false,
+            )
+            .unwrap()
+        };
+        for lose_focus in [true, false] {
+            let owner = capture(&view, Purpose::Dictation, visual);
+            let selection = choose(&owner);
+            let waiting = choose(&owner);
+            let scope = selection.scope();
+            let host = Rc::new(EditorHost {
+                scope: scope.clone(),
+                focused: Cell::new(true),
+            });
+            visual.update(|window, cx| {
+                assert!(view.update(cx, |this, cx| this.offer_dictation(
+                    &selection,
+                    host.clone(),
+                    window,
+                    cx
+                )));
+            });
+            // Reading the last frame must not draw another one. Each new
+            // render deliberately hides the terms until rechecked.
+            let labels = |visual: &mut VisualTestContext| {
+                visual.update(|window, _| window.debug_a11y_tree_json().unwrap())
+            };
+            visual.update(|window, cx| {
+                window.activate_a11y_for_tests();
+                window.draw(cx).clear(cx);
+            });
+            assert!(!labels(visual).contains(expected));
+            assert!(scope.can_start());
+            dialog_gate::click(visual, "visual-change", Role::Button);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                visual.run_until_parked();
+                let shown = labels(visual);
+                assert!(!shown.contains(input) && !shown.contains("ABCXYZ"));
+                if shown.contains(expected) {
+                    assert!(shown.contains("Revoke access"));
+                    assert!(!shown.contains("Pause access"));
+                    break;
                 }
-                _ => panic!("missing dictation terms"),
-            })
-        }) {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
+                assert!(Instant::now() < deadline, "missing term preview");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if lose_focus {
+                host.focused.set(false);
+                view.update(visual, |_, cx| cx.notify());
+            } else {
+                dialog_gate::click(visual, "visual-stop", Role::Button);
+            }
+            dialog_gate::draw(visual);
+            assert!(!labels(visual).contains(expected));
+            assert!(view.read_with(visual, |v, _| v.panel.is_none() && v.redraw.is_none()));
+            assert_inactive(&view, live(scope), visual);
+            assert!(owner.handle().for_editor(&editor).is_none());
+            visual.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    assert!(!this.offer(&waiting, live(waiting.scope()), window, cx));
+                })
+            });
         }
-        dialog_gate::click(visual, "visual-change", Role::Button);
-        assert_inactive(&view, live(scope), visual);
-        assert!(owner.handle().for_editor(&editor).is_none());
-        visual.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                assert!(!this.offer(&waiting, live(waiting.scope()), window, cx));
-            })
-        });
     }
 }
 
