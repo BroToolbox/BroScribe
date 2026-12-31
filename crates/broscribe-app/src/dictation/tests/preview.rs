@@ -1,0 +1,238 @@
+use super::*;
+use crate::test_support::fake_target;
+use crate::ui::kit::{self, dialog_gate, focus_harness};
+use crate::visual_session::{DictationSurface, VisualSession};
+use broscribe_platform::{
+    WindowInspector,
+    fakes::{FakeDesktopInterruptions, FakeLocalTextReader},
+    visual_context::{
+        ContextReader, DesktopSubscription, DocumentArea, DocumentInspection, Method, Observation,
+        Purpose, Request, Target, WindowCandidate,
+    },
+};
+use gpui::{Role, VisualTestContext};
+use std::cell::Cell;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+struct Notes;
+impl DesktopSubscription for Notes {}
+
+impl WindowInspector for Notes {
+    fn windows(&self) -> broscribe_platform::Result<Vec<broscribe_platform::WindowInfo>> {
+        panic!("no titles")
+    }
+
+    fn document_windows(&self) -> broscribe_platform::Result<Vec<WindowCandidate>> {
+        Ok([7, 8]
+            .map(|window_id| WindowCandidate {
+                pid: fake_target().pid,
+                app_id: "org.example.notes".into(),
+                window_id,
+            })
+            .into())
+    }
+
+    fn document_inspector(
+        &self,
+        purpose: Purpose,
+        row: &WindowCandidate,
+        _: Arc<dyn Fn() + Send + Sync>,
+        _: &dyn Fn() -> bool,
+    ) -> Option<DocumentInspection> {
+        assert!(purpose == Purpose::Dictation && row.window_id == 7);
+        Some(DocumentInspection {
+            inspect: Box::new(|row, _| {
+                Some(Target {
+                    app_id: row.app_id.clone(),
+                    pid: row.pid,
+                    window_id: row.window_id,
+                    editor: fake_target().control,
+                    incarnation: 2,
+                    width: 800,
+                    height: 600,
+                    region: None,
+                })
+            }),
+            attach: Box::new(|| Some(Box::new(Notes))),
+        })
+    }
+
+    fn document_area_clear(&self, _: &WindowCandidate, _: DocumentArea) -> bool {
+        true
+    }
+}
+
+fn labels(visual: &mut VisualTestContext) -> String {
+    visual.update(|window, _| window.debug_a11y_tree_json().unwrap())
+}
+
+fn review(visual: &mut VisualTestContext) {
+    assert!(kit::tab_to(visual, "Window 7 · org.example.notes"));
+    assert!(!labels(visual).contains("Window 8"));
+    focus_harness::press(visual, "enter");
+    dialog_gate::draw(visual);
+    assert!(kit::tab_to(visual, "Custom area"));
+    assert!(!labels(visual).contains("Use local image recognition"));
+    visual.simulate_keystrokes("right");
+    dialog_gate::click(visual, "visual-review", Role::Button);
+    assert!(labels(visual).contains("org.example.notes · Window 7 · Entire window"));
+    assert!(labels(visual).contains("Allow access"));
+}
+
+#[gpui::test]
+fn dictation_preview_reads_once_after_shortcut_selection_and_consent(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let active = Arc::new(Mutex::new(None));
+    let desktop = FakeDesktopInterruptions::default();
+    let (state, fakes) = visual_setup(cx, dir.path(), active.clone(), desktop.clone());
+    fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Allowed;
+    assert!(fakes.monitor.emit(HotkeyAction::Toggle));
+    cx.run_until_parked();
+    let id = started(&fakes, cx);
+    *active.lock().unwrap() = Some(id.clone());
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Level {
+            dictation_id: id,
+            level: 0.8,
+            input: Some(broscribe_ipc::dictation::DictationInput {
+                mic_fallback: false,
+                channel_fallback: false,
+                first_signal_age_ms: Some(0),
+            }),
+        }),
+        cx,
+    );
+    let count = Arc::new(AtomicUsize::new(0));
+    let reads = count.clone();
+    let reader = ContextReader::new(FakeLocalTextReader {
+        inspect: |request: &Request, _: Method| {
+            Some(Observation {
+                target: request.scope().target.clone(),
+                unobscured: true,
+                permitted: true,
+                isolated: true,
+                protected: false,
+            })
+        },
+        read: move |request: &Request, method: Method| {
+            assert!(method == Method::Accessibility && !request.scope().allow_local_ocr);
+            reads.fetch_add(1, Ordering::SeqCst);
+            Some("Use BroScribe with the API".into())
+        },
+    })
+    .unwrap();
+    let (view, visual) = focus_harness::root_window(cx, 540., 500., |window, cx| {
+        cx.new(|cx| VisualSession::new(reader, window, cx))
+    });
+    visual.update(|window, _| window.activate_a11y_for_tests());
+    let surface = Rc::new(Cell::new(DictationSurface::Editor));
+    let open = |visual: &mut VisualTestContext| {
+        let surface = surface.clone();
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.choose_dictation(
+                    &state,
+                    Box::new(Notes),
+                    move |_, _, _| surface.get(),
+                    window,
+                    cx,
+                )
+            });
+        });
+        visual.run_until_parked();
+        dialog_gate::draw(visual);
+    };
+
+    // A denied replacement also invalidates a picker in another view.
+    let prior = state.update(visual, |s, cx| s.visual_picker(Purpose::Dictation, cx));
+    visual.run_until_parked();
+    let prior = futures::FutureExt::now_or_never(prior).unwrap().unwrap();
+    assert!(prior.active());
+    fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Denied;
+    open(visual);
+    assert!(!prior.active());
+    focus_harness::press(visual, "escape");
+    fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Allowed;
+
+    // Cancel even before desktop monitoring is armed.
+    let mut waiting = desktop.defer_next();
+    open(visual);
+    let ready = waiting.try_recv().unwrap().unwrap();
+    assert!(!fakes.monitor.emit(HotkeyAction::Cancel));
+    focus_harness::press(visual, "escape");
+    let _ = ready.send(());
+    visual.run_until_parked();
+    dialog_gate::draw(visual);
+    assert!(!labels(visual).contains("Window 7"));
+    assert_eq!(
+        fakes.monitor.calls().last(),
+        Some(&HotkeyCall::CancelActive(true))
+    );
+
+    open(visual);
+    review(visual);
+    assert!(!fakes.monitor.emit(HotkeyAction::Cancel));
+    dialog_gate::click(visual, "visual-stop", Role::Button);
+    assert!(!labels(visual).contains("Allow access"));
+    open(visual);
+    review(visual);
+    // A visible editor alone is insufficient even when Allow was clicked.
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    assert!(!labels(visual).contains("Revoke access"));
+    open(visual);
+    review(visual);
+    surface.set(DictationSurface::Unavailable);
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    assert!(!labels(visual).contains("Revoke access"));
+    surface.set(DictationSurface::Editor);
+    open(visual);
+    review(visual);
+    surface.set(DictationSurface::EditorWithIndicator);
+    fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Denied;
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    assert!(!labels(visual).contains("Revoke access"));
+    fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Allowed;
+
+    open(visual);
+    review(visual);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        visual.run_until_parked();
+        let frame = labels(visual);
+        assert!(!frame.contains("Use BroScribe"));
+        if frame.contains("Terms from the selection · BroScribe · API") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing spelling preview");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!fakes.monitor.emit(HotkeyAction::Cancel));
+    // The controller sees permission disappear and return before the next
+    // frame. The original shortcut must not regain access.
+    fakes.controller.update(visual, |ctl, cx| {
+        for permission in [PermissionState::Denied, PermissionState::Allowed] {
+            fakes.privacy.permissions.lock().unwrap().accessibility = permission;
+            ctl.refresh_permissions(cx);
+        }
+        assert!(!ctl.visual_access());
+    });
+    visual.run_until_parked();
+    dialog_gate::draw(visual);
+    assert!(!labels(visual).contains("Terms from the selection"));
+    assert!(!labels(visual).contains("Revoke access"));
+    open(visual);
+    assert!(!labels(visual).contains("Window 7"));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(phase(&fakes, visual), Some(Phase::Listening));
+    focus_harness::press(visual, "escape");
+    assert!(fakes.monitor.emit(HotkeyAction::Cancel));
+    visual.run_until_parked();
+    assert_eq!(phase(&fakes, visual), None);
+}

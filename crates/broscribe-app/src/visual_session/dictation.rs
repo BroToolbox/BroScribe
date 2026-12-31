@@ -1,0 +1,128 @@
+//! One explicit request from a listening shortcut through Review and Allow.
+//! The recording path never creates this view or waits for its checks.
+
+use super::{
+    ChooserEvent, DictationHost, Live, Purpose, Scope, VisualChooser, VisualContextRequests,
+    VisualSession,
+};
+use crate::state::AppState;
+use broscribe_platform::WindowInspector;
+use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity, Window};
+use std::rc::Rc;
+
+/// Fresh evidence independent of the picker and its saved coordinates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DictationSurface {
+    Unavailable,
+    Editor,
+    EditorWithIndicator,
+}
+
+fn permitted(state: &AppState, cx: &App) -> bool {
+    state.data_dir_watched()
+        && state.settings_library_mismatch().is_none()
+        && state.config().visual_context.dictation
+        && state
+            .dictation()
+            .is_some_and(|controller| controller.read(cx).visual_access())
+}
+
+struct Editor<F> {
+    state: WeakEntity<AppState>,
+    _escape: Option<Entity<()>>,
+    scope: Scope,
+    requests: VisualContextRequests,
+    observe: Rc<F>,
+}
+
+impl<F: Fn(&Scope, &Window, &App) -> DictationSurface> DictationHost for Editor<F> {
+    fn live(&self, window: &Window, cx: &App) -> Option<Live<'_>> {
+        let state = self.state.upgrade()?;
+        let state = state.read(cx);
+        if !self.scope.session.active()
+            || self.scope.allow_local_ocr
+            || !permitted(state, cx)
+            || self.requests != state.config().visual_context
+        {
+            return None;
+        }
+        let indicator = match (self.observe)(&self.scope, window, cx) {
+            DictationSurface::Unavailable => return None,
+            DictationSurface::Editor => None,
+            DictationSurface::EditorWithIndicator => Some(&self.scope),
+        };
+        Some(Live {
+            current: Some(&self.scope),
+            indicator,
+            requests: &self.requests,
+            accessibility_permission: true,
+            local_ocr_permission: false,
+            excluded: false,
+            paused: false,
+        })
+    }
+}
+
+impl VisualSession {
+    /// Call only from an explicit user action in this view's window.
+    /// Supply a nonblocking, independent observation of the original editor,
+    /// crop and control visibility. Report uncertainty as Unavailable and
+    /// revoke on loss between draws or when removing the view.
+    pub fn choose_dictation(
+        &mut self,
+        state: &Entity<AppState>,
+        inspector: Box<dyn WindowInspector>,
+        observe: impl Fn(&Scope, &Window, &App) -> DictationSurface + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.window_handle().window_id() != self.owner {
+            return;
+        }
+        self.revoke(window, cx);
+        if !window.is_window_active() || !window.is_visible() {
+            return;
+        }
+        // Pin the capture now, before the first await. A later shortcut
+        // cannot inherit this click, even in the same editor.
+        let mut escape = state
+            .read(cx)
+            .dictation()
+            .cloned()
+            .and_then(|ctl| ctl.update(cx, |ctl, cx| ctl.visual_prompt(cx)));
+        let picker = state.update(cx, |state, cx| {
+            if permitted(state, cx) {
+                state.visual_picker(Purpose::Dictation, cx)
+            } else {
+                state.visual_policy.revoke();
+                Task::ready(None)
+            }
+        });
+        let chooser = cx.new(|cx| VisualChooser::dictation(picker, inspector, window, cx));
+        let state = state.downgrade();
+        let observe = Rc::new(observe);
+        let events = cx.subscribe_in(&chooser, window, move |this, source, event, window, cx| {
+            if !this
+                .chooser
+                .as_ref()
+                .is_some_and(|(active, _)| active == source)
+            {
+                return;
+            }
+            this.chooser = None;
+            cx.notify();
+            if let ChooserEvent::Review(selection) = event {
+                let host = Editor {
+                    state: state.clone(),
+                    _escape: escape.take(),
+                    scope: selection.scope().clone(),
+                    requests: selection.picker.requests.clone(),
+                    observe: observe.clone(),
+                };
+                this.offer_dictation(selection, Rc::new(host), window, cx);
+            }
+        });
+        self.chooser = Some((chooser, events));
+        cx.notify();
+    }
+}

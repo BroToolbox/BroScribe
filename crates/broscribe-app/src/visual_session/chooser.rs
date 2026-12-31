@@ -35,7 +35,7 @@ enum Step {
 
 pub struct VisualChooser {
     owner: WindowId,
-    session: SessionId,
+    session: Option<SessionId>,
     purpose: Purpose,
     opener: Option<WeakFocusHandle>,
     root: FocusHandle,
@@ -54,9 +54,45 @@ impl VisualChooser {
     /// Review and subsequent read attempts. Use the same platform source
     /// that listed the windows.
     pub fn new(list: WindowList, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut chooser = Self::empty(list.picker.purpose, window, cx);
+        chooser.present(list, window, cx);
+        chooser
+    }
+
+    /// Keep Cancel and Escape available while the agent, settings and
+    /// window list are checked. Dropping this chooser cancels the handoff.
+    pub(super) fn dictation(
+        picker: Task<Option<super::VisualPicker>>,
+        inspector: Box<dyn broscribe_platform::WindowInspector>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut chooser = Self::empty(Purpose::Dictation, window, cx);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let list = async {
+                let picker = picker.await?;
+                let work = cx.update(|_, cx| picker.windows(inspector, cx)).ok()?;
+                work.await.ok()
+            }
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if matches!(this.step, Step::Checking { .. }) {
+                    this.step = Step::Failed;
+                    if let Some(list) = list {
+                        this.present(list, window, cx);
+                    }
+                    cx.notify();
+                }
+            });
+        });
+        chooser.step = Step::Checking { _task: task };
+        chooser
+    }
+
+    fn empty(purpose: Purpose, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let owner = window.window_handle().window_id();
         let weak = cx.weak_entity();
-        let mut subscriptions = vec![
+        let subscriptions = vec![
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.cancel(window, cx);
@@ -73,36 +109,37 @@ impl VisualChooser {
                 }
             }),
         ];
-        let session = list.picker.session.clone();
-        let purpose = list.picker.purpose;
         let opener = window.focused(cx).map(|handle| handle.downgrade());
         let safe = cx.focus_handle().tab_stop(true);
-        let available = window.is_window_active() && window.is_visible();
-        let step = if let [Some(capture), Some(policy)] =
-            list.picker.ends.each_ref().map(gpui::WeakEntity::upgrade)
-            && session.active()
-            && available
-        {
-            subscriptions.extend([capture, policy].map(|end| {
-                cx.observe_release_in(&end, window, |this, _, window, cx| this.cancel(window, cx))
-            }));
-            Step::Windows(Box::new(list))
-        } else {
-            Step::Failed
-        };
-        if available {
+        if window.is_window_active() && window.is_visible() {
             safe.focus(window, cx);
         }
         Self {
             owner,
-            session,
+            session: None,
             purpose,
             opener,
             root: cx.focus_handle(),
             safe,
-            step,
+            step: Step::Failed,
             lease: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn present(&mut self, list: WindowList, window: &Window, cx: &mut Context<Self>) {
+        if let [Some(capture), Some(policy)] =
+            list.picker.ends.each_ref().map(gpui::WeakEntity::upgrade)
+            && list.picker.active()
+            && self.purpose == list.picker.purpose
+            && window.is_window_active()
+            && window.is_visible()
+        {
+            self._subscriptions.extend([capture, policy].map(|end| {
+                cx.observe_release_in(&end, window, |this, _, window, cx| this.cancel(window, cx))
+            }));
+            self.session = Some(list.picker.session.clone());
+            self.step = Step::Windows(Box::new(list));
         }
     }
 
@@ -111,7 +148,7 @@ impl VisualChooser {
             && window.is_window_active()
             && window.is_visible()
             && self.root.is_rendered(window)
-            && self.session.active()
+            && self.session.as_ref().is_some_and(SessionId::active)
     }
 
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -383,18 +420,20 @@ impl Form {
                 .text_role(TextRole::Caption),
             );
         }
-        body.child(single_press(
-            kit::Checkbox::new("visual-ocr")
-                .label(t(Key::VisualUseOcr))
-                .checked(self.ocr)
-                .on_change(cx.listener(|this, checked, _, cx| {
-                    if let Step::Edit(form) = &mut this.step {
-                        form.ocr = *checked;
-                        cx.notify();
-                    }
-                })),
-        ))
-        .child(
+        if self.bound.picker.purpose == Purpose::Meeting {
+            body = body.child(single_press(
+                kit::Checkbox::new("visual-ocr")
+                    .label(t(Key::VisualUseOcr))
+                    .checked(self.ocr)
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        if let Step::Edit(form) = &mut this.step {
+                            form.ocr = *checked;
+                            cx.notify();
+                        }
+                    })),
+            ));
+        }
+        body.child(
             text_line(
                 "visual-route",
                 Role::Label,

@@ -3,6 +3,8 @@
 
 mod chooser;
 pub use chooser::{ChooserEvent, VisualChooser};
+mod dictation;
+pub use dictation::DictationSurface;
 mod picker;
 pub use picker::{Area, VisualSelection, WindowList};
 mod policy;
@@ -240,6 +242,7 @@ pub trait DictationHost {
 pub struct VisualSession {
     reader: ContextReader,
     owner: WindowId,
+    chooser: Option<(Entity<VisualChooser>, Subscription)>,
     panel: Option<Panel>,
     ends: Option<([Subscription; 2], Rc<Subscription>)>,
     started: bool,
@@ -259,6 +262,7 @@ impl VisualSession {
         Self {
             reader,
             owner,
+            chooser: None,
             panel: None,
             ends: None,
             started: false,
@@ -387,6 +391,10 @@ impl VisualSession {
     }
 
     pub fn revoke(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((chooser, _)) = self.chooser.take() {
+            chooser.update(cx, |chooser, cx| chooser.cancel(window, cx));
+            cx.notify();
+        }
         if let Some(panel) = &self.panel
             && window.window_handle().window_id() == self.owner
         {
@@ -396,6 +404,7 @@ impl VisualSession {
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
+        self.chooser = None;
         self.reader.revoke();
         self.dictation = None;
         self.redraw = None;
@@ -538,6 +547,9 @@ impl Render for VisualSession {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if window.window_handle().window_id() != self.owner {
             return div().into_any_element();
+        }
+        if let Some((chooser, _)) = &self.chooser {
+            return chooser.clone().into_any_element();
         }
         let terms = self.dictation_line(window, cx);
         let Some(panel) = &self.panel else {

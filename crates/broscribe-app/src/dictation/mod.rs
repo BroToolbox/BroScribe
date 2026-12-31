@@ -184,6 +184,7 @@ pub struct Session {
     /// microphone signal. Closing it must not re-enable this shortcut.
     visual_eligible: bool,
     visual_capture: Option<CaptureOwner>,
+    visual_prompt: Option<Subscription>,
     pub first_signal_ms: Option<u64>,
     pub mic_fallback: bool,
     pub channel_fallback: bool,
@@ -229,7 +230,10 @@ impl Session {
     }
 
     fn uses_global_escape(&self) -> bool {
-        !self.embedded && self.can_cancel() && !(self.languages_open && self.picker_has_focus)
+        !self.embedded
+            && self.can_cancel()
+            && self.visual_prompt.is_none()
+            && !(self.languages_open && self.picker_has_focus)
     }
 
     fn writing(&mut self) {
@@ -483,7 +487,7 @@ impl DictationController {
     /// The bar stays up while System Settings is active. Only retry refused
     /// shortcuts when access changes, never on every tick.
     pub(crate) fn check_permission_bar(&mut self, cx: &mut Context<Self>) {
-        if self.platform.monitor.permissions() != self.permissions {
+        if self.sample_permissions() != self.permissions {
             self.refresh_permissions(cx);
         }
         if let Some(bar) = &self.permission_bar
@@ -522,6 +526,30 @@ impl DictationController {
 
     pub fn session(&self) -> Option<&Session> {
         self.session.as_ref()
+    }
+
+    /// Escape belongs to the chooser through consent and preview. Replacing
+    /// the subscription prevents an old panel from rearming the shortcut.
+    pub(crate) fn visual_prompt(&mut self, cx: &mut Context<Self>) -> Option<Entity<()>> {
+        let session = self.session.as_mut().filter(|s| s.can_cancel())?;
+        let owner = cx.new(|_| ());
+        session.visual_prompt = Some(cx.observe_release(&owner, |this, _, _| {
+            if let Some(session) = &mut this.session {
+                session.visual_prompt = None;
+                this.sync_cancel_hotkey();
+            }
+        }));
+        self.sync_cancel_hotkey();
+        Some(owner)
+    }
+
+    /// Sample without prompting. The cached shortcut status can predate
+    /// the request. A spent attempt can still display its checked reply.
+    pub(crate) fn visual_access(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.visual_capture.is_some())
+            && self.platform.monitor.permissions().accessibility == PermissionState::Allowed
     }
 
     pub fn is_active(&self) -> bool {
@@ -676,7 +704,7 @@ impl DictationController {
             }
         }
         self.sync_cancel_hotkey();
-        self.permissions = self.platform.monitor.permissions();
+        self.permissions = self.sample_permissions();
         cx.notify();
     }
 
@@ -713,10 +741,22 @@ impl DictationController {
         }
     }
 
+    fn sample_permissions(&mut self) -> HotkeyPermissions {
+        let permissions = self.platform.monitor.permissions();
+        // A loss observed between two draws must end the selection even
+        // if access returns before the next frame. Leave audio alone.
+        if permissions.accessibility != PermissionState::Allowed
+            && let Some(session) = self.session.as_mut()
+        {
+            session.visual_capture = None;
+        }
+        permissions
+    }
+
     /// Re-reads permissions without prompting (when a dictation view opens),
     /// and lets refused shortcuts be tried again.
     pub fn refresh_permissions(&mut self, cx: &mut Context<Self>) {
-        let permissions = self.platform.monitor.permissions();
+        let permissions = self.sample_permissions();
         if self.refused.take().is_some() {
             self.sync_shortcuts(cx);
         }
@@ -954,6 +994,7 @@ impl DictationController {
             started: None,
             visual_eligible: matches!(origin, Origin::Shortcut(_)) && !embedded && !literal,
             visual_capture: None,
+            visual_prompt: None,
             first_signal_ms: None,
             mic_fallback: false,
             channel_fallback: false,
