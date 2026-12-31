@@ -86,6 +86,15 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
   the accessibility tree shows the selected terms once authorized and an
   empty result for a sample marked as backup codes. Loss of the original
   editor or revocation clears the preview. Only meetings offer Pause.
+- [x] The [shortcut and chooser test](../crates/broscribe-app/src/dictation/tests/preview.rs)
+  drives the dictation controller with a simulated hotkey and microphone.
+  A denied replacement invalidates the previous selection. Global Escape
+  yields to the chooser and panel, then returns on dismissal.
+  Escape during startup, cancelling Review, a missing indicator, a lost
+  editor and denied permission result in zero reads. Only the original
+  window is offered. Allow produces one Accessibility read and displays
+  two terms. A permission loss observed between frames ends the preview
+  even if access returns before the next draw. Dictation keeps listening.
 - [ ] *Verify* the dictation preview on a native desktop before enabling it.
   Confirm the displayed terms match the authorized selection and disappear
   on a focus change, interruption or revocation. Check an input with no matches

@@ -864,17 +864,20 @@ fn mic_readiness_is_bound_to_the_open_session_and_stops_at_release(cx: &mut Test
     assert_eq!(commands(&fakes), [LinkCommand::Finish]);
 }
 
-#[gpui::test]
-fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let (state, fakes) = setup(cx, dir.path(), |config| {
+mod preview;
+
+fn visual_setup(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    current: Arc<std::sync::Mutex<Option<DictationId>>>,
+    desktop: broscribe_platform::fakes::FakeDesktopInterruptions,
+) -> (Entity<AppState>, DictationFakes) {
+    let (state, fakes) = setup(cx, dir, |config| {
         quiet(config);
-        config.library = Some(dir.path().join("lib"));
+        config.library = Some(dir.join("lib"));
         config.visual_context.dictation = true;
         config.dictation.hold_literal = true;
     });
-    let active = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let current = active.clone();
     let transport = crate::test_support::FakeTransport::with_handler(move |call| {
         if matches!(call, broscribe_ipc::Call::CaptureInterval) {
             return Ok(serde_json::json!(
@@ -892,10 +895,16 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
     state.update(cx, |s, cx| {
         s.attach_daemon(daemon, cx);
         s.attach_watcher(&watcher, cx).unwrap();
-        s.visual_policy.set_desktop(Some(Box::new(
-            broscribe_platform::fakes::FakeDesktopInterruptions::default(),
-        )));
+        s.visual_policy.set_desktop(Some(Box::new(desktop)));
     });
+    (state, fakes)
+}
+
+#[gpui::test]
+fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let active = Arc::new(std::sync::Mutex::new(None));
+    let (state, fakes) = visual_setup(cx, dir.path(), active.clone(), Default::default());
     let ctl = &fakes.controller;
     let capture = |cx: &mut TestAppContext| {
         ctl.read_with(cx, |c, _| c.session().and_then(Session::visual_capture))

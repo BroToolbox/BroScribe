@@ -1640,8 +1640,11 @@ chime's length plus 0.4 s, for a stalled device), then opens a private
 connection and sends `dictation.start_guarded` with the translation target picked so
 far, so the chime ends before the agent mutes system output. Global
 Escape is armed while dictation can still be cancelled, except when the
-popup's language search holds the keyboard or the dictation belongs to
-meeting notes. Notes handles Escape while the meeting view has focus so that Escape
+popup's language search holds the keyboard, the document chooser or consent
+panel is open, or the dictation belongs to meeting notes. The document
+controls take Escape from the initial check through preview. On macOS,
+pressing another key while holding Fn still cancels the hold. Use a toggle
+shortcut for keyboard navigation. Notes handles Escape while the meeting view has focus so that Escape
 in another app cannot discard a stopped result. Esc closes the language
 list first. Cancel works in every state before delivery (chime,
 `dictation.start_guarded` in flight, listening, writing). The popup closes at once.
@@ -2088,7 +2091,9 @@ One worker per host keeps at most one replacement request while busy. A stalled 
 
 The worker discards the original dictation text before replying. The host can borrow up to eight distinct terms in reading order, each at most 32 ASCII characters. Candidates include short acronyms, mixed-case names, ticket identifiers and custom field names. The filter skips ordinary prose and rejects the whole sample for recognized credential labels, assignments or unexpected control characters. It can miss unlabelled secrets or hide useful words. This is a local preview only. It never uses the clipboard, modifies a transcript, adds vocabulary, saves terms or sends them to the recording agent or a model.
 
-The synthetic GPUI host uses `VisualSession::offer_dictation`. After consent, the panel asks the host to check the original editor and the visible indicator on each draw. A completion signal carries no content. It requests a redraw after acquisition and after the final check. The original deadline also wakes the panel if the reader stalls. The panel shows a local label with the terms or an empty result. It does not keep a copy for later frames or queue a live announcement. The label is available to assistive technology while displayed. The shipping app still has no native host or active document reader.
+An explicit request through `VisualSession::choose_dictation` pins the listening shortcut before the first background check. Cancel and Escape are available while checking settings, the agent and the window list. The chooser offers Accessibility only for dictation. Review transfers the exact selection to a separate consent panel in the same window. It does not authorize a read. The panel checks the profile's current preferences and samples Accessibility permission without prompting. The host must independently confirm the original editor and selected area at Review and again with the visible indicator on every preview draw. It must revoke access on loss between draws.
+
+A completion signal carries no content. It requests a redraw after acquisition and after the final check. The original deadline also wakes the panel if the reader stalls. The panel shows a local label with the terms or an empty result. It does not keep a copy for later frames or queue a live announcement. The label is available to assistive technology while displayed. Only the synthetic GPUI fixture supplies the independent visibility observations. The shipping app still has no native host or active document reader.
 
 **Preview delivery.** When the host collects a reply, the owner holds the text back. On the same worker, the app checks settings, document identity and crop visibility again and repeats the metadata inspection for the method that supplied the text. No content is read during this check. Approval is good for one host update. Showing the same text again requires a new check. The host must clear the previous display while a check is pending and supply fresh evidence when it consumes the approval.
 
