@@ -3549,6 +3549,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capture_interval_ends_before_dictation_processing() {
+        use broscribe_ipc::{Call, Request};
+        let temp = tempfile::tempdir().unwrap();
+        let mut daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
+        let fixture = Fixture::new(true, CAPTURE_LIMIT);
+        Arc::get_mut(&mut daemon.shared).unwrap().dictation = fixture.manager;
+        let source = daemon.connect();
+        let started = source
+            .handle(Request::new(Call::DictationStart(Default::default())))
+            .await;
+        let DictationStarted { dictation_id, .. } =
+            serde_json::from_value(started.outcome.unwrap()).unwrap();
+        let interval = async || {
+            daemon
+                .handle(Request::new(Call::CaptureInterval))
+                .await
+                .outcome
+                .unwrap()
+        };
+        assert_eq!(
+            interval().await,
+            serde_json::json!({"dictation": dictation_id})
+        );
+        source
+            .handle(Request::new(Call::DictationFinish { dictation_id }))
+            .await
+            .outcome
+            .unwrap();
+        assert!(interval().await.is_null());
+        drop(source);
+        daemon.finish().await;
+    }
+
+    #[tokio::test]
     async fn install_and_library_switch_refuse_active_dictation_and_reap_idle_worker() {
         use broscribe_ipc::{Call, Request};
         for call in [Call::InstallAcquire, Call::LibrarySwitchAcquire] {

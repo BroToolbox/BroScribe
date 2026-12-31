@@ -15,6 +15,7 @@ use std::{
 };
 
 use broscribe_core::config::VisualContextRequests;
+use broscribe_ipc::protocol::CaptureInterval;
 
 use broscribe_platform::visual_context::{
     ContextReader, DocumentProbe, Live, Preview, Purpose, Scope, SessionId, Target,
@@ -37,18 +38,18 @@ pub(crate) struct CaptureOwner {
     lifetime: Arc<()>,
     end: Entity<()>,
     profile: gpui::EntityId,
-    purpose: Purpose,
+    interval: CaptureInterval,
 }
 
 impl CaptureOwner {
-    pub(crate) fn new<T: 'static>(purpose: Purpose, cx: &mut Context<T>) -> Self {
+    pub(crate) fn new<T: 'static>(interval: CaptureInterval, cx: &mut Context<T>) -> Self {
         Self {
             lifetime: Arc::new(()),
             end: cx.new(|_| ()),
             // Each controller is tied to one app profile. Do not send a
             // data directory or a recording ID to a document adapter.
             profile: cx.entity_id(),
-            purpose,
+            interval,
         }
     }
 
@@ -57,7 +58,7 @@ impl CaptureOwner {
             lifetime: Arc::downgrade(&self.lifetime),
             end: self.end.downgrade(),
             profile: self.profile.to_string(),
-            purpose: self.purpose,
+            interval: self.interval.clone(),
             editor: None,
         }
     }
@@ -68,11 +69,18 @@ pub(crate) struct VisualCapture {
     lifetime: Weak<()>,
     end: gpui::WeakEntity<()>,
     profile: String,
-    purpose: Purpose,
+    interval: CaptureInterval,
     editor: Option<picker::Editor>,
 }
 
 impl VisualCapture {
+    fn purpose(&self) -> Purpose {
+        match self.interval {
+            CaptureInterval::Meeting(_) => Purpose::Meeting,
+            CaptureInterval::Dictation(_) => Purpose::Dictation,
+        }
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.lifetime.strong_count() != 0
     }
@@ -99,6 +107,7 @@ impl VisualPicker {
         requests: VisualContextRequests,
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
+        let purpose = capture.purpose();
         let interrupt = binding.expire.clone();
         let session = SessionId::new(capture.lifetime, binding.token, move || {
             if current() {
@@ -116,7 +125,7 @@ impl VisualPicker {
             lease: binding.lease,
             probes: binding.probes,
             profile: capture.profile,
-            purpose: capture.purpose,
+            purpose,
             editor: capture.editor,
             requests,
         }

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use broscribe_core::maintenance::{Mode, ModeLease};
 use broscribe_ipc::live::LiveSnapshot;
+use broscribe_ipc::protocol::CaptureInterval;
 use broscribe_ipc::{AgentPing, AgentReadiness};
 use broscribe_ipc::{Call, Event, IpcError, RecordingStatus};
 use broscribe_platform_native::ipc::{CallError, Client, DEFAULT_TIMEOUT, Endpoint, Subscription};
@@ -955,6 +956,23 @@ impl DaemonClient {
             .map(|(_, owner)| owner.handle())
     }
 
+    /// Only call the returned check on a worker. It neither relies on
+    /// delivery of state events nor gives the adapter the capture ID.
+    pub(crate) fn capture_check(
+        &self,
+        expected: CaptureInterval,
+    ) -> impl Fn() -> bool + Send + Sync + 'static {
+        let transport = self.transport.clone();
+        move || {
+            transport
+                .call(Call::CaptureInterval)
+                .ok()
+                .and_then(|v| serde_json::from_value::<CaptureInterval>(v).ok())
+                .as_ref()
+                == Some(&expected)
+        }
+    }
+
     fn sync_visual_capture(&mut self, state: &broscribe_ipc::DaemonState, cx: &mut Context<Self>) {
         let current = self.visual_capture.get_mut();
         let Some(next) = state.recording.as_ref().filter(|r| {
@@ -977,9 +995,14 @@ impl DaemonClient {
             *current = None;
             return;
         };
+        let Some(interval) = next.capture_interval else {
+            *current = None;
+            return;
+        };
         if current.as_ref().is_some_and(|(pid, _)| *pid == state.pid)
             && self.panel.recording.as_ref().is_some_and(|previous| {
                 previous.session_id == next.session_id
+                    && previous.capture_interval == Some(interval)
                     && previous.started_at == next.started_at
                     && previous.elapsed_s <= next.elapsed_s
             })
@@ -988,7 +1011,7 @@ impl DaemonClient {
         }
         *current = Some((
             state.pid,
-            CaptureOwner::new(broscribe_platform::visual_context::Purpose::Meeting, cx),
+            CaptureOwner::new(CaptureInterval::Meeting(interval), cx),
         ));
     }
 
@@ -2263,7 +2286,19 @@ mod tests {
         let (dir, state) = crate::test_support::activity_state(cx);
         let data = dir.path().join("data");
         let file = data.join("config.toml");
-        let daemon = cx.update(|cx| DaemonClient::detached(scripted(all_ok), cx));
+        let interval = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let current = interval.clone();
+        let transport = crate::test_support::FakeTransport::with_handler(move |call| {
+            if matches!(call, Call::CaptureInterval) {
+                let n = current.load(Ordering::Relaxed);
+                Ok(serde_json::json!(
+                    std::num::NonZeroU64::new(n).map(CaptureInterval::Meeting)
+                ))
+            } else {
+                Ok(serde_json::Value::Null)
+            }
+        });
+        let daemon = cx.update(|cx| DaemonClient::detached(transport, cx));
         let Event::State(mut snapshot) = recording_state("a") else {
             unreachable!()
         };
@@ -2373,8 +2408,12 @@ mod tests {
 
         // No watcher notification. A CLI edit on either side of the
         // enumeration boundary must prevent the list from reaching GPUI.
-        struct ChangeSettings(Option<std::path::PathBuf>);
-        impl broscribe_platform::WindowInspector for ChangeSettings {
+        enum DuringList {
+            Unexpected,
+            Disable(std::path::PathBuf),
+            Resume(Arc<std::sync::atomic::AtomicU64>),
+        }
+        impl broscribe_platform::WindowInspector for DuringList {
             fn windows(&self) -> broscribe_platform::Result<Vec<broscribe_platform::WindowInfo>> {
                 panic!("unexpected title query")
             }
@@ -2383,11 +2422,11 @@ mod tests {
                 &self,
             ) -> broscribe_platform::Result<Vec<broscribe_platform::visual_context::WindowCandidate>>
             {
-                let data = self
-                    .0
-                    .as_ref()
-                    .expect("enumerated after disabling requests");
-                disable(data);
+                match self {
+                    Self::Unexpected => panic!("enumerated after losing eligibility"),
+                    Self::Disable(data) => disable(data),
+                    Self::Resume(interval) => interval.store(2, Ordering::Relaxed),
+                }
                 Ok(vec![])
             }
         }
@@ -2398,12 +2437,34 @@ mod tests {
             })
             .unwrap();
         }
+        // No State event reaches the UI. A pause and resume on the same
+        // recording must still stop enumeration and prevent a new choice.
+        let prior = picker(cx).unwrap();
+        interval.store(2, Ordering::Relaxed);
+        let list = cx.update(|cx| prior.windows(Box::new(DuringList::Unexpected), cx));
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(list).is_err());
+        assert!(picker(cx).is_none());
+        interval.store(1, Ordering::Relaxed);
+        let prior = picker(cx).unwrap();
+        let source = DuringList::Resume(interval.clone());
+        let list = cx.update(|cx| prior.windows(Box::new(source), cx));
+        cx.run_until_parked();
+        assert_eq!(interval.load(Ordering::Relaxed), 2);
+        assert!(futures::executor::block_on(list).is_err());
+        interval.store(0, Ordering::Relaxed);
+        assert!(picker(cx).is_none());
+        interval.store(1, Ordering::Relaxed);
         for during in [false, true] {
             let current = picker(cx).unwrap();
             if !during {
                 disable(&data);
             }
-            let source = ChangeSettings(during.then(|| data.clone()));
+            let source = if during {
+                DuringList::Disable(data.clone())
+            } else {
+                DuringList::Unexpected
+            };
             let list = cx.update(|cx| current.windows(Box::new(source), cx));
             cx.run_until_parked();
             assert!(futures::executor::block_on(list).is_err());
@@ -2509,12 +2570,15 @@ mod tests {
 
             let mut paused = state.clone();
             paused.recording.as_mut().unwrap().status = RecordingStatus::Paused;
+            let mut legacy = state.clone();
+            legacy.recording.as_mut().unwrap().capture_interval = None;
             let mut stopped = state.clone();
             stopped.recording = None;
             let mut other = state.clone();
             other.library = open.join("elsewhere").to_string_lossy().into_owned();
             for event in [
                 Event::State(paused),
+                Event::State(legacy),
                 Event::State(stopped),
                 Event::State(other),
                 Event::Lagged { dropped: 1 },
@@ -2534,7 +2598,9 @@ mod tests {
             replacement.recording.as_mut().unwrap().session_id = "b".into();
             let mut backwards = state.clone();
             backwards.recording.as_mut().unwrap().elapsed_s -= 1.0;
-            for next in [restarted, later, replacement, backwards] {
+            let mut resumed = state.clone();
+            resumed.recording.as_mut().unwrap().capture_interval = std::num::NonZeroU64::new(2);
+            for next in [restarted, later, replacement, backwards, resumed] {
                 let prior = sync(d, cx);
                 d.received(Event::State(next), cx);
                 assert!(!prior.active() && d.visual_capture().is_some());
@@ -2625,6 +2691,7 @@ mod tests {
             "recording": {
                 "session_id": session_id,
                 "status": "recording",
+                "capture_interval": 1,
                 "started_at": "2026-11-14T10:00:00Z",
                 "elapsed_s": 5.0,
                 "language": null,

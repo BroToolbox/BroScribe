@@ -258,8 +258,8 @@ impl SessionId {
         self.capture.strong_count() != 0 && self.policy.strong_count() != 0
     }
 
-    /// Worker only. This may access disk. UI code uses the cheap lifetime
-    /// check and fresh host evidence instead.
+    /// Worker only. This may read settings and check the recording with
+    /// the agent. UI code uses the cheap lifetime check and host evidence.
     pub fn settings_current(&self) -> bool {
         self.active() && (self.settings)() && self.active()
     }

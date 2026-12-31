@@ -168,8 +168,8 @@ impl AppState {
     }
 
     /// Start only on user request. The in-memory settings can outlive a
-    /// deleted, invalid or older file. Require a fresh matching disk read
-    /// and the same capture on both sides of that read.
+    /// deleted, invalid or older file, and agent events may be delayed.
+    /// Confirm both with the sources on a worker under the same deadline.
     pub fn visual_picker(
         &mut self,
         purpose: Purpose,
@@ -179,6 +179,10 @@ impl AppState {
         let Some(capture) = self.visual_source(purpose, cx) else {
             return Task::ready(None);
         };
+        let Some(daemon) = self.daemon() else {
+            return Task::ready(None);
+        };
+        let same_capture = daemon.read(cx).capture_check(capture.interval.clone());
         let clock = cx.background_executor().clone();
         let timeout = std::time::Duration::from_secs(3);
         let deadline = clock.now() + timeout;
@@ -201,9 +205,12 @@ impl AppState {
             let slot = binding.probes.acquire()?;
             let disk = cx.background_spawn(async move {
                 let _slot = slot;
-                VisualSettingsSnapshot::load(&data_dir)
+                let (snapshot, config) = VisualSettingsSnapshot::load(&data_dir)?;
+                same_capture().then_some((snapshot, config, same_capture))
             });
-            let Either::Left((Some((snapshot, config)), _)) = select(disk, limit).await else {
+            let Either::Left((Some((snapshot, config, same_capture)), _)) =
+                select(disk, limit).await
+            else {
                 return None;
             };
             this.update(cx, |state, cx| {
@@ -227,7 +234,7 @@ impl AppState {
                     capture,
                     binding,
                     config.visual_context,
-                    move || snapshot.current(),
+                    move || snapshot.current() && same_capture(),
                 ))
             })
             .ok()?

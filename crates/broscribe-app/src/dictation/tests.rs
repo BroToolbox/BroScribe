@@ -873,8 +873,24 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
         config.visual_context.dictation = true;
         config.dictation.hold_literal = true;
     });
+    let active = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let current = active.clone();
+    let transport = crate::test_support::FakeTransport::with_handler(move |call| {
+        if matches!(call, broscribe_ipc::Call::CaptureInterval) {
+            return Ok(serde_json::json!(
+                current
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(broscribe_ipc::protocol::CaptureInterval::Dictation)
+            ));
+        }
+        Ok(serde_json::Value::Null)
+    });
+    let daemon = cx.update(|cx| crate::daemon::DaemonClient::detached(transport, cx));
     let watcher = broscribe_platform::fakes::FakeLibraryWatcher::default();
     state.update(cx, |s, cx| {
+        s.attach_daemon(daemon, cx);
         s.attach_watcher(&watcher, cx).unwrap();
         s.visual_policy.set_desktop(Some(Box::new(
             broscribe_platform::fakes::FakeDesktopInterruptions::default(),
@@ -931,6 +947,13 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
     for end in ["finish", "cancel", "processing", "disconnect"] {
         let id = begin(shortcut, Some(0), cx);
         let prior = capture(cx).unwrap();
+        // The agent still reports a different dictation or none at all.
+        let stale = state.update(cx, |s, cx| {
+            s.visual_picker(broscribe_platform::visual_context::Purpose::Dictation, cx)
+        });
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(stale).is_none());
+        *active.lock().unwrap() = Some(id.clone());
         let picker = state.update(cx, |s, cx| {
             s.visual_picker(broscribe_platform::visual_context::Purpose::Dictation, cx)
         });
