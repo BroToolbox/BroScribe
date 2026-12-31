@@ -46,7 +46,10 @@ pub(crate) fn realign(
     activity_mode: UiSpeakerNaming,
 ) -> Result<(usize, Option<PathBuf>)> {
     let mut meeting = tx.library().load_meeting(meeting_id)?;
-    let (changes, changed, replay) = realign_in_memory(
+    let participants = meeting.participants.clone();
+    let before_speakers = meeting.speakers.clone();
+    let before = speaker_states(&meeting);
+    let replay = realign_in_memory(
         tx,
         index,
         &mut meeting,
@@ -54,12 +57,15 @@ pub(crate) fn realign(
         provisional,
         activity_mode,
     )?;
-    if changed {
+    let changes = speaker_changes(&meeting, before);
+    // A link to an already correctly named speaker must persist too.
+    if meeting.participants != participants || meeting.speakers != before_speakers {
+        ops::sync_weak_samples(tx, &meeting, &changes)?;
         meeting.updated_at = broscribe_core::schema::now();
         tx.save_meeting(&meeting)?;
         index.upsert_meeting(tx, &meeting)?;
     }
-    Ok((changes, replay.kept))
+    Ok((changes.len(), replay.kept))
 }
 
 pub(crate) struct Replay {
@@ -67,8 +73,9 @@ pub(crate) struct Replay {
     pub grouped: Option<GroupActivity>,
 }
 
-/// Runs [`realign`] directly on `meeting` without reloading, saving, or
-/// indexing it. Combined activity votes wait for the final speaker groups.
+/// Apply saved reader evidence without publishing intermediate voice matches.
+/// The caller syncs weak samples after replay and applies combined activity
+/// votes once the final speaker groups are known.
 pub(crate) fn realign_in_memory(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -76,10 +83,7 @@ pub(crate) fn realign_in_memory(
     embeddings: &RangeEmbeddings,
     provisional: &[SpeakerGroup],
     activity_mode: UiSpeakerNaming,
-) -> Result<(usize, bool, Replay)> {
-    let participants = meeting.participants.clone();
-    let before_speakers = meeting.speakers.clone();
-    let before = speaker_states(meeting);
+) -> Result<Replay> {
     let mut people = tx.library().list_people()?;
     let mut writes = CaptionWrites::default();
     let dir = tx.library().meeting_dir(&meeting.id)?;
@@ -93,18 +97,9 @@ pub(crate) fn realign_in_memory(
         activity_mode,
         &mut writes,
     )?;
+    ops::withdraw_disputed_samples(tx, meeting, &people)?;
     crate::record::write_caption_names(tx, index, &people, &writes)?;
-    let changes = speaker_changes(meeting, before);
-    // A caption link to an already correctly named speaker changes no
-    // assignment but must persist, so a later rename or forget is honoured.
-    if changes.is_empty()
-        && meeting.participants == participants
-        && meeting.speakers == before_speakers
-    {
-        return Ok((0, false, replay));
-    }
-    ops::sync_weak_samples(tx, meeting, &changes)?;
-    Ok((changes.len(), true, replay))
+    Ok(replay)
 }
 
 /// Names `meeting`'s speakers from verified saved captions in
@@ -142,7 +137,7 @@ pub(crate) fn plan_saved_captions(
                 lib,
                 people,
                 meeting,
-                saved.view.as_ref(),
+                saved.view.as_ref().map(|view| (view, provisional)),
                 roster,
                 &folded,
                 embeddings,
@@ -345,13 +340,6 @@ fn saved_sidecar(
 pub(crate) fn caption_view(meeting: &Meeting, groups: &[SpeakerGroup]) -> Result<Meeting> {
     let model = meeting.models.speaker_embedding.clone().unwrap_or_default();
     crate::finish::fold_view(meeting, &model, groups)
-}
-
-/// Whether `meeting_id`'s folder has a `captions.jsonl` sidecar (present or
-/// unreadable) that might need audio during replay.
-pub(crate) fn has_saved_captions(lib: &Library, meeting_id: &MeetingId) -> Result<bool> {
-    let dir = lib.meeting_dir(meeting_id)?;
-    Ok(cleanup::present_or_unknown(&dir.join("captions.jsonl")))
 }
 
 /// Embeds, outside the library lock, the agreed clean ranges of every
@@ -1586,11 +1574,16 @@ pub(crate) mod tests {
                 speaker.score = None;
                 speaker.suggestion = None;
             }
-            tx.save_meeting(&meeting)?;
-            crate::finish::finish_meeting(tx, index, &id, &model, None)?;
+            crate::finish::finish_meeting_in_memory(
+                tx.library(),
+                &mut meeting,
+                &model,
+                None,
+                None,
+            )?;
             // Only this meeting's own samples exist: they must not name it.
-            let resolved = tx.library().load_meeting(&id)?;
-            assert!(resolved.speakers.iter().all(|s| s.person_id.is_none()));
+            assert!(meeting.speakers.iter().all(|s| s.person_id.is_none()));
+            tx.save_meeting(&meeting)?;
             assert_eq!(
                 realign(tx, index, &id, &embeddings, &[], UiSpeakerNaming::Auto)?.0,
                 1
@@ -2029,20 +2022,26 @@ pub(crate) mod tests {
         fx
     }
 
-    /// The captions name a speaker that other-meeting evidence already named
-    /// correctly: replay changes no assignment but must still save the
-    /// caption link, so a later rename and forget keeps the name forgotten.
-    #[test]
-    fn reprocess_saves_the_caption_link_of_an_already_named_speaker() {
+    fn with_confirmed_second_voice() -> (Fixture, Person) {
         let fx = fixture_with_auto_naming_and_grouping();
+        let daria = confirm_second_voice(&fx);
+        (fx, daria)
+    }
+
+    fn confirm_second_voice(fx: &Fixture) -> Person {
         let daria = Person::new(fx.lib.new_person_id(), "Daria Solis");
         ops::with_index(&fx.lib, |tx, index| {
             tx.save_person(&daria)?;
             index.upsert_person(tx, &daria)
         })
         .unwrap();
+        confirm_voice_in_another_meeting(fx, &daria, 1.0);
+        daria
+    }
+
+    fn confirm_voice_in_another_meeting(fx: &Fixture, daria: &Person, silence: f64) {
         // Another meeting confirms the second voice as Daria.
-        let wav = fx.wav("other.wav", &[(Some(1), 4.0), (None, 1.0)]);
+        let wav = fx.wav("other.wav", &[(Some(1), 4.0), (None, silence)]);
         let other = import_file(
             &fx.env(),
             &mut caption_models(),
@@ -2067,6 +2066,706 @@ pub(crate) mod tests {
             )
         })
         .unwrap();
+    }
+
+    // Keep the second voice, inheriting a rejection from the first.
+    fn group_with_rejected_member(
+        fx: &Fixture,
+        id: &MeetingId,
+        person: &broscribe_core::PersonId,
+    ) -> ops::ReviewEdit {
+        let s = second_voice(fx, id).id;
+        let model = caption_models().embedder.model_id().to_owned();
+        let thresholds = &fx.config.identity[&fx.config.profile.speaker_embedding];
+        ops::with_index(&fx.lib, |tx, idx| {
+            let mut m = tx.load_meeting(id)?;
+            let member = m.speakers.iter_mut().find(|raw| raw.id != s).unwrap();
+            member.rejected_person_ids.push(person.clone());
+            let member = member.id;
+            m.speaker_mut(s).unwrap().talk_s = 100.;
+            tx.save_meeting(&m)?;
+            idx.upsert_meeting(tx, &m)?;
+            let fence = ops::SpeakerFence::of(&m);
+            ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                ops::group_speakers(
+                    tx,
+                    idx,
+                    id,
+                    s,
+                    &[member],
+                    broscribe_core::schema::GroupOrigin::User,
+                    &fence,
+                    &model,
+                    Some(thresholds),
+                )
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap()
+    }
+
+    #[test]
+    fn undo_group_after_replay_of_a_members_rejected_caption() {
+        for replacement in [true, false] {
+            let fx = fixture_with_auto_naming_and_grouping();
+            let id = import_captioned(&fx, "Niko Example");
+            let model = caption_models().embedder.model_id().to_owned();
+            let thresholds = &fx.config.identity[&fx.config.profile.speaker_embedding];
+            let recheck =
+                || crate::reresolve::re_resolve(&fx.lib, &model, Some(thresholds)).unwrap();
+            recheck();
+            let original = second_voice(&fx, &id);
+            assert_eq!(original.assignment, Assignment::Auto);
+            let person = original.person_id.unwrap();
+            if replacement {
+                confirm_second_voice(&fx);
+            }
+            let mut edit = group_with_rejected_member(&fx, &id, &person);
+            assert_eq!(second_voice(&fx, &id).has_caption_hold(), replacement);
+            recheck();
+            assert!(
+                second_voice(&fx, &id)
+                    .identity_conflict
+                    .as_ref()
+                    .is_some_and(|c| c.rejected)
+            );
+            edit.replay(&fx.lib, false).unwrap();
+            assert_eq!(second_voice(&fx, &id).person_id, Some(person));
+            edit.replay(&fx.lib, true).unwrap();
+            assert!(second_voice(&fx, &id).named_person().is_none());
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Rejection {
+        GroupMember,
+        Suggestion,
+        Confirmation,
+    }
+
+    #[test]
+    fn undo_group_inheriting_rejection_of_only_disputed_voice() {
+        check_disputed_rejection(Rejection::GroupMember);
+    }
+
+    #[test]
+    fn undo_rejection_of_only_disputed_voice() {
+        check_disputed_rejection(Rejection::Suggestion);
+    }
+
+    #[test]
+    fn undo_unconfirm_of_the_only_disputed_voice_after_caption_replay() {
+        check_disputed_rejection(Rejection::Confirmation);
+    }
+
+    fn check_disputed_rejection(rejection: Rejection) {
+        let (fx, daria) = with_confirmed_second_voice();
+        let id = import_captioned(&fx, "Niko Example");
+        let s = second_voice(&fx, &id).id;
+        let model = caption_models().embedder.model_id().to_owned();
+        let thresholds = &fx.config.identity[&fx.config.profile.speaker_embedding];
+        let recheck = || crate::reresolve::re_resolve(&fx.lib, &model, Some(thresholds)).unwrap();
+        recheck();
+        assert!(second_voice(&fx, &id).has_caption_dispute());
+        let mut edit = if matches!(rejection, Rejection::GroupMember) {
+            group_with_rejected_member(&fx, &id, &daria.id)
+        } else {
+            ops::with_index(&fx.lib, |tx, idx| {
+                if matches!(rejection, Rejection::Confirmation) {
+                    ops::name_speaker(tx, idx, &id, s, daria.id.as_str(), Vec::new(), &model)?;
+                    return ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                        ops::unconfirm_speaker(
+                            tx,
+                            idx,
+                            &id,
+                            s,
+                            Some(daria.id.as_str()),
+                            &model,
+                            Some(thresholds),
+                        )
+                    })
+                    .map(|(_, edit)| edit);
+                }
+                ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                    ops::reject_suggestion(tx, idx, &id, s, None, &model, Some(thresholds))
+                })
+                .map(|(_, edit)| edit)
+            })
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(second_voice(&fx, &id).assignment, Assignment::None);
+        recheck();
+        let auto = second_voice(&fx, &id);
+        assert_eq!(auto.assignment, Assignment::Auto);
+        let caption = auto.person_id.unwrap();
+        assert_ne!(caption, daria.id);
+        edit.replay(&fx.lib, false).unwrap();
+        // Keep the historical label for renames and Forget. It cannot
+        // supply an independent roster boost to the withdrawn match.
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        assert!(
+            meeting
+                .participants
+                .iter()
+                .any(|p| p.person_id.as_ref() == Some(&caption))
+        );
+        assert!(!meeting.roster_person_ids(true).contains(&caption));
+        let restored = second_voice(&fx, &id);
+        if matches!(rejection, Rejection::Confirmation) {
+            assert_eq!(restored.assignment, Assignment::Confirmed);
+            assert_eq!(restored.person_id, Some(daria.id));
+        } else {
+            assert!(restored.has_caption_dispute());
+            assert_eq!(restored.suggestion.unwrap().person_id, daria.id);
+        }
+        assert!(
+            fx.lib
+                .load_voiceprints(&caption)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+        edit.replay(&fx.lib, true).unwrap();
+        assert_eq!(second_voice(&fx, &id).assignment, Assignment::None);
+        // The same name confirmed by the user is a later decision.
+        recheck();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, s, caption.as_str(), Vec::new(), &model)
+        })
+        .unwrap();
+        assert!(edit.replay(&fx.lib, false).is_err());
+        assert_eq!(second_voice(&fx, &id).assignment, Assignment::Confirmed);
+    }
+
+    #[test]
+    fn undo_rejection_after_saved_caption_recheck() {
+        let (fx, daria) = with_confirmed_second_voice();
+        let id = import_captioned(&fx, "Daria Solis");
+        let s = second_voice(&fx, &id).id;
+        let model = caption_models().embedder.model_id().to_owned();
+        let thresholds = &fx.config.identity[&fx.config.profile.speaker_embedding];
+        let first = Person::new(fx.lib.new_person_id(), "Synthetic Kit");
+        ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&first)?;
+            idx.upsert_person(tx, &first)?;
+            let mut m = tx.library().load_meeting(&id)?;
+            let voice = m.speaker_mut(s).unwrap();
+            voice.assignment = Assignment::Suggested;
+            voice.person_id = None;
+            voice.caption_review = Some(broscribe_core::schema::CaptionReview::Disputed);
+            voice.suggestion = Some(broscribe_core::schema::Suggestion {
+                person_id: first.id.clone(),
+                score: 1.0,
+            });
+            tx.save_meeting(&m)?;
+            idx.upsert_meeting(tx, &m)
+        })
+        .unwrap();
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                ops::reject_suggestion(tx, idx, &id, s, None, &model, Some(thresholds))
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let pending = second_voice(&fx, &id);
+        assert!(pending.has_caption_dispute());
+        assert_eq!(pending.suggestion.unwrap().person_id, daria.id);
+        crate::reresolve::re_resolve(&fx.lib, &model, Some(thresholds)).unwrap();
+        assert_eq!(second_voice(&fx, &id).person_id, Some(daria.id.clone()));
+        edit.replay(&fx.lib, false).unwrap();
+        let restored = second_voice(&fx, &id);
+        assert!(restored.has_caption_dispute());
+        assert_eq!(restored.suggestion.unwrap().person_id, first.id);
+        edit.replay(&fx.lib, true).unwrap();
+        assert_eq!(second_voice(&fx, &id).assignment, Assignment::Suggested);
+    }
+
+    #[test]
+    fn refinish_keeps_the_voice_challenge_with_an_unrelated_damaged_profile() {
+        let (fx, daria) = with_confirmed_second_voice();
+        let id = import_captioned(&fx, "Niko Example");
+        let model = caption_models().embedder.model_id().to_owned();
+        let thresholds = &fx.config.identity[&fx.config.profile.speaker_embedding];
+        let speaker = second_voice(&fx, &id).id;
+        let first = Person::new(fx.lib.new_person_id(), "Synthetic Kit");
+        ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&first)?;
+            idx.upsert_person(tx, &first)?;
+            ops::name_speaker(tx, idx, &id, speaker, first.id.as_str(), Vec::new(), &model)?;
+            ops::unconfirm_speaker(
+                tx,
+                idx,
+                &id,
+                speaker,
+                Some(first.id.as_str()),
+                &model,
+                Some(thresholds),
+            )
+        })
+        .unwrap();
+        let pending = second_voice(&fx, &id);
+        assert!(pending.has_caption_hold() && !pending.has_caption_dispute());
+        let other = Person::new(fx.lib.new_person_id(), "Other Example");
+        fx.lib.write(|tx| tx.save_person(&other)).unwrap();
+        let path = fx
+            .lib
+            .person_dir(&other.id)
+            .join(broscribe_core::paths::VOICEPRINTS_JSON);
+        std::fs::write(&path, b"broken").unwrap();
+        let before = fx.lib.load_voiceprints(&daria.id).unwrap();
+        let count = fx.lib.list_people().unwrap().len();
+        let mut cache = crate::finish::CachedPeopleSamples::new(&model);
+        // First check the pending name, then repeat with a known dispute.
+        for _ in 0..2 {
+            ops::with_index(&fx.lib, |tx, idx| {
+                crate::finish::finish_meeting_with_cache(
+                    tx,
+                    idx,
+                    &id,
+                    &model,
+                    Some(thresholds),
+                    Some(&mut cache),
+                    UiSpeakerNaming::Auto,
+                )
+            })
+            .unwrap();
+            let held = second_voice(&fx, &id);
+            assert!(held.has_caption_dispute());
+            assert_eq!(held.suggestion, pending.suggestion);
+        }
+        // A library-wide sweep still requires a complete voice pool.
+        assert!(crate::reresolve::re_resolve(&fx.lib, &model, Some(thresholds)).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"broken");
+        assert_eq!(fx.lib.list_people().unwrap().len(), count);
+        assert_eq!(fx.lib.load_voiceprints(&daria.id).unwrap(), before);
+    }
+
+    #[test]
+    fn undo_unconfirm_after_saved_caption_recheck() {
+        for (caption, mic, refinish) in [
+            (None, false, false),
+            (None, true, false),
+            (Some("Daria Solis"), false, false),
+            (Some("Synthetic Kit"), false, true),
+            (Some("Niko Example"), false, false),
+            (Some("Niko Example"), false, true),
+        ] {
+            let (fx, daria) = with_confirmed_second_voice();
+            let id = import_captioned(&fx, caption.unwrap_or("Niko Example"));
+            if caption.is_none() {
+                write_saved_captions(&fx, &id, String::new());
+            }
+            let speaker = second_voice(&fx, &id).id;
+            let model = caption_models().embedder.model_id().to_owned();
+            let thresholds = &fx.config.identity[&fx.config.profile.speaker_embedding];
+            let first = Person::new(fx.lib.new_person_id(), "Synthetic Kit");
+            ops::with_index(&fx.lib, |tx, idx| {
+                if mic {
+                    use broscribe_core::schema::{Track, TrackRole};
+                    let mut m = tx.load_meeting(&id)?;
+                    m.setup = Some("headphones".into());
+                    m.tracks = vec![
+                        Track {
+                            id: m.speaker(speaker).unwrap().track.clone(),
+                            role: TrackRole::Mic,
+                        },
+                        Track {
+                            id: "output".into(),
+                            role: TrackRole::System,
+                        },
+                    ];
+                    assert_eq!(
+                        m.paired_mic_track(),
+                        Some(m.speaker(speaker).unwrap().track.as_str())
+                    );
+                    tx.save_meeting(&m)?;
+                    idx.upsert_meeting(tx, &m)?;
+                }
+                tx.save_person(&first)?;
+                idx.upsert_person(tx, &first)?;
+                ops::name_speaker(tx, idx, &id, speaker, first.id.as_str(), Vec::new(), &model)
+            })
+            .unwrap();
+            let samples = || fx.lib.load_voiceprints(&daria.id).unwrap();
+            if caption.is_none() {
+                let mut full = samples();
+                let template = full.embeddings[0].clone();
+                // Exercise both a full and an already overfull profile.
+                let count = broscribe_core::identity::MAX_WEAK + usize::from(mic);
+                for i in 0..count {
+                    let mut weak = template.clone();
+                    weak.id = format!("older-{i}");
+                    weak.source.meeting_id = Some(fx.lib.new_meeting_id().unwrap());
+                    weak.source.kind = VoiceprintKind::Auto;
+                    weak.strength = Strength::Weak;
+                    weak.created_at -= chrono::Duration::days(i as i64 + 1);
+                    full.embeddings.push(weak);
+                }
+                fx.lib.write(|tx| tx.save_voiceprints(&full)).unwrap();
+            }
+            let before = samples();
+            let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                    ops::unconfirm_speaker(
+                        tx,
+                        idx,
+                        &id,
+                        speaker,
+                        Some(first.id.as_str()),
+                        &model,
+                        Some(thresholds),
+                    )
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            let pending = second_voice(&fx, &id);
+            assert_eq!(pending.assignment, Assignment::Suggested);
+            assert!(!pending.has_caption_dispute());
+            assert_eq!(pending.suggestion.unwrap().person_id, daria.id);
+            assert_eq!(samples(), before);
+            if refinish {
+                // A manifest hitting the same audio can finish the saved
+                // recording again before the scheduled recheck gets to it.
+                let mut cache = crate::finish::CachedPeopleSamples::new(&model);
+                let out = ops::with_index(&fx.lib, |tx, idx| {
+                    crate::finish::finish_meeting_with_cache(
+                        tx,
+                        idx,
+                        &id,
+                        &model,
+                        Some(thresholds),
+                        Some(&mut cache),
+                        UiSpeakerNaming::Auto,
+                    )
+                })
+                .unwrap();
+                if caption == Some("Synthetic Kit") {
+                    let current = second_voice(&fx, &id);
+                    assert!(current.named_person().is_none());
+                    assert!(
+                        current
+                            .identity_conflict
+                            .as_ref()
+                            .is_some_and(|c| c.rejected)
+                    );
+                    edit.replay(&fx.lib, false).unwrap();
+                    assert_eq!(second_voice(&fx, &id).person_id, Some(first.id));
+                    assert_eq!(samples(), before);
+                    edit.replay(&fx.lib, true).unwrap();
+                    assert!(second_voice(&fx, &id).has_caption_hold());
+                    continue;
+                }
+                assert!(second_voice(&fx, &id).has_caption_dispute());
+                assert!(out.suggested > 0);
+                assert_eq!(samples(), before);
+            }
+            if caption == Some("Niko Example") {
+                // A different model may replay first, without a usable vector.
+                crate::reresolve::re_resolve(&fx.lib, "other-embedding-model", None).unwrap();
+                assert!(second_voice(&fx, &id).has_caption_dispute());
+                assert_eq!(fx.lib.list_people().unwrap().len(), 2);
+            }
+            crate::reresolve::re_resolve(&fx.lib, &model, Some(thresholds)).unwrap();
+            let current = second_voice(&fx, &id);
+            if caption == Some("Niko Example") {
+                assert!(current.has_caption_dispute());
+            } else {
+                assert_eq!(current.named_person(), Some(&daria.id));
+                if caption.is_none() {
+                    // This promotion cannot evict evidence outside the edit.
+                    assert_eq!(samples(), before);
+                } else {
+                    assert_ne!(samples(), before);
+                }
+            }
+            edit.replay(&fx.lib, false).unwrap();
+            assert_eq!(second_voice(&fx, &id).person_id, Some(first.id));
+            assert_eq!(samples(), before);
+            edit.replay(&fx.lib, true).unwrap();
+            assert_eq!(second_voice(&fx, &id).assignment, Assignment::Suggested);
+            assert_eq!(samples(), before);
+        }
+    }
+
+    #[test]
+    fn a_new_voice_confirmation_can_contest_older_captions_after_forget() {
+        let (fx, daria) = with_confirmed_second_voice();
+        let id = import_captioned(&fx, "Niko Example");
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, daria.id.as_str())
+        })
+        .unwrap();
+        assert!(second_voice(&fx, &id).centroid.is_none());
+        // A different trailing pause gives the confirmation a new recording.
+        confirm_voice_in_another_meeting(&fx, &daria, 2.0);
+        assert!(
+            fx.lib
+                .load_voiceprints(&daria.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| vp.strength == Strength::Confirmed)
+        );
+        reprocess_captions(&fx, &id);
+        let current = second_voice(&fx, &id);
+        assert!(current.has_caption_dispute());
+        assert_eq!(current.suggestion.unwrap().person_id, daria.id);
+        assert_eq!(fx.lib.list_people().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn forgotten_namesake_cannot_cancel_an_independent_voice_match() {
+        let (fx, daria) = with_confirmed_second_voice();
+        let id = import_captioned(&fx, "Niko Example");
+        let other = Person::new(fx.lib.new_person_id(), "Daria Solis");
+        ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&other)?;
+            idx.upsert_person(tx, &other)?;
+            ops::forget_person(tx, idx, other.id.as_str())
+        })
+        .unwrap();
+        let model = caption_models().embedder.model_id().to_owned();
+        let thresholds = &fx.config.identity[&fx.config.profile.speaker_embedding];
+        crate::reresolve::re_resolve(&fx.lib, &model, Some(thresholds)).unwrap();
+        let current = second_voice(&fx, &id);
+        assert!(current.has_caption_dispute());
+        assert_eq!(current.suggestion.unwrap().person_id, daria.id);
+        assert_eq!(fx.lib.list_people().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unreadable_unrelated_profile_cannot_settle_a_dispute_during_reprocessing() {
+        let (fx, daria) = with_confirmed_second_voice();
+        let id = import_captioned(&fx, "Niko Example");
+        reprocess_captions(&fx, &id);
+        assert!(second_voice(&fx, &id).has_caption_dispute());
+        let other = Person::new(fx.lib.new_person_id(), "Other Example");
+        fx.lib.write(|tx| tx.save_person(&other)).unwrap();
+        std::fs::write(fx.lib.person_dir(&other.id).join("person.md"), b"broken").unwrap();
+        assert!(fx.lib.load_person(&other.id).is_err());
+        reprocess_captions(&fx, &id);
+        let held = second_voice(&fx, &id);
+        assert!(held.has_caption_dispute());
+        assert_eq!(held.suggestion.unwrap().person_id, daria.id);
+        assert_eq!(fx.lib.list_people().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unreadable_voice_profile_cannot_let_a_caption_win_on_recheck() {
+        for already_disputed in [true, false] {
+            let (fx, daria) = with_confirmed_second_voice();
+            let id = import_captioned(&fx, "Niko Example");
+            let model = caption_models().embedder.model_id().to_owned();
+            let thresholds = &fx.config.identity[&fx.config.profile.speaker_embedding];
+            if already_disputed {
+                crate::reresolve::re_resolve(&fx.lib, &model, Some(thresholds)).unwrap();
+                assert!(second_voice(&fx, &id).has_caption_dispute());
+            }
+            std::fs::write(fx.lib.person_dir(&daria.id).join("person.md"), b"broken").unwrap();
+            assert!(fx.lib.load_person(&daria.id).is_err());
+            crate::reresolve::re_resolve(&fx.lib, &model, Some(thresholds)).unwrap();
+            let held = second_voice(&fx, &id);
+            assert!(held.has_caption_dispute());
+            assert_eq!(held.suggestion.unwrap().person_id, daria.id);
+            assert!(fx.lib.list_people().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn reprocessing_preserves_disputed_speech_with_an_unusable_voice_sample() {
+        let (fx, daria) = with_confirmed_second_voice();
+        let id = import_captioned(&fx, "Niko Example");
+        reprocess_captions(&fx, &id);
+        let held = second_voice(&fx, &id);
+        assert!(held.has_caption_dispute());
+        let mut prints = fx.lib.load_own_voiceprints(&daria.id).unwrap();
+        assert!(!prints.embeddings.is_empty());
+        for print in &mut prints.embeddings {
+            print.dim = 0;
+            print.vector_b64.clear();
+        }
+        fx.lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+        let result = reprocess(
+            &fx.env(),
+            &mut caption_models(),
+            &id,
+            ReprocessOptions::default(),
+        );
+        assert_eq!(held, second_voice(&fx, &id));
+        assert_eq!(fx.lib.list_people().unwrap().len(), 1);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn reprocessing_preserves_existing_speakers_until_a_disputed_profile_is_readable() {
+        let (fx, daria) = with_confirmed_second_voice();
+        let id = import_captioned(&fx, "Niko Example");
+        reprocess_captions(&fx, &id);
+        let held = second_voice(&fx, &id);
+        assert!(held.has_caption_dispute());
+        let path = fx.lib.person_dir(&daria.id).join("person.md");
+        let profile = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"broken").unwrap();
+        let result = reprocess(
+            &fx.env(),
+            &mut caption_models(),
+            &id,
+            ReprocessOptions::default(),
+        );
+        assert!(result.is_err());
+        assert_eq!(held, second_voice(&fx, &id));
+        assert!(fx.lib.list_people().unwrap().is_empty());
+        std::fs::write(path, profile).unwrap();
+        reprocess_captions(&fx, &id);
+        assert!(second_voice(&fx, &id).has_caption_dispute());
+    }
+
+    #[test]
+    fn caption_dispute_survives_repeated_checks_without_a_matching_model() {
+        let (fx, daria) = with_confirmed_second_voice();
+        let id = import_captioned(&fx, "Niko Example");
+        assert_eq!(second_voice(&fx, &id).assignment, Assignment::Auto);
+        for _ in 0..2 {
+            crate::reresolve::re_resolve(&fx.lib, "other-embedding-model", None).unwrap();
+            let speaker = second_voice(&fx, &id);
+            assert_eq!(speaker.assignment, Assignment::Suggested);
+            assert_eq!(speaker.suggestion.unwrap().person_id, daria.id);
+            assert_eq!(fx.lib.list_people().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn caption_dispute_excludes_a_previously_learned_reader_sample() {
+        let fx = fixture_with_auto_naming_and_grouping();
+        let id = caption_named_meeting(&fx);
+        let old = niko(&fx);
+        let model = caption_models().embedder.model_id().to_owned();
+        let teaches = || {
+            ops::load_person_samples(&fx.lib, &model)
+                .unwrap()
+                .all()
+                .iter()
+                .any(|p| p.person_id == old.id && !p.weak.is_empty())
+        };
+        assert!(teaches());
+        let daria = confirm_second_voice(&fx);
+        reprocess_captions(&fx, &id);
+        assert_eq!(
+            second_voice(&fx, &id).suggestion.unwrap().person_id,
+            daria.id
+        );
+        assert!(!teaches());
+        // Even promotion and microphone verification read the stored samples.
+        // A later confirmation must not revive the old reader's claim.
+        assert!(
+            fx.lib
+                .load_voiceprints(&old.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .all(|v| v.source.meeting_id.as_ref() != Some(&id)
+                    || !matches!(
+                        v.source.kind,
+                        VoiceprintKind::Captions | VoiceprintKind::UiActivity
+                    ))
+        );
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        assert!(
+            meeting
+                .participants
+                .iter()
+                .any(|p| p.person_id.as_ref() == Some(&old.id))
+        );
+    }
+
+    #[test]
+    fn conflicting_voice_and_caption_stay_in_review_without_learning_on_replay() {
+        use broscribe_core::schema::AutoNameSource;
+        use broscribe_readers::{ActivitySignal, ReaderEvent, SpeakerActivityEvent};
+
+        let (mut fx, daria) = with_confirmed_second_voice();
+        fx.config.readers.speaker_activity = Some(UiSpeakerNaming::Auto);
+        let id = import_captioned_turns(
+            &fx,
+            "Niko Example",
+            &[
+                (Some(0), 4.),
+                (None, 1.),
+                (Some(1), 4.),
+                (None, 1.),
+                (Some(1), 6.),
+            ],
+        );
+        let voice = second_voice(&fx, &id);
+        assert_eq!(voice.person_id.as_ref(), Some(&daria.id));
+        assert_eq!(voice.auto_source, Some(AutoNameSource::Voice));
+        // A speaking indicator repeating the caption is not a second vote.
+        let event = ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+            methods: Default::default(),
+            participant_key: "niko example".into(),
+            display_name: "Niko Example".into(),
+            is_self: false,
+            signal: ActivitySignal::Speaking,
+            start_s: 5.,
+            end_s: 16.,
+        });
+        write_saved_captions(
+            &fx,
+            &id,
+            format!(
+                "{}{}\n",
+                saved_caption("Niko Example", 5.5),
+                serde_json::to_string(&event).unwrap()
+            ),
+        );
+        let check = || {
+            let speaker = second_voice(&fx, &id);
+            assert_eq!(speaker.assignment, Assignment::Suggested);
+            assert!(speaker.person_id.is_none());
+            assert_eq!(speaker.auto_source, Some(AutoNameSource::Voice));
+            let suggestion = speaker.suggestion.unwrap();
+            assert_eq!(suggestion.person_id, daria.id);
+            assert_eq!(Some(suggestion.score), voice.score);
+            assert_eq!(fx.lib.list_people().unwrap().len(), 1);
+            assert!(
+                fx.lib
+                    .load_voiceprints(&daria.id)
+                    .unwrap()
+                    .embeddings
+                    .iter()
+                    .all(|v| v.source.meeting_id.as_ref() != Some(&id))
+            );
+        };
+        reprocess_captions(&fx, &id);
+        check();
+        // An older meeting can have the same suggestion without provenance.
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.library().load_meeting(&id)?;
+                let speaker = meeting.speaker_mut(voice.id).unwrap();
+                speaker.auto_source = None;
+                speaker.caption_review = None;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let model = caption_models().embedder.model_id().to_owned();
+        let thresholds = &fx.config.identity[&fx.config.profile.speaker_embedding];
+        crate::reresolve::re_resolve(&fx.lib, &model, Some(thresholds)).unwrap();
+        check();
+    }
+
+    /// The captions name a speaker that other-meeting evidence already named
+    /// correctly: replay changes no assignment but must still save the
+    /// caption link, so a later rename and forget keeps the name forgotten.
+    #[test]
+    fn reprocess_saves_the_caption_link_of_an_already_named_speaker() {
+        let (fx, daria) = with_confirmed_second_voice();
         let id = import_captioned(&fx, "Daria Solis");
         let speaker = second_voice(&fx, &id);
         assert_eq!(speaker.person_id.as_ref(), Some(&daria.id));
@@ -2119,14 +2818,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Two short captions, one per turn of the over-split voice, name it
-    /// only once reprocessing groups the two clusters (a two-word caption
-    /// needs a second agreeing span; captions align with this publish's
-    /// groups folded). The caption sample must still be embedded for that
-    /// voice, both clusters stay as diarized and the group survives.
-    #[test]
-    fn reprocess_embeds_caption_samples_for_namings_that_need_the_merge() {
-        let fx = fixture_with_auto_naming_and_grouping();
+    fn reprocess_split_with_short_captions(fx: &Fixture) -> Meeting {
         let split = || {
             let mut set = caption_models();
             set.diarizer = Box::new(SplitDiarizer);
@@ -2165,11 +2857,43 @@ pub(crate) mod tests {
             format!("{}\n", serde_json::to_string(&event).unwrap())
         })
         .collect();
-        write_saved_captions(&fx, &id, captions);
+        write_saved_captions(fx, &id, captions);
 
         let out = reprocess(&fx.env(), &mut split(), &id, ReprocessOptions::default()).unwrap();
         assert!(out.skipped.is_none());
-        let meeting = fx.lib.load_meeting(&id).unwrap();
+        fx.lib.load_meeting(&id).unwrap()
+    }
+
+    #[test]
+    fn a_combined_caption_cannot_override_the_voices_of_a_provisional_group() {
+        let (fx, daria) = with_confirmed_second_voice();
+        let meeting = reprocess_split_with_short_captions(&fx);
+        assert!(meeting.speaker_groups.is_empty());
+        assert_eq!(fx.lib.list_people().unwrap().len(), 1);
+        let turns: std::collections::BTreeSet<_> = meeting
+            .segments
+            .iter()
+            .filter(|s| s.start >= 4.5)
+            .filter_map(|s| s.speaker)
+            .collect();
+        assert_eq!(turns.len(), 2);
+        for id in turns {
+            let speaker = meeting.speaker(id).unwrap();
+            assert!(speaker.person_id.is_none());
+            assert_eq!(speaker.suggestion.as_ref().unwrap().person_id, daria.id);
+        }
+    }
+
+    /// Two short captions, one per turn of the over-split voice, name it
+    /// only once reprocessing groups the two clusters (a two-word caption
+    /// needs a second agreeing span; captions align with this publish's
+    /// groups folded). The caption sample must still be embedded for that
+    /// voice, both clusters stay as diarized and the group survives.
+    #[test]
+    fn reprocess_embeds_caption_samples_for_namings_that_need_the_merge() {
+        let fx = fixture_with_auto_naming_and_grouping();
+        let meeting = reprocess_split_with_short_captions(&fx);
+        let id = meeting.id.clone();
         let at = |t: f64| {
             meeting
                 .segments

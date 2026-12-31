@@ -102,7 +102,7 @@ pub use identity_review::{
 };
 pub use live_speaker::{
     UndoLivePromotionOutcome, carry_live_speaker_overrides, reconcile_live_speakers,
-    retract_live_samples, sync_live_promotions, undo_live_promotion,
+    reconcile_live_speakers_with, retract_live_samples, sync_live_promotions, undo_live_promotion,
 };
 pub use meeting_edits::{
     ActionEdit, ActionOwnerExpectation, MeetingStart, NOTES_BODY_MAX_BYTES, NOTES_CHANGED,
@@ -673,7 +673,13 @@ pub fn set_title(
 #[derive(Clone, Debug)]
 struct ConfirmedOrigin {
     meeting: Option<MeetingId>,
-    from_line: bool,
+    exclude_from_own_meeting: bool,
+}
+
+impl ConfirmedOrigin {
+    fn excluded_from(&self, meeting: &MeetingId) -> bool {
+        self.exclude_from_own_meeting && self.meeting.as_ref() == Some(meeting)
+    }
 }
 
 /// Merge-invariant origin key for a weak `Auto` voiceprint. Unlike
@@ -726,6 +732,8 @@ pub struct PeopleSamples {
     /// read/parse/owner-mismatch/decode error; suppresses new automatic
     /// promotions while still allowing saving and suggestions.
     degraded: bool,
+    /// An unreadable profile cannot disprove its previous voice match.
+    unreadable: BTreeSet<PersonId>,
 }
 
 impl PeopleSamples {
@@ -737,6 +745,20 @@ impl PeopleSamples {
     /// Whether one or more profiles or samples were skipped during loading.
     pub fn is_degraded(&self) -> bool {
         self.degraded
+    }
+
+    /// Keep a previous voice challenge if this pool cannot reassess it.
+    pub fn retained_caption_voice<'a>(
+        &self,
+        speaker: &'a Speaker,
+        check_captions: bool,
+    ) -> Option<&'a PersonId> {
+        if !self.degraded {
+            return None;
+        }
+        speaker.caption_voice().filter(|p| {
+            speaker.has_caption_hold() || (check_captions && self.unreadable.contains(*p))
+        })
     }
 
     /// Whether this loaded pool currently includes a weak `Auto` sample with
@@ -854,12 +876,11 @@ impl PeopleSamples {
     }
 
     /// Samples to resolve speakers of `meeting` against. Exclude its own
-    /// automatic weak evidence and line confirmations: a user who named
-    /// only one line has supplied evidence for other meetings.
+    /// automatic evidence and line confirmations. Even a reader sample
+    /// promoted by agreement elsewhere is not an independent voice match.
     pub fn for_meeting(&self, meeting: &MeetingId) -> std::borrow::Cow<'_, [PersonSamples]> {
         let exclude_weak = |source: &Option<MeetingId>| source.as_ref() == Some(meeting);
-        let exclude_confirmed =
-            |source: &ConfirmedOrigin| source.from_line && source.meeting.as_ref() == Some(meeting);
+        let exclude_confirmed = |source: &ConfirmedOrigin| source.excluded_from(meeting);
         if !self.weak_auto_meeting.iter().flatten().any(exclude_weak)
             && !self
                 .confirmed_origin
@@ -896,7 +917,7 @@ impl PeopleSamples {
         std::borrow::Cow::Owned(out)
     }
 
-    /// Borrowed zero-clone sample pool excluding `meeting`'s own automatic weak
+    /// Borrowed zero-clone sample pool excluding `meeting`'s own automatic
     /// evidence and line confirmations, matching [`Self::for_meeting`].
     pub(crate) fn for_meeting_entries<'a>(
         &'a self,
@@ -954,9 +975,7 @@ impl identity::SamplePoolEntry for FilteredPersonSamples<'_> {
             .zip(self.confirmed_norms)
             .zip(self.confirmed_origin)
             .filter(move |(_, source)| match filter {
-                SampleFilter::ForMeeting(meeting) => {
-                    !(source.from_line && source.meeting.as_ref() == Some(meeting))
-                }
+                SampleFilter::ForMeeting(meeting) => !source.excluded_from(meeting),
                 SampleFilter::ForBenchmark(excluded) => source
                     .meeting
                     .as_ref()
@@ -1014,6 +1033,10 @@ pub fn voiceprints_match(person: &PersonId, prints: &Voiceprints) -> bool {
 /// changes ([`Library::load_own_voiceprints`]). An edit calls it before its
 /// first write, so a refusal never leaves only some profiles changed.
 pub fn check_sample_owners(lib: &Library, meeting: &Meeting) -> Result<()> {
+    check_voiceprint_owners(lib, sample_owners(meeting))
+}
+
+fn sample_owners(meeting: &Meeting) -> impl Iterator<Item = &PersonId> {
     let lines = meeting
         .utterance_people
         .iter()
@@ -1024,7 +1047,41 @@ pub fn check_sample_owners(lib: &Library, meeting: &Meeting) -> Result<()> {
         .iter()
         .filter_map(|s| s.live_promotion.as_ref().map(|p| &p.person_id));
     let auto = meeting.speakers.iter().filter_map(auto_person);
-    check_voiceprint_owners(lib, lines.chain(live).chain(auto))
+    lines.chain(live).chain(auto)
+}
+
+/// Full analysis replaces the old speakers, including their voice evidence.
+/// Check the profiles needed to rebuild a caption challenge before that
+/// checkpoint, including the samples the tolerant loader would skip.
+pub fn check_reprocess_owners(lib: &Library, meeting: &Meeting, model: &str) -> Result<()> {
+    let candidates: BTreeSet<_> = meeting
+        .speakers
+        .iter()
+        .filter_map(Speaker::caption_voice)
+        .collect();
+    let owners: BTreeSet<_> = sample_owners(meeting)
+        .chain(candidates.iter().copied())
+        .collect();
+    for person in owners {
+        let prints = lib.load_own_voiceprints(person)?;
+        if !candidates.contains(person) {
+            continue;
+        }
+        match lib.load_person(person) {
+            Ok(_) => {}
+            Err(Error::NotFound(_)) => continue,
+            Err(error) => return Err(error),
+        }
+        for sample in prints.embeddings.iter().filter(|v| v.model == model) {
+            required_voice_sample(sample)?;
+        }
+    }
+    Ok(())
+}
+
+fn required_voice_sample(sample: &Voiceprint) -> Result<Vec<f32>> {
+    identity::usable_vector(&sample.vector_b64, sample.dim)?
+        .ok_or_else(|| Error::Schema("unusable voice sample".into()))
 }
 
 /// Checks the voice files that naming `speaker` takes samples out of
@@ -1210,12 +1267,33 @@ fn load_person_samples_inner(
     track_sources: bool,
     strict: bool,
 ) -> Result<TrackedPeopleSamples> {
+    load_person_samples_from(
+        lib,
+        model,
+        current,
+        track_sources,
+        strict,
+        None,
+        &mut |id| lib.load_voiceprints(id),
+    )
+}
+
+fn load_person_samples_from(
+    lib: &Library,
+    model: &str,
+    current: Option<&Meeting>,
+    track_sources: bool,
+    strict: bool,
+    mut preview: Option<&mut SamplePreview>,
+    load: &mut dyn FnMut(&PersonId) -> Result<Voiceprints>,
+) -> Result<TrackedPeopleSamples> {
     struct LoadedProfile {
         person_id: PersonId,
         vps: Voiceprints,
     }
 
     let (people, skipped_people) = lib.list_people_with_skipped()?;
+    let mut out = PeopleSamples::default();
     for s in &skipped_people {
         let person = s
             .path
@@ -1224,12 +1302,16 @@ fn load_person_samples_inner(
             .and_then(|n| n.to_str())
             .unwrap_or("unknown");
         tracing::warn!(person, "skipping unreadable person file");
+        if let Ok(id) = PersonId::parse(person) {
+            out.unreadable.insert(id);
+        }
     }
     let mut profiles: Vec<LoadedProfile> = Vec::new();
     let mut reader_checks: BTreeMap<MeetingId, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut allowed_reader = HashSet::new();
     let mut degraded = !skipped_people.is_empty();
     for person in people {
-        let mut vps = match lib.load_voiceprints(&person.id) {
+        let mut vps = match load(&person.id) {
             Ok(vps) => vps,
             Err(error) if !strict => {
                 tracing::warn!(
@@ -1237,6 +1319,7 @@ fn load_person_samples_inner(
                     code = error.code(),
                     "skipping unreadable voiceprints profile"
                 );
+                out.unreadable.insert(person.id);
                 degraded = true;
                 continue;
             }
@@ -1245,6 +1328,7 @@ fn load_person_samples_inner(
         if strict {
             validate_voiceprints_owner(&person.id, &vps)?;
         } else if !voiceprints_match(&person.id, &vps) {
+            out.unreadable.insert(person.id);
             degraded = true;
             continue;
         }
@@ -1259,6 +1343,22 @@ fn load_person_samples_inner(
                 VoiceprintKind::Captions | VoiceprintKind::UiActivity
             ) && let Some(id) = &vp.source.meeting_id
             {
+                if let Some(preview) = preview.as_deref_mut() {
+                    if let Some(valid) = preview.checked.get(id) {
+                        if valid
+                            .get(&person.id)
+                            .is_some_and(|sources| sources.contains(&vp.source))
+                        {
+                            allowed_reader.insert((profile_idx, vp_idx));
+                        }
+                        continue;
+                    }
+                    preview
+                        .owners
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(person.id.clone());
+                }
                 reader_checks
                     .entry(id.clone())
                     .or_default()
@@ -1274,8 +1374,6 @@ fn load_person_samples_inner(
     // Validate reader-derived voiceprints grouped by source meeting so each
     // referenced canonical meeting is parsed at most once (without words) and
     // dropped immediately before loading the next meeting, keeping RAM bounded.
-    let mut allowed_reader: std::collections::HashSet<(usize, usize)> =
-        std::collections::HashSet::new();
     let mut reader_sources: Vec<(MeetingId, ReaderSourceSnapshot)> = if track_sources {
         Vec::with_capacity(reader_checks.len())
     } else {
@@ -1341,7 +1439,6 @@ fn load_person_samples_inner(
         }
     }
 
-    let mut out = PeopleSamples::default();
     for (profile_idx, profile) in profiles.into_iter().enumerate() {
         let mut samples = PersonSamples {
             person_id: profile.person_id,
@@ -1366,9 +1463,7 @@ fn load_person_samples_inner(
             {
                 continue;
             }
-            let v = match identity::usable_vector(&vp.vector_b64, vp.dim)
-                .and_then(|v| v.ok_or_else(|| Error::Schema("unusable voice sample".into())))
-            {
+            let v = match required_voice_sample(vp) {
                 Ok(v) => v,
                 Err(error) if !strict => {
                     tracing::warn!(
@@ -1376,6 +1471,7 @@ fn load_person_samples_inner(
                         code = error.code(),
                         "skipping unreadable voice sample"
                     );
+                    out.unreadable.insert(samples.person_id.clone());
                     degraded = true;
                     cacheable = false;
                     continue;
@@ -1389,7 +1485,7 @@ fn load_person_samples_inner(
                     confirmed_norms.push(norm);
                     confirmed_origin.push(ConfirmedOrigin {
                         meeting: vp.source.meeting_id.clone(),
-                        from_line: vp.source.line.is_some(),
+                        exclude_from_own_meeting: vp.source.exclude_from_own_meeting(),
                     });
                 }
                 Strength::Weak => {
@@ -1439,7 +1535,21 @@ pub fn apply_resolution(speaker: &mut Speaker, res: &Resolution) -> bool {
     }
     let before = speaker.clone();
     speaker.live_suggestion_lines = None;
-    match (res.assignment, &res.person_id) {
+    // Rejecting one candidate can select another before caption replay.
+    // Keep automatic replacements pending until the caption agrees. A
+    // lower score for the original voice does not settle the dispute,
+    // but an unrelated weak suggestion cannot veto a caption.
+    let disputed = before.has_caption_dispute()
+        && (res.assignment == Assignment::Auto
+            || (res.assignment == Assignment::Suggested
+                && before.suggestion.as_ref().map(|s| &s.person_id) == res.person_id.as_ref()));
+    speaker.caption_review = disputed.then_some(schema::CaptionReview::Disputed);
+    let assignment = if disputed {
+        Assignment::Suggested
+    } else {
+        res.assignment
+    };
+    match (assignment, &res.person_id) {
         (Assignment::Auto, Some(p)) => {
             speaker.person_id = Some(p.clone());
             speaker.assignment = Assignment::Auto;
@@ -1466,12 +1576,21 @@ pub fn apply_resolution(speaker: &mut Speaker, res: &Resolution) -> bool {
     *speaker != before
 }
 
+/// Returns whether a new automatic match must wait for caption replay.
 fn apply_guarded_resolution(
     meeting: &mut Meeting,
     id: SpeakerId,
     evidence: &UserSpeakerEvidence,
-    res: &Resolution,
-) {
+    mut res: Resolution,
+    degraded: bool,
+    pending_captions: bool,
+) -> bool {
+    // Both gates withhold a new automatic name. When captions will be
+    // checked, retain the automatic threshold result as Pending instead
+    // of losing the distinction from a genuinely weak suggestion.
+    if degraded && !pending_captions {
+        res = apply_degraded_policy(res, true, meeting.speaker(id).and_then(auto_person));
+    }
     let candidate = if res.assignment == Assignment::Auto {
         res.person_id.as_ref()
     } else {
@@ -1489,12 +1608,24 @@ fn apply_guarded_resolution(
     let speaker = meeting
         .speaker_mut(id)
         .expect("resolving an existing speaker");
-    if conflict.is_some() || (has_live && res.assignment == Assignment::Auto) {
+    let blocked = conflict.is_some() || (has_live && res.assignment == Assignment::Auto);
+    let deferred = !blocked && pending_captions && res.assignment == Assignment::Auto;
+    if blocked {
         apply_resolution(speaker, &Resolution::none());
     } else {
-        apply_resolution(speaker, res);
+        // A rejection (including a group member's) can pick a new voice
+        // outside normal caption replay. Defer teaching until rechecked.
+        // An existing dispute must carry over to an automatic replacement.
+        if deferred && !speaker.has_caption_dispute() {
+            res.assignment = Assignment::Suggested;
+            apply_resolution(speaker, &res);
+            speaker.caption_review = Some(schema::CaptionReview::Pending);
+        } else {
+            apply_resolution(speaker, &res);
+        }
     }
     speaker.identity_conflict = conflict;
+    deferred
 }
 
 fn speaker_centroid(meeting: &Meeting, id: SpeakerId, model: &str) -> Result<Option<Vec<f32>>> {
@@ -1541,6 +1672,7 @@ pub fn resolve_voice_in_pool(
 /// [`Resolution::none`] when it has no usable centroid), and applies the
 /// guarded resolution to `meeting`.
 fn resolve_voice_of(
+    lib: &Library,
     meeting: &mut Meeting,
     speaker_id: SpeakerId,
     model: &str,
@@ -1548,10 +1680,10 @@ fn resolve_voice_of(
     thresholds: Option<&Thresholds>,
     load: impl FnOnce(&Meeting) -> Result<(PeopleSamples, BTreeSet<PersonId>)>,
 ) -> Result<()> {
-    let res = match speaker_centroid(meeting, speaker_id, model)? {
+    let (res, degraded) = match speaker_centroid(meeting, speaker_id, model)? {
         Some(c) => {
             let (people, roster) = load(meeting)?;
-            apply_degraded_policy(
+            (
                 identity::resolve_voice_entries(
                     &c,
                     people.for_meeting_entries(&meeting.id),
@@ -1561,14 +1693,22 @@ fn resolve_voice_of(
                     None,
                 ),
                 people.is_degraded(),
-                None,
             )
         }
-        None => Resolution::none(),
+        None => (Resolution::none(), false),
     };
     let evidence = UserSpeakerEvidence::of(meeting);
-    apply_guarded_resolution(meeting, speaker_id, &evidence, &res);
+    let pending = res.assignment == Assignment::Auto && has_saved_captions(lib, &meeting.id)?;
+    apply_guarded_resolution(meeting, speaker_id, &evidence, res, degraded, pending);
     Ok(())
+}
+
+/// A saved or unreadable caption sidecar may require a replay before naming.
+pub fn has_saved_captions(lib: &Library, meeting_id: &MeetingId) -> Result<bool> {
+    let dir = lib.meeting_dir(meeting_id)?;
+    Ok(crate::cleanup::present_or_unknown(
+        &dir.join("captions.jsonl"),
+    ))
 }
 
 fn caption_separation(speaker_id: SpeakerId, kept: SpeakerId, person_id: &PersonId) -> Separation {
@@ -1672,6 +1812,19 @@ pub fn resolve_meeting(
     thresholds: Option<&Thresholds>,
     roster: Option<&BTreeSet<PersonId>>,
 ) -> Result<Vec<SpeakerChange>> {
+    resolve_meeting_for_publication(meeting, model, people, thresholds, roster, false)
+}
+
+/// Like [`resolve_meeting`], retaining strong but degraded matches for
+/// comparison when the caller will also check caption evidence.
+pub fn resolve_meeting_for_publication(
+    meeting: &mut Meeting,
+    model: &str,
+    people: &PeopleSamples,
+    thresholds: Option<&Thresholds>,
+    roster: Option<&BTreeSet<PersonId>>,
+    check_captions: bool,
+) -> Result<Vec<SpeakerChange>> {
     let meeting_id = meeting.id.clone();
     resolve_meeting_with_filter(
         meeting,
@@ -1680,6 +1833,7 @@ pub fn resolve_meeting(
         SampleFilter::ForMeeting(&meeting_id),
         thresholds,
         roster,
+        check_captions,
     )
 }
 
@@ -1700,6 +1854,7 @@ pub fn resolve_meeting_excluding(
         SampleFilter::ForBenchmark(exclude_meetings),
         thresholds,
         roster,
+        false,
     )
 }
 
@@ -1710,6 +1865,7 @@ fn resolve_meeting_with_filter(
     filter: SampleFilter<'_>,
     thresholds: Option<&Thresholds>,
     roster: Option<&BTreeSet<PersonId>>,
+    check_captions: bool,
 ) -> Result<Vec<SpeakerChange>> {
     let pool = people.filtered_entries(filter);
     let frozen: BTreeSet<SpeakerId> = meeting
@@ -1731,6 +1887,15 @@ fn resolve_meeting_with_filter(
         if s.assignment == Assignment::Confirmed || frozen.contains(&s.id) {
             continue;
         }
+        // An incomplete voice pool cannot settle an earlier automatic
+        // match. Preserve the candidate for caption replay, just as when
+        // the model has no matching vector. Explicit edits still win.
+        if let Some(candidate) = people.retained_caption_voice(s, check_captions)
+            && !evidence.has_live_line(id)
+            && evidence.conflict(meeting, id, Some(candidate)).is_none()
+        {
+            continue;
+        }
         let Some(c) = s.centroid.as_ref().filter(|c| c.model == model) else {
             continue;
         };
@@ -1738,22 +1903,20 @@ fn resolve_meeting_with_filter(
         let Some(centroid) = identity::usable_vector(&c.vector_b64, c.dim)? else {
             continue;
         };
-        let res = apply_degraded_policy(
-            identity::resolve_voice_entries(
-                &centroid,
-                pool.clone(),
-                group_rejections
-                    .get(&s.id)
-                    .unwrap_or(&s.rejected_person_ids),
-                thresholds,
-                roster,
-                auto_person(s),
-            ),
-            people.is_degraded(),
+        let res = identity::resolve_voice_entries(
+            &centroid,
+            pool.clone(),
+            group_rejections
+                .get(&s.id)
+                .unwrap_or(&s.rejected_person_ids),
+            thresholds,
+            roster,
             auto_person(s),
         );
+        let pending =
+            check_captions && people.is_degraded() && res.person_id.as_ref() != auto_person(s);
         let before = SpeakerState::of(s);
-        apply_guarded_resolution(meeting, id, &evidence, &res);
+        apply_guarded_resolution(meeting, id, &evidence, res, people.is_degraded(), pending);
         let after = SpeakerState::of(meeting.speaker(id).expect("existing speaker"));
         if before.assignment != after.assignment || before.person_id != after.person_id {
             changes.push(SpeakerChange {
@@ -1772,14 +1935,16 @@ fn resolve_meeting_with_filter(
 /// of its members rejected: publishing paths group after resolution, so a
 /// fresh group's kept speaker never stays named against a member's
 /// rejection. Other speakers are left as they are. Pure, like
-/// [`resolve_meeting`]; the caller syncs the changes.
+/// [`resolve_meeting`]. The caller syncs the changes and queues a recheck
+/// of the published revision if a replacement is waiting on captions.
 pub fn resolve_rejected_kept(
     meeting: &mut Meeting,
     model: &str,
     people: &PeopleSamples,
     thresholds: Option<&Thresholds>,
     roster: Option<&BTreeSet<PersonId>>,
-) -> Result<Vec<SpeakerChange>> {
+    pending_captions: bool,
+) -> Result<(Vec<SpeakerChange>, bool)> {
     let meeting_id = meeting.id.clone();
     let pool = people.for_meeting_entries(&meeting_id);
     let kept: Vec<(SpeakerId, Vec<PersonId>)> = meeting
@@ -1788,6 +1953,7 @@ pub fn resolve_rejected_kept(
         .map(|g| (g.kept, effective_rejections(meeting, g.kept)))
         .collect();
     let mut changes = Vec::new();
+    let mut recheck = false;
     let evidence = UserSpeakerEvidence::of(meeting);
     for (id, rejected) in kept {
         let Some(s) = meeting.speaker(id) else {
@@ -1804,21 +1970,24 @@ pub fn resolve_rejected_kept(
         }
         let res = match speaker_centroid(meeting, id, model)? {
             // Its current person is rejected: any name it gets is new.
-            Some(c) => apply_degraded_policy(
-                identity::resolve_voice_entries(
-                    &c,
-                    pool.clone(),
-                    &rejected,
-                    thresholds,
-                    roster,
-                    None,
-                ),
-                people.is_degraded(),
+            Some(c) => identity::resolve_voice_entries(
+                &c,
+                pool.clone(),
+                &rejected,
+                thresholds,
+                roster,
                 None,
             ),
             None => Resolution::none(),
         };
-        apply_guarded_resolution(meeting, id, &evidence, &res);
+        recheck |= apply_guarded_resolution(
+            meeting,
+            id,
+            &evidence,
+            res,
+            people.is_degraded(),
+            pending_captions,
+        );
         let after = SpeakerState::of(meeting.speaker(id).expect("existing speaker"));
         changes.push(SpeakerChange {
             meeting_id: meeting.id.clone(),
@@ -1827,7 +1996,7 @@ pub fn resolve_rejected_kept(
             after,
         });
     }
-    Ok(changes)
+    Ok((changes, recheck))
 }
 
 /// Folds `later` changes into `changes`: a speaker changed twice keeps its
@@ -2058,8 +2227,248 @@ pub fn sync_weak_samples(
     meeting: &Meeting,
     changes: &[SpeakerChange],
 ) -> Result<()> {
-    stage_weak_samples_with_base(tx.library(), meeting, changes, &BTreeMap::new())?
+    stage_weak_samples_with_base(tx.library(), meeting, changes, false, |_| None)?
         .commit(tx, meeting)
+}
+
+/// Rechecks can publish replacements after an edit's Undo receipt closed.
+/// A deferred promotion or repair can fill free slots but must not evict
+/// evidence the receipt cannot restore.
+pub fn sync_rechecked_samples(
+    tx: &mut WriteTx<'_>,
+    meeting: &Meeting,
+    changes: &[SpeakerChange],
+) -> Result<()> {
+    stage_weak_samples_with_base(tx.library(), meeting, changes, true, |_| None)?
+        .commit(tx, meeting)
+}
+
+/// A disputed voice may have taught both a reader sample and a weak
+/// automatic centroid. Withdraw both before any other reader promotion.
+/// Preserve explicit confirmations even on the same speech.
+pub fn withdraw_disputed_samples(
+    tx: &mut WriteTx<'_>,
+    meeting: &Meeting,
+    people: &[schema::Person],
+) -> Result<()> {
+    let ids = disputed_speakers(meeting);
+    if ids.is_empty() {
+        return Ok(());
+    }
+    stage_disputed_samples(people, disputed_sample(meeting, &ids), |id| {
+        transcript_edits::samples_for_edit(tx.library(), meeting, &ids, id)
+    })?
+    .commit(tx, meeting)
+}
+
+/// A library recheck requires a complete pool, including when a dispute
+/// withdraws samples from another model.
+pub fn withdraw_disputed_samples_strict(
+    tx: &mut WriteTx<'_>,
+    meeting: &Meeting,
+    people: &[schema::Person],
+) -> Result<()> {
+    let ids = disputed_speakers(meeting);
+    if ids.is_empty() {
+        return Ok(());
+    }
+    stage_disputed_samples(people, disputed_sample(meeting, &ids), |id| {
+        tx.library().load_voiceprints(id).map(Some)
+    })?
+    .commit(tx, meeting)
+}
+
+fn stage_disputed_samples(
+    people: &[schema::Person],
+    disputed: impl Fn(&Voiceprint) -> bool,
+    load: impl Fn(&PersonId) -> Result<Option<Voiceprints>>,
+) -> Result<StagedWeakEdits> {
+    let mut staged = StagedWeakEdits::default();
+    for person in people {
+        let Some(mut vps) = load(&person.id)? else {
+            continue;
+        };
+        if !voiceprints_match(&person.id, &vps) {
+            continue;
+        }
+        let before = vps.embeddings.len();
+        vps.embeddings.retain(|print| {
+            if disputed(print) {
+                staged.conflict_models.insert(print.model.clone());
+                return false;
+            }
+            true
+        });
+        if vps.embeddings.len() != before {
+            staged.updates.insert(person.id.clone(), vps);
+        }
+    }
+    Ok(staged)
+}
+
+/// Remember which profiles need a reader check as each meeting is planned.
+/// Store the eligible sources instead of keeping transcripts in memory.
+#[derive(Default)]
+pub struct SamplePreview {
+    cacheable: bool,
+    owners: HashMap<MeetingId, HashSet<PersonId>>,
+    checked: HashMap<MeetingId, HashMap<PersonId, Vec<VoiceprintSource>>>,
+}
+
+impl SamplePreview {
+    pub fn load(lib: &Library, model: &str) -> Result<(Self, PeopleSamples)> {
+        let mut preview = Self::default();
+        let pool = load_person_samples_from(
+            lib,
+            model,
+            None,
+            true,
+            true,
+            Some(&mut preview),
+            &mut |id| lib.load_voiceprints(id),
+        )?;
+        preview.cacheable = pool.cacheable;
+        Ok((preview, pool.samples))
+    }
+
+    fn profile<'a>(
+        lib: &Library,
+        cache: &'a mut HashMap<PersonId, Voiceprints>,
+        id: &PersonId,
+    ) -> Result<&'a mut Voiceprints> {
+        use std::collections::hash_map::Entry;
+        Ok(match cache.entry(id.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(lib.load_own_voiceprints(id)?),
+        })
+    }
+
+    /// Simulate each publication in the preview cache. A dispute forces an
+    /// evidence reload which sees earlier removals and evictions too. As in
+    /// execution, the caller excludes this run's own additions after a reload.
+    pub fn apply(
+        &mut self,
+        lib: &Library,
+        model: &str,
+        before: &Meeting,
+        meeting: &Meeting,
+        changes: &[SpeakerChange],
+        cache: &mut HashMap<PersonId, Voiceprints>,
+    ) -> Result<Option<PeopleSamples>> {
+        let disputed = disputed_speakers(meeting);
+        if !disputed.is_empty() {
+            let staged = stage_disputed_samples(
+                &lib.list_people()?,
+                disputed_sample(meeting, &disputed),
+                |id| {
+                    cache
+                        .get(id)
+                        .cloned()
+                        .map_or_else(|| lib.load_voiceprints(id), Ok)
+                        .map(Some)
+                },
+            )?;
+            cache.extend(staged.updates);
+        }
+        for old in live_speaker::retracted_promotions(before, meeting) {
+            let profile = Self::profile(lib, cache, &old.promotion.person_id)?;
+            live_speaker::withdraw_promotion_samples(profile, before, old.speaker_id);
+        }
+        let staged = stage_weak_samples_with_base(lib, meeting, changes, true, |id| cache.get(id))?;
+        cache.extend(staged.updates);
+        // A changed group leader or a retracted live decision can change the
+        // eligibility of a surviving reader sample on a frozen member.
+        if let Some(owners) = self.owners.remove(&meeting.id) {
+            let evidence = UserSpeakerEvidence::of(meeting);
+            let valid = self.checked.entry(meeting.id.clone()).or_default();
+            for owner in owners {
+                for print in &Self::profile(lib, cache, &owner)?.embeddings {
+                    if print.model == model
+                        && print.source.meeting_id.as_ref() == Some(&meeting.id)
+                        && matches!(
+                            print.source.kind,
+                            VoiceprintKind::Captions | VoiceprintKind::UiActivity
+                        )
+                        && evidence.allows_voiceprint(meeting, print, &owner)
+                    {
+                        valid
+                            .entry(owner.clone())
+                            .or_default()
+                            .push(print.source.clone());
+                    }
+                }
+            }
+        }
+        // Execution reloads when a profile is incomplete or a reader
+        // source cannot be tracked. Include routine withdrawals then too.
+        if disputed.is_empty() && self.cacheable {
+            return Ok(None);
+        }
+        let mut load = |id: &PersonId| {
+            cache
+                .get(id)
+                .cloned()
+                .map_or_else(|| lib.load_voiceprints(id), Ok)
+        };
+        let pool =
+            load_person_samples_from(lib, model, Some(meeting), true, true, Some(self), &mut load)?;
+        self.cacheable = pool.cacheable;
+        Ok(Some(pool.samples))
+    }
+}
+
+fn disputed_speakers(meeting: &Meeting) -> BTreeSet<SpeakerId> {
+    effective_speakers(meeting)
+        .filter(|s| s.has_caption_dispute())
+        .flat_map(|s| sample_speakers(meeting, s.id, VoiceprintKind::Captions))
+        .collect()
+}
+
+fn disputed_sample(
+    meeting: &Meeting,
+    disputed: &BTreeSet<SpeakerId>,
+) -> impl Fn(&Voiceprint) -> bool {
+    // A previous group may have stored several voices under the kept ID.
+    // A split can also leave no ID at all. Compare the actual intervals on
+    // each track, without bridging the gaps between contributing turns.
+    let mut speech: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
+    for speaker in &meeting.speakers {
+        if disputed.contains(&speaker.id) {
+            let spans = speech.entry(&speaker.track).or_default();
+            spans.extend(speaker.clean_speech.iter().map(|&[a, b]| (a, b)));
+            if let Some(c) = &speaker.centroid {
+                spans.extend(c.ranges.iter().map(|&[a, b]| (f64::from(a), f64::from(b))));
+            }
+        }
+    }
+    for line in &meeting.segments {
+        if line.speaker.is_some_and(|id| disputed.contains(&id)) {
+            speech
+                .entry(&line.track)
+                .or_default()
+                .push((line.start, line.end));
+        }
+    }
+    move |print: &Voiceprint| {
+        let source = &print.source;
+        let learned = match source.kind {
+            VoiceprintKind::Captions | VoiceprintKind::UiActivity => true,
+            VoiceprintKind::Auto => print.strength == Strength::Weak,
+            _ => false,
+        };
+        if !learned || source.meeting_id.as_ref() != Some(&meeting.id) || source.line.is_some() {
+            return false;
+        }
+        let overlaps = saved_voices::track_of(Some(meeting), source)
+            .and_then(|track| speech.get(track))
+            .is_some_and(|spans| {
+                transcript_edits::ranges_overlap_any(source.audio_ranges(), spans)
+            });
+        overlaps
+            || disputed
+                .iter()
+                .any(|&id| sample_of_speaker(print, meeting, id, None))
+    }
 }
 
 #[derive(Default)]
@@ -2083,14 +2492,16 @@ impl StagedWeakEdits {
     }
 }
 
-fn stage_weak_samples_with_base(
+fn stage_weak_samples_with_base<'a>(
     lib: &Library,
     meeting: &Meeting,
     changes: &[SpeakerChange],
-    base_overrides: &BTreeMap<PersonId, &Voiceprints>,
+    recheck: bool,
+    base: impl Fn(&PersonId) -> Option<&'a Voiceprints>,
 ) -> Result<StagedWeakEdits> {
     let mut edits = WeakEdits::default();
     let mut changed = BTreeSet::new();
+    let mut fill_only = BTreeSet::new();
     let mut conflict_drops: BTreeMap<PersonId, Vec<SpeakerId>> = BTreeMap::new();
     let mut weak_speaker_drops: BTreeMap<PersonId, Vec<SpeakerId>> = BTreeMap::new();
     let user = UserSpeakerEvidence::of(meeting);
@@ -2101,6 +2512,15 @@ fn stage_weak_samples_with_base(
         edits.track(meeting, ch.speaker_id, &ch.before, &ch.after)?;
         if ch.before.auto_person() != ch.after.auto_person() {
             changed.insert(ch.speaker_id);
+            // Recovery records the previous suggestion without its hold
+            // marker. Use the same rule for normal and recovered writes.
+            if recheck
+                && ch.after.auto_person().is_some()
+                && (ch.before.assignment == Assignment::Suggested
+                    || !effective_rejections(meeting, ch.speaker_id).is_empty())
+            {
+                fill_only.insert(ch.speaker_id);
+            }
             if let Some(person) = ch.before.auto_person() {
                 if user.has_line_conflict(meeting, ch.speaker_id, person) {
                     conflict_drops
@@ -2128,6 +2548,9 @@ fn stage_weak_samples_with_base(
             && let Some(mut sample) = weak_sample(meeting, speaker.id, person)?
         {
             sample.created_at = meeting.started_at;
+            if recheck {
+                fill_only.insert(speaker.id);
+            }
             edits.add.entry(person.clone()).or_default().push(sample);
         }
     }
@@ -2146,8 +2569,8 @@ fn stage_weak_samples_with_base(
         if !is_active && !has_drops {
             continue;
         }
-        let mut vps = if let Some(override_vps) = base_overrides.get(p) {
-            (*override_vps).clone()
+        let mut vps = if let Some(override_vps) = base(p) {
+            override_vps.clone()
         } else {
             lib.load_own_voiceprints(p)?
         };
@@ -2185,16 +2608,34 @@ fn stage_weak_samples_with_base(
                     .retain(|e| !(e.strength == Strength::Weak && ids.contains(&e.id)));
             }
             if let Some(adds) = edits.add.get(p) {
-                let models: BTreeSet<String> = adds.iter().map(|v| v.model.clone()).collect();
-                let known: BTreeSet<String> = vps.embeddings.iter().map(|v| v.id.clone()).collect();
-                vps.upsert(
-                    adds.iter()
-                        .filter(|v| !known.contains(&v.id))
-                        .cloned()
-                        .collect(),
-                );
-                for m in &models {
-                    cap_voiceprints(&mut vps, m)?;
+                let known: BTreeSet<_> = vps.embeddings.iter().map(|v| &v.id).collect();
+                let (mut deferred, regular): (Vec<_>, Vec<_>) = adds
+                    .iter()
+                    .filter(|v| !known.contains(&v.id))
+                    .cloned()
+                    .partition(|v| {
+                        v.source
+                            .speaker_id
+                            .is_some_and(|id| fill_only.contains(&id))
+                    });
+                let models: BTreeSet<_> = regular.iter().map(|v| v.model.clone()).collect();
+                vps.upsert(regular);
+                for model in models {
+                    cap_voiceprints(&mut vps, &model)?;
+                }
+                // Even an already overfull profile must survive a deferred
+                // promotion unchanged. Admit only what fits, newest first.
+                deferred.sort_by_key(|v| std::cmp::Reverse(v.created_at));
+                for sample in deferred {
+                    if vps
+                        .embeddings
+                        .iter()
+                        .filter(|v| v.model == sample.model && v.strength == Strength::Weak)
+                        .count()
+                        < MAX_WEAK
+                    {
+                        vps.upsert(vec![sample]);
+                    }
                 }
             }
         }
@@ -2463,6 +2904,7 @@ fn name_speaker_locked(
         .ok_or_else(|| speaker_not_found(meeting_id, speaker_id))?;
     s.person_id = Some(pid.clone());
     s.assignment = Assignment::Confirmed;
+    s.caption_review = None;
     s.auto_source = None;
     s.score = None;
     s.suggestion = None;
@@ -2826,6 +3268,7 @@ pub fn reject_suggestion(
     if points_at_rejected {
         // It pointed at the rejected person: any name it gets is new.
         resolve_voice_of(
+            &lib,
             &mut meeting,
             speaker_id,
             model,
@@ -3270,11 +3713,12 @@ fn resume_pending_unconfirm(
         before: pending.before_state.clone(),
         after: current,
     }];
-    let base_overrides = staged_profile
-        .as_ref()
-        .map(|profile| BTreeMap::from([(previous.clone(), &profile.voiceprints)]))
-        .unwrap_or_default();
-    let staged_weak = stage_weak_samples_with_base(&lib, meeting, &changes, &base_overrides)?;
+    let staged_weak = stage_weak_samples_with_base(&lib, meeting, &changes, false, |id| {
+        staged_profile
+            .as_ref()
+            .filter(|_| id == previous)
+            .map(|p| &p.voiceprints)
+    })?;
     let revision = TranscriptRevision::capture(meeting)?;
     // Authorize retention and carry Search approval only when the canonical
     // meeting still matches the original unconfirm publication (matching
@@ -3888,12 +4332,8 @@ fn unconfirm_speaker_inner(
     }
     for &id in &affected_speakers {
         if let Some(s) = meeting.speaker_mut(id) {
-            s.assignment = Assignment::None;
-            s.person_id = None;
-            s.score = None;
-            s.suggestion = None;
+            live_speaker::clear_name(s);
             s.live_promotion = None;
-            s.live_suggestion_lines = None;
             s.live_speaker_override = true;
             s.review_dismissed_at = None;
             if !s.rejected_person_ids.contains(&previous) {
@@ -3908,6 +4348,7 @@ fn unconfirm_speaker_inner(
     let roster = meeting.roster_person_ids(lib.invitees_for_suggestions());
     let rejections = effective_rejections(&meeting, speaker_id);
     resolve_voice_of(
+        &lib,
         &mut meeting,
         speaker_id,
         model,
@@ -3924,8 +4365,9 @@ fn unconfirm_speaker_inner(
     }];
     // Stage and validate every weak-sample reconciliation target before
     // publishing any file so a mismatched target profile aborts cleanly.
-    let base_overrides = BTreeMap::from([(previous.clone(), &staged_profile.voiceprints)]);
-    let staged_weak = stage_weak_samples_with_base(&lib, &meeting, &changes, &base_overrides)?;
+    let staged_weak = stage_weak_samples_with_base(&lib, &meeting, &changes, false, |id| {
+        (id == &previous).then_some(&staged_profile.voiceprints)
+    })?;
 
     meeting.set_generated_stale();
     let revision = TranscriptRevision::capture(&meeting)?;
@@ -6031,6 +6473,7 @@ fn forget_records(
             }
             if s.suggestion.as_ref().is_some_and(|x| x.person_id == *id) {
                 s.suggestion = None;
+                s.caption_review = None;
                 if s.assignment == Assignment::Suggested {
                     s.assignment = Assignment::None;
                     s.auto_source = None;
@@ -6979,6 +7422,7 @@ pub fn migrate_sample_speakers(
         successor_namespace(&old, published, &new_speaker)
     };
     let meeting = &*meeting;
+    let previous = std::cell::OnceCell::new();
     let mut changed = 0;
     for person in tx.library().list_people()? {
         let mut vps = tx.library().load_voiceprints(&person.id)?;
@@ -6995,6 +7439,22 @@ pub fn migrate_sample_speakers(
                 return true;
             }
             let speaker = e.source.speaker_id.and_then(&new_speaker);
+            // Legacy reader samples did not store their track. Recover it
+            // from the published analysis before a split clears the last
+            // reference to it. Never guess from a reused speaker number.
+            if speaker.is_none()
+                && e.source.speaker_track.is_none()
+                && matches!(
+                    e.source.kind,
+                    VoiceprintKind::Captions | VoiceprintKind::UiActivity
+                )
+                && let Some(prior) =
+                    previous.get_or_init(|| tx.load_meeting_without_words(&meeting.id).ok())
+                && prior.speaker_namespace == old
+                && let Some(original) = e.source.speaker_id.and_then(|id| prior.speaker(id))
+            {
+                e.source.speaker_track = Some(original.track.clone());
+            }
             if e.source.kind == VoiceprintKind::LiveConfirmation
                 && !speaker.and_then(|id| meeting.speaker(id)).is_some_and(|s| {
                     s.assignment == Assignment::Confirmed && s.named_person() == Some(&person.id)

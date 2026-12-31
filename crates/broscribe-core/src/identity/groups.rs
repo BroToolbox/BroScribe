@@ -92,12 +92,26 @@ pub fn auto_groups(
             .iter()
             .filter(|g| meeting.speaker(g.kept).is_some_and(|s| s.track == track))
             .collect();
+        // A disputed voice still counts towards the roster floor. Freeze
+        // its unit before choosing pairs so the others can still merge.
+        let mut disputed: BTreeSet<_> = meeting
+            .speakers
+            .iter()
+            .filter(|s| s.track == track && s.has_caption_hold())
+            .map(|s| s.id)
+            .collect();
+        let mut units = Vec::new();
+        for g in &existing {
+            let mut fixed = g.origin == GroupOrigin::User;
+            for id in g.speakers() {
+                fixed |= disputed.remove(&id);
+            }
+            units.push((g.speakers().collect(), fixed));
+        }
+        units.extend(disputed.into_iter().map(|id| (vec![id], true)));
         let constraints = MergeConstraints {
             not_same: meeting.not_same.clone(),
-            units: existing
-                .iter()
-                .map(|g| (g.speakers().collect(), g.origin == GroupOrigin::User))
-                .collect(),
+            units,
         };
         // Speakers shown on the other tracks: members of their groups
         // (decided by this run for tracks done already, else existing) are

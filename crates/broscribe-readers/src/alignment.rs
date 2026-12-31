@@ -486,7 +486,7 @@ pub(crate) fn enroll_reader_voiceprint(
             end,
             ranges,
             speaker_id: Some(speaker.id),
-            speaker_track: None,
+            speaker_track: Some(speaker.track.clone()),
             speaker_namespace: speaker_namespace.to_owned(),
             line: None,
         },
@@ -766,6 +766,7 @@ mod tests {
         embeddings.insert("system", n.ranges[0], vec![1.0, 0.0]);
         let meeting = MeetingId::parse("m-abcdef").unwrap();
         let vp = caption_voiceprint(&s, &p.id, &meeting, "", &n, &embeddings).unwrap();
+        assert_eq!(vp.source.speaker_track.as_deref(), Some("system"));
         assert!(
             caption_voiceprint(&s, &p.id, &meeting, "", &n, &RangeEmbeddings::default()).is_none(),
             "no embedded audio, no sample"

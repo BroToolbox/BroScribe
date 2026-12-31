@@ -395,6 +395,15 @@ impl UserSpeakerEvidence {
             .iter()
             .filter(|s| super::sample_of_speaker(print, meeting, s.id, None));
         for speaker in speakers {
+            // Even a restored reader sample must respect a dispute or
+            // a subsequent explicit confirmation of a different person.
+            if reader
+                && (speaker.has_caption_hold()
+                    || (speaker.assignment == crate::schema::Assignment::Confirmed
+                        && speaker.named_person().is_some_and(|shown| shown != person)))
+            {
+                return false;
+            }
             if reader && super::sample_matches_speech(meeting, speaker, print) {
                 owns_audio = true;
             }
@@ -404,8 +413,10 @@ impl UserSpeakerEvidence {
                 && is_grouped_member(meeting, speaker.id)
                 && meeting
                     .speaker(effective_speaker(meeting, speaker.id))
-                    .and_then(Speaker::named_person)
-                    .is_some_and(|shown| shown != person)
+                    .is_some_and(|shown| {
+                        shown.has_caption_hold()
+                            || shown.named_person().is_some_and(|id| id != person)
+                    })
             {
                 return false;
             }

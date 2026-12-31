@@ -79,6 +79,7 @@ fn make_speaker(num: u32, talk_s: f64, axis: usize, suggestion: Option<PersonId>
             person_id,
             score: 0.74,
         }),
+        caption_review: None,
         live_suggestion_lines: None,
         live_promotion: None,
         live_speaker_override: false,

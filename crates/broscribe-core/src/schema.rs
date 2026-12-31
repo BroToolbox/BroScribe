@@ -1279,6 +1279,10 @@ pub struct Speaker {
     pub score: Option<f32>,
     #[serde(default)]
     pub suggestion: Option<Suggestion>,
+    /// Distinguish automatic matches under review from weak suggestions
+    /// even if the next check has no usable vector. No reader identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_review: Option<CaptionReview>,
     /// When the current suggestion came from a name given while recording.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_suggestion_lines: Option<usize>,
@@ -1375,12 +1379,38 @@ impl Speaker {
             auto_source: None,
             score: None,
             suggestion: None,
+            caption_review: None,
             live_suggestion_lines: None,
             live_promotion: None,
             live_speaker_override: false,
             identity_conflict: None,
             rejected_person_ids: Vec::new(),
             review_dismissed_at: None,
+        }
+    }
+
+    pub fn has_caption_dispute(&self) -> bool {
+        self.caption_review == Some(CaptionReview::Disputed) && self.has_caption_hold()
+    }
+
+    pub fn has_caption_hold(&self) -> bool {
+        self.caption_review.is_some()
+            && self.assignment == Assignment::Suggested
+            && self.auto_source == Some(AutoNameSource::Voice)
+            && self.suggestion.is_some()
+    }
+
+    /// A voice match strong enough to challenge a caption, including
+    /// one already withheld while the disagreement is under review.
+    pub fn caption_voice(&self) -> Option<&PersonId> {
+        if self.has_caption_hold() {
+            self.suggestion.as_ref().map(|s| &s.person_id)
+        } else if self.assignment == Assignment::Auto
+            && self.auto_source == Some(AutoNameSource::Voice)
+        {
+            self.person_id.as_ref()
+        } else {
+            None
         }
     }
 
@@ -1397,6 +1427,15 @@ impl Speaker {
             Assignment::Suggested | Assignment::None => None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionReview {
+    /// A strong voice match withheld for a caption check or library repair.
+    Pending,
+    /// A qualifying caption disagreed with the automatic voice match.
+    Disputed,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2410,6 +2449,16 @@ pub struct VoiceprintSource {
 }
 
 impl VoiceprintSource {
+    /// Saved lines and reader votes describe this meeting's own audio.
+    /// Even after promotion they cannot independently identify that audio.
+    pub fn exclude_from_own_meeting(&self) -> bool {
+        self.line.is_some()
+            || matches!(
+                self.kind,
+                VoiceprintKind::Captions | VoiceprintKind::UiActivity
+            )
+    }
+
     pub fn new(kind: VoiceprintKind, start: f64, end: f64) -> Self {
         Self {
             kind,

@@ -2254,6 +2254,48 @@ fn correcting_one_speaker_removes_only_its_samples_from_previous_person() {
 }
 
 #[test]
+fn rejecting_a_disputed_name_does_not_confirm_or_teach_the_runner_up() {
+    let mut held = spk(1, Some(basis(0)));
+    held.auto_source = Some(schema::AutoNameSource::Voice);
+    held.assignment = Assignment::Suggested;
+    held.suggestion = Some(Suggestion {
+        person_id: pid(ANA),
+        score: 1.0,
+    });
+    held.caption_review = Some(crate::schema::CaptionReview::Disputed);
+    let mut alternative = basis(0);
+    alternative[0] = 0.85;
+    alternative[1] = (1.0 - 0.85_f32.powi(2)).sqrt();
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), vec![basis(0)]),
+            (Person::new(pid(BIA), "Bia Example"), vec![alternative]),
+        ],
+        vec![meeting(MA, 10, vec![held])],
+    );
+    let before = lib.load_voiceprints(&pid(BIA)).unwrap();
+    // Reject runs before the queued caption replay, even when the next
+    // voice alone reaches the automatic naming threshold.
+    let outcome = with_index(&lib, |tx, index| {
+        reject_suggestion(
+            tx,
+            index,
+            &mid(MA),
+            sid(1),
+            None,
+            MODEL,
+            Some(&thresholds()),
+        )
+    })
+    .unwrap();
+    assert_eq!(outcome.after.person_id, Some(pid(BIA)));
+    assert_eq!(outcome.after.assignment, Assignment::Suggested);
+    let meeting = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(meeting.speakers[0].has_caption_dispute());
+    assert_eq!(lib.load_voiceprints(&pid(BIA)).unwrap(), before);
+}
+
+#[test]
 fn caption_samples_cannot_self_match_and_rejection_removes_them() {
     let mut m = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
     for s in &mut m.speakers {
@@ -2339,14 +2381,26 @@ fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excludi
         vec![m.clone()],
     );
     let (auto_id, caption_id, activity_id) = seed_reader_samples(&lib, &m);
+    // Even promoted reader samples cannot independently recognize the
+    // meeting they came from. The weak automatic sample is excluded too.
+    let pool = load_person_samples(&lib, MODEL).unwrap();
+    assert!(pool.for_meeting(&m.id).is_empty());
+    assert!(
+        identity::resolve_voice_entries(
+            &basis(0),
+            pool.for_meeting_entries(&m.id),
+            &[],
+            Some(&thresholds()),
+            None,
+            None
+        )
+        .person_id
+        .is_none()
+    );
     // Positive control: before rejection, BOTH Confirmed reader samples load
     // for another meeting.
     assert_eq!(
-        load_person_samples(&lib, MODEL)
-            .unwrap()
-            .for_meeting(&mid(MB))[0]
-            .confirmed
-            .len(),
+        pool.for_meeting(&mid(MB))[0].confirmed.len(),
         2,
         "both caption and activity samples must be eligible before rejection"
     );
@@ -3826,6 +3880,10 @@ fn remapping_rewrites_only_the_files_whose_samples_change() {
         renumbered.speaker_namespace
     );
     assert_eq!(sample(BIA).source.speaker_id, None);
+    assert_eq!(
+        sample(BIA).source.speaker_track.as_deref(),
+        Some(m.speaker(sid(2)).unwrap().track.as_str())
+    );
     assert_ne!(std::fs::read(path(ANA)).unwrap(), ana);
 }
 

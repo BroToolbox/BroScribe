@@ -1295,6 +1295,7 @@ fn remap_meeting(
             .is_some_and(|s| speaker.rejected_person_ids.contains(&s.person_id))
         {
             speaker.suggestion = None;
+            speaker.caption_review = None;
             speaker.assignment = crate::schema::Assignment::None;
             speaker.auto_source = None;
             speaker.score = None;

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use broscribe_core::cleanup::FileVersion;
-use broscribe_core::config::Thresholds;
+use broscribe_core::config::{Thresholds, UiSpeakerNaming};
 use broscribe_core::identity::{self, MergeInput};
 use broscribe_core::index::Index;
 use broscribe_core::learning::evidence_fingerprint_tolerant;
@@ -580,8 +580,9 @@ pub(crate) fn finish_meeting(
     id: &MeetingId,
     model: &str,
     thresholds: Option<&Thresholds>,
+    activity_mode: UiSpeakerNaming,
 ) -> Result<Finished> {
-    finish_meeting_with_cache(tx, index, id, model, thresholds, None)
+    finish_meeting_with_cache(tx, index, id, model, thresholds, None, activity_mode)
 }
 
 pub(crate) fn finish_meeting_with_cache(
@@ -591,28 +592,58 @@ pub(crate) fn finish_meeting_with_cache(
     model: &str,
     thresholds: Option<&Thresholds>,
     people_cache: Option<&mut CachedPeopleSamples>,
+    activity_mode: UiSpeakerNaming,
 ) -> Result<Finished> {
     let lib = tx.library().clone();
     let mut meeting = lib.load_meeting(id)?;
-    let out = if meeting.import_kind.is_meeting()
+    // A manifest can match an existing recording by audio digest. Resolve
+    // the saved evidence together before publishing or teaching any name.
+    let before = (meeting.import_kind.is_meeting()
+        && meeting.processing.status == ProcessingStatus::Done
+        && (ops::has_saved_captions(&lib, id)?
+            || meeting.speakers.iter().any(|s| s.has_caption_hold())))
+    .then(|| crate::caption_replay::speaker_states(&meeting));
+    let mut out = if meeting.import_kind.is_meeting()
         && let Some(cache) = people_cache
         && cache.model == model
     {
         let people = cache.get_or_reload(&lib)?;
-        finish_meeting_in_memory(tx, &mut meeting, model, thresholds, Some(people))?
+        finish_meeting_in_memory(&lib, &mut meeting, model, thresholds, Some(people))?
     } else {
-        finish_meeting_in_memory(tx, &mut meeting, model, thresholds, None)?
+        finish_meeting_in_memory(&lib, &mut meeting, model, thresholds, None)?
     };
+    if let Some(before) = before {
+        crate::caption_replay::realign_in_memory(
+            tx,
+            index,
+            &mut meeting,
+            &Default::default(),
+            &[],
+            activity_mode,
+        )?;
+        ops::guard_automatic_names(&mut meeting);
+        out.changes = crate::caption_replay::speaker_changes(&meeting, before);
+        ops::sync_rechecked_samples(tx, &meeting, &out.changes)?;
+    } else if meeting.import_kind.is_meeting() {
+        ops::sync_weak_samples(tx, &meeting, &out.changes)?;
+    }
     tx.save_meeting(&meeting)?;
     index.upsert_meeting(tx, &meeting)?;
+    for s in &meeting.speakers {
+        match s.assignment {
+            Assignment::Auto => out.auto += 1,
+            Assignment::Suggested => out.suggested += 1,
+            _ => {}
+        }
+    }
     Ok(out)
 }
 
-/// Runs [`finish_meeting`]'s identity resolution, first-finish auto-grouping,
-/// automatic-name guards, and weak-sample sync directly on `meeting` without
-/// reloading, saving, or indexing.
+/// Resolve identities, first-finish groups and automatic-name guards in memory.
+/// Callers sync weak samples only after any saved captions are checked. Even
+/// a temporary addition can evict an older sample from a full profile.
 pub(crate) fn finish_meeting_in_memory(
-    tx: &mut WriteTx<'_>,
+    lib: &Library,
     meeting: &mut Meeting,
     model: &str,
     thresholds: Option<&Thresholds>,
@@ -623,29 +654,36 @@ pub(crate) fn finish_meeting_in_memory(
             "provisional recording must complete final analysis before import finalization".into(),
         ));
     }
-    let lib = tx.library().clone();
     let mut out = Finished::default();
     if meeting.import_kind.is_meeting() {
         let fresh;
         let people = match preloaded {
             Some(people) => people,
             None => {
-                fresh = ops::load_person_samples(&lib, model)?;
+                fresh = ops::load_person_samples(lib, model)?;
                 &fresh
             }
         };
         let invitees = lib.invitees_for_suggestions();
         out.invitees = invitees;
-        out.changes = resolve_identities(meeting, model, people, thresholds, invitees)?;
+        let check_captions = people.is_degraded() && ops::has_saved_captions(lib, &meeting.id)?;
+        out.changes =
+            resolve_identities(meeting, model, people, thresholds, invitees, check_captions)?;
         if meeting.processing.status == ProcessingStatus::Analyzed {
             let shown = ops::effective_speakers(meeting).count();
-            let proven = ops::caption_proven(&lib, meeting)?;
+            let proven = ops::caption_proven(lib, meeting)?;
             ops::apply_auto_groups(meeting, model, thresholds, &proven)?;
             out.merged = shown - ops::effective_speakers(meeting).count();
             // A kept speaker never stays named as someone a member rejected.
             let roster = meeting.roster_person_ids(invitees);
-            let again =
-                ops::resolve_rejected_kept(meeting, model, people, thresholds, Some(&roster))?;
+            let (again, _) = ops::resolve_rejected_kept(
+                meeting,
+                model,
+                people,
+                thresholds,
+                Some(&roster),
+                check_captions,
+            )?;
             ops::merge_changes(&mut out.changes, again);
         }
         let conflicted = ops::guard_automatic_names(meeting);
@@ -655,16 +693,6 @@ pub(crate) fn finish_meeting_in_memory(
     meeting.processing.error = None;
     meeting.updated_at = broscribe_core::schema::now();
     crate::batch::failpoint(crate::batch::FailPoint::FinishBeforeIndex)?;
-    if meeting.import_kind.is_meeting() {
-        ops::sync_weak_samples(tx, meeting, &out.changes)?;
-    }
-    for s in &meeting.speakers {
-        match s.assignment {
-            Assignment::Auto => out.auto += 1,
-            Assignment::Suggested => out.suggested += 1,
-            _ => {}
-        }
-    }
     Ok(out)
 }
 
@@ -681,8 +709,17 @@ pub(crate) fn resolve_identities(
     people: &ops::PeopleSamples,
     thresholds: Option<&Thresholds>,
     invitees: bool,
+    check_captions: bool,
 ) -> Result<Vec<ops::SpeakerChange>> {
-    resolve_identities_inner(meeting, model, people, None, thresholds, invitees)
+    resolve_identities_inner(
+        meeting,
+        model,
+        people,
+        None,
+        thresholds,
+        invitees,
+        check_captions,
+    )
 }
 
 /// [`resolve_identities`] excluding every sample sourced from `exclude_meetings`
@@ -702,6 +739,7 @@ pub(crate) fn resolve_identities_excluding(
         Some(exclude_meetings),
         thresholds,
         invitees,
+        false,
     )
 }
 
@@ -712,13 +750,20 @@ fn resolve_identities_inner(
     exclude_meetings: Option<&[MeetingId]>,
     thresholds: Option<&Thresholds>,
     invitees: bool,
+    check_captions: bool,
 ) -> Result<Vec<ops::SpeakerChange>> {
     let roster = meeting.roster_person_ids(invitees);
     let paired_mic = meeting.paired_mic_track().map(str::to_owned);
     let protected: Vec<_> = meeting
         .speakers
         .iter_mut()
-        .filter(|s| paired_mic.as_deref() == Some(s.track.as_str()))
+        .filter(|s| {
+            // A user edit already selected a replacement on this track.
+            // Allow that decision to complete, keeping Unknown mic speech
+            // and actual disputes frozen as before.
+            let pending = s.has_caption_hold() && !s.has_caption_dispute();
+            paired_mic.as_deref() == Some(s.track.as_str()) && !pending
+        })
         .map(|s| {
             let original = s.assignment;
             s.assignment = Assignment::Confirmed;
@@ -734,7 +779,14 @@ fn resolve_identities_inner(
             thresholds,
             Some(&roster),
         ),
-        None => ops::resolve_meeting(meeting, model, people, thresholds, Some(&roster)),
+        None => ops::resolve_meeting_for_publication(
+            meeting,
+            model,
+            people,
+            thresholds,
+            Some(&roster),
+            check_captions,
+        ),
     };
     for (id, assignment) in protected {
         meeting
@@ -959,6 +1011,7 @@ fn finish_with_confirmed_voice(
                 merge: Some(0.9),
                 auto_merge,
             }),
+            UiSpeakerNaming::Off,
         )?;
         Ok(())
     })
@@ -1123,7 +1176,14 @@ mod unpaired_finish_tests {
                 tx.create_meeting_dir(&meeting)?;
                 tx.save_meeting(&meeting)?;
                 let mut index = Index::open(tx.root())?;
-                finish_meeting(tx, &mut index, &meeting.id, "fake", Some(&thresholds))?;
+                finish_meeting(
+                    tx,
+                    &mut index,
+                    &meeting.id,
+                    "fake",
+                    Some(&thresholds),
+                    UiSpeakerNaming::Off,
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -1209,7 +1269,14 @@ mod unpaired_finish_tests {
                 tx.create_meeting_dir(&meeting)?;
                 tx.save_meeting(&meeting)?;
                 let mut index = Index::open(tx.root())?;
-                let out = finish_meeting(tx, &mut index, &meeting.id, "fake", Some(&thresholds))?;
+                let out = finish_meeting(
+                    tx,
+                    &mut index,
+                    &meeting.id,
+                    "fake",
+                    Some(&thresholds),
+                    UiSpeakerNaming::Off,
+                )?;
                 assert_eq!(out.merged, 1);
                 Ok(())
             })
@@ -1259,10 +1326,24 @@ mod unpaired_finish_tests {
                     merge: Some(0.5),
                     ..Thresholds::default()
                 };
-                finish_meeting(tx, &mut index, &plain.id, "fake", Some(&only_merge))?;
+                finish_meeting(
+                    tx,
+                    &mut index,
+                    &plain.id,
+                    "fake",
+                    Some(&only_merge),
+                    UiSpeakerNaming::Off,
+                )?;
                 // Finishing a `done` meeting again (a manifest re-finish)
                 // adds no groups either, even with `auto_merge` set now.
-                let again = finish_meeting(tx, &mut index, &plain.id, "fake", Some(&thresholds))?;
+                let again = finish_meeting(
+                    tx,
+                    &mut index,
+                    &plain.id,
+                    "fake",
+                    Some(&thresholds),
+                    UiSpeakerNaming::Off,
+                )?;
                 assert_eq!(again.merged, 0);
                 Ok(())
             })
@@ -1313,7 +1394,14 @@ mod finish_order_tests {
         }
         let result = fixture.lib.write(|tx| {
             let mut index = Index::open(tx.root())?;
-            finish_meeting(tx, &mut index, &meeting.id, "fake", None)
+            finish_meeting(
+                tx,
+                &mut index,
+                &meeting.id,
+                "fake",
+                None,
+                UiSpeakerNaming::Off,
+            )
         });
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(result.is_err(), "saving into a read-only folder must fail");
@@ -1841,6 +1929,7 @@ pub(crate) mod unreadable_lookup_tests {
                     "test-embed",
                     Some(&thresholds),
                     Some(cache),
+                    UiSpeakerNaming::Off,
                 )
             })
             .unwrap();

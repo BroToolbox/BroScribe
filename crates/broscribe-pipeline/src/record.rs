@@ -44,7 +44,7 @@ pub use broscribe_ipc::RecordJobInput as RecordInput;
 pub(crate) struct MeEvidence {
     model: String,
     held_out: Vec<MeetingId>,
-    excluded_line_source: Option<MeetingId>,
+    source_meeting: Option<MeetingId>,
     person: Option<broscribe_core::PersonId>,
     prints: Vec<schema::Voiceprint>,
 }
@@ -79,18 +79,19 @@ impl MeEvidence {
         Ok(Self {
             model: model.to_owned(),
             held_out: held_out.to_vec(),
-            excluded_line_source: None,
+            source_meeting: None,
             person,
             prints,
         })
     }
 
-    /// A line can teach other meetings, but cannot verify Me where it was recorded.
-    pub(crate) fn excluding_line_samples_from(mut self, meeting: &MeetingId) -> Self {
+    /// Line and reader samples cannot verify Me where they were recorded.
+    pub(crate) fn for_meeting(mut self, meeting: &MeetingId) -> Self {
         self.prints.retain(|print| {
-            print.source.line.is_none() || print.source.meeting_id.as_ref() != Some(meeting)
+            print.source.meeting_id.as_ref() != Some(meeting)
+                || !print.source.exclude_from_own_meeting()
         });
-        self.excluded_line_source = Some(meeting.clone());
+        self.source_meeting = Some(meeting.clone());
         self
     }
 
@@ -99,8 +100,8 @@ impl MeEvidence {
     /// add to what was known, so they keep the evidence current.
     pub(crate) fn still_current(&self, lib: &broscribe_core::Library) -> Result<bool> {
         let mut now = Self::load(lib, &self.model, &self.held_out)?;
-        if let Some(meeting) = &self.excluded_line_source {
-            now = now.excluding_line_samples_from(meeting);
+        if let Some(meeting) = &self.source_meeting {
+            now = now.for_meeting(meeting);
         }
         Ok(now.person == self.person && self.prints.iter().all(|p| now.prints.contains(p)))
     }
@@ -1178,7 +1179,15 @@ fn publish_pass(
         saving,
     } = *pass;
     let model = models.embedder.model_id().to_owned();
-    let me = MeEvidence::load(env.lib, &model, &[])?;
+    // On retry the publication lookup below may have discovered a
+    // concurrent preview. Its ID takes precedence over our reservation.
+    let mut me = {
+        let known = known.borrow();
+        let source = known
+            .first(|m| matches_session(m, source_id, manifest.started_at))
+            .map_or(id, |(_, m)| &m.id);
+        MeEvidence::load(env.lib, &model, &[])?.for_meeting(source)
+    };
     let [mic, system] = analysis_timeline.read_both_tracks()?;
     env.recognition(Recognition::Tracks(2));
     let setup = crate::setup_final::resolve_final_setup(
@@ -1419,12 +1428,6 @@ fn publish_pass(
             &input.session_id,
         )?;
         let current_journal = load_record_journal(tx.library(), input)?;
-        // The Me fence, before anything is written: a voice or person
-        // forgotten since the analysis snapshot means its Me naming, mic
-        // centroid and echo decisions are stale. Publish nothing; analyse again.
-        if !me.still_current(tx.library())? {
-            return Ok(None);
-        }
         // Reconcile under the lock: concurrent process-now inference must
         // neither regress a final transcript nor create another meeting.
         if current_journal.started_at != manifest.started_at {
@@ -1446,6 +1449,12 @@ fn publish_pass(
         }
         let linked = current.as_ref().map(|meeting| &meeting.id);
         let target = linked.unwrap_or(&meeting.id);
+        // Check the actual target before publishing. A concurrent preview
+        // can make a stored sample our own even if no voice was forgotten.
+        me.source_meeting = Some(target.clone());
+        if !me.still_current(tx.library())? {
+            return Ok(None);
+        }
         let existing_dir =
             recording_dir(tx.library(), target, manifest.started_at, current.as_ref())?;
         // The reservation can change while analysis runs. Check it before
@@ -1453,9 +1462,7 @@ fn publish_pass(
         if read_record_reservation(tx.library(), lease, linked)?.as_ref() != Some(target) {
             lease.write_metadata(MEETING_ID_FILE, target.as_str().as_bytes())?;
         }
-        if let Some(current) = &current {
-            carry_review(tx, current, &mut meeting)?;
-        }
+        let carried = current.as_ref().map(|previous| carry_review(tx, previous, &mut meeting)).transpose()?;
         // A merge can retire a profile before or during this pass. Keep
         // explicit attendance linked to the surviving profile when possible.
         for participant in &mut meeting.participants {
@@ -1597,14 +1604,20 @@ fn publish_pass(
             .map(|s| (s.id, ops::SpeakerState::of(s)))
             .collect();
         let people = ops::load_person_samples(tx.library(), &model)?;
+        if people.is_degraded()
+            && let (Some(previous), Some(pairs)) = (&current, carried)
+        {
+            carry_caption_challenges(tx.library(), &people, previous, &mut meeting, pairs, !caption_names.is_empty())?;
+        }
         let roster_people =
             meeting.roster_person_ids(env.config.calendar.invitees_for_suggestions());
-        ops::resolve_meeting(
+        ops::resolve_meeting_for_publication(
             &mut meeting,
             &model,
             &people,
             thresholds.as_ref(),
             Some(&roster_people),
+            !caption_names.is_empty(),
         )?;
         for speaker in mic_speakers {
             if let Some(s) = meeting.speaker_mut(speaker.id) {
@@ -1624,7 +1637,6 @@ fn publish_pass(
             tx,
             &mut index,
             &mut meeting,
-            None,
             &roster,
             &caption_names,
             &caption_embeddings,
@@ -1649,17 +1661,19 @@ fn publish_pass(
         // The final pass groups over-split voices once names are known
         // (caption-proven speakers count as confirmed), before weak samples
         // are synced, so a grouped member teaches no weak sample.
+        let mut recheck = false;
         if !provisional {
             ops::reconcile_live_speakers(tx.library(), &mut meeting, &env.config.live)?;
             let proven = ops::caption_proven(tx.library(), &meeting)?;
             ops::apply_auto_groups(&mut meeting, &model, thresholds.as_ref(), &proven)?;
             // A kept speaker never stays named as someone a member rejected.
-            ops::resolve_rejected_kept(
+            (_, recheck) = ops::resolve_rejected_kept(
                 &mut meeting,
                 &model,
                 &people,
                 thresholds.as_ref(),
                 Some(&roster_people),
+                !caption_names.is_empty(),
             )?;
             ops::guard_automatic_names(&mut meeting);
             ops::reconcile_live_speakers(tx.library(), &mut meeting, &env.config.live)?;
@@ -1761,6 +1775,15 @@ fn publish_pass(
             lease.record_recovery_in(tx, &retained)?;
             saving();
         }
+        let publication = if provisional {
+            None
+        } else {
+            let revision = broscribe_core::publication::TranscriptRevision::capture(&meeting)?;
+            if recheck {
+                broscribe_core::learning::request_for_publication(tx, &model, &revision)?;
+            }
+            Some(revision)
+        };
         if current.is_some() {
             tx.save_meeting(&meeting)?;
         } else {
@@ -1782,15 +1805,18 @@ fn publish_pass(
             crate::batch::failpoint(crate::batch::FailPoint::RecordBeforeIndex)?;
         }
         index.upsert_meeting(tx, &meeting)?;
-        let publication = if provisional {
-            None
-        } else {
-            Some(broscribe_core::publication::TranscriptRevision::capture(
-                &meeting,
-            )?)
-        };
         Ok(Some((meeting.id, publication)))
     })
+}
+
+fn matches_session(
+    m: &crate::finish::KnownMeeting,
+    source_id: &str,
+    started: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    m.source == Source::Recording
+        && m.source_id.as_deref() == Some(source_id)
+        && m.started_at == started
 }
 
 /// The recording meeting of session `source_id`. An unreadable meeting file
@@ -1806,11 +1832,7 @@ fn session_meeting(
     let prefix = started.format("%Y-%m-%d-%H%M").to_string();
     known.find(
         lib,
-        |m| {
-            m.source == Source::Recording
-                && m.source_id.as_deref() == Some(source_id)
-                && m.started_at == started
-        },
+        |m| matches_session(m, source_id, started),
         |dir| {
             Ok(dir
                 .file_name()
@@ -1907,7 +1929,7 @@ fn carry_review(
     tx: &mut broscribe_core::WriteTx<'_>,
     earlier: &Meeting,
     meeting: &mut Meeting,
-) -> Result<()> {
+) -> Result<Vec<(SpeakerId, SpeakerId)>> {
     let carried = preserve_review(earlier, meeting);
     meeting.id.clone_from(&earlier.id);
     meeting
@@ -1921,6 +1943,51 @@ fn carry_review(
         let mut new = carried.iter().filter(|(o, _)| *o == old).map(|l| l.1);
         new.next().filter(|_| new.next().is_none())
     })?;
+    Ok(carried)
+}
+
+// The final pass must still save the recording when a profile breaks
+// after Process Now. Carry only a mapped challenge as a suggestion,
+// never a provisional name or an old voice vector.
+fn carry_caption_challenges(
+    lib: &Library,
+    people: &ops::PeopleSamples,
+    previous: &Meeting,
+    meeting: &mut Meeting,
+    pairs: Vec<(SpeakerId, SpeakerId)>,
+    check_captions: bool,
+) -> Result<()> {
+    for (old, new) in pairs {
+        let Some(prior) = previous.speaker(old) else {
+            continue;
+        };
+        let Some(person) = people.retained_caption_voice(prior, check_captions) else {
+            continue;
+        };
+        if prior.centroid.is_none()
+            && ops::forgotten_since(lib, person.as_str())?
+                .is_some_and(|at| at >= previous.started_at)
+        {
+            continue;
+        }
+        if let Some(s) = meeting.speaker_mut(new)
+            && s.assignment == Assignment::None
+            && let Some(score) = ops::SpeakerState::of(prior).score
+        {
+            ops::apply_resolution(
+                s,
+                &broscribe_core::identity::Resolution {
+                    assignment: Assignment::Suggested,
+                    person_id: Some(person.clone()),
+                    score: Some(score),
+                    runner_up_score: None,
+                },
+            );
+            s.caption_review = prior
+                .caption_review
+                .or(Some(schema::CaptionReview::Pending));
+        }
+    }
     Ok(())
 }
 
@@ -2272,6 +2339,7 @@ fn hold_for_review(
     }
     speaker.identity_conflict = Some(conflict);
     speaker.assignment = Assignment::None;
+    speaker.caption_review = None;
     speaker.person_id = None;
     speaker.auto_source = None;
     speaker.suggestion = None;
@@ -2329,6 +2397,7 @@ fn withdraw_reader_name(meeting: &mut Meeting, id: SpeakerId, source: schema::Au
         && s.auto_source == Some(source)
     {
         s.assignment = Assignment::None;
+        s.caption_review = None;
         s.auto_source = None;
         s.person_id = None;
         s.score = None;
@@ -2360,6 +2429,7 @@ pub(crate) fn plan_activity_names(
             continue;
         };
         if existing_speaker.assignment == Assignment::Confirmed
+            || existing_speaker.has_caption_hold()
             || ops::is_grouped_member(meeting, naming.speaker_id)
         {
             continue;
@@ -2463,35 +2533,84 @@ pub(crate) fn plan_activity_names(
     Ok(())
 }
 
-/// Names speakers from caption namings. A caption sample is added for a
-/// naming only from `embeddings` of its agreed clean ranges (computed outside
-/// the library lock); without them the naming adds no sample. `names` were
-/// aligned against `view` when given (the meeting with speaker groups
-/// formed in this same publish folded, so a voice over-split into several
-/// clusters is named once, with all its ranges), else against `meeting`.
-/// Grouped members of `meeting` are frozen: a naming of one is skipped.
-pub(crate) fn apply_caption_names(
+/// Apply the individual caption votes from this recording. Replay can
+/// additionally align a provisional group (see `plan_caption_names`).
+fn apply_caption_names(
     tx: &mut broscribe_core::WriteTx<'_>,
     index: &mut Index,
     meeting: &mut Meeting,
-    view: Option<&Meeting>,
     roster: &[broscribe_readers::RosterMember],
     names: &[broscribe_readers::alignment::CaptionNaming],
     embeddings: &broscribe_readers::alignment::RangeEmbeddings,
 ) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
     let mut people = tx.library().list_people()?;
     let mut writes = CaptionWrites::default();
     plan_caption_names(
         tx.library(),
         &mut people,
         meeting,
-        view,
+        None,
         roster,
         names,
         embeddings,
         &mut writes,
     )?;
+    ops::withdraw_disputed_samples(tx, meeting, &people)?;
     write_caption_names(tx, index, &people, &writes)
+}
+
+/// Only an automatic voice match can contest a caption. An uncalibrated
+/// model suggests its top candidate even when the match is weak. Recheck
+/// saved decisions too, since a speaker may no longer have a usable vector.
+fn hold_voice_conflict(
+    lib: &Library,
+    meeting: &mut Meeting,
+    id: SpeakerId,
+    caption: &schema::Person,
+    people: &[schema::Person],
+    user: &ops::UserSpeakerEvidence,
+) -> Result<bool> {
+    let Some(s) = meeting.speaker(id) else {
+        return Ok(false);
+    };
+    let Some(pid) = s.caption_voice().filter(|p| **p != caption.id).cloned() else {
+        return Ok(false);
+    };
+    let voice = ops::SpeakerState::of(s);
+    // Voice matches use person IDs, not the reader's name or address.
+    // Forget Voice leaves the old name in place but erases its centroid.
+    // A fresh match after confirmation can use the same ID again.
+    // The tolerant people list skips unreadable profiles. Only absence
+    // on disk establishes that this voice's person is gone.
+    let present = people.iter().any(|p| p.id == pid)
+        || broscribe_core::cleanup::present_or_unknown(
+            &lib.person_dir(&pid).join(broscribe_core::paths::PERSON_MD),
+        );
+    if present
+        && voice.score.is_some()
+        && user.conflict(meeting, id, Some(&pid)).is_none()
+        && (s.centroid.is_some()
+            || ops::forgotten_since(lib, pid.as_str())?.is_none_or(|at| at < meeting.started_at))
+    {
+        let speaker = meeting.speaker_mut(id).expect("existing voice");
+        ops::apply_resolution(
+            speaker,
+            &broscribe_core::identity::Resolution {
+                assignment: Assignment::Suggested,
+                person_id: Some(pid),
+                score: voice.score,
+                runner_up_score: None,
+            },
+        );
+        speaker.caption_review = Some(broscribe_core::schema::CaptionReview::Disputed);
+        Ok(true)
+    } else {
+        withdraw_reader_name(meeting, id, schema::AutoNameSource::Voice);
+        Ok(false)
+    }
 }
 
 /// What caption naming writes besides the meeting: the people it creates
@@ -2511,22 +2630,28 @@ pub(crate) fn plan_caption_names(
     lib: &broscribe_core::Library,
     people: &mut Vec<schema::Person>,
     meeting: &mut Meeting,
-    view: Option<&Meeting>,
+    folded: Option<(&Meeting, &[schema::SpeakerGroup])>,
     roster: &[broscribe_readers::RosterMember],
     names: &[broscribe_readers::alignment::CaptionNaming],
     embeddings: &broscribe_readers::alignment::RangeEmbeddings,
     writes: &mut CaptionWrites,
 ) -> Result<()> {
     use broscribe_readers::alignment;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let view = folded.map(|(view, _)| view);
     let user = UserLines::of(meeting, view);
     for naming in names {
-        // Do not create name-only people for confirmed, absent or grouped
-        // (frozen) speakers.
-        if meeting
-            .speaker(naming.speaker_id)
-            .is_none_or(|s| s.assignment == Assignment::Confirmed)
-            || ops::is_grouped_member(meeting, naming.speaker_id)
-        {
+        let id = naming.speaker_id;
+        let group = folded.and_then(|(_, groups)| groups.iter().find(|g| g.kept == id));
+        let Some(speaker) = meeting.speaker(id) else {
+            continue;
+        };
+        // A combined vote agreeing with a confirmed leader still has to
+        // account for independent voice matches on the other clusters.
+        let confirmed = speaker.assignment == Assignment::Confirmed;
+        if (confirmed && group.is_none()) || ops::is_grouped_member(meeting, id) {
             continue;
         }
         // A person this meeting's captions already named keeps the naming
@@ -2570,23 +2695,59 @@ pub(crate) fn plan_caption_names(
             }
             _ => continue,
         };
-        if let Some(conflict) = user.conflict(meeting, naming.speaker_id, &person) {
-            let speaker = meeting
-                .speaker_mut(naming.speaker_id)
-                .expect("checked above");
-            hold_for_review(speaker, conflict, &person, created);
+        if confirmed && speaker.person_id.as_ref() != Some(&person.id) {
             continue;
         }
-        if user.has_live_line(naming.speaker_id) {
+        // The group is provisional. A member's own line or rejection can
+        // prevent the combined vote, but cannot clear another voice's name.
+        if let Some(group) = group
+            && group.members.iter().any(|&member| {
+                meeting.speaker(member).is_none_or(|s| {
+                    s.identity_conflict.is_some()
+                        || user
+                            .own
+                            .conflict(meeting, member, Some(&person.id))
+                            .is_some()
+                        || (s.assignment == Assignment::Confirmed
+                            && s.person_id.as_ref() != Some(&person.id))
+                })
+            })
+        {
+            continue;
+        }
+        if let Some(conflict) = user.conflict(meeting, id, &person) {
+            if !confirmed {
+                let speaker = meeting.speaker_mut(id).expect("checked above");
+                hold_for_review(speaker, conflict, &person, created);
+            }
+            continue;
+        }
+        if let Some(group) = group {
+            let mut disputed = false;
+            for member in group.speakers() {
+                if !user.own.has_live_line(member) {
+                    disputed |=
+                        hold_voice_conflict(lib, meeting, member, &person, people, &user.own)?;
+                }
+            }
+            if disputed || confirmed {
+                continue;
+            }
+        }
+        if user.has_live_line(id)
+            || (group.is_none()
+                && hold_voice_conflict(lib, meeting, id, &person, people, &user.own)?)
+        {
             continue;
         }
         let (meeting_id, namespace) = (meeting.id.clone(), meeting.speaker_namespace.clone());
-        let Some(speaker) = meeting.speaker_mut(naming.speaker_id) else {
-            continue;
-        };
+        let speaker = meeting
+            .speaker_mut(naming.speaker_id)
+            .expect("checked above");
         if !alignment::apply_naming(speaker, &person, naming) {
             continue;
         }
+        speaker.caption_review = None;
         let print = alignment::caption_voiceprint(
             &sampled_speaker(speaker, view),
             &person.id,
@@ -3259,7 +3420,6 @@ mod tests {
                     tx,
                     &mut index,
                     &mut meeting,
-                    None,
                     &[],
                     &[caption_name(speaker_id)],
                     &broscribe_readers::alignment::RangeEmbeddings::default(),
@@ -3279,7 +3439,6 @@ mod tests {
                     tx,
                     &mut index,
                     &mut meeting,
-                    None,
                     &[],
                     &[caption_name(speaker_id)],
                     &broscribe_readers::alignment::RangeEmbeddings::default(),
@@ -3530,7 +3689,6 @@ mod tests {
                             tx,
                             &mut index,
                             &mut meeting,
-                            None,
                             &[],
                             &[caption_name(speaker_id)],
                             &broscribe_readers::alignment::RangeEmbeddings::default(),
@@ -3590,7 +3748,6 @@ mod tests {
                         tx,
                         &mut index,
                         &mut meeting,
-                        None,
                         &[],
                         &[caption_name(speaker_id)],
                         &embeddings,
@@ -6310,7 +6467,10 @@ mod tests {
 
     /// [`record_passes`] of a session whose journal captions (no roster) name
     /// the system voice "Alex Example".
-    fn record_caption_passes(fixture: &mut Fixture, between: impl FnOnce(&Fixture)) -> MeetingId {
+    fn record_caption_passes(
+        fixture: &mut Fixture,
+        between: impl FnOnce(&Fixture, &MeetingId),
+    ) -> MeetingId {
         let captions = |dir: &std::path::Path, _| {
             let event = caption_event();
             std::fs::write(
@@ -6320,7 +6480,7 @@ mod tests {
             .unwrap();
             prove(&dir.join("captions.jsonl"));
         };
-        record_passes(fixture, captions, |fixture, _| between(fixture))
+        record_passes(fixture, captions, between)
     }
 
     /// A provisional pass, then `between`, then the final pass of a session
@@ -6367,9 +6527,56 @@ mod tests {
     }
 
     #[test]
+    fn record_final_pass_keeps_a_dispute_when_the_voice_profile_is_unreadable() {
+        check_held_voice_in_recording(true);
+        check_held_voice_in_recording(false);
+    }
+
+    fn check_held_voice_in_recording(captions: bool) {
+        let mut fixture = Fixture::new();
+        let voice = Person::new(fixture.lib.new_person_id(), "Other Example");
+        let hold = |fx: &Fixture, id: &MeetingId| {
+            ops::with_index(&fx.lib, |tx, idx| {
+                tx.save_person(&voice)?;
+                idx.upsert_person(tx, &voice)?;
+                let mut m = tx.load_meeting(id)?;
+                let system = m.speakers.iter_mut().find(|s| s.track == "system").unwrap();
+                ops::apply_resolution(
+                    system,
+                    &broscribe_core::identity::Resolution {
+                        assignment: Assignment::Suggested,
+                        person_id: Some(voice.id.clone()),
+                        score: Some(0.99),
+                        runner_up_score: None,
+                    },
+                );
+                system.caption_review = Some(broscribe_core::schema::CaptionReview::Disputed);
+                assert!(system.has_caption_dispute());
+                tx.save_meeting(&m)?;
+                idx.upsert_meeting(tx, &m)
+            })
+            .unwrap();
+            std::fs::write(fx.lib.person_dir(&voice.id).join("person.md"), b"broken").unwrap();
+        };
+        let id = if captions {
+            record_caption_passes(&mut fixture, hold)
+        } else {
+            record_passes(&mut fixture, |_, _| {}, hold)
+        };
+        let meeting = fixture.lib.load_meeting(&id).unwrap();
+        let system = meeting
+            .speakers
+            .iter()
+            .find(|s| s.track == "system")
+            .unwrap();
+        assert!(system.has_caption_dispute());
+        assert_eq!(system.caption_voice(), Some(&voice.id));
+    }
+
+    #[test]
     fn record_final_pass_keeps_a_caption_person_renamed_after_the_provisional_pass() {
         let mut fixture = Fixture::new();
-        let id = record_caption_passes(&mut fixture, |fixture| {
+        let id = record_caption_passes(&mut fixture, |fixture, _| {
             let mut person = caption_person(fixture);
             assert_eq!(person.name, "Alex Example");
             person.name = "Alexandra Renamed".into();
@@ -6393,7 +6600,7 @@ mod tests {
     #[test]
     fn record_final_pass_never_recreates_a_person_forgotten_after_the_provisional_pass() {
         let mut fixture = Fixture::new();
-        let id = record_caption_passes(&mut fixture, |fixture| {
+        let id = record_caption_passes(&mut fixture, |fixture, _| {
             let person = caption_person(fixture);
             ops::with_index(&fixture.lib, |tx, index| {
                 ops::forget_person(tx, index, person.id.as_str())

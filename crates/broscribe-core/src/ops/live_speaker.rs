@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{UserSpeakerEvidence, caption_proven, check_voiceprint_owners, group_of, review};
+use super::{UserSpeakerEvidence, caption_proven_with, check_voiceprint_owners, group_of, review};
 use crate::config::LiveConfig;
 use crate::index::Index;
 use crate::live_identity::{self, LiveOutcome, LivePromotion, LiveSpeakerNaming, NEVER_FORGOTTEN};
@@ -60,7 +60,18 @@ pub fn reconcile_live_speakers(
     meeting: &mut Meeting,
     settings: &LiveConfig,
 ) -> Result<()> {
-    reconcile_selected_speakers(lib, meeting, settings, |_| true)
+    reconcile_live_speakers_with(lib, meeting, settings, |id| lib.load_voiceprints(id))
+}
+
+/// A library preview must check live names against the same projected
+/// samples it used to reconcile groups, including earlier evictions.
+pub fn reconcile_live_speakers_with(
+    lib: &Library,
+    meeting: &mut Meeting,
+    settings: &LiveConfig,
+    load: impl FnMut(&PersonId) -> Result<schema::Voiceprints>,
+) -> Result<()> {
+    reconcile_selected_speakers(lib, meeting, settings, |_| true, load)
 }
 
 fn reconcile_selected_speakers(
@@ -68,6 +79,7 @@ fn reconcile_selected_speakers(
     meeting: &mut Meeting,
     settings: &LiveConfig,
     selected: impl Fn(SpeakerId) -> bool,
+    load: impl FnMut(&PersonId) -> Result<schema::Voiceprints>,
 ) -> Result<()> {
     if meeting.processing.status != ProcessingStatus::Done
         || meeting.live_attributions.is_empty()
@@ -96,7 +108,7 @@ fn reconcile_selected_speakers(
                 .push((a, b));
         }
     }
-    let proven = caption_proven(lib, meeting)?;
+    let proven = caption_proven_with(meeting, load)?;
     let mut updates = Vec::new();
     let required_lines = settings.promotion_min_lines();
     for original in super::effective_speakers(meeting).filter(|sp| selected(sp.id)) {
@@ -168,6 +180,7 @@ fn reconcile_selected_speakers(
                             .map_or_else(schema::now, |old| old.at),
                     });
                     speaker.assignment = Assignment::Confirmed;
+                    speaker.caption_review = None;
                     speaker.auto_source = None;
                     speaker.person_id = Some(person.clone());
                     speaker.score = None;
@@ -263,6 +276,7 @@ fn promotion_decisions(
 
 pub(super) fn clear_name(speaker: &mut Speaker) {
     speaker.assignment = Assignment::None;
+    speaker.caption_review = None;
     speaker.auto_source = None;
     speaker.person_id = None;
     speaker.score = None;
@@ -367,13 +381,7 @@ pub fn sync_live_promotions(
     Ok(())
 }
 
-/// Removes samples whose supporting speaker name was withdrawn. `before`
-/// identifies the analysis namespace those samples are filed under.
-pub fn retract_live_samples(
-    tx: &mut WriteTx<'_>,
-    before: &Meeting,
-    meeting: &Meeting,
-) -> Result<()> {
+pub(super) fn retracted_promotions(before: &Meeting, meeting: &Meeting) -> Vec<LiveSpeakerNaming> {
     let current = live_identity::speaker_namings(meeting);
     let mut retracted = live_identity::speaker_namings(before);
     retracted.retain(|old| {
@@ -381,6 +389,17 @@ pub fn retract_live_samples(
             .iter()
             .any(|new| same_promotion(&new.promotion, &old.promotion))
     });
+    retracted
+}
+
+/// Removes samples whose supporting speaker name was withdrawn. `before`
+/// identifies the analysis namespace those samples are filed under.
+pub fn retract_live_samples(
+    tx: &mut WriteTx<'_>,
+    before: &Meeting,
+    meeting: &Meeting,
+) -> Result<()> {
+    let retracted = retracted_promotions(before, meeting);
     check_voiceprint_owners(
         tx.library(),
         retracted.iter().map(|old| &old.promotion.person_id),
@@ -588,7 +607,13 @@ pub(super) fn merged_line_evidence(
 ) -> Result<MergedLineEvidence> {
     let changes = super::guard_automatic_names(meeting);
     let previous = live_identity::speaker_namings(meeting);
-    reconcile_selected_speakers(lib, meeting, settings, |id| affected.contains(&id))?;
+    reconcile_selected_speakers(
+        lib,
+        meeting,
+        settings,
+        |id| affected.contains(&id),
+        |id| lib.load_voiceprints(id),
+    )?;
     let mut promoted = BTreeSet::new();
     for new in live_identity::speaker_namings(meeting) {
         if !previous.iter().any(|old| {

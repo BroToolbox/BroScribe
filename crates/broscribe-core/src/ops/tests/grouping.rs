@@ -590,6 +590,46 @@ fn merges_refuse_what_the_invariants_forbid() {
 }
 
 #[test]
+fn a_damaged_unrelated_profile_does_not_block_grouping_a_disputed_voice() {
+    let mut held = named(spk(1, Some(basis(0))), Assignment::Suggested, ANA);
+    held.talk_s = 100.0;
+    held.auto_source = Some(schema::AutoNameSource::Voice);
+    held.caption_review = Some(schema::CaptionReview::Disputed);
+    let (_tmp, lib) = setup(people(), vec![meeting(MA, 10, vec![held, spk(2, None)])]);
+    let damaged = lib
+        .person_dir(&pid(CAI))
+        .join(crate::paths::VOICEPRINTS_JSON);
+    fs::write(&damaged, b"damaged").unwrap();
+    let group = merge(&lib, 1, &[2]).unwrap().group;
+    assert_eq!(group.kept, sid(1));
+    assert!(
+        lib.load_meeting(&mid(MA))
+            .unwrap()
+            .speaker(sid(1))
+            .unwrap()
+            .has_caption_dispute()
+    );
+    assert_eq!(fs::read(damaged).unwrap(), b"damaged");
+}
+
+#[test]
+fn a_disputed_voice_leaves_the_last_merge_for_the_other_speakers() {
+    let mut held = named(spk(1, Some(basis(0))), Assignment::Suggested, ANA);
+    held.auto_source = Some(schema::AutoNameSource::Voice);
+    held.caption_review = Some(crate::schema::CaptionReview::Disputed);
+    let m = meeting(
+        MA,
+        10,
+        vec![held, spk(2, Some(basis(0))), spk(3, Some(basis(0)))],
+    );
+    let groups =
+        identity::auto_groups(&m, MODEL, Some(0.95), Some(2), &Default::default()).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert!(groups[0].contains(sid(2)) && groups[0].contains(sid(3)));
+    assert!(!groups[0].contains(sid(1)));
+}
+
+#[test]
 fn the_paired_microphone_track_is_never_grouped() {
     let mut m = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
     m.tracks = vec![
@@ -1040,6 +1080,50 @@ fn a_kept_speaker_is_never_named_as_someone_a_member_rejected() {
         })
         .unwrap();
         check(&lib);
+    }
+}
+
+#[test]
+fn rejected_group_name_waits_for_captions_before_learning_another_voice() {
+    for automatic in [false, true] {
+        let mut kept = named(spk(2, Some(basis(0))), Assignment::Auto, BIA);
+        kept.talk_s = 100.0;
+        kept.auto_source = Some(schema::AutoNameSource::Captions);
+        let mut member = spk(9, Some(basis(0)));
+        member.rejected_person_ids = vec![pid(BIA)];
+        let (_tmp, lib) = setup(
+            vec![
+                (Person::new(pid(BIA), "Bia Example"), vec![]),
+                (Person::new(pid(ANA), "Ana Example"), vec![basis(0)]),
+            ],
+            vec![meeting(MA, 10, vec![kept, member])],
+        );
+        fs::write(
+            lib.meeting_dir(&mid(MA)).unwrap().join("captions.jsonl"),
+            b"",
+        )
+        .unwrap();
+        let before = lib.load_voiceprints(&pid(ANA)).unwrap();
+        if automatic {
+            assert_eq!(auto_group(&lib, Some(&auto_thresholds())).groups_added, 1);
+        } else {
+            assert_eq!(merge(&lib, 2, &[9]).unwrap().group.kept, sid(2));
+        }
+        let job = crate::queue::Queue::open(lib.root())
+            .unwrap()
+            .get(&crate::learning::profile_job_id(&lib, MODEL))
+            .unwrap();
+        assert!(
+            crate::learning::ReidentifyInput::of(&job)
+                .unwrap()
+                .source_meetings
+                .contains(&mid(MA))
+        );
+        let m = lib.load_meeting(&mid(MA)).unwrap();
+        let s = m.speaker(sid(2)).unwrap();
+        assert_eq!(SpeakerState::of(s).person_id, Some(pid(ANA)));
+        assert_eq!(s.assignment, Assignment::Suggested, "automatic={automatic}");
+        assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap(), before);
     }
 }
 

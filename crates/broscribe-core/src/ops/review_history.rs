@@ -132,6 +132,7 @@ fn derived_match_conflict(
 
 fn clear_match_for_comparison(speaker: &mut Speaker) {
     speaker.assignment = Assignment::None;
+    speaker.caption_review = None;
     speaker.person_id = None;
     speaker.auto_source = None;
     speaker.suggestion = None;
@@ -143,6 +144,44 @@ fn clear_match_for_comparison(speaker: &mut Speaker) {
 fn reidentified_source(source: schema::AutoNameSource) -> bool {
     use schema::AutoNameSource::{Captions, UiActivity, Voice};
     matches!(source, Voice | Captions | UiActivity)
+}
+
+// Unconfirm, rejection or grouping can leave a voice pending caption replay.
+// A recheck can promote the same person, or accept an uncontested caption
+// after the user rejects the disputed voice. Still compare all user decisions.
+fn promoted_replacement(meeting: &Meeting, expected: &Speaker, restoring: &Speaker) -> bool {
+    use schema::AutoNameSource::{Captions, Voice};
+    let Some(current) = meeting.speaker(expected.id) else {
+        return false;
+    };
+    if current.assignment != Assignment::Auto || expected.live_suggestion_lines.is_some() {
+        return false;
+    }
+    let suggested =
+        expected.assignment == Assignment::Suggested && expected.auto_source == Some(Voice);
+    if current.auto_source == Some(Captions)
+        && (expected.assignment == Assignment::None || (suggested && !expected.has_caption_hold()))
+    {
+        // The rejected voice may have been confirmed before the user
+        // withdrew it. Caption replay can then supply the only name.
+        let rejected = if restoring.assignment == Assignment::Confirmed {
+            restoring.named_person()
+        } else if restoring.has_caption_hold() {
+            restoring.caption_voice()
+        } else {
+            None
+        };
+        if rejected.is_some_and(|id| effective_rejections(meeting, expected.id).contains(id)) {
+            return true;
+        }
+    }
+    suggested
+        && (current.auto_source == Some(Captions)
+            || (!expected.has_caption_dispute() && current.auto_source == Some(Voice)))
+        && expected
+            .suggestion
+            .as_ref()
+            .is_some_and(|s| current.named_person() == Some(&s.person_id))
 }
 
 /// Ignore background scores and matches on an unnamed speaker. When
@@ -499,7 +538,7 @@ struct MeetingChange {
     restore_attachments: BTreeSet<(u32, u32)>,
     lines: Option<Change<Vec<UtterancePerson>>>,
     unchanged_lines: Vec<UtterancePerson>,
-    group_rejections: BTreeMap<SpeakerId, Vec<PersonId>>,
+    group_rejections: Change<BTreeMap<SpeakerId, Vec<PersonId>>>,
     line_recording: Option<String>,
     pending_before: Vec<UtterancePerson>,
     pending_promotions: BTreeMap<SpeakerId, String>,
@@ -634,7 +673,10 @@ impl MeetingChange {
             restore_attachments: BTreeSet::new(),
             lines: Change::between(before.lines, after.lines),
             unchanged_lines: Vec::new(),
-            group_rejections: BTreeMap::new(),
+            group_rejections: Change {
+                before: BTreeMap::new(),
+                after: BTreeMap::new(),
+            },
             line_recording: None,
             pending_before: Vec::new(),
             pending_promotions: BTreeMap::new(),
@@ -949,9 +991,32 @@ impl MeetingChange {
             }
         }
         for change in &self.speakers {
+            let (expected, desired) = change.sides(redo);
+            let promoted = promoted_replacement(meeting, expected, desired);
+            let prior = self
+                .group_rejections
+                .sides(redo)
+                .0
+                .get(&expected.id)
+                .unwrap_or(&expected.rejected_person_ids);
+            // A saved caption can repeat the name just rejected, clearing
+            // the pending voice. Accept only that derived rejection, with
+            // no new line evidence. Compare all explicit decisions below.
+            let rejected_caption = (expected.assignment == Assignment::None
+                || (expected.assignment == Assignment::Suggested
+                    && expected.auto_source == Some(schema::AutoNameSource::Voice)
+                    && expected.live_suggestion_lines.is_none()))
+                && expected.identity_conflict.is_none()
+                && meeting.speaker(expected.id).is_some_and(|s| {
+                    s.assignment == Assignment::None
+                        && s.identity_conflict
+                            .as_ref()
+                            .is_some_and(|c| c.rejected && c.lines.is_empty())
+                })
+                && effective_rejections(meeting, expected.id) == *prior
+                && derived_match_conflict(meeting, expected, prior);
             let speaker = meeting.speaker_mut(change.before.id).ok_or_else(changed)?;
             let mut identity = speaker_identity(speaker);
-            let (expected, desired) = change.sides(redo);
             // A later override cannot turn a recording-time name into a
             // manual confirmation or let replay erase a manual decision.
             let keep_override = identity.live_speaker_override;
@@ -975,14 +1040,9 @@ impl MeetingChange {
             let expected = preserve_explicit_edit(expected.clone());
             let desired = preserve_explicit_edit(desired.clone());
             let restoring_live = super::live_speaker::live_name(&desired);
-            if identity.identity_conflict != expected.identity_conflict
-                && checked_speech.is_some_and(|m| {
-                    let prior = self
-                        .group_rejections
-                        .get(&expected.id)
-                        .unwrap_or(&expected.rejected_person_ids);
-                    derived_match_conflict(m, &expected, prior)
-                })
+            if rejected_caption
+                || (identity.identity_conflict != expected.identity_conflict
+                    && checked_speech.is_some_and(|m| derived_match_conflict(m, &expected, prior)))
             {
                 identity
                     .identity_conflict
@@ -992,6 +1052,20 @@ impl MeetingChange {
             // Undo and Redo without changing an attribution or suggestion.
             if identity.assignment == Assignment::None && expected.assignment == Assignment::None {
                 identity.score = expected.score;
+            }
+            if promoted || rejected_caption {
+                identity.assignment = expected.assignment;
+                identity.auto_source = expected.auto_source;
+                identity.caption_review = expected.caption_review;
+                identity.person_id = None;
+                identity.suggestion.clone_from(&expected.suggestion);
+                identity.score = expected.score;
+            } else if identity.has_caption_dispute()
+                && expected.caption_review == Some(schema::CaptionReview::Pending)
+            {
+                // A conflicting caption can leave the pending voice in
+                // review. The suggestion and decisions must still match.
+                identity.caption_review = expected.caption_review;
             }
             let identity_ok = identity == expected
                 || (retry && identity == desired)
@@ -2083,15 +2157,18 @@ impl ReviewCapture {
                         Some(snap),
                     )?);
                 }
-                if change.split_or_merge(self.line_merge) {
-                    if change.lines.is_none() {
-                        change.unchanged_lines.clone_from(&before.utterance_people);
-                    }
-                    for group in &before.speaker_groups {
+                if change.split_or_merge(self.line_merge) && change.lines.is_none() {
+                    change.unchanged_lines.clone_from(&before.utterance_people);
+                }
+                // A caption can replay a member's rejection after grouping.
+                // Record both sides so later decisions cannot authorize Undo.
+                for (m, stored) in [
+                    (before, &mut change.group_rejections.before),
+                    (&after, &mut change.group_rejections.after),
+                ] {
+                    for group in &m.speaker_groups {
                         if change.speakers.iter().any(|s| s.before.id == group.kept) {
-                            change
-                                .group_rejections
-                                .insert(group.kept, effective_rejections(before, group.kept));
+                            stored.insert(group.kept, effective_rejections(m, group.kept));
                         }
                     }
                 }
@@ -2910,7 +2987,16 @@ impl ReviewEdit {
                 // Voice and caption matches can add a weak Auto centroid
                 // even on correction-only edits. Older activity matches did too.
                 let can_reidentify = self.line_merge || is_split;
+                let replacements = change
+                    .speakers
+                    .iter()
+                    .filter_map(|s| {
+                        let (expected, desired) = s.sides(redo);
+                        promoted_replacement(meeting, expected, desired).then_some(expected.id)
+                    })
+                    .collect::<BTreeSet<_>>();
                 if can_reidentify
+                    || !replacements.is_empty()
                     || change
                         .speakers
                         .iter()
@@ -2934,7 +3020,11 @@ impl ReviewEdit {
                                 && s.named_person() == Some(person)
                                 && s.centroid == orig_sp.centroid
                         });
-                        if still_same_auto || (!can_reidentify && !restores_live) {
+                        if still_same_auto
+                            || (!can_reidentify
+                                && !restores_live
+                                && !replacements.contains(&orig_sp.id))
+                        {
                             continue;
                         }
                         let auto_id = super::unique_weak_sample_id(meeting, orig_sp.id, person)?;
