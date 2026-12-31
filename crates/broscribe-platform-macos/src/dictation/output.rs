@@ -144,9 +144,27 @@ fn inspect_field(
         return Ok(Field::Protected);
     }
     Ok(match window {
-        Some(window) => Field::Editor(FocusedControl::new((window, field))),
+        Some(window) => Field::Editor(editor_identity(window, field)),
         None => Field::Unknown,
     })
+}
+
+fn editor_identity(window: Element, field: Element) -> FocusedControl {
+    FocusedControl::new((window, field))
+}
+
+/// Use the shortcut's editor checks on the selected application, never
+/// the frontmost one. A change during the document inspection is terminal.
+pub(crate) fn document_editor(
+    app: &AXUIElement,
+    pid: u32,
+    window: &Element,
+    field: &Element,
+) -> Option<FocusedControl> {
+    let Field::Editor(observed) = inspect_field(app, pid, true).ok()? else {
+        return None;
+    };
+    (observed == editor_identity(window.clone(), field.clone())).then_some(observed)
 }
 
 fn editor_window(

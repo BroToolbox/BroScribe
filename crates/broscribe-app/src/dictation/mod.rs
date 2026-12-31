@@ -180,6 +180,9 @@ pub struct Session {
     commands: Option<link::LinkCommands>,
     triggered: Instant,
     started: Option<DictationId>,
+    /// Opening our language picker can move focus before the first
+    /// microphone signal. Closing it must not re-enable this shortcut.
+    visual_eligible: bool,
     visual_capture: Option<CaptureOwner>,
     pub first_signal_ms: Option<u64>,
     pub mic_fallback: bool,
@@ -197,9 +200,6 @@ impl Session {
     /// Only a live shortcut dictation with confirmed microphone input
     /// can be the source of a request to read document text.
     pub(crate) fn visual_capture(&self) -> Option<VisualCapture> {
-        if self.literal {
-            return None;
-        }
         self.visual_capture
             .as_ref()?
             .handle()
@@ -952,6 +952,7 @@ impl DictationController {
             commands: None,
             triggered,
             started: None,
+            visual_eligible: matches!(origin, Origin::Shortcut(_)) && !embedded && !literal,
             visual_capture: None,
             first_signal_ms: None,
             mic_fallback: false,
@@ -1130,8 +1131,7 @@ impl DictationController {
                         }
                         // The timing label saturates at zero. For visual
                         // context the signal must belong to this capture.
-                        if matches!(session.origin, Origin::Shortcut(_))
-                            && !session.embedded
+                        if session.visual_eligible
                             && let Some(age) = input.first_signal_age_ms
                             && elapsed.is_some_and(|time| Duration::from_millis(age) <= time)
                         {
@@ -1402,7 +1402,10 @@ impl DictationController {
             return;
         }
         session.languages_open = open;
-        if !open {
+        if open {
+            session.visual_eligible = false;
+            session.visual_capture = None;
+        } else {
             session.picker_has_focus = false;
         }
         self.sync_cancel_hotkey();

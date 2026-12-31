@@ -76,6 +76,7 @@ const MAX_ELEMENTS: usize = 128;
 struct Full;
 
 /// An element kept to recognise the same document, window or editor later.
+#[derive(Clone)]
 pub(crate) struct Element(CFRetained<AXUIElement>);
 // SAFETY: an AXUIElementRef is an immutable CF reference to a remote
 // element; it is only retained, released and compared with `CFEqual` here,
