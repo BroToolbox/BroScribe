@@ -2,6 +2,7 @@
 //! mapping from a window element to its Core Graphics number. Require a
 //! single window on both sides and exact agreement about its frame.
 
+mod controls;
 mod focus;
 
 use std::ptr::{self, NonNull};
@@ -221,6 +222,7 @@ fn observe(
     if original.is_some_and(|id| id.file != file) {
         return Err(Denied);
     }
+    controls::inspect(&window, row.pid, &focus_path, &check)?;
     check()?;
     if key != Element::from(one_window(&app, row.pid).ok_or(Denied)?) {
         return Err(Denied);

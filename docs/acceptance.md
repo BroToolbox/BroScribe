@@ -169,9 +169,17 @@ observed on a real system stays open here and *verify* in the design document.
   An ordinary button with an absent subrole passed. A changed parent,
   even in the same window, ended the selection. A chain exceeding the
   16-control bound was declined.
-- [ ] *Verify* real secure fields, Secure Event Input transitions and
-  protected content away from the focused control. Include a password
-  manager overlay and controls outside the selected area. Confirm that
+- [x] An isolated AppKit window kept a button focused while an empty
+  `NSSecureTextField` appeared in a separate group, inside another
+  group or after 40 buttons. All three blocked initial selection and
+  invalidated an existing selection even after the field disappeared.
+  An ordinary text field, a label and 40 buttons passed. A group with
+  300 buttons failed. A simulated secure subrole on an unfocused
+  control ended the selection even with a pause pending after either
+  inspection. With the control unchanged, a pause allowed revalidation.
+- [ ] *Verify* secure fields in other apps and Secure Event Input
+  transitions. Include a password manager overlay and protected
+  controls outside the selected area. Confirm that
   no values or pixels are read before the independent area check.
 - [ ] *Verify* real app and display changes while the worker is busy.
   Switch apps and back, then change the display configuration and
