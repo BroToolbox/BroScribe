@@ -156,17 +156,15 @@ impl VisualChooser {
         self.lease = Some(list.picker.lease.clone());
         let inspector = list.inspector.clone();
         let purpose = self.purpose;
+        let interrupt = list.picker.interrupt.clone();
         let work = list.picker.probe(cx, move |current| {
-            let inspect = inspector.document_inspector(purpose)?;
-            let probe = DocumentProbe::new(row, inspector, inspect);
+            let check = inspector.document_inspector(purpose, &row, interrupt, current)?;
+            let probe = DocumentProbe::new(row, inspector, check.inspect);
             let target = probe.observe(None, current)?;
-            Some((probe, target))
+            Some((probe, target, check.attach))
         });
         let task = cx.spawn_in(window, async move |this, cx| {
-            let result = work
-                .await
-                .flatten()
-                .and_then(|(probe, target)| list.bind(index, target, probe));
+            let result = work.await.flatten();
             let _ = this.update_in(cx, |this, window, cx| {
                 if !matches!(this.step, Step::Checking { .. }) {
                     return;
@@ -174,7 +172,20 @@ impl VisualChooser {
                 if !this.current(window) {
                     return this.cancel(window, cx);
                 }
-                this.step = match result {
+                let ready = result.and_then(|(probe, target, attach)| {
+                    let bound = list.bind(index, target, probe)?;
+                    // The policy outlives the chooser and releases the watch
+                    // even if a stale selection or a stalled read survives.
+                    let [_, policy] = &bound.picker.ends;
+                    let policy = policy.upgrade()?;
+                    let watch = attach()?;
+                    policy.update(cx, |_, cx| cx.on_release(move |_, _| drop(watch)).detach());
+                    Some(bound)
+                });
+                if !this.current(window) {
+                    return this.cancel(window, cx);
+                }
+                this.step = match ready {
                     Some(bound) => Step::Edit(Box::new(Form::new(bound, window, cx))),
                     None => Step::Failed,
                 };
