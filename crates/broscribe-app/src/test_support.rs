@@ -623,6 +623,15 @@ impl broscribe_platform::overlay::RecordingOverlay for FakeOverlay {
         Ok(Box::new(FakePresence))
     }
 
+    fn present_dictation_preview(
+        &self,
+        _: &dyn broscribe_platform::overlay::HasWindowHandle,
+        editor_pid: u32,
+    ) -> broscribe_platform::Result<Box<dyn broscribe_platform::overlay::OverlayPresence>> {
+        assert_eq!(editor_pid, fake_target().pid);
+        Ok(Box::new(FakePresence))
+    }
+
     fn reposition_dictation_popup(
         &self,
         _: &dyn broscribe_platform::overlay::HasWindowHandle,

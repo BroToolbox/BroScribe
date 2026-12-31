@@ -95,6 +95,23 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
   window is offered. Allow produces one Accessibility read and displays
   two terms. A permission loss observed between frames ends the preview
   even if access returns before the next draw. Dictation keeps listening.
+- [x] In a simulated GPUI desktop the dedicated preview window timed out
+  without focus, declined a duplicate request, reopened in a fresh window
+  and closed when the shortcut ended during startup. Escape at consent
+  returned the cancel shortcut without reading. After Allow, Escape closed
+  the preview with the microphone still listening. A second request in
+  that dictation was refused.
+  Losing the editor during a draw and failing to read the selected field
+  both left an empty panel before the fix. Both now close the window,
+  restore Escape to the running dictation and allow a fresh preview on
+  the next shortcut.
+- [x] On macOS, a standalone GPUI probe with a synthetic AppKit editor
+  declined a different process ID. With the expected ID, the editor
+  stayed in front while the nonactivating panel received the keyboard.
+  GPUI reported focus and visibility after the native call returned.
+  Dispatching Escape inside GPUI closed the panel and the editor
+  recovered the keyboard with the same field selected. This probe
+  exercised window behavior only.
 - [ ] *Verify* the dictation preview on a native desktop before enabling it.
   Confirm the displayed terms match the authorized selection and disappear
   on a focus change, interruption or revocation. Check an input with no matches
