@@ -5099,6 +5099,8 @@
   "visual.allowed": "On-screen text access is on",
   "visual.paused": "On-screen text access is paused",
   "visual.dictation": "One local preview of terms per dictation. Nothing is saved or sent.",
+  "visual.terms": "Terms from the selection · {terms}",
+  "visual.no_terms": "No terms to preview.",
   "visual.meeting": "Local previews during this meeting. Nothing is saved or sent.",
   "visual.source": "{app} · Window {window} · {area}",
   "visual.whole_window": "Entire window",

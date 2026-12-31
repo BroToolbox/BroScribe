@@ -202,12 +202,16 @@ struct Panel {
 }
 
 impl Panel {
+    fn one_shot(&self) -> bool {
+        self.phase == Phase::Allowed && self.scope.purpose == Purpose::Dictation
+    }
+
     fn shown(&self, window: &Window) -> bool {
         window.is_window_active()
             && window.is_visible()
             && self.layout.get() == Layout::Visible
             && self.safe.is_rendered(window)
-            && self.action.is_rendered(window)
+            && (self.one_shot() || self.action.is_rendered(window))
     }
 
     fn restore(&self, window: &mut Window, cx: &mut App) {
@@ -223,6 +227,13 @@ impl Panel {
     }
 }
 
+/// Supply newly checked evidence for the original editor on each draw.
+/// Verify visibility and the indicator independently. Return None on
+/// uncertainty and revoke synchronously on loss, even between frames.
+pub trait DictationHost {
+    fn live(&self, window: &Window, cx: &App) -> Option<Live<'_>>;
+}
+
 /// Keep one reader across requests. The host must revoke synchronously on
 /// unmount, session, focus, permission, document or policy changes, even if
 /// the original target returns before the next poll.
@@ -232,6 +243,8 @@ pub struct VisualSession {
     panel: Option<Panel>,
     ends: Option<([Subscription; 2], Rc<Subscription>)>,
     started: bool,
+    dictation: Option<Rc<dyn DictationHost>>,
+    redraw: Option<gpui::Task<()>>,
     _activation: Subscription,
     _visibility: Subscription,
     _closed: Subscription,
@@ -249,6 +262,8 @@ impl VisualSession {
             panel: None,
             ends: None,
             started: false,
+            dictation: None,
+            redraw: None,
             _activation: cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.revoke(window, cx);
@@ -265,6 +280,29 @@ impl VisualSession {
                 }
             }),
         }
+    }
+
+    /// Let the consent panel present a single dictation preview. It owns
+    /// polling for this choice. No text is kept in the view between draws.
+    pub fn offer_dictation(
+        &mut self,
+        selection: &VisualSelection,
+        host: Rc<dyn DictationHost>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(live) = host
+            .live(window, cx)
+            .filter(|_| selection.scope().purpose == Purpose::Dictation)
+        else {
+            self.revoke(window, cx);
+            return false;
+        };
+        if !self.offer(selection, live, window, cx) {
+            return false;
+        }
+        self.dictation = Some(host);
+        true
     }
 
     /// The selection comes from the user's picker. Never start a read here.
@@ -359,6 +397,8 @@ impl VisualSession {
 
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.reader.revoke();
+        self.dictation = None;
+        self.redraw = None;
         self.ends = None;
         self.started = false;
         if self.panel.take().is_some() {
@@ -378,6 +418,7 @@ impl VisualSession {
             return;
         }
         if !panel.scope.session.active()
+            || panel.one_shot()
             || !panel.scope.can_start()
             || window.window_handle().window_id() != self.owner
             || !panel.shown(window)
@@ -440,20 +481,68 @@ impl VisualSession {
             self.started = false;
             self.panel = None;
             self.ends = None;
+            self.dictation = None;
+            self.redraw = None;
             cx.notify();
         }
         preview
+    }
+
+    fn dictation_line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        let host = self.dictation.clone()?;
+        let panel = self.panel.as_ref().filter(|panel| panel.one_shot())?;
+        if panel.layout.get() == Layout::Waiting {
+            // Only request the first sample after the controls have painted.
+            let id = panel.safe.clone();
+            let view = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if this
+                        .panel
+                        .as_ref()
+                        .is_some_and(|p| p.safe == id && p.shown(window))
+                    {
+                        cx.notify();
+                    }
+                });
+            });
+            return None;
+        }
+        let Some(live) = host.live(window, cx) else {
+            self.revoke(window, cx);
+            return None;
+        };
+        let line = match self.poll(live, window, cx) {
+            Preview::Terms(_, terms) => {
+                i18n::fmt(Key::VisualTerms, &[("terms", &terms.join(" · "))], cx)
+            }
+            Preview::Empty => i18n::t(Key::VisualNoTerms, cx).to_owned(),
+            Preview::Pending => {
+                if let Some((ready, remaining)) = self.reader.take_dictation_update() {
+                    let timeout = cx.background_executor().timer(remaining);
+                    self.redraw = Some(cx.spawn(async move |view, cx| {
+                        let _ = futures::future::select(ready, timeout).await;
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    }));
+                }
+                return None;
+            }
+            Preview::Inactive | Preview::Ready(..) => return None,
+        };
+        self.redraw = None;
+        Some(line)
     }
 }
 
 impl Render for VisualSession {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(panel) = &self.panel else {
-            return div().into_any_element();
-        };
         if window.window_handle().window_id() != self.owner {
             return div().into_any_element();
         }
+        let terms = self.dictation_line(window, cx);
+        let Some(panel) = &self.panel else {
+            return div().into_any_element();
+        };
         let scope = &panel.scope;
         let target = &scope.target;
         let area = if let Some(region) = target.region {
@@ -543,6 +632,11 @@ impl Render for VisualSession {
             });
         };
         let buttons = check.clone();
+        let actions = if panel.one_shot() {
+            div().flex().justify_end().child(cancel)
+        } else {
+            kit::confirm_actions(cancel, change, cx)
+        };
         let lines = check.clone();
         let disclosure = div()
             .flex()
@@ -598,9 +692,16 @@ impl Render for VisualSession {
             )
             .child(disclosure)
             .child(
-                kit::confirm_actions(cancel, change, cx)
+                actions
                     .on_children_prepainted(move |bounds, window, cx| buttons(&bounds, window, cx)),
             )
+            // Keep the revoke control in place while rechecking. A label
+            // is accessible without queuing a live announcement of terms.
+            .children(terms.map(|line| {
+                text_line("visual-terms", Role::Label, line)
+                    .min_w_0()
+                    .text_role(TextRole::Body)
+            }))
             .on_prepaint(move |bounds, window, cx| check(&[bounds], window, cx))
             .into_any_element()
     }

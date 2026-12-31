@@ -82,9 +82,13 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
   count limits. Recognized credential labels suppress the entire result.
   Filtering a nonempty response never triggers OCR. A pending attempt,
   a new grant or a second picker cannot read twice in one dictation.
+- [x] In the [synthetic GPUI panel](../crates/broscribe-app/src/visual_session/tests.rs),
+  the accessibility tree shows the selected terms once authorized and an
+  empty result for a sample marked as backup codes. Loss of the original
+  editor or revocation clears the preview. Only meetings offer Pause.
 - [ ] *Verify* the dictation preview on a native desktop before enabling it.
   Confirm the displayed terms match the authorized selection and disappear
-  on a focus change, interruption or pause. Check an input with no matches
+  on a focus change, interruption or revocation. Check an input with no matches
   and a fresh shortcut after cancellation. Check that the clipboard stays
   untouched, including when a protected field interrupts acquisition.
 - [x] [GPUI session tests](../crates/broscribe-app/src/visual_session/tests.rs)

@@ -4892,6 +4892,8 @@
   "visual.allowed": "Acesso ao texto na tela ativado",
   "visual.paused": "Acesso ao texto na tela em pausa",
   "visual.dictation": "Uma prévia local de termos por ditado. Nada é salvo nem enviado.",
+  "visual.terms": "Termos da seleção · {terms}",
+  "visual.no_terms": "Nenhum termo para mostrar.",
   "visual.meeting": "Prévias locais durante esta reunião. Nada é salvo nem enviado.",
   "visual.source": "{app} · Janela {window} · {area}",
   "visual.whole_window": "Janela inteira",

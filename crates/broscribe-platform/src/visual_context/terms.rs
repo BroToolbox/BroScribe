@@ -39,6 +39,7 @@ fn sensitive(text: &str) -> bool {
         "passwd",
         "passphrase",
         "passcode",
+        "passkey",
         "senha",
         "motdepasse",
         "secret",
@@ -52,6 +53,12 @@ fn sensitive(text: &str) -> bool {
         "privatekey",
         "clientid",
         "recoverycode",
+        "backupcode",
+        "securitycode",
+        "códigodesegurança",
+        "codigodeseguranca",
+        "codedesécurité",
+        "codedesecurite",
         "accesscode",
         "verificationcode",
         "códigodeverificação",
@@ -65,7 +72,19 @@ fn sensitive(text: &str) -> bool {
         || lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
             matches!(
                 word,
-                "otp" | "totp" | "pin" | "pwd" | "cvv" | "2fa" | "key" | "chave" | "clé" | "auth"
+                "otp"
+                    | "totp"
+                    | "pin"
+                    | "pwd"
+                    | "cvv"
+                    | "2fa"
+                    | "mfa"
+                    | "key"
+                    | "keys"
+                    | "chave"
+                    | "clé"
+                    | "cle"
+                    | "auth"
             )
         })
 }
@@ -158,11 +177,20 @@ mod tests {
             extract(sample),
             ["API", "CLI", "GPUI", "SQL", "RPC", "HTTP", "CSS", "XML"]
         );
-        assert!(extract(&format!("{}Tool", "Some".repeat(12))).is_empty());
+        let boundary = format!("{}Tool", "a".repeat(28));
+        assert_eq!(extract(&boundary), [boundary.as_str()]);
+        assert!(extract(&format!("a{boundary}")).is_empty());
         for label in [
             "Password:",
             "SENHA",
             "Chave:",
+            "cle\u{301}",
+            "MFA",
+            "backup codes",
+            "security code",
+            "código de segurança",
+            "code de sécurité",
+            "Passkey",
             "code de verification",
             "mot de passe",
             "OTP",
