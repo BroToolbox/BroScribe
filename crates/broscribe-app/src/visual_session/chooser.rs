@@ -57,6 +57,11 @@ impl VisualChooser {
         let owner = window.window_handle().window_id();
         let weak = cx.weak_entity();
         let mut subscriptions = vec![
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.cancel(window, cx);
+                }
+            }),
             cx.observe_window_visibility(window, |this, visibility, window, cx| {
                 if !visibility.is_visible() {
                     this.cancel(window, cx);
@@ -72,10 +77,11 @@ impl VisualChooser {
         let purpose = list.picker.purpose;
         let opener = window.focused(cx).map(|handle| handle.downgrade());
         let safe = cx.focus_handle().tab_stop(true);
+        let available = window.is_window_active() && window.is_visible();
         let step = if let [Some(capture), Some(policy)] =
             list.picker.ends.each_ref().map(gpui::WeakEntity::upgrade)
             && session.active()
-            && window.is_visible()
+            && available
         {
             subscriptions.extend([capture, policy].map(|end| {
                 cx.observe_release_in(&end, window, |this, _, window, cx| this.cancel(window, cx))
@@ -84,7 +90,7 @@ impl VisualChooser {
         } else {
             Step::Failed
         };
-        if window.is_visible() {
+        if available {
             safe.focus(window, cx);
         }
         Self {
@@ -102,6 +108,7 @@ impl VisualChooser {
 
     fn current(&self, window: &Window) -> bool {
         window.window_handle().window_id() == self.owner
+            && window.is_window_active()
             && window.is_visible()
             && self.root.is_rendered(window)
             && self.session.active()
@@ -114,7 +121,8 @@ impl VisualChooser {
     fn finish(&mut self, event: ChooserEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.step, Step::Closed)
             && window.window_handle().window_id() == self.owner
-            && self.root.contains_focused(window, cx)
+            // Cancel receives focus before the first frame has a dispatch tree.
+            && (self.safe.is_focused(window) || self.root.contains_focused(window, cx))
             && let Some(opener) = self.opener.as_ref().and_then(WeakFocusHandle::upgrade)
             && opener.is_rendered(window)
         {
