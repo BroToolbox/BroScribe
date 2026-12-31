@@ -42,7 +42,7 @@ fn sensitive(text: &str) -> bool {
             'ó' => 'o',
             'ã' => 'a',
             'ç' => 'c',
-            'é' => 'e',
+            'é' | 'è' => 'e',
             other => other,
         })
         .collect();
@@ -56,6 +56,7 @@ fn sensitive(text: &str) -> bool {
         "motdepasse",
         "motsdepasse",
         "secret",
+        "segredo",
         "token",
         "bearer",
         "authorization",
@@ -81,6 +82,10 @@ fn sensitive(text: &str) -> bool {
         "codederecuperation",
         "codesderecuperation",
         "accesscode",
+        "codigodeacesso",
+        "codigosdeacesso",
+        "codedacces",
+        "codesdacces",
         "verificationcode",
         "codigodeverificacao",
         "codigosdeverificacao",
@@ -108,6 +113,9 @@ fn sensitive(text: &str) -> bool {
                     | "clés"
                     | "cle"
                     | "cles"
+                    // Across word boundaries this also matches “projeto novo”.
+                    | "jeton"
+                    | "jetons"
                     | "auth"
             )
         })
@@ -172,6 +180,10 @@ mod tests {
     #[test]
     fn only_distinct_whole_identifiers_in_reading_order() {
         assert_eq!(
+            extract("O projeto novo usa BroScribe e API"),
+            ["BroScribe", "API"]
+        );
+        assert_eq!(
             extract(
                 "Revisar (BroScribe), API e BUG-42. API\nCustomer_Status__c getUserName OpenAPI"
             ),
@@ -226,6 +238,13 @@ mod tests {
             "mots de passe",
             "Passkey",
             "code de verification",
+            "códigos de acesso",
+            "Código de acesso",
+            "Segredo",
+            "code d’accès",
+            "codes d'acce\u{300}s",
+            "Jeton",
+            "Jetons",
             "mot de passe",
             "OTP",
             "API_KEY",

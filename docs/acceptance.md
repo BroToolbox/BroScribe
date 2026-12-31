@@ -120,6 +120,17 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
   fields and returning did not revive the selection. A file change, a
   read-only field, a second visible window and a hidden window with the
   same frame blocked access. Meetings still rejected extra surfaces.
+- [x] In a standalone macOS test host, the native Accessibility reader
+  returned the three expected terms from a synthetic editor containing
+  an emoji. It omitted a neighbouring editor. An empty field and a
+  recovery-code label produced no terms. Clipping the editor, overflowing
+  the window, changing fields or files and disabling edits blocked the
+  preview. A text view counting Accessibility string requests received
+  one request in the approved area and zero when it moved outside the
+  area during the settings check. The shipping host still has no active
+  document reader.
+- [ ] *Verify* overlapping controls and partially hidden text in real
+  editors before enabling native reads. Reported ranges can be inaccurate.
 - [ ] *Verify* with the native dictation host that the shortcut, chooser
   and final check identify the same editor. Try two fields in one file,
   read-only and secure fields, and a switch away and back. When the

@@ -7,6 +7,7 @@
 //! mic usage and app identity.
 
 mod document;
+pub use document::MacDictationTextReader;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
