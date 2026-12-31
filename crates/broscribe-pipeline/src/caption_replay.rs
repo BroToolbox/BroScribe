@@ -46,7 +46,7 @@ pub(crate) fn realign(
     activity_mode: UiSpeakerNaming,
 ) -> Result<(usize, Option<PathBuf>)> {
     let mut meeting = tx.library().load_meeting(meeting_id)?;
-    let (changes, changed, kept) = realign_in_memory(
+    let (changes, changed, replay) = realign_in_memory(
         tx,
         index,
         &mut meeting,
@@ -59,11 +59,16 @@ pub(crate) fn realign(
         tx.save_meeting(&meeting)?;
         index.upsert_meeting(tx, &meeting)?;
     }
-    Ok((changes, kept))
+    Ok((changes, replay.kept))
+}
+
+pub(crate) struct Replay {
+    pub kept: Option<PathBuf>,
+    pub grouped: Option<GroupActivity>,
 }
 
 /// Runs [`realign`] directly on `meeting` without reloading, saving, or
-/// indexing it. Returns `(speaker_changes, meeting_changed, kept)`.
+/// indexing it. Combined activity votes wait for the final speaker groups.
 pub(crate) fn realign_in_memory(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -71,14 +76,14 @@ pub(crate) fn realign_in_memory(
     embeddings: &RangeEmbeddings,
     provisional: &[SpeakerGroup],
     activity_mode: UiSpeakerNaming,
-) -> Result<(usize, bool, Option<PathBuf>)> {
+) -> Result<(usize, bool, Replay)> {
     let participants = meeting.participants.clone();
     let before_speakers = meeting.speakers.clone();
     let before = speaker_states(meeting);
     let mut people = tx.library().list_people()?;
     let mut writes = CaptionWrites::default();
     let dir = tx.library().meeting_dir(&meeting.id)?;
-    let (named, kept) = plan_saved_captions(
+    let replay = plan_saved_captions(
         tx.library(),
         &dir,
         &mut people,
@@ -89,9 +94,6 @@ pub(crate) fn realign_in_memory(
         &mut writes,
     )?;
     crate::record::write_caption_names(tx, index, &people, &writes)?;
-    if !named {
-        return Ok((0, false, kept));
-    }
     let changes = speaker_changes(meeting, before);
     // A caption link to an already correctly named speaker changes no
     // assignment but must persist, so a later rename or forget is honoured.
@@ -99,10 +101,10 @@ pub(crate) fn realign_in_memory(
         && meeting.participants == participants
         && meeting.speakers == before_speakers
     {
-        return Ok((0, false, kept));
+        return Ok((0, false, replay));
     }
     ops::sync_weak_samples(tx, meeting, &changes)?;
-    Ok((changes.len(), true, kept))
+    Ok((changes.len(), true, replay))
 }
 
 /// Names `meeting`'s speakers from verified saved captions in
@@ -119,17 +121,19 @@ pub(crate) fn plan_saved_captions(
     provisional: &[SpeakerGroup],
     activity_mode: UiSpeakerNaming,
     writes: &mut CaptionWrites,
-) -> Result<(bool, Option<PathBuf>)> {
+) -> Result<Replay> {
     let mut kept = None;
     let Some(saved) = saved_namings(lib, dir, meeting, provisional, &mut kept)? else {
-        return Ok((false, kept));
+        return Ok(Replay {
+            kept,
+            grouped: None,
+        });
     };
     let raw = drop_forgotten(lib, people, meeting, &saved.roster, &saved.raw)?;
     let folded = drop_forgotten(lib, people, meeting, &saved.roster, &saved.folded)?;
-    let mut any = false;
+    let mut grouped = None;
     let roster = &saved.roster;
     if !raw.is_empty() || !folded.is_empty() {
-        any = true;
         crate::record::plan_caption_names(
             lib, people, meeting, None, roster, &raw, embeddings, writes,
         )?;
@@ -154,10 +158,10 @@ pub(crate) fn plan_saved_captions(
             meeting,
             setup,
             &self_names,
+            &[],
         )?;
         let raw_act = drop_forgotten_activity(lib, people, meeting, roster, &raw_act)?;
         if !raw_act.is_empty() {
-            any = true;
             crate::record::plan_activity_names(
                 lib,
                 people,
@@ -170,41 +174,77 @@ pub(crate) fn plan_saved_captions(
                 writes,
             )?;
         }
-        if let Some(view) = saved.view.as_ref() {
-            let folded_act = crate::record::reader_activity_evidence_bytes(
-                Some(&saved.captions_bytes),
-                view,
-                setup,
-                &self_names,
-            )?;
-            let named_act: std::collections::BTreeSet<SpeakerId> =
-                raw_act.iter().map(|n| n.speaker_id).collect();
-            let folded_act: Vec<_> = folded_act
-                .into_iter()
-                .filter(|n| {
-                    provisional.iter().any(|g| {
-                        g.kept == n.speaker_id && !g.speakers().any(|s| named_act.contains(&s))
-                    })
-                })
-                .collect();
-            let folded_act = drop_forgotten_activity(lib, people, meeting, roster, &folded_act)?;
-            if !folded_act.is_empty() {
-                any = true;
-                crate::record::plan_activity_names(
-                    lib,
-                    people,
-                    meeting,
-                    Some(view),
-                    roster,
-                    &folded_act,
-                    embeddings,
-                    activity_mode,
-                    writes,
-                )?;
-            }
+        if !provisional.is_empty() {
+            grouped = Some(GroupActivity {
+                bytes: saved.captions_bytes,
+                roster: saved.roster,
+                individual: raw_act.iter().map(|n| n.speaker_id).collect(),
+                mode: activity_mode,
+            });
         }
     }
-    Ok((any, None))
+    Ok(Replay {
+        kept: None,
+        grouped,
+    })
+}
+
+/// Participant links and caption evidence can change which groups survive
+/// reprocessing. Retain the verified input, not a vote on provisional groups.
+pub(crate) struct GroupActivity {
+    bytes: Vec<u8>,
+    roster: Vec<RosterMember>,
+    individual: std::collections::BTreeSet<SpeakerId>,
+    mode: UiSpeakerNaming,
+}
+
+impl GroupActivity {
+    pub(crate) fn plan(
+        self,
+        lib: &Library,
+        meeting: &mut Meeting,
+        people: &mut Vec<Person>,
+        embeddings: &RangeEmbeddings,
+        writes: &mut CaptionWrites,
+    ) -> Result<()> {
+        let groups: Vec<_> = meeting
+            .speaker_groups
+            .iter()
+            .filter(|g| matches!(g.origin, broscribe_core::schema::GroupOrigin::Auto { .. }))
+            .cloned()
+            .collect();
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let mut names = crate::record::reader_activity_evidence_bytes(
+            Some(&self.bytes),
+            meeting,
+            meeting_setup(meeting),
+            &crate::record::self_names_for(people, &self.roster),
+            &groups,
+        )?;
+        names.retain(|n| {
+            groups.iter().any(|g| {
+                g.kept == n.speaker_id && !g.speakers().any(|s| self.individual.contains(&s))
+            })
+        });
+        let names = drop_forgotten_activity(lib, people, meeting, &self.roster, &names)?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let view = caption_view(meeting, &groups)?;
+        crate::record::plan_activity_names(
+            lib,
+            people,
+            meeting,
+            Some(&view),
+            &self.roster,
+            &names,
+            embeddings,
+            self.mode,
+            writes,
+        )
+    }
 }
 
 /// The namings of a meeting folder's saved captions.
@@ -355,12 +395,14 @@ pub(crate) fn embed_saved_captions_with_staged(
         let setup = meeting_setup(meeting);
         let people = env.lib.list_people()?;
         let self_names = crate::record::self_names_for(&people, &saved.roster);
-        for target in std::iter::once(meeting).chain(saved.view.as_ref()) {
+        let folded = saved.view.as_ref().map(|view| (view, provisional));
+        for (target, groups) in std::iter::once((meeting, &[][..])).chain(folded) {
             for n in crate::record::reader_activity_evidence_bytes(
                 Some(&saved.captions_bytes),
-                target,
+                meeting,
                 setup,
                 &self_names,
+                groups,
             )? {
                 if n.source == broscribe_readers::ActivitySource::SoleVisiblePresence {
                     continue;
@@ -793,6 +835,114 @@ pub(crate) mod tests {
             .and_then(|s| s.speaker)
             .unwrap();
         meeting.speaker(speaker).unwrap().clone()
+    }
+
+    #[test]
+    fn grouped_activity_respects_each_members_identity_and_rejections() {
+        use broscribe_core::schema::{AutoNameSource, Centroid, Segment, Source, Speaker};
+        use broscribe_readers::{ActivitySignal, ReaderEvent, SpeakerActivityEvent};
+
+        let fx = Fixture::new();
+        let mut m = Meeting::new(
+            MeetingId::random(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        m.duration_s = 19.;
+        m.models.speaker_embedding = Some("test".into());
+        for (n, start, end) in [(1, 0., 10.), (2, 10., 19.)] {
+            let id = SpeakerId::new(n).unwrap();
+            let mut s = Speaker::new(id, "system");
+            s.talk_s = end - start;
+            let mut c = Centroid::new("test", &[1., 0.], 1);
+            c.ranges.push([start as f32, end as f32]);
+            s.centroid = Some(c);
+            m.speakers.push(s);
+            m.segments
+                .push(Segment::new(n, "system", Some(id), start, end, "turn"));
+        }
+        fx.lib
+            .write(|tx| {
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)
+            })
+            .unwrap();
+        let dir = fx.lib.meeting_dir(&m.id).unwrap();
+        let mut body = String::new();
+        for (name, start_s) in [("Niko Example", 5.3), ("Sam Example", 17.8)] {
+            let event = ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+                participant_key: name.to_lowercase(),
+                display_name: name.into(),
+                is_self: false,
+                signal: ActivitySignal::Speaking,
+                methods: Default::default(),
+                start_s,
+                end_s: 19.,
+            });
+            body.push_str(&serde_json::to_string(&event).unwrap());
+            body.push('\n');
+        }
+        write_saved_captions(&fx, &m.id, body);
+        // After removing the disputed tail, neither voice reaches 8 s.
+        // Only the provisional group has enough evidence for a name.
+        let thresholds = broscribe_core::config::Thresholds {
+            auto_merge: Some(0.95),
+            ..Default::default()
+        };
+        let mut probe = m.clone();
+        ops::apply_auto_groups(&mut probe, "test", Some(&thresholds), &Default::default()).unwrap();
+        let groups = probe.speaker_groups;
+        assert_eq!(groups.len(), 1);
+        let agreed = [[5., 10.], [10., 17.5]];
+        let mut embeddings = RangeEmbeddings::new("test");
+        for range in agreed {
+            embeddings.insert("system", range, vec![1., 0.]);
+        }
+        let person = Person::new(fx.lib.new_person_id(), "Niko Example");
+        let replay = |mut meeting: Meeting| {
+            let mut writes = CaptionWrites::default();
+            let mut people = vec![person.clone()];
+            let pending = plan_saved_captions(
+                &fx.lib,
+                &dir,
+                &mut people,
+                &mut meeting,
+                &embeddings,
+                &groups,
+                UiSpeakerNaming::Auto,
+                &mut writes,
+            )
+            .unwrap();
+            ops::apply_auto_groups(&mut meeting, "test", Some(&thresholds), &Default::default())
+                .unwrap();
+            pending
+                .grouped
+                .unwrap()
+                .plan(&fx.lib, &mut meeting, &mut people, &embeddings, &mut writes)
+                .unwrap();
+            if let Some((_, print)) = writes.prints.first() {
+                assert!(
+                    meeting.roster_floor().unwrap() <= ops::effective_speakers(&meeting).count()
+                );
+                assert_eq!(print.source.ranges, agreed);
+            }
+            (meeting.speakers[0].person_id.clone(), writes.prints.len())
+        };
+        // Linking the first remote participant requires room for the user too.
+        assert_eq!(replay(m.clone()), (None, 0), "roster needs two voices");
+        m.speakers
+            .push(Speaker::new(SpeakerId::new(3).unwrap(), "mic"));
+        assert_eq!(replay(m.clone()), (Some(person.id.clone()), 1));
+        m.not_same.push([m.speakers[0].id, m.speakers[1].id]);
+        assert_eq!(replay(m.clone()), (None, 0), "group did not survive");
+        m.not_same.clear();
+        m.speakers[1].rejected_person_ids.push(person.id.clone());
+        assert_eq!(replay(m.clone()), (None, 0), "member rejected this name");
+        m.speakers[1].rejected_person_ids.clear();
+        m.speakers[1].assignment = Assignment::Auto;
+        m.speakers[1].auto_source = Some(AutoNameSource::Captions);
+        m.speakers[1].person_id = Some(fx.lib.new_person_id());
+        assert_eq!(replay(m), (None, 0), "member has a caption name");
     }
 
     #[test]
@@ -2349,7 +2499,22 @@ mod bounded_caption_tests {
         assert_eq!(spk.person_id.as_ref(), Some(&voice_person_id));
         assert_eq!(spk.auto_source, Some(AutoNameSource::Voice));
 
-        // 5. Legacy `ActiveSpeaker` events in a journal that already carries
+        // 5. A pre-upgrade journal can support the same automatic name as
+        // before, but only through activity. Keep that new attribution
+        // so sample repair cannot mistake it for a voice match.
+        let legacy_events = [2., 7., 12.].map(|observed_s| {
+            ReaderEvent::ActiveSpeaker(broscribe_readers::ActiveSpeakerEvent {
+                observed_s,
+                speaker_name: existing_person.name.clone(),
+            })
+        });
+        let legacy_id = make_meeting(MeetingId::random(), false, &legacy_events);
+        let mut legacy = lib.load_meeting(&legacy_id).unwrap();
+        legacy.speakers[0].assignment = Assignment::Auto;
+        legacy.speakers[0].person_id = Some(existing_person_id.clone());
+        lib.write(|tx| tx.save_meeting(&legacy)).unwrap();
+
+        // 6. Legacy `ActiveSpeaker` events in a journal that already carries
         //    `SpeakerActivity` intervals must be ignored so a combined Zoom
         //    banner ("Carla Mendes, Marco") never dilutes dominance.
         let mut mixed_events = speaking_events;
@@ -2372,6 +2537,38 @@ mod bounded_caption_tests {
         assert_eq!(spk.assignment, Assignment::Auto);
         assert_eq!(spk.person_id.as_ref(), Some(&existing_person_id));
         assert_eq!(spk.auto_source, Some(AutoNameSource::UiActivity));
+        // Even if no audio is available for the agreeing ranges, the
+        // original centroid must never stand in for activity evidence.
+        let has_centroid = |id: &MeetingId| {
+            lib.load_voiceprints(&existing_person_id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|e| {
+                    e.source.meeting_id.as_ref() == Some(id)
+                        && e.source.kind == VoiceprintKind::Auto
+                })
+        };
+        assert!(!has_centroid(&m_mixed), "activity added a generic centroid");
+        lib.write(|tx| ops::sync_weak_samples(tx, &loaded, &[]))
+            .unwrap();
+        assert!(
+            !has_centroid(&m_mixed),
+            "retry recreated a generic centroid"
+        );
+        let replayed = lib.load_meeting(&legacy_id).unwrap();
+        assert!(
+            !has_centroid(&legacy_id),
+            "legacy replay added a generic centroid"
+        );
+        assert_eq!(
+            replayed.speakers[0].person_id.as_ref(),
+            Some(&existing_person_id)
+        );
+        assert_eq!(
+            replayed.speakers[0].auto_source,
+            Some(AutoNameSource::UiActivity)
+        );
 
         let dir = lib.meeting_dir(&m_mixed).unwrap();
         assert!(
@@ -2401,7 +2598,7 @@ mod bounded_caption_tests {
                 .is_empty()
         );
 
-        // 6. Republish (`preserve_review`) carries `"ui_activity"` participant
+        // 7. Republish (`preserve_review`) carries `"ui_activity"` participant
         //    links (both renamed and forgotten `person_id: None`) so a user
         //    rename or rename+forget between provisional and final passes is
         //    honoured instead of recreating the raw UI-activity name.

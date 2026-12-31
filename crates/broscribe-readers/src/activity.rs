@@ -514,7 +514,7 @@ pub struct ActivityNaming {
     pub cues: BTreeMap<ActivitySignal, BTreeSet<ActivityMethod>>,
     /// Total overlapping seconds with the winning participant.
     pub overlap_s: f64,
-    /// Share of all overlapping UI seconds (`winner / total`, in `0.0..=1.0`).
+    /// Share of the vote after withholding contested time from the winner.
     pub dominance: f64,
     /// Exact remote speech ranges of this cluster that overlapped the winner.
     pub ranges: Vec<[f64; 2]>,
@@ -549,6 +549,8 @@ fn adjusted_activity(start: f64, end: f64, lag: f64) -> (f64, f64) {
 /// Aligns UI speaking/active/presence intervals with diarized speaker turns.
 #[derive(Default)]
 pub struct ActivityAligner {
+    /// Unattributed speech can block an interval but cannot supply a vote.
+    unattributed: Vec<(f64, f64)>,
     /// Permanent first-seen display name per participant key.
     display_names: BTreeMap<String, String>,
     /// Explicit `is_self` flags per participant key.
@@ -560,6 +562,10 @@ pub struct ActivityAligner {
 }
 
 impl ActivityAligner {
+    pub(crate) fn exclude_speech(&mut self, start: f64, end: f64) {
+        self.unattributed.push((start, end));
+    }
+
     pub fn is_empty(&self) -> bool {
         self.activity.is_empty() && self.presence.is_empty()
     }
@@ -729,6 +735,16 @@ impl ActivityAligner {
         setup: Setup,
         self_names: &[String],
     ) -> ActivityAlignment {
+        self.align_grouped(turns, setup, self_names, &BTreeMap::new())
+    }
+
+    pub(crate) fn align_grouped(
+        &self,
+        turns: &[SpeakerTurn],
+        setup: Setup,
+        self_names: &[String],
+        kept: &BTreeMap<SpeakerId, SpeakerId>,
+    ) -> ActivityAlignment {
         if self.is_empty() || turns.is_empty() {
             return ActivityAlignment::default();
         }
@@ -745,6 +761,7 @@ impl ActivityAligner {
         // 2. Build remote speech per eligible cluster (subtracting mic speech
         //    on system track so self-bleed doesn't confuse remote votes).
         let mut raw_by_speaker: BTreeMap<SpeakerId, (Track, Vec<(f64, f64)>)> = BTreeMap::new();
+        let mut mixed_tracks = BTreeSet::new();
         for t in turns {
             if !t.start_s.is_finite() || !t.end_s.is_finite() || t.end_s <= t.start_s {
                 continue;
@@ -754,22 +771,50 @@ impl ActivityAligner {
             if !eligible {
                 continue;
             }
-            raw_by_speaker
+            let (track, spans) = raw_by_speaker
                 .entry(t.speaker_id)
-                .or_insert_with(|| (t.track, Vec::new()))
-                .1
-                .push((t.start_s, t.end_s));
+                .or_insert_with(|| (t.track, Vec::new()));
+            // Track determines mic subtraction. Never decide this from
+            // the iteration order of an inconsistent speaker timeline.
+            if *track != t.track {
+                mixed_tracks.insert(t.speaker_id);
+            }
+            spans.push((t.start_s, t.end_s));
         }
 
-        let mut cluster_remote: BTreeMap<SpeakerId, Vec<(f64, f64)>> = BTreeMap::new();
+        // Find simultaneous voices *before* folding an automatic group.
+        // Even a cluster too short or too contaminated to win can make
+        // a simultaneous voice ambiguous.
+        let mut voices = Vec::new();
+        for (_, intervals) in raw_by_speaker.values_mut() {
+            *intervals = merge_intervals(std::mem::take(intervals));
+            voices.extend_from_slice(intervals);
+        }
+        for (&member, &root) in kept {
+            if let Some((track, intervals)) = raw_by_speaker.remove(&member) {
+                let (root_track, combined) =
+                    raw_by_speaker.entry(root).or_insert((track, Vec::new()));
+                if *root_track != track || mixed_tracks.contains(&member) {
+                    mixed_tracks.insert(root);
+                }
+                combined.extend(intervals);
+            }
+        }
+        let mut cluster_remote = BTreeMap::new();
         let mut all_remote_raw: Vec<(f64, f64)> = Vec::new();
         for (speaker_id, (track, intervals)) in raw_by_speaker {
-            let merged = merge_intervals(intervals);
+            let merged = if kept.is_empty() {
+                intervals
+            } else {
+                merge_intervals(intervals)
+            };
             let total_s = total_duration(&merged);
             if total_s <= 0.0 {
                 continue;
             }
-            let remote = if track == Track::System {
+            // A mixed timeline cannot receive a name. Keep the union as
+            // a possible match so it still blocks a unique presence vote.
+            let remote = if track == Track::System && !mixed_tracks.contains(&speaker_id) {
                 subtract_intervals(&merged, &mic_speech)
             } else {
                 merged
@@ -779,7 +824,7 @@ impl ActivityAligner {
                 continue;
             }
             all_remote_raw.extend(remote.iter().copied());
-            cluster_remote.insert(speaker_id, remote);
+            cluster_remote.insert(speaker_id, (remote, total_s));
         }
         let all_remote = merge_intervals(all_remote_raw);
 
@@ -856,49 +901,56 @@ impl ActivityAligner {
             }
         }
 
-        // 7. Primary vote per eligible cluster over speaking/active intervals.
-        let mut namings = Vec::new();
-        let mut decided_speakers = BTreeSet::new();
+        // 7. Each participant already has one merged timeline across
+        // methods and signals. A second participant or a second voice
+        // makes that time unsafe to attribute, even if one wins overall.
+        let mut direct = padded_activity;
+        direct.retain(|key, _| !self_keys.contains(*key));
+        let mut ambiguous = contested(voices);
+        ambiguous.extend_from_slice(&self.unattributed);
+        let ambiguous = merge_intervals(ambiguous);
+        let disputed = merge_intervals(contested(direct.values().flatten().copied().collect()));
+        let naming = |speaker_id, vote: &Vote, source| {
+            if mixed_tracks.contains(&speaker_id) {
+                return None;
+            }
+            let (remote, total_s) = &cluster_remote[&speaker_id];
+            let clean = subtract_intervals(remote, &ambiguous);
+            if total_duration(&clean) / total_s < MIN_REMOTE_SPEECH_FRACTION {
+                return None;
+            }
+            let agreed = subtract_intervals(&intersect_intervals(&clean, vote.ui), &disputed);
+            let overlap_s = total_duration(&agreed);
+            Some(ActivityNaming {
+                speaker_id,
+                name: clean_ui_speaker_name(self.display_names.get(vote.key)?)?,
+                source,
+                dominance: vote.dominance(overlap_s)?,
+                overlap_s,
+                cues: self.cues_for(vote.key, &agreed, source, calibrated_lag_s),
+                ranges: agreed.into_iter().map(Into::into).collect(),
+            })
+        };
 
-        for (&speaker_id, remote) in &cluster_remote {
-            let mut scores: Vec<(&str, f64)> = padded_activity
-                .iter()
-                .filter(|(k, _)| !self_keys.contains(**k))
-                .filter_map(|(k, ui)| {
-                    let ov = overlap_duration(remote, ui);
-                    (ov > 0.0).then_some((*k, ov))
-                })
-                .collect();
-            if let Some((winner_key, winner_s, dominance)) = select_winner(&mut scores) {
-                decided_speakers.insert(speaker_id);
-                if let Some(display_name) = self
-                    .display_names
-                    .get(winner_key)
-                    .and_then(|n| clean_ui_speaker_name(n))
-                {
-                    let agreed = intersect_intervals(remote, &padded_activity[winner_key]);
-                    let source = ActivitySource::SpeakingIndicator;
-                    namings.push(ActivityNaming {
-                        speaker_id,
-                        name: display_name,
-                        source,
-                        cues: self.cues_for(winner_key, &agreed, source, calibrated_lag_s),
-                        overlap_s: winner_s,
-                        dominance,
-                        ranges: agreed.into_iter().map(Into::into).collect(),
-                    });
-                }
+        let mut namings = Vec::new();
+        let mut with_cues = BTreeSet::new();
+        for (&speaker_id, (remote, _)) in &cluster_remote {
+            let Some(vote) = leading_vote(remote, &direct) else {
+                continue;
+            };
+            // Even a weak or disputed speaking cue rules out guessing a
+            // different person from presence alone.
+            with_cues.insert(speaker_id);
+            if let Some(name) = naming(speaker_id, &vote, ActivitySource::SpeakingIndicator) {
+                namings.push(name);
             }
         }
 
-        // 8. Presence fallback ("sole other remote participant visible"):
-        //    only for participants that never emitted speaking/active intervals,
-        //    never naming anonymous occupants, and requiring exclusivity (at
-        //    most one undecided cluster may match a given participant so a
-        //    spotlight/single-tile multi-speaker call never collapses all
-        //    remote voices onto one person). Skip entirely when every remote
-        //    cluster was already decided by speaking/active intervals.
-        if decided_speakers.len() < cluster_remote.len() {
+        // 8. Presence can suggest a single original voice only. Pooling
+        // short turns could reuse a participant already suggested on the
+        // individual pass. Count possible matches before vetoing a vote
+        // so conflicts cannot make a bystander unique for another voice.
+        if kept.is_empty() && with_cues.len() < cluster_remote.len() && !self.presence.is_empty() {
             let mut presence_by_key: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
             for iv in self.presence.values() {
                 if !self_keys.contains(&iv.participant_key) {
@@ -908,49 +960,27 @@ impl ActivityAligner {
                         .push((iv.start_s, iv.end_s));
                 }
             }
-            let sole_visible = sole_visible_intervals(&presence_by_key, &raw_activity_by_key);
-            if !sole_visible.is_empty() {
-                let mut candidates_by_key: BTreeMap<&str, Vec<ActivityNaming>> = BTreeMap::new();
-                for (&speaker_id, remote) in &cluster_remote {
-                    if decided_speakers.contains(&speaker_id) {
-                        continue;
-                    }
-                    let mut scores: Vec<(&str, f64)> = sole_visible
-                        .iter()
-                        .filter(|(k, _)| !k.starts_with(ANONYMOUS_OCCUPANT_PREFIX))
-                        .filter_map(|(k, ivs)| {
-                            let ov = overlap_duration(remote, ivs);
-                            (ov > 0.0).then_some((*k, ov))
-                        })
-                        .collect();
-                    if let Some((winner_key, winner_s, dominance)) = select_winner(&mut scores)
-                        && let Some(display_name) = self
-                            .display_names
-                            .get(winner_key)
-                            .and_then(|n| clean_ui_speaker_name(n))
-                    {
-                        let agreed = intersect_intervals(remote, &sole_visible[winner_key]);
-                        let source = ActivitySource::SoleVisiblePresence;
-                        candidates_by_key
-                            .entry(winner_key)
-                            .or_default()
-                            .push(ActivityNaming {
-                                speaker_id,
-                                name: display_name,
-                                source,
-                                cues: self.cues_for(winner_key, &agreed, source, calibrated_lag_s),
-                                overlap_s: winner_s,
-                                dominance,
-                                ranges: agreed.into_iter().map(Into::into).collect(),
-                            });
-                    }
+            let mut sole = sole_visible_intervals(&presence_by_key, &raw_activity_by_key);
+            sole.retain(|key, _| !key.starts_with(ANONYMOUS_OCCUPANT_PREFIX));
+            let mut unique = BTreeMap::new();
+            for (&speaker_id, (remote, _)) in &cluster_remote {
+                let Some(vote) = leading_vote(remote, &sole) else {
+                    continue;
+                };
+                if vote.dominance(vote.top_s).is_none() {
+                    continue;
                 }
-                for (_, mut list) in candidates_by_key {
-                    if list.len() == 1 {
-                        namings.push(list.remove(0));
-                    }
-                }
+                unique
+                    .entry(vote.key)
+                    .and_modify(|candidate| *candidate = None)
+                    .or_insert_with(|| {
+                        if with_cues.contains(&speaker_id) {
+                            return None;
+                        }
+                        naming(speaker_id, &vote, ActivitySource::SoleVisiblePresence)
+                    });
             }
+            namings.extend(unique.into_values().flatten());
         }
 
         ActivityAlignment {
@@ -961,21 +991,62 @@ impl ActivityAligner {
     }
 }
 
-fn select_winner<'a>(scores: &mut [(&'a str, f64)]) -> Option<(&'a str, f64, f64)> {
-    if scores.is_empty() {
-        return None;
+/// Each input timeline is merged per owner. After sorting by start, the
+/// furthest previous end covers exactly the disputed prefix of each span.
+/// The caller unions the results, including nested and three-way overlaps.
+fn contested(mut spans: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut through = f64::NEG_INFINITY;
+    spans.retain_mut(|(start, end)| {
+        let previous = through;
+        through = through.max(*end);
+        *end = end.min(previous);
+        *start < *end
+    });
+    spans
+}
+
+struct Vote<'a> {
+    key: &'a str,
+    ui: &'a [(f64, f64)],
+    top_s: f64,
+    others_s: f64,
+    second_s: f64,
+}
+
+impl Vote<'_> {
+    // Keep every rival's full weight. Removing ambiguous support from
+    // the leader must never boost its score or promote the runner-up.
+    fn dominance(&self, support: f64) -> Option<f64> {
+        let share = support / (support + self.others_s);
+        let lead = VOTE_MIN_LEAD_S.max(VOTE_LEAD_RATIO * self.second_s);
+        (support >= VOTE_MIN_EVIDENCE_S
+            && share >= VOTE_MIN_DOMINANCE
+            && support - self.second_s >= lead)
+            .then_some(share)
     }
+}
+
+fn leading_vote<'a>(
+    remote: &[(f64, f64)],
+    candidates: &'a BTreeMap<&str, Vec<(f64, f64)>>,
+) -> Option<Vote<'a>> {
+    let mut scores: Vec<_> = candidates
+        .iter()
+        .filter_map(|(&key, ui)| {
+            let seconds = overlap_duration(remote, ui);
+            (seconds > 0.).then_some((key, seconds))
+        })
+        .collect();
     scores.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
-    let total: f64 = scores.iter().map(|(_, s)| *s).sum();
-    let (winner, top) = scores[0];
-    let second = scores.get(1).map_or(0.0, |(_, s)| *s);
-    let dominance = top / total;
-    let required_lead = VOTE_MIN_LEAD_S.max(VOTE_LEAD_RATIO * second);
-    if top < VOTE_MIN_EVIDENCE_S || dominance < VOTE_MIN_DOMINANCE || (top - second) < required_lead
-    {
-        return None;
-    }
-    Some((winner, top, dominance))
+    let &(key, top_s) = scores.first()?;
+    Some(Vote {
+        key,
+        ui: &candidates[key],
+        top_s,
+        others_s: scores[1..].iter().map(|(_, seconds)| *seconds).sum(),
+        second_s: scores.get(1).map_or(0., |(_, seconds)| *seconds),
+    })
 }
 
 fn calibrate_lag(union_ui: &[(f64, f64)], all_remote: &[(f64, f64)]) -> f64 {
@@ -1100,11 +1171,11 @@ fn overlap_duration(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
 }
 
 fn subtract_intervals(base: &[(f64, f64)], remove: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    if remove.is_empty() {
+    if base.is_empty() || remove.is_empty() {
         return base.to_vec();
     }
     let mut out = Vec::new();
-    let mut j = 0;
+    let mut j = remove.partition_point(|&(_, end)| end <= base[0].0);
     for &(start, end) in base {
         let mut cursor = start;
         while j < remove.len() && remove[j].1 <= start {
@@ -1473,7 +1544,7 @@ mod tests {
             22.0,
             false,
         ));
-        // Runner-up only overlaps 1s (< 20%).
+        // The last 1.3 seconds (including padding) have competing cues.
         aligner.ingest(ev("Niko Lind", ActivitySignal::Speaking, 21.0, 22.0, false));
         // Generic name overlapping speaker 2 must never name it.
         aligner.ingest(ev("iPhone", ActivitySignal::Speaking, 30.0, 45.0, false));
@@ -1487,7 +1558,130 @@ mod tests {
         assert_eq!(res.namings[0].speaker_id, sid(1));
         assert_eq!(res.namings[0].name, "Daria Solis");
         assert_eq!(res.namings[0].source, ActivitySource::SpeakingIndicator);
+        assert_eq!(res.namings[0].ranges, [[10., 20.7]]);
         assert!(res.namings[0].dominance >= 0.80);
+    }
+
+    #[test]
+    fn one_highlight_cannot_name_two_simultaneous_voices() {
+        let mut aligner = ActivityAligner::default();
+        aligner.ingest(ev("Mira Vale", ActivitySignal::Speaking, 0., 20., false));
+        aligner.ingest(ev("Mira Vale", ActivitySignal::Active, 0., 20., false));
+        let turns = [
+            turn(1, Track::System, 0., 20.),
+            turn(1, Track::System, 1., 5.), // same voice, not another vote
+            turn(2, Track::System, 6., 16.),
+        ];
+        let result = aligner.align(&turns, Setup::Headphones, &[]);
+        assert_eq!(result.namings.len(), 1);
+        let winner = &result.namings[0];
+        assert_eq!(winner.speaker_id, sid(1));
+        assert_eq!(winner.overlap_s, 10.);
+        assert_eq!(winner.ranges, [[0., 6.], [16., 20.]]);
+        assert_eq!(winner.cues.len(), 2);
+    }
+
+    #[test]
+    fn automatic_group_adds_distinct_turns_without_recovering_the_overlap() {
+        let mut aligner = ActivityAligner::default();
+        aligner.ingest(ev("Mira Vale", ActivitySignal::Speaking, 0., 10., false));
+        let turns = [
+            turn(1, Track::System, 0., 6.),
+            turn(2, Track::System, 4., 10.),
+        ];
+        let group = BTreeMap::from([(sid(2), sid(1))]);
+        let result = aligner.align_grouped(&turns, Setup::Headphones, &[], &group);
+        assert_eq!(result.namings[0].ranges, [[0., 4.], [6., 10.]]);
+    }
+
+    #[test]
+    fn a_mixed_track_voice_cannot_make_a_bystander_unique() {
+        let mut aligner = ActivityAligner::default();
+        aligner.ingest(ev("Mira Vale", ActivitySignal::Present, 0., 22., false));
+        let turns = [
+            turn(1, Track::System, 0., 10.),
+            turn(1, Track::Mic, 10., 12.),
+            turn(2, Track::System, 12., 22.),
+        ];
+        assert!(
+            aligner
+                .align(&turns[..2], Setup::HybridRoom, &[])
+                .namings
+                .is_empty()
+        );
+        assert!(
+            aligner
+                .align(&turns, Setup::HybridRoom, &[])
+                .namings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_conflicting_highlight_cannot_supply_the_eighth_second() {
+        let mut aligner = ActivityAligner::default();
+        aligner.ingest(ev("Mira Vale", ActivitySignal::Speaking, 0., 9., false));
+        aligner.ingest(ev("Ivo Vale", ActivitySignal::Active, 7.5, 9., false));
+        let turns = [turn(1, Track::System, 0., 9.)];
+        assert!(
+            aligner
+                .align(&turns, Setup::Headphones, &[])
+                .namings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn conflicting_speaking_cues_never_fall_back_to_a_bystander() {
+        let mut aligner = ActivityAligner::default();
+        aligner.ingest(ev("Lia Vale", ActivitySignal::Present, 0., 20., false));
+        aligner.ingest(ev("Mira Vale", ActivitySignal::Speaking, 0., 9., false));
+        aligner.ingest(ev("Ivo Vale", ActivitySignal::Active, 0., 9., false));
+        let turns = [turn(1, Track::System, 0., 20.)];
+        assert!(
+            aligner
+                .align(&turns, Setup::Headphones, &[])
+                .namings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn journal_activity_excludes_unassigned_mic_and_marked_overlapping_speech() {
+        use broscribe_core::schema::{Meeting, Segment, Source, now};
+        let mut meeting = Meeting::new(MeetingId::random(), Source::Import, now());
+        meeting.duration_s = 16.;
+        let mut mixed = Segment::new(1, "system", Some(sid(1)), 0., 4., "both");
+        mixed.speech_overlap.push([1., 3.]);
+        meeting.segments = vec![
+            mixed,
+            Segment::new(2, "system", Some(sid(1)), 4., 16., "one"),
+            Segment::new(3, "mic", None, 6., 10., "local"),
+        ];
+        let journal = serde_json::to_vec(&crate::ReaderEvent::SpeakerActivity(ev(
+            "Mira Vale",
+            ActivitySignal::Speaking,
+            0.,
+            16.,
+            false,
+        )))
+        .unwrap();
+        let result =
+            crate::evidence::align_activity(Some(&journal), &meeting, Setup::Headphones, &[])
+                .unwrap();
+        assert_eq!(result.namings[0].ranges, [[4., 6.], [10., 16.]]);
+
+        // Even eight clear seconds cannot name a mostly ambiguous cluster.
+        meeting.segments[0].end = 5.;
+        meeting.segments[1].start = 5.;
+        meeting.segments[1].end = 17.;
+        meeting.duration_s = 17.;
+        assert!(
+            crate::evidence::align_activity(Some(&journal), &meeting, Setup::Headphones, &[])
+                .unwrap()
+                .namings
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1543,6 +1737,32 @@ mod tests {
         assert!(res.self_keys.contains("local host"));
         assert_eq!(res.namings.len(), 1);
         assert_eq!(res.namings[0].name, "Marco Costa");
+    }
+
+    #[test]
+    fn combining_short_turns_cannot_reuse_a_presence_suggestion() {
+        let mut aligner = ActivityAligner::default();
+        aligner.ingest(ev("Mira Vale", ActivitySignal::Present, 0., 12., false));
+        aligner.ingest(ev("Ivo Vale", ActivitySignal::Present, 12., 22., false));
+        aligner.ingest(ev("Mira Vale", ActivitySignal::Present, 22., 34., false));
+        let turns = [
+            turn(1, Track::System, 0., 12.),
+            turn(2, Track::System, 12., 22.),
+            turn(3, Track::System, 22., 28.),
+            turn(4, Track::System, 28., 34.),
+        ];
+        let individual = aligner.align(&turns, Setup::Headphones, &[]);
+        assert!(
+            individual
+                .namings
+                .iter()
+                .any(|n| n.speaker_id == sid(1) && n.name == "Mira Vale")
+        );
+        // The first group no longer has a dominant participant. That must
+        // not let the other group reuse the first speaker's suggestion.
+        let groups = BTreeMap::from([(sid(2), sid(1)), (sid(4), sid(3))]);
+        let combined = aligner.align_grouped(&turns, Setup::Headphones, &[], &groups);
+        assert!(combined.namings.is_empty(), "{:?}", combined.namings);
     }
 
     #[test]

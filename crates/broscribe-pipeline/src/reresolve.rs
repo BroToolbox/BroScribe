@@ -403,7 +403,7 @@ fn plan_meeting(
             stored = lib.list_people()?;
             &mut stored
         };
-        let (_, kept) = caption_replay::plan_saved_captions(
+        let replay = caption_replay::plan_saved_captions(
             lib,
             dir,
             known,
@@ -413,7 +413,7 @@ fn plan_meeting(
             activity_mode,
             &mut captions,
         )?;
-        *kept_captions = kept;
+        *kept_captions = replay.kept;
     }
     let proven = ops::caption_proven_with(&meeting, |pid| {
         if let Some(cached) = vp_cache.get(pid) {
@@ -429,10 +429,13 @@ fn plan_meeting(
     ops::guard_automatic_names(&mut meeting);
     ops::reconcile_live_speakers(lib, &mut meeting, live)?;
     // Do not rewrite pre-upgrade meetings solely to backfill `auto_source`
-    // when a speaker kept the exact same assignment and person.
+    // when a speaker kept the exact same assignment and person. Preserve
+    // fresh activity evidence even then: weak-sample repair needs to know
+    // it must not enroll the full centroid.
     for speaker in &mut meeting.speakers {
         if let Some(prev) = base.speaker(speaker.id)
             && prev.auto_source.is_none()
+            && speaker.auto_source != Some(broscribe_core::schema::AutoNameSource::UiActivity)
             && prev.assignment == speaker.assignment
             && prev.person_id == speaker.person_id
             && prev.suggestion == speaker.suggestion

@@ -2907,8 +2907,8 @@ impl ReviewEdit {
                         }
                     }
                 }
-                // Voice, caption and activity matches all add an Auto weak
-                // sample from the centroid, even on a correction-only edit.
+                // Voice and caption matches can add a weak Auto centroid
+                // even on correction-only edits. Older activity matches did too.
                 let can_reidentify = self.line_merge || is_split;
                 if can_reidentify
                     || change
