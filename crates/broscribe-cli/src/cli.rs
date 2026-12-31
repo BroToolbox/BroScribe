@@ -5432,9 +5432,14 @@ pub(crate) enum DictateCmd {
     /// Show capture state, warm worker state and dictation diagnostics.
     Status,
     /// Capture one dictation and print the text.
+    ///
+    /// Automatic translation (including the configured language) and AI rewrite
+    /// require the same verifiable editor throughout. Most terminals and Wayland
+    /// cannot provide one. A blocked step returns local text with a nonzero exit
+    /// status. Use dictate recents retry for saved steps or --literal for raw text.
     Start {
         /// Skip Recents and retained audio. A working WAV, terminal output and
-        /// configured text providers can still be involved.
+        /// configured text providers can still be involved. No saved step to retry.
         #[arg(long)]
         temporary: bool,
         /// Keep the raw recognition, skipping cleanup, corrections, translation and AI rewrite.
@@ -5509,7 +5514,13 @@ pub(crate) enum DictateRecentsCmd {
     /// Review a held rewrite locally or send an interrupted step to an approved provider.
     Retry {
         id: String,
-        /// Read the desktop's 64-byte revision on stdin, then cancel on EOF.
+        /// List eligible recipients and bind the saved step without sending text.
+        #[arg(long, conflicts_with_all = ["plan_stdin", "expect_revision"])]
+        plan: bool,
+        /// Require the current step and providers to match the JSON plan on stdin.
+        #[arg(long)]
+        plan_stdin: bool,
+        /// Read the desktop's revision (64 bytes or one plan line), then cancel on EOF.
         #[arg(long, hide = true)]
         expect_revision: bool,
     },

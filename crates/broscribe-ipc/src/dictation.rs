@@ -29,6 +29,9 @@ pub enum DictationMode {
 #[serde(default)]
 pub struct DictationStart {
     pub mode: DictationMode,
+    /// The owner pinned a non-protected editor and can recheck it. This
+    /// alone never authorizes a send. Absent on legacy starts (deny).
+    pub verify_target: bool,
     pub target_app: Option<String>,
     pub emit_partials: bool,
     pub ai_rewrite: bool,
@@ -77,6 +80,11 @@ pub enum DictationEvent {
     },
     Processing {
         dictation_id: DictationId,
+    },
+    /// Private challenge. No editor identity or content crosses IPC.
+    CheckTarget {
+        dictation_id: DictationId,
+        attempt: u64,
     },
     Preempted {
         dictation_id: DictationId,
@@ -176,7 +184,11 @@ pub enum WorkerRequest {
         #[serde(flatten)]
         fence: WorkerFence,
     },
+    /// Old workers must reject this request instead of ignoring the guard.
+    #[serde(rename = "finish_guarded", alias = "finish")]
     Finish {
+        #[serde(default)]
+        verify_target: bool,
         #[serde(flatten)]
         fence: WorkerFence,
         wav: PathBuf,
@@ -191,6 +203,12 @@ pub enum WorkerRequest {
         #[serde(flatten)]
         fence: WorkerFence,
         wav: PathBuf,
+    },
+    TargetDecision {
+        #[serde(flatten)]
+        fence: WorkerFence,
+        attempt: u64,
+        allowed: bool,
     },
     Cancel,
     Shutdown,
@@ -232,6 +250,11 @@ pub enum WorkerReply {
         fence: WorkerFence,
         result: DictationText,
     },
+    CheckTarget {
+        #[serde(flatten)]
+        fence: WorkerFence,
+        attempt: u64,
+    },
     /// Only a suggestion. The agent holds the exact rewrite input from
     /// TransformInput. Older agents must never treat this as Finished.
     ReviewRewrite {
@@ -257,6 +280,7 @@ impl WorkerReply {
             Self::Partial { fence, .. }
             | Self::Recognized { fence, .. }
             | Self::TransformInput { fence, .. }
+            | Self::CheckTarget { fence, .. }
             | Self::ReviewRewrite { fence, .. }
             | Self::Finished { fence, .. }
             | Self::Failed { fence, .. } => Some(fence),
@@ -290,12 +314,25 @@ mod tests {
         let id = DictationId::generate();
         for call in [
             Call::DictationStartTemporary(DictationStart::default()),
+            Call::DictationStartGuarded {
+                params: DictationStart {
+                    verify_target: true,
+                    ..Default::default()
+                },
+                temporary: true,
+            },
+            Call::DictationTargetDecision {
+                dictation_id: id.clone(),
+                attempt: 1,
+                allowed: false,
+            },
             Call::DictationStart(DictationStart {
                 mode: DictationMode::Literal,
                 ..Default::default()
             }),
             Call::DictationStart(DictationStart {
                 mode: DictationMode::Hold,
+                verify_target: true,
                 target_app: Some("org.example.editor".into()),
                 emit_partials: true,
                 ai_rewrite: false,

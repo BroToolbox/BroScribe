@@ -426,7 +426,10 @@ async fn cancelling_a_temporary_start_closes_the_socket_before_the_reply() {
             .unwrap()
             .unwrap();
         client.call_with_cancel(
-            Call::DictationStartTemporary(Default::default()),
+            Call::DictationStartGuarded {
+                params: Default::default(),
+                temporary: true,
+            },
             Some(&pending),
         )
     });
@@ -436,7 +439,13 @@ async fn cancelling_a_temporary_start_closes_the_socket_before_the_reply() {
         .unwrap()
         .into_split();
     let request = Request::parse(&reader.read_line().await.unwrap().unwrap()).unwrap();
-    assert!(matches!(request.call, Call::DictationStartTemporary(_)));
+    assert!(matches!(
+        request.call,
+        Call::DictationStartGuarded {
+            temporary: true,
+            ..
+        }
+    ));
     // Admission is still pending. The server cannot take a second command.
     cancel.cancel();
     let end = tokio::time::timeout(Duration::from_secs(3), reader.read_line())

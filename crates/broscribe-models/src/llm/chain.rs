@@ -138,6 +138,8 @@ fn complete_chain<T>(
                     if matches!(
                         e.code(),
                         "interrupted"
+                            | broscribe_core::dictation::DICTATION_TARGET_BLOCKED
+                            | super::json::DICTATION_REPLY_BLOCKED
                             | "lease_lost"
                             | "consent_required"
                             | broscribe_core::confirmation::CHANGED_CODE
@@ -376,6 +378,32 @@ mod tests {
         assert_eq!(a.calls(), 2);
         assert_eq!((out.value, out.provider.as_str()), (11, "b"));
         assert_eq!(out.attempts.len(), 3);
+    }
+
+    #[test]
+    fn dictation_refusal_stops_before_retry_or_fallback() {
+        use super::super::json::{DictationReply, parse_dictation_envelope};
+        let provider = FakeLlm::new("primary");
+        let fallback = FakeLlm::new("fallback");
+        let refusal =
+            parse_dictation_envelope(r#"{"refusal":"declined"}"#, DictationReply::Candidate)
+                .unwrap_err();
+        provider.push_error(refusal);
+        fallback.push_reply(json!({"n": 10}));
+        let error = complete_with_fallback(
+            &[&provider, &fallback],
+            "synthetic",
+            &schema(),
+            Duration::from_secs(1),
+            &RequestScope::Dictation {
+                cancelled: None,
+                source: crate::outbound::DictationSource::Live(&|| true),
+            },
+            check,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "dictation_reply_blocked");
+        assert_eq!((provider.calls(), fallback.calls()), (1, 0));
     }
 
     #[test]

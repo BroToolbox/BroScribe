@@ -258,7 +258,7 @@ pub struct RunSpec<'a> {
 /// a child that stops reading its prompt is stopped at once rather than at
 /// the timeout.
 pub fn run(spec: &RunSpec<'_>, execution: &ExecutionContext) -> Result<RunOutput> {
-    run_inner(spec, None, execution, None)
+    run_inner(spec, None, execution, None, |_| Ok(()))
 }
 
 pub(super) struct PromptApproval<'a> {
@@ -279,12 +279,14 @@ pub(super) fn run_authorized(
     spec: &RunSpec<'_>,
     execution: &ExecutionContext,
     approval: &PromptApproval<'_>,
+    check_failure: impl FnOnce(&[u8]) -> Result<()>,
 ) -> Result<RunOutput> {
     run_inner(
         spec,
         approval.scope.and_then(|scope| scope.cancellation()),
         execution,
         Some(approval),
+        check_failure,
     )
 }
 
@@ -293,6 +295,7 @@ fn run_inner(
     cancel: Option<&AtomicBool>,
     execution: &ExecutionContext,
     approval: Option<&PromptApproval<'_>>,
+    check_failure: impl FnOnce(&[u8]) -> Result<()>,
 ) -> Result<RunOutput> {
     let name = spec
         .program
@@ -394,6 +397,15 @@ fn run_inner(
         (Some(bytes), Some(mut stdin)) => {
             let failed = Arc::clone(&stdin_failed);
             let (done_tx, done_rx) = mpsc::channel::<bool>();
+            // Spawn and containment can take time. Until this handoff the
+            // prompt is still ours, even if the child has started.
+            if let Some(scope) = approval.and_then(|approval| approval.scope)
+                && let Err(cancelled) = scope.check_cancelled()
+            {
+                drop(stdin);
+                wait_tree(handle.as_mut(), &mut child, Some(Instant::now()), cancel)?;
+                return Err(cancelled);
+            }
             std::thread::spawn(move || {
                 let ok = stdin.write_all(&bytes).and_then(|()| stdin.flush()).is_ok();
                 drop(stdin);
@@ -421,46 +433,69 @@ fn run_inner(
         }
     }
     .map_err(|e| Error::Inference(format!("waiting for {name} failed ({})", e.code())))?;
-    let status = match exit {
-        TreeExit::Exited(status) => status,
-        TreeExit::TimedOut => {
-            return Err(Error::Inference(format!(
-                "{name} timed out after {} s and was stopped",
-                spec.timeout.as_secs()
-            )));
-        }
-        TreeExit::Cancelled if cancel.is_some_and(|c| c.load(Ordering::Acquire)) => {
-            return Err(Error::Inference(format!(
-                "{name} was cancelled and stopped"
-            )));
-        }
-        TreeExit::Cancelled => {
-            return Err(Error::Inference(format!(
-                "{name} stopped reading the prompt and was stopped"
-            )));
-        }
+    let dictation = approval
+        .and_then(|a| a.scope)
+        .filter(|s| matches!(s, crate::outbound::RequestScope::Dictation { .. }));
+    let timeout = || {
+        Error::Inference(format!(
+            "{name} timed out after {} s and was stopped",
+            spec.timeout.as_secs()
+        ))
     };
+    if let Some(scope) = dictation {
+        scope.check_cancelled()?;
+    } else if exit == TreeExit::TimedOut {
+        return Err(timeout());
+    }
+    if exit == TreeExit::Cancelled && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(Error::Inference(format!(
+            "{name} was cancelled and stopped"
+        )));
+    }
 
+    // A CLI can finish its reply before hanging or closing its input.
+    // After a timeout only a terminal refusal can change the diagnosis.
     let mut out = None;
     let mut err = None;
     let drain_deadline = Instant::now() + DRAIN_GRACE;
-    while out.is_none() || err.is_none() {
-        let left = drain_deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
-            Ok(Drained::Stdout { buf, overflow }) => out = Some((buf, overflow)),
-            Ok(Drained::Stderr { head, total }) => err = Some((head, total)),
-            Err(_) => {
-                // Processes outside the tree keep the pipes open.
-                break;
-            }
+    while out.is_none() || (exit != TreeExit::TimedOut && err.is_none()) {
+        match receive_until(&rx, drain_deadline, dictation)? {
+            Some(Drained::Stdout { buf, overflow }) => out = Some((buf, overflow)),
+            Some(Drained::Stderr { head, total }) => err = Some((head, total)),
+            None => break, // Processes outside the tree can keep the pipes open.
         }
     }
-    if let Some(done) = delivered
-        && !done.recv_timeout(DRAIN_GRACE).unwrap_or(false)
-    {
+    let delivered = match (exit, delivered, dictation) {
+        (TreeExit::TimedOut, _, _) => false,
+        (_, None, _) => true,
+        (_, Some(done), None) => done.recv_timeout(DRAIN_GRACE).unwrap_or(false),
+        (_, Some(done), Some(_)) => {
+            receive_until(&done, drain_deadline, dictation)?.unwrap_or(false)
+        }
+    };
+    let (TreeExit::Exited(status), true) = (exit, delivered) else {
+        if let Some(scope) = dictation {
+            // A reply file is independent of missing or over-limit stdout.
+            let failure = check_failure(match &out {
+                Some((stdout, false)) => stdout,
+                _ => &[],
+            });
+            scope.check_cancelled()?;
+            failure?;
+        }
+        if exit == TreeExit::TimedOut {
+            return Err(timeout());
+        }
         return Err(Error::Inference(format!(
             "{name} exited without reading the whole prompt"
         )));
+    };
+    if let Some(scope) = dictation
+        && !matches!(&out, Some((_, false)))
+    {
+        let failure = check_failure(&[]);
+        scope.check_cancelled()?;
+        failure?;
     }
     let Some((stdout, overflow)) = out else {
         return Err(Error::Inference(format!(
@@ -480,6 +515,30 @@ fn run_inner(
         stderr_bytes: total,
         stderr_head: String::from_utf8_lossy(&head).into_owned(),
     })
+}
+
+// A cancelled dictation must unwind and remove its private files within
+// the daemon's grace period, even when a pipe never closes.
+fn receive_until<T>(
+    rx: &mpsc::Receiver<T>,
+    deadline: Instant,
+    dictation: Option<&crate::outbound::RequestScope<'_>>,
+) -> Result<Option<T>> {
+    let Some(scope) = dictation else {
+        return Ok(rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok());
+    };
+    scope.check_cancelled()?;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let message = rx.recv_timeout(left.min(RELAY_POLL));
+        scope.check_cancelled()?;
+        match message {
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            other => return Ok(other.ok()),
+        }
+    }
 }
 
 /// [`wait_tree`] stopped by whichever of `cancel` and `stdin_failed` is set
@@ -772,7 +831,8 @@ mod tests {
         let result = std::thread::scope(|threads| {
             let child = library
                 .admit(|| {
-                    let child = threads.spawn(|| run_authorized(&spec, &execution, &approval));
+                    let child =
+                        threads.spawn(|| run_authorized(&spec, &execution, &approval, |_| Ok(())));
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while tree.prepared.load(Ordering::SeqCst) == 0 {
                         assert!(Instant::now() < deadline, "command setup never started");
@@ -863,7 +923,7 @@ mod tests {
                         cancel.store(true, Ordering::Release);
                     });
                 }
-                run_inner(&spec, Some(&cancel), &execution, None)
+                run_inner(&spec, Some(&cancel), &execution, None, |_| Ok(()))
                     .err()
                     .expect("stopped")
             });
@@ -896,7 +956,7 @@ mod tests {
             let started = Instant::now();
             let cancel = AtomicBool::new(false);
             let err = if watch_cancel {
-                run_inner(&spec, Some(&cancel), &execution, None)
+                run_inner(&spec, Some(&cancel), &execution, None, |_| Ok(()))
             } else {
                 run(&spec, &execution)
             }

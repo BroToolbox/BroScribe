@@ -612,7 +612,11 @@ impl SettingsView {
         {
             (!notices.needs_permission).then_some(Key::SettingsDictationPermissionNoteMac)
         } else if capabilities.notes.is_some() {
-            Some(Key::SettingsDictationDesktopNote)
+            Some(if host == HostPlatform::Linux {
+                Key::SettingsDictationDesktopNoteLinux
+            } else {
+                Key::SettingsDictationDesktopNote
+            })
         } else if !capabilities.hold_supported && host != HostPlatform::MacOs {
             Some(Key::SettingsDictationHoldUnsupported)
         } else {

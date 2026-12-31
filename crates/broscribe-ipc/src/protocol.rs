@@ -282,6 +282,19 @@ pub enum Call {
     /// before capture rather than create a Recent.
     #[serde(rename = "dictation.start_temporary")]
     DictationStartTemporary(crate::dictation::DictationStart),
+    /// A legacy agent must reject the start, even if translation is selected
+    /// only after capture begins or inherited from the profile.
+    #[serde(rename = "dictation.start_guarded")]
+    DictationStartGuarded {
+        params: crate::dictation::DictationStart,
+        temporary: bool,
+    },
+    #[serde(rename = "dictation.target_decision")]
+    DictationTargetDecision {
+        dictation_id: broscribe_core::dictation::DictationId,
+        attempt: u64,
+        allowed: bool,
+    },
     /// Reuse the private result channel, never an old agent's capture path.
     #[serde(rename = "dictation.recents.retranscribe")]
     DictationRetranscribe {
@@ -659,6 +672,8 @@ impl Call {
     /// The wire method name.
     pub fn method(&self) -> &'static str {
         match self {
+            Call::DictationStartGuarded { .. } => "dictation.start_guarded",
+            Call::DictationTargetDecision { .. } => "dictation.target_decision",
             Call::DictationStart(_) => "dictation.start",
             Call::DictationStartTemporary(_) => "dictation.start_temporary",
             Call::DictationRetranscribe { .. } => "dictation.recents.retranscribe",
@@ -736,6 +751,8 @@ impl Call {
             self,
             Call::DictationStart(_)
                 | Call::DictationStartTemporary(_)
+                | Call::DictationStartGuarded { .. }
+                | Call::DictationTargetDecision { .. }
                 | Call::DictationRetranscribe { .. }
                 | Call::DictationFinish { .. }
                 | Call::DictationCancel { .. }

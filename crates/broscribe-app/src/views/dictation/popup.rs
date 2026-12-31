@@ -943,7 +943,9 @@ impl Render for DictationPopup {
             Phase::Done(done) => terminal(done_key(done)),
             Phase::Failed(failure) => terminal(failure_key(failure)),
         };
-        let chip = (active && !session.literal && phase != Phase::Writing).then(|| {
+        let can_translate =
+            active && !session.literal && phase != Phase::Writing && session.can_verify_target();
+        let chip = can_translate.then(|| {
             let words: SharedString = match &session.translate {
                 Some(tag) => tag.to_uppercase().into(),
                 None => i18n::t_in(locale, Key::DictationPopupOriginal).into(),

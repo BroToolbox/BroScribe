@@ -2,6 +2,7 @@
 //! check. Error messages name JSON paths and expectations only, never values
 //! (they may hold transcript text).
 
+use broscribe_core::Error;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
@@ -37,26 +38,206 @@ pub fn parse_json_text(text: &str) -> Option<Value> {
     None
 }
 
-/// Dictation accepts one complete object with exactly one text field.
-pub(super) fn parse_dictation_text(text: &str) -> Option<Value> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Reply {
-        text: String,
+/// Stop the whole dictation step. Retrying a refusal would send the text again.
+pub(super) const DICTATION_REPLY_BLOCKED: &str = "dictation_reply_blocked";
+
+fn blocked_reply() -> Error {
+    Error::Service {
+        code: DICTATION_REPLY_BLOCKED,
+        message: "The provider did not return a complete, unambiguous dictation.".into(),
     }
-    let reply = serde_json::from_str::<Reply>(text).ok()?;
-    // Serde can decode structs from array representations, but the protocol
-    // requires an object.
-    text.trim_start()
-        .starts_with('{')
-        .then(|| serde_json::json!({"text": reply.text}))
 }
 
-/// Decode a dictation envelope before any map can collapse duplicate keys.
-pub(super) fn parse_dictation_envelope(text: &str) -> Option<Value> {
-    serde_json::from_str::<UniqueJson>(text)
-        .ok()
-        .map(|value| value.0)
+/// An HTTP or process error can also carry a terminal refusal. Missing
+/// or malformed output leaves the transport's original diagnosis intact.
+pub(super) fn check_dictation_failure(reply: Result<Value, Error>) -> Result<(), Error> {
+    match reply {
+        Err(error) if error.code() == DICTATION_REPLY_BLOCKED => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn filtered(value: &Value) -> bool {
+    value["filtered"] == true
+        || value.as_object().is_some_and(|categories| {
+            categories
+                .values()
+                .any(|category| category["filtered"] == true)
+        })
+}
+
+fn policy_code(code: &str) -> bool {
+    matches!(
+        code,
+        "content_filter"
+            | "content_filtered"
+            | "content_policy_violation"
+            | "responsibleaipolicyviolation"
+            | "safety"
+            | "recitation"
+            | "model_length"
+            | "blocked"
+            | "truncated"
+            | "refusal"
+            | "refused"
+            | "prohibited_content"
+            | "blocklist"
+            | "filtered"
+    )
+}
+
+fn policy_block(value: &Value) -> bool {
+    let content =
+        |v: &Value| filtered(&v["content_filter_results"]) || filtered(&v["content_filter_result"]);
+    let prompt = |v: &Value| filtered(v) || content(v);
+    value["filtered"] == true
+        || content(value)
+        || ["prompt_filter_results", "prompt_filter_result"]
+            .iter()
+            .any(|key| match &value[*key] {
+                Value::Array(items) => items.iter().any(prompt),
+                item => prompt(item),
+            })
+        || ["code", "type"]
+            .iter()
+            .filter_map(|key| value[*key].as_str())
+            .any(|code| policy_code(&code.trim().to_ascii_lowercase()))
+}
+
+/// A generic interruption invalidates a candidate answer. On a failed
+/// transport it can be the very reason to negotiate or retry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DictationReply {
+    Candidate,
+    TransportError,
+}
+
+/// Inspect provider metadata only. A stop reason can also be a token ID or
+/// a literal stop sequence. Never search the dictated text for these words.
+fn check_dictation_status(value: &Value, reply: DictationReply) -> Result<(), Error> {
+    let error = &value["error"];
+    for metadata in [
+        value,
+        error,
+        &error["innererror"],
+        &error["inner_error"],
+        &value["innererror"],
+        &value["inner_error"],
+    ] {
+        if metadata.is_object() && dictation_blocked(metadata, reply) {
+            return Err(blocked_reply());
+        }
+    }
+    Ok(())
+}
+
+fn dictation_blocked(value: &Value, reply: DictationReply) -> bool {
+    let interrupted = |reason: &str| {
+        matches!(
+            reason,
+            "failed"
+                | "cancelled"
+                | "canceled"
+                | "aborted"
+                | "interrupted"
+                | "error"
+                | "timeout"
+                | "timed_out"
+        )
+    };
+    // Only the finish field describes completion exclusively. A stop
+    // reason may instead contain the literal sequence or token that matched.
+    let unfinished = ["finish_reason", "finishReason"]
+        .iter()
+        .any(|key| match &value[*key] {
+            Value::Null => false,
+            Value::String(reason) => {
+                let reason = reason.trim().to_ascii_lowercase();
+                !matches!(reason.as_str(), "stop" | "end_turn" | "eos")
+                    && (reply == DictationReply::Candidate || !interrupted(&reason))
+            }
+            _ => true,
+        });
+    let failed = ["stop_reason", "stopReason", "status", "subtype"]
+        .iter()
+        .filter_map(|key| value.get(key)?.as_str())
+        .any(|reason| {
+            let reason = reason.trim().to_ascii_lowercase();
+            policy_code(&reason)
+                || matches!(
+                    reason.as_str(),
+                    "length"
+                        | "max_tokens"
+                        | "maxtokens"
+                        | "max_output_tokens"
+                        | "maxoutputtokens"
+                        | "max_completion_tokens"
+                        | "maxcompletiontokens"
+                        | "model_context_window_exceeded"
+                        | "context_length_exceeded"
+                        | "error_max_turns"
+                        | "max_turns"
+                        | "pause_turn"
+                        | "incomplete"
+                )
+                || (reply == DictationReply::Candidate && interrupted(&reason))
+        });
+    let refused = value.get("refusal").is_some_and(|v| match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    });
+    unfinished
+        || failed
+        || refused
+        || policy_block(value)
+        || ["blocked", "truncated", "refused"]
+            .iter()
+            .any(|key| value.get(key).and_then(Value::as_bool) == Some(true))
+        || value
+            .get("incomplete_details")
+            .is_some_and(|v| !v.is_null())
+}
+
+/// Check the envelope before extracting any content. A duplicate key could
+/// mask a refusal even if the last value looks like a complete answer.
+pub(super) fn parse_dictation_json(text: &str) -> Result<Value, Error> {
+    let UniqueJson(body) = serde_json::from_str(text).map_err(|error| {
+        if error.is_data() {
+            blocked_reply()
+        } else {
+            Error::Schema("Invalid dictation JSON.".into())
+        }
+    })?;
+    Ok(body)
+}
+
+fn check_envelope(body: &Value, reply: DictationReply) -> Result<(), Error> {
+    check_dictation_status(body, reply)?;
+    for path in ["/message", "/choices/0", "/choices/0/message"] {
+        if let Some(metadata) = body.pointer(path) {
+            check_dictation_status(metadata, reply)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn parse_dictation_envelope(text: &str, reply: DictationReply) -> Result<Value, Error> {
+    let body = parse_dictation_json(text)?;
+    check_envelope(&body, reply)?;
+    Ok(body)
+}
+
+fn dictation_text(value: Value) -> Result<Value, Error> {
+    if value.as_object().is_some_and(|map| map.len() == 1) && value["text"].is_string() {
+        Ok(value)
+    } else {
+        Err(Error::Schema("Expected one dictation text field.".into()))
+    }
+}
+
+pub(super) fn parse_dictation_text(text: &str) -> Result<Value, Error> {
+    dictation_text(parse_dictation_envelope(text, DictationReply::Candidate)?)
 }
 
 struct UniqueJson(Value);
@@ -151,25 +332,31 @@ pub fn unwrap_envelope(
 
 /// Take the first output value supplied by the CLI. A malformed reply at
 /// that key fails the attempt, even when the envelope also includes a result.
-pub(super) fn unwrap_dictation_envelope(envelope: Value, keys: &[String]) -> Result<Value, String> {
+pub(super) fn unwrap_dictation_envelope(
+    envelope: Value,
+    keys: &[String],
+    reply: DictationReply,
+) -> Result<Value, Error> {
+    check_envelope(&envelope, reply)?;
     if keys.is_empty() {
-        return Ok(envelope);
+        return dictation_text(envelope);
     }
     let Value::Object(mut map) = envelope else {
-        return Err("output is not a JSON object".into());
+        return Err(Error::Schema("Expected a dictation object.".into()));
     };
     for key in keys {
         match map.remove(key) {
-            Some(value @ Value::Object(_)) => return Ok(value),
             Some(Value::String(text)) => {
-                return parse_dictation_text(&text)
-                    .ok_or_else(|| "invalid structured reply".into());
+                return dictation_text(parse_dictation_envelope(&text, reply)?);
             }
             None | Some(Value::Null) => {}
-            Some(_) => return Err("invalid structured reply".into()),
+            Some(value) => {
+                check_dictation_status(&value, reply)?;
+                return dictation_text(value);
+            }
         }
     }
-    Err("missing structured reply".into())
+    Err(Error::Schema("Missing dictation reply.".into()))
 }
 
 /// Checks `value` against the JSON Schema subset BroScribe's schemas use:
@@ -337,7 +524,8 @@ mod tests {
         assert!(
             unwrap_dictation_envelope(
                 json!({"structured_output": [1], "result": {"text": "fallback"}}),
-                &keys
+                &keys,
+                DictationReply::Candidate
             )
             .is_err()
         );

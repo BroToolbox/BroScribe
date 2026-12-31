@@ -178,7 +178,9 @@ impl DictationView {
                         StatusKind::Done
                     },
                     i18n::t(
-                        if result.incomplete {
+                        if result.target_blocked {
+                            Key::DictationNoEditor
+                        } else if result.incomplete {
                             Key::DictationTemporaryIncomplete
                         } else {
                             Key::DictationTemporaryReady

@@ -88,6 +88,7 @@ pub trait LlmProvider: Send + Sync {
     ) -> Result<Completion> {
         scope.check_cancelled()?;
         scope.check_notes(self.word_list())?;
+        scope.check_dictation_source()?;
         let reply = self.complete_json(prompt, schema, timeout);
         scope.check_cancelled()?;
         reply

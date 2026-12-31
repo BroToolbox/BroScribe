@@ -7273,8 +7273,11 @@ fn literal_temporary_cli_reports_the_loaded_model_and_both_delays() {
     let deps = fixture(home.path());
     let server = spawn_agent(&deps, move |mut listener| async move {
         let (mut reader, mut writer, request) = next_request(&mut listener).await;
-        assert!(matches!(request.call, Call::DictationStartTemporary(p)
-            if p.mode == DictationMode::Literal && !p.ai_rewrite && p.translate_to.is_none()));
+        assert!(
+            matches!(request.call, Call::DictationStartGuarded { params: p, temporary: true }
+            if p.mode == DictationMode::Literal && !p.verify_target
+                && !p.ai_rewrite && p.translate_to.is_none())
+        );
         let dictation_id = DictationId::generate();
         let reply = Response::ok(
             request.id,

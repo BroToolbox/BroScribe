@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use super::detect::{Detection, SearchPaths, agent_child_path, detect};
 use super::json::{
-    parse_dictation_envelope, parse_dictation_text, parse_json_text, unwrap_dictation_envelope,
-    unwrap_envelope,
+    DictationReply, check_dictation_failure, parse_dictation_json, parse_json_text,
+    unwrap_dictation_envelope, unwrap_envelope,
 };
 use super::process::{MAX_STDOUT, PromptApproval, RunSpec, Sandbox, child_env, run_authorized};
 use super::registry::{
@@ -242,6 +242,24 @@ impl AgentCliProvider {
             )));
         }
         let env = child_env(std::env::vars_os(), &self.child_path);
+        let output = |stdout: &[u8]| match self.entry.output {
+            OutputSource::Stdout => Ok(String::from_utf8_lossy(stdout).into_owned()),
+            OutputSource::File => read_capped(&files.output),
+        };
+        let dictation = matches!(scope, Some(RequestScope::Dictation { .. }));
+        let dictation_output =
+            |envelope, reply| unwrap_dictation_envelope(envelope, &self.entry.output_keys, reply);
+        // A CLI can report a refusal even if it exits early or stops
+        // reading the prompt. Never accept a success from either path.
+        let check_failure = |stdout: &[u8]| {
+            if dictation && let Ok(text) = output(stdout) {
+                check_dictation_failure(
+                    parse_dictation_json(&text)
+                        .and_then(|body| dictation_output(body, DictationReply::TransportError)),
+                )?;
+            }
+            Ok(())
+        };
         let out = run_authorized(
             &RunSpec {
                 program: &self.binary,
@@ -260,34 +278,44 @@ impl AgentCliProvider {
                 prompt_file: (self.entry.prompt_transport == PromptTransport::File)
                     .then_some(&files.prompt),
             },
+            check_failure,
         )?;
         // stderr may echo the prompt: report only its size.
         if !out.status.success() {
+            check_failure(&out.stdout)?;
             return Err(Error::Inference(format!(
                 "{id} failed ({}; {} bytes on stderr)",
                 out.status, out.stderr_bytes
             )));
         }
-        let text = match self.entry.output {
-            OutputSource::Stdout => String::from_utf8_lossy(&out.stdout).into_owned(),
-            OutputSource::File => read_capped(&files.output)?,
-        };
-        sandbox.close()?;
-        let dictation = matches!(scope, Some(RequestScope::Dictation { .. }));
-        let parse = if dictation {
-            parse_dictation_text
+        let text = output(&out.stdout)?;
+        let cleanup = sandbox.close();
+        let envelope = if dictation {
+            parse_dictation_json(&text)?
         } else {
-            parse_json_text
+            if let Err(error) = cleanup {
+                return Err(error);
+            }
+            parse_json_text(&text)
+                .ok_or_else(|| Error::Schema(format!("{id}: the reply is not JSON")))?
         };
-        let envelope = if dictation && !self.entry.output_keys.is_empty() {
-            parse_dictation_envelope(&text)
-        } else {
-            parse(&text)
-        }
-        .ok_or_else(|| Error::Schema(format!("{id}: the reply is not JSON")))?;
-        if let Some(key) = &self.entry.error_flag_key
-            && envelope.get(key) == Some(&Value::Bool(true))
-        {
+        let reported_error = self
+            .entry
+            .error_flag_key
+            .as_ref()
+            .is_some_and(|key| envelope.get(key) == Some(&Value::Bool(true)));
+        if reported_error || cleanup.is_err() {
+            if dictation {
+                // A failed cleanup cannot turn a refusal into a retry or
+                // leave an otherwise valid answer eligible for delivery.
+                let reply = if reported_error {
+                    DictationReply::TransportError
+                } else {
+                    DictationReply::Candidate
+                };
+                check_dictation_failure(dictation_output(envelope, reply))?;
+            }
+            cleanup?;
             return Err(Error::Inference(format!("{id} reported an error")));
         }
         let reported_model = match &self.entry.reported_model {
@@ -301,11 +329,11 @@ impl AgentCliProvider {
             }
         };
         let mut reply = if dictation {
-            unwrap_dictation_envelope(envelope, &self.entry.output_keys)
+            dictation_output(envelope, DictationReply::Candidate)?
         } else {
             unwrap_envelope(envelope, &self.entry.output_keys, parse_json_text)
-        }
-        .map_err(|e| Error::Schema(format!("{id}: {e}")))?;
+                .map_err(|e| Error::Schema(format!("{id}: {e}")))?
+        };
         check_reply(&mut reply, schema).map_err(|e| Error::Schema(format!("{id}: {e}")))?;
         Ok(Completion {
             value: reply,
@@ -794,67 +822,273 @@ args = [
 "#;
         const STDIN_HELP: &str = "  -p, --print\n  --json-schema <s>\n  --tools <t>\n  --model <m>";
 
-        #[test]
-        fn dictation_rejects_duplicate_text_in_object_and_string_envelopes() {
-            let schema = json!({
+        fn dictation_provider(
+            dir: &Path,
+            search: &SearchPaths,
+            execution: &ExecutionContext,
+        ) -> Box<dyn LlmProvider> {
+            std::fs::write(dir.join(crate::registry::USER_REGISTRY_FILE), STDIN_ENTRY).unwrap();
+            let registry = ProviderRegistry::load(dir).unwrap();
+            let entry = registry.require("fake-cli").unwrap();
+            let (config, ()) = broscribe_core::config::Config::update(dir, |config| {
+                config.providers.insert(entry.id.clone(), consented());
+                Ok(())
+            })
+            .unwrap();
+            crate::llm::open_provider(
+                entry,
+                &config,
+                search,
+                None,
+                None,
+                execution,
+                dir,
+                crate::outbound::Selection::LlmProfile,
+            )
+            .unwrap()
+        }
+
+        fn dictation_schema() -> Value {
+            json!({
                 "type": "object",
                 "properties": {"text": {"type": "string"}},
                 "required": ["text"],
                 "additionalProperties": false,
-            });
-            for (reply, valid) in [
+            })
+        }
+
+        #[test]
+        fn dictation_rejects_duplicate_text_and_incomplete_cli_replies() {
+            let schema = dictation_schema();
+            let blocked = "dictation_reply_blocked";
+            let cases = [
                 (
                     r#"{"structured_output":{"text":"first","text":"second"}}"#,
-                    false,
+                    0,
+                    Some(blocked),
                 ),
                 (
                     r#"{"structured_output":"{\"text\":\"first\",\"text\":\"second\"}","result":{"text":"fallback"}}"#,
-                    false,
+                    0,
+                    Some(blocked),
                 ),
-                (r#"{"structured_output":{"text":"synthetic"}}"#, true),
-                (r#"{"structured_output":"{\"text\":\"synthetic\"}"}"#, true),
-            ] {
+                (r#"{"structured_output":{"text":"synthetic"}}"#, 0, None),
+                (
+                    r#"{"structured_output":"{\"text\":\"synthetic\"}"}"#,
+                    0,
+                    None,
+                ),
+                (
+                    r#"{"stop_reason":"end_turn","refusal":null,"result":{"text":"synthetic"}}"#,
+                    0,
+                    None,
+                ),
+                (
+                    r#"{"stop_reason":"max_tokens","structured_output":{"text":"partial"}}"#,
+                    0,
+                    Some(blocked),
+                ),
+                (
+                    r#"{"finish_reason":"content_filter","result":"{\"text\":\"partial\"}"}"#,
+                    0,
+                    Some(blocked),
+                ),
+                (
+                    r#"{"refusal":"private","result":{"text":"partial"}}"#,
+                    0,
+                    Some(blocked),
+                ),
+                (
+                    r#"{"is_error":true,"result":"{\"refusal\":\"private\"}"}"#,
+                    0,
+                    Some(blocked),
+                ),
+                (
+                    r#"{"result":"{\"text\":\"one\",\"text\":\"two\"}"}"#,
+                    1,
+                    Some(blocked),
+                ),
+                ("", 1, Some("inference")),
+                ("private", 1, Some("inference")),
+            ];
+            for (i, (reply, exit, expected)) in cases.into_iter().enumerate() {
                 let tmp = tempfile::tempdir().unwrap();
-                let body = format!("printf '%s\\n' '{reply}'");
+                let body = format!("printf '%s\\n' '{reply}'\nexit {exit}");
                 let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, &body);
-                std::fs::write(
-                    tmp.path().join(crate::registry::USER_REGISTRY_FILE),
-                    STDIN_ENTRY,
-                )
-                .unwrap();
-                let registry = ProviderRegistry::load(tmp.path()).unwrap();
-                let entry = registry.require("fake-cli").unwrap();
-                let (config, ()) = broscribe_core::config::Config::update(tmp.path(), |config| {
-                    config.providers.insert(entry.id.clone(), consented());
-                    Ok(())
-                })
-                .unwrap();
-                let provider = crate::llm::open_provider(
-                    entry,
-                    &config,
-                    &search,
-                    None,
-                    None,
-                    &ctx(),
-                    tmp.path(),
-                    crate::outbound::Selection::LlmProfile,
-                )
-                .unwrap();
+                let provider = dictation_provider(tmp.path(), &search, &ctx());
+                if i == 0 {
+                    let blocked = provider
+                        .complete_scoped(
+                            "Synthetic prompt.",
+                            &schema,
+                            Duration::from_secs(5),
+                            &RequestScope::Dictation {
+                                cancelled: None,
+                                source: crate::outbound::DictationSource::Live(&|| false),
+                            },
+                        )
+                        .unwrap_err();
+                    assert_eq!(blocked.code(), "dictation_target_blocked");
+                    assert!(!tmp.path().join("log/argv").exists());
+                    assert!(!tmp.path().join("log/stdin").exists());
+                }
                 let result = provider.complete_scoped(
                     "Synthetic prompt.",
                     &schema,
                     Duration::from_secs(5),
                     &RequestScope::Dictation {
                         cancelled: None,
-                        retry: None,
+                        source: crate::outbound::DictationSource::Live(&|| true),
                     },
                 );
-                if valid {
-                    assert_eq!(result.unwrap().value, json!({"text": "synthetic"}));
+                if let Some(code) = expected {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code(), code);
+                    assert!(!error.to_string().contains("private"));
                 } else {
-                    assert!(matches!(result, Err(Error::Schema(_))), "{result:?}");
+                    assert_eq!(result.unwrap().value, json!({"text": "synthetic"}));
                 }
             }
+        }
+
+        // Only byte counts cross the test boundary, including on failure.
+        fn short_reader(
+            dir: &Path,
+            body: &str,
+            execution: &ExecutionContext,
+        ) -> Box<dyn LlmProvider> {
+            write_script(
+                &dir.join("fakecli"),
+                format!(
+                    "#!/bin/sh\ncase \"$1\" in --version) echo 'fakecli 9.9.9'; exit 0;; --help) echo '{STDIN_HELP}'; exit 0;; esac\n{body}\n"
+                ),
+            );
+            let search = SearchPaths::new(vec![dir.into(), "/usr/bin".into(), "/bin".into()]);
+            dictation_provider(dir, &search, execution)
+        }
+
+        #[test]
+        fn dictation_stdin_preserves_refusal_and_rejects_success_on_a_short_write() {
+            use crate::llm::chain::{Verdict, complete_with_fallback};
+            use crate::llm::fake::FakeLlm;
+            use std::sync::atomic::AtomicBool;
+
+            let prompt = "x".repeat(4 << 20);
+            for (reply, finish, refusal) in [
+                (
+                    r#"{"is_error":true,"structured_output":{"refusal":"declined"}}"#,
+                    "exit 1",
+                    true,
+                ),
+                (
+                    r#"{"error":{"inner_error":{"truncated":true}}}"#,
+                    "exec 0<&-; exec sleep 30",
+                    true,
+                ),
+                (r#"{"result":{"text":"synthetic"}}"#, "exit 0", false),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let body = format!(
+                    "head -c 1 | wc -c >> \"$0.count\"\nprintf '%s\\n' '{reply}'\n{finish}"
+                );
+                let provider = short_reader(dir.path(), &body, &ctx());
+                let flag = AtomicBool::new(false);
+                let scope = RequestScope::Dictation {
+                    cancelled: Some(&flag),
+                    source: crate::outbound::DictationSource::Live(&|| true),
+                };
+                let schema = dictation_schema();
+                let timeout = Duration::from_secs(5);
+                if refusal {
+                    let fallback = FakeLlm::new("fallback");
+                    let result = complete_with_fallback(
+                        &[provider.as_ref(), &fallback],
+                        &prompt,
+                        &schema,
+                        timeout,
+                        &scope,
+                        |_| Verdict::Accept(()),
+                    );
+                    assert_eq!(result.unwrap_err().code(), "dictation_reply_blocked");
+                    assert_eq!(fallback.calls(), 0);
+                } else {
+                    let error = provider
+                        .complete_scoped(&prompt, &schema, timeout, &scope)
+                        .unwrap_err();
+                    assert_eq!(error.code(), "inference");
+                    assert!(error.to_string().contains("prompt"));
+                }
+                let counts = std::fs::read_to_string(dir.path().join("fakecli.count")).unwrap();
+                assert_eq!(counts.trim(), "1", "the CLI should read a single byte once");
+            }
+        }
+
+        #[test]
+        fn dictation_stdin_cancellation_at_attach_releases_zero_bytes_and_reaps() {
+            use broscribe_platform::{
+                ProcessTreeControl, ProcessTreeHandle, fakes::FakeTrustStore,
+            };
+            use std::process::{Child, Command};
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+            use std::time::Instant;
+
+            #[derive(Default)]
+            struct CancelAtAttach {
+                cancelled: AtomicBool,
+                cleaned: Arc<AtomicBool>,
+            }
+            struct CountInput(Arc<AtomicBool>);
+            impl ProcessTreeControl for CancelAtAttach {
+                fn prepare(&self, _: &mut Command) -> Result<()> {
+                    Ok(())
+                }
+                fn attach(&self, child: &Child) -> Result<Box<dyn ProcessTreeHandle>> {
+                    if child.stdin.is_some() {
+                        self.cancelled.store(true, Ordering::Release);
+                    }
+                    self.cleaned.store(false, Ordering::Release);
+                    Ok(Box::new(CountInput(self.cleaned.clone())))
+                }
+            }
+            impl ProcessTreeHandle for CountInput {
+                fn leader_exited(&mut self, child: &mut Child) -> Result<bool> {
+                    // Give wc a bounded chance to record EOF before cleanup.
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline {
+                        if child.try_wait().unwrap().is_some() {
+                            return Ok(true);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(false)
+                }
+                fn kill_tree(&mut self, child: &mut Child) -> Result<()> {
+                    self.0.store(true, Ordering::Release);
+                    let _ = child.kill();
+                    Ok(())
+                }
+            }
+            let tree = Arc::new(CancelAtAttach::default());
+            let execution =
+                ExecutionContext::new(tree.clone(), Arc::new(FakeTrustStore::default()));
+            let dir = tempfile::tempdir().unwrap();
+            let provider = short_reader(dir.path(), r#"exec wc -c > "$0.count""#, &execution);
+            let result = provider.complete_scoped(
+                "synthetic",
+                &dictation_schema(),
+                Duration::from_secs(5),
+                &RequestScope::Dictation {
+                    cancelled: Some(&tree.cancelled),
+                    source: crate::outbound::DictationSource::Live(&|| true),
+                },
+            );
+            assert_eq!(result.unwrap_err().code(), "interrupted");
+            assert!(tree.cleaned.load(Ordering::Acquire));
+            let count = std::fs::read_to_string(dir.path().join("fakecli.count")).unwrap();
+            assert_eq!(count.trim(), "0");
         }
 
         #[test]

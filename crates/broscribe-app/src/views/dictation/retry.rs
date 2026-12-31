@@ -6,7 +6,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use broscribe_core::dictation::{DictationRetryPreview, DictationStage, DictationStore};
+use broscribe_core::dictation::{
+    DictationRetryPlan, DictationRetryPreview, DictationStage, DictationStore,
+};
 use gpui::AppContext as _;
 
 use super::*;
@@ -18,6 +20,8 @@ pub(super) struct Retry {
 }
 
 enum Step {
+    Checking,
+    Ready(DictationRetryPlan),
     // Dropping the receiver closes stdin even if the CLI has only just
     // started. Let it stop its provider and remove any private files.
     Running {
@@ -37,6 +41,7 @@ fn failure(replay: bool, code: &str) -> Key {
     match (replay, code) {
         (false, "not_found" | "preview_changed") => Key::DictationRetryChanged,
         (false, "consent_required" | "unsupported") => Key::DictationRetryProvider,
+        (false, "inference") => Key::DictationRetryNoReply,
         (false, _) => Key::DictationRetryFailed,
         (true, "not_found" | "preview_changed") => Key::DictationReplayChanged,
         (true, "daemon_unavailable" | "helper_outdated") => Key::DictationReplayAgent,
@@ -87,45 +92,124 @@ impl DictationView {
         if self.retry.is_some() || !self.retry_current(input, cx) {
             return;
         }
-        let state = self.state.read(cx);
-        let store = DictationStore::new(&state.paths().data_dir);
-        let cli = state.cli().clone();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (send, stdin) = std::sync::mpsc::channel();
         self.recent_issue = None;
         self.retry = Some(Retry {
             input: input.clone(),
             cancelled: cancelled.clone(),
-            step: Step::Running { _stdin: stdin },
+            step: Step::Checking,
         });
+        self.run_retry(&cancelled, cx);
+    }
+
+    fn run_retry(&mut self, attempt: &Arc<AtomicBool>, cx: &mut Context<Self>) {
+        self.drop_stale_actions(cx);
+        let Some(retry) = &mut self.retry else { return };
+        if !Arc::ptr_eq(&retry.cancelled, attempt) {
+            return;
+        }
+        let (send, stdin) = std::sync::mpsc::channel();
+        let replay = !retry.input.can_retry_text();
+        let plan = match retry.step {
+            Step::Checking => {
+                if replay || retry.input.rewrite_review.is_some() {
+                    retry.step = Step::Running { _stdin: stdin };
+                }
+                None
+            }
+            Step::Ready(_) => {
+                let Step::Ready(plan) =
+                    std::mem::replace(&mut retry.step, Step::Running { _stdin: stdin })
+                else {
+                    unreachable!()
+                };
+                Some(plan)
+            }
+            _ => return,
+        };
+        let input = retry.input.clone();
+        let cancelled = attempt.clone();
+        let state = self.state.read(cx);
+        let store = DictationStore::new(&state.paths().data_dir);
+        let cli = state.cli().clone();
         cx.notify();
-        let input = input.clone();
-        let replay = !input.can_retry_text();
         let flag = cancelled.clone();
         let work = cx.background_spawn(async move {
+            let failure = |code: &str| failure(replay, code);
             if let Some(review) = &input.rewrite_review {
                 return store
                     .preview_retry(&input, &review.suggestion)
-                    .map_err(|error| failure(false, error.code()));
+                    .map(Step::Review)
+                    .map_err(|error| failure(error.code()));
             }
-            let args = [
+            if !replay && plan.is_none() {
+                // Resolve recipients offline. Only the next, explicit action
+                // is allowed to start a provider and send the saved input.
+                let args =
+                    ["dictate", "recents", "retry", input.id.as_str(), "--plan"].map(Into::into);
+                let json = cli
+                    .run_blocking_cancellable(&args, crate::jobs::ChildKind::Command, flag)
+                    .map_err(|error| {
+                        // A completed row has no pending step, so --plan
+                        // reports invalid_input. Check what actually changed.
+                        if error.code == "invalid_input"
+                            && store.check_retry_input(&input).is_err_and(|e| {
+                                e.code() == broscribe_core::confirmation::CHANGED_CODE
+                            })
+                        {
+                            Key::DictationRetryChanged
+                        } else {
+                            failure(&error.code)
+                        }
+                    })?;
+                let plan: DictationRetryPlan =
+                    serde_json::from_value(json).map_err(|_| Key::DictationRetryFailed)?;
+                if plan.providers.is_empty()
+                    || plan.providers.iter().any(|name| name.trim().is_empty())
+                    || plan.confirmation.is_empty()
+                {
+                    return Err(Key::DictationRetryFailed);
+                }
+                if store
+                    .retry_revision(&input)
+                    .map_err(|_| Key::DictationRetryFailed)?
+                    != plan.revision
+                {
+                    return Err(Key::DictationRetryChanged);
+                }
+                return Ok(Step::Ready(plan));
+            }
+            let mut args = vec![
                 "dictate".into(),
                 "recents".into(),
                 if replay { "retranscribe" } else { "retry" }.into(),
                 input.id.as_str().into(),
                 "--expect-revision".into(),
             ];
-            let failure = |code: &str| failure(replay, code);
-            let revision = store
-                .retry_revision(&input)
-                .map_err(|error| failure(error.code()))?;
+            let line = if let Some(plan) = plan {
+                args.push("--plan-stdin".into());
+                let mut line = serde_json::to_vec(&plan).map_err(|_| Key::DictationRetryFailed)?;
+                line.push(b'\n');
+                line
+            } else {
+                // Local replay takes only the displayed entry's 64-byte revision.
+                store
+                    .retry_revision(&input)
+                    .map_err(|error| failure(error.code()))?
+                    .into_bytes()
+            };
             if flag.load(Ordering::Acquire) {
                 return Err(failure("preview_changed"));
             }
             let json = cli
-                .run_blocking_cooperative_stdin(&args, revision.as_bytes(), move |pipe| {
-                    let _ = send.send(pipe);
-                })
+                .run_blocking_cooperative_stdin_if(
+                    &args,
+                    &line,
+                    || !flag.load(Ordering::Acquire),
+                    move |pipe| {
+                        let _ = send.send(pipe);
+                    },
+                )
                 .map_err(|error| failure(&error.code))?;
             let preview: DictationRetryPreview =
                 serde_json::from_value(json).map_err(|_| failure("internal"))?;
@@ -143,7 +227,7 @@ impl DictationView {
             {
                 return Err(failure("preview_changed"));
             }
-            Ok(preview)
+            Ok(Step::Review(preview))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -152,9 +236,9 @@ impl DictationView {
                     return;
                 }
                 match result {
-                    Ok(preview) => {
+                    Ok(next) => {
                         if let Some(retry) = &mut this.retry {
-                            retry.step = Step::Review(preview);
+                            retry.step = next;
                         }
                     }
                     Err(key) => {
@@ -217,6 +301,46 @@ impl DictationView {
             controller.update(cx, |ctl, cx| ctl.refresh_recents(cx));
         })
         .detach();
+    }
+
+    pub(super) fn recovery_note(
+        &self,
+        index: usize,
+        entry: &DictationEntry,
+        cx: &App,
+    ) -> Option<impl IntoElement + use<>> {
+        let key = match &entry.stage {
+            Some(DictationStage::Preview) => Key::DictationRetryPartial,
+            None if matches!(
+                entry.outcome,
+                DictationDeliveryRecord::SavedOnly { reason: Some(_) }
+            ) =>
+            {
+                Key::DictationRetryUnknown
+            }
+            _ if entry.original_text.is_none()
+                && (entry.can_retry_text()
+                    || entry.target_language.is_some()
+                    || entry.ai_rewritten)
+                && !self
+                    .retry
+                    .as_ref()
+                    .is_some_and(|r| r.input == *entry && matches!(r.step, Step::Review(_))) =>
+            {
+                Key::DictationRetryOriginalMissing
+            }
+            _ => return None,
+        };
+        Some(
+            text_line(
+                ("dictation-recovery-note", index),
+                Role::Label,
+                i18n::t(key, cx),
+            )
+            .text_role(TextRole::Caption)
+            .text_color(cx.theme().muted_foreground)
+            .whitespace_normal(),
+        )
     }
 
     pub(super) fn saved_label(
@@ -334,11 +458,50 @@ impl DictationView {
         let status = ("dictation-retry-status", index);
         let mut dismiss = Key::CommonCancel;
         match &retry.step {
-            Step::Running { .. } => {
+            Step::Ready(plan) => {
+                area = area
+                    .child(
+                        text_line(("dictation-retry-step", index), Role::Label, label)
+                            .text_role(TextRole::Caption)
+                            .whitespace_normal(),
+                    )
+                    .child(
+                        text_line(
+                            ("dictation-retry-recipients", index),
+                            Role::Label,
+                            i18n::fmt_in(
+                                locale,
+                                Key::DictationRetryRecipients,
+                                &[("providers", &plan.providers.join(", "))],
+                            ),
+                        )
+                        .text_role(TextRole::Body)
+                        .whitespace_normal(),
+                    );
+                let attempt = retry.cancelled.clone();
+                actions = actions.child(kit::design_button(
+                    ("dictation-retry-confirm", index),
+                    i18n::t(Key::DictationRetryConfirm, cx),
+                    ActionStyle::default(),
+                    cx,
+                    move |this, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.run_retry(&attempt, cx);
+                    },
+                ));
+            }
+            Step::Checking | Step::Running { .. } => {
                 area = area.child(kit::status_line(
                     status,
                     StatusKind::Pending,
-                    i18n::t(Key::DictationRetryRunning, cx),
+                    i18n::t(
+                        if matches!(retry.step, Step::Checking) {
+                            Key::DictationRetryChecking
+                        } else {
+                            Key::DictationRetryRunning
+                        },
+                        cx,
+                    ),
                     cx,
                 ));
             }

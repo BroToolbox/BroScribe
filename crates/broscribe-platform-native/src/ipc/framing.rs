@@ -66,6 +66,7 @@ pub(crate) trait Wire {
     fn read_some(&mut self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize>;
     /// Writes at least one byte of the nonempty `bytes` before `deadline`
     /// and returns how many; `TimedOut` only when none was written.
+    /// `WouldBlock` after waiting asks the caller to recheck cancellation.
     fn write_some_by(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<usize>;
 }
 
@@ -116,6 +117,7 @@ pub(crate) fn write_all<W: Wire>(
                 });
             }
             Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) if e.kind() == ErrorKind::TimedOut && slice < deadline => {}
             Err(error) => return Err(ShortWrite { written, error }),
         }
@@ -261,6 +263,9 @@ mod tests {
             if let Some(cancel) = self.cancel_after.take() {
                 cancel.cancel();
             }
+            if n == 0 {
+                return Err(ErrorKind::WouldBlock.into());
+            }
             Ok(n)
         }
     }
@@ -289,6 +294,13 @@ mod tests {
         cancelled.cancel();
         let mut sink = Sink::new([Some(usize::MAX)], None);
         let err = write_all(&mut sink, b"line\n", far(), Some(&cancelled)).unwrap_err();
+        assert_eq!((err.written, err.error.kind()), (0, ErrorKind::Interrupted));
+        assert!(sink.received.is_empty());
+
+        // The socket became writable while cancellation was requested.
+        let cancel = CancelToken::new();
+        let mut sink = Sink::new([Some(0), Some(usize::MAX)], Some(cancel.clone()));
+        let err = write_all(&mut sink, b"line\n", far(), Some(&cancel)).unwrap_err();
         assert_eq!((err.written, err.error.kind()), (0, ErrorKind::Interrupted));
         assert!(sink.received.is_empty());
 

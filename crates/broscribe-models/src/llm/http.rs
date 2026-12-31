@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 use crate::execution::ExecutionContext;
 
 use super::agent_cli::check_consent;
-use super::json::{parse_dictation_text, parse_json_text};
+use super::json::{
+    DictationReply, check_dictation_failure, parse_dictation_envelope, parse_dictation_text,
+    parse_json_text,
+};
 use super::registry::{ProviderEntry, ProviderRuntime};
 use super::reply::check_reply;
 use super::{Completion, LlmProvider};
@@ -122,7 +125,12 @@ impl JsonEndpoint {
             Ok(req.send(body(ending).to_string()))
         })?;
         check_cancelled()?;
-        let reply = read_reply_with_limit(&self.id, sent, self.reply_limit);
+        let reply = read_reply_with_limit(
+            &self.id,
+            sent,
+            self.reply_limit,
+            matches!(scope, Some(RequestScope::Dictation { .. })),
+        );
         check_cancelled()?;
         reply
     }
@@ -229,11 +237,22 @@ fn read_reply_with_limit(
     id: &str,
     sent: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     limit: u64,
+    dictation: bool,
 ) -> Result<std::result::Result<String, u16>> {
     let mut resp =
         sent.map_err(|e| Error::Inference(format!("{id}: request failed ({})", error_kind(&e))))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
+        // Check before even a 400/422 can trigger a compatibility resend.
+        if dictation && let Ok(text) = crate::http::read_bounded_utf8(resp.body_mut(), limit) {
+            let failure = DictationReply::TransportError;
+            check_dictation_failure(parse_dictation_envelope(&text, failure).and_then(|body| {
+                match message_content(&body) {
+                    Some(content) => parse_dictation_envelope(content, failure),
+                    None => Ok(body),
+                }
+            }))?;
+        }
         return Ok(Err(status));
     }
     let text = crate::http::read_bounded_utf8(resp.body_mut(), limit).map_err(|e| {
@@ -413,21 +432,29 @@ pub fn request_body(
     body
 }
 
+fn message_content(body: &Value) -> Option<&str> {
+    body.pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+}
+
 /// The JSON reply in `choices[0].message.content`, with the response's
 /// top-level `model` when it is a valid model name.
 fn reply_content(id: &str, text: &str, scope: Option<&RequestScope<'_>>) -> Result<Completion> {
-    let body: Value = serde_json::from_str(text)
-        .map_err(|_| Error::Schema(format!("{id}: the server reply is not JSON")))?;
-    let content = body
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
+    let dictation = matches!(scope, Some(RequestScope::Dictation { .. }));
+    let body: Value = if dictation {
+        parse_dictation_envelope(text, DictationReply::Candidate)?
+    } else {
+        serde_json::from_str(text)
+            .map_err(|_| Error::Schema(format!("{id}: the server reply is not JSON")))?
+    };
+    let content = message_content(&body)
         .ok_or_else(|| Error::Schema(format!("{id}: the server reply has no message content")))?;
-    let value = if matches!(scope, Some(RequestScope::Dictation { .. })) {
-        parse_dictation_text(content)
+    let value = if dictation {
+        parse_dictation_text(content)?
     } else {
         parse_json_text(content)
-    }
-    .ok_or_else(|| Error::Schema(format!("{id}: the reply is not JSON")))?;
+            .ok_or_else(|| Error::Schema(format!("{id}: the reply is not JSON")))?
+    };
     let reported_model = body
         .get("model")
         .and_then(Value::as_str)
@@ -550,7 +577,7 @@ pub(crate) mod tests {
     fn dictation_reply_requires_one_complete_json_object() {
         let scope = RequestScope::Dictation {
             cancelled: None,
-            retry: None,
+            source: crate::outbound::DictationSource::Live(&|| true),
         };
         let body = |content| json!({"choices": [{"message": {"content": content}}]}).to_string();
         for content in [
@@ -562,6 +589,42 @@ pub(crate) mod tests {
         }
         let reply = reply_content("test", &body(r#"{"text":"one"}"#), Some(&scope)).unwrap();
         assert_eq!(reply.value, json!({"text": "one"}));
+        let content = r#"{"text":"synthetic"}"#;
+        for choice in [
+            json!({"finish_reason":"length", "message":{"content":content}}),
+            json!({"finish_reason":"recitation", "message":{"content":content}}),
+            json!({"finish_reason":"model_length", "message":{"content":content}}),
+            json!({"finishReason":"aborted", "message":{"content":content}}),
+            json!({"error":{"type":"safety"}, "message":{"content":content}}),
+            json!({"prompt_filter_result":{"category":{"filtered":true}}, "message":{"content":content}}),
+            json!({"error":{"refusal":"private"}, "message":{"content":content}}),
+            json!({"error":{"innererror":{"truncated":true}}, "message":{"content":content}}),
+            json!({"error":{"inner_error":{"blocked":true}}, "message":{"content":content}}),
+            json!({"finish_reason":"stop", "stop_reason":"max_tokens", "message":{"content":content}}),
+            json!({"finish_reason":"content_filter", "message":{"content":content}}),
+            json!({"message":{"refusal":"private", "content":content}}),
+            json!({"content_filter_results":{"category":{"filtered":true}}, "message":{"content":content}}),
+            json!({"message":{"content":content,"prompt_filter_results":[{"content_filter_results":{"category":{"filtered":true}}}]}}),
+            json!({"error":{"innererror":{"code":"ResponsibleAIPolicyViolation"}}, "message":{"content":content}}),
+        ] {
+            let body = json!({"choices":[choice]}).to_string();
+            let error = reply_content("test", &body, Some(&scope)).unwrap_err();
+            assert_eq!(error.code(), "dictation_reply_blocked");
+            assert!(!error.to_string().contains("private"));
+        }
+        let duplicate =
+            r#"{"choices":[{"message":{"content":"{}","content":"{\"text\":\"last\"}"}}]}"#;
+        assert!(reply_content("test", duplicate, Some(&scope)).is_err());
+        for stop in [json!(null), json!(128009), json!("<|end|>")] {
+            let body = json!({"choices":[{"finish_reason":"stop", "stop_reason":stop,
+                "content_filter_results":{"category":{"filtered":false}},
+                "message":{"refusal":null, "content":content}}]})
+            .to_string();
+            assert_eq!(
+                reply_content("test", &body, Some(&scope)).unwrap().value["text"],
+                "synthetic"
+            );
+        }
     }
 
     use std::io::{BufRead, BufReader, Read, Write};
@@ -872,6 +935,58 @@ pub(crate) mod tests {
             )
             .unwrap_err();
         assert_eq!(failure.code(), "consent_required");
+        assert!(server.join().unwrap().contains("json_schema"));
+    }
+
+    #[test]
+    fn dictation_checks_focus_again_on_http_compatibility_resend() {
+        use crate::outbound::{DictationSource, Selection};
+        use broscribe_core::config::Config;
+        let profile = tempfile::tempdir().unwrap();
+        let id = "openai-http";
+        let (base, server) = serve_once(400, "{}".into());
+        let mut config = Config::default();
+        config.providers.insert(
+            id.into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some(base),
+                ..Default::default()
+            },
+        );
+        config.save(profile.path()).unwrap();
+        let registry = ProviderRegistry::builtin().unwrap();
+        let entry = registry.get(id).unwrap();
+        let provider =
+            OpenAiHttpProvider::new(entry, config.provider(id).unwrap(), None, None, &ctx())
+                .unwrap()
+                .with_outbound(
+                    OutboundProvider::capture(
+                        profile.path(),
+                        &config,
+                        entry,
+                        Selection::Explicit,
+                        Some("synthetic-model"),
+                    )
+                    .unwrap(),
+                );
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let verify = || checks.fetch_add(1, Ordering::Relaxed) == 0;
+        let failure = provider
+            .complete_scoped(
+                "Synthetic.",
+                &json!({}),
+                Duration::from_secs(2),
+                &RequestScope::Dictation {
+                    cancelled: None,
+                    source: DictationSource::Live(&verify),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(failure.code(), "dictation_target_blocked");
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
         assert!(server.join().unwrap().contains("json_schema"));
     }
 

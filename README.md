@@ -270,9 +270,14 @@ never pastes or presses Enter. The checks can miss changes, so double-check
 important details.
 
 For an interrupted translation or rewrite, open **Dictation → Recent**.
-Retrying sends the saved text to an approved provider. Compare the preview
-with the saved version, then keep or replace it. If both steps were pending,
-save the translation first and review the rewrite separately.
+Review the approved providers, then choose **Send for preview** to send
+the saved text. Compare the preview with the saved version, then keep or
+replace it. If both steps were pending, save the translation first and
+review the rewrite separately. Retrying never pastes text.
+
+During live dictation, automatic translation and rewriting stop if BroScribe
+cannot verify the same unprotected field before each request. When history
+is enabled, you can review the recovered text in **Recent**.
 
 If you chose to keep the recording, select **Dictation → Recent →
 Transcribe again** before the audio expires. BroScribe uses the current

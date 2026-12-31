@@ -366,14 +366,20 @@ pub enum SearchRevision<'a> {
     Windows(&'a MeetingId, &'a str),
 }
 
+/// A live capture must ask its owner about the pinned editor before every
+/// send. Manual retries have no paste target and require the exact saved step.
+pub enum DictationSource<'a> {
+    Live(&'a (dyn Fn() -> bool + Sync)),
+    Saved(&'a DictationStore, &'a DictationEntry),
+}
+
 /// The source of a request's text. A direct request supplies its own text
 /// (a search query or a synthetic provider test).
 pub enum RequestScope<'a> {
     Direct,
     Dictation {
         cancelled: Option<&'a AtomicBool>,
-        /// A retry reads saved text. A live dictation has no history entry yet.
-        retry: Option<(&'a DictationStore, &'a DictationEntry)>,
+        source: DictationSource<'a>,
     },
     Windows {
         library: &'a Library,
@@ -443,6 +449,24 @@ impl RequestScope<'_> {
             )),
             _ => Ok(()),
         }
+    }
+
+    pub(crate) fn check_dictation_source(&self) -> Result<()> {
+        let Self::Dictation { source, .. } = self else {
+            return Ok(());
+        };
+        self.check_cancelled()?;
+        match source {
+            DictationSource::Saved(store, input) => store.check_retry_input(input)?,
+            DictationSource::Live(verify) if !verify() => {
+                return Err(Error::Service {
+                    code: broscribe_core::dictation::DICTATION_TARGET_BLOCKED,
+                    message: "The original editor could not be verified.".into(),
+                });
+            }
+            DictationSource::Live(_) => {}
+        }
+        self.check_cancelled()
     }
 
     pub(crate) fn check_cancelled(&self) -> Result<()> {
@@ -528,13 +552,9 @@ fn approve(
     };
     match scope {
         RequestScope::Direct | RequestScope::Dictation { .. } => {
-            if let RequestScope::Dictation {
-                retry: Some((store, input)),
-                ..
-            } = scope
-            {
-                store.check_retry_input(input)?;
-            }
+            // Covers transport-internal resends (including HTTP schema
+            // negotiation) and agent CLI handoffs, regardless of parallelism.
+            scope.check_dictation_source()?;
             check_destination(AutoApproval::Manual, None)?;
         }
         RequestScope::Windows {

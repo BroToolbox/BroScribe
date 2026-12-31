@@ -2649,22 +2649,51 @@ impl CliRunner {
         spec_line: &[u8],
         keep_stdin: impl FnOnce(ChildStdin),
     ) -> std::result::Result<serde_json::Value, CliError> {
+        self.run_blocking_cooperative_stdin_if(args, spec_line, || true, keep_stdin)
+    }
+
+    /// Recheck after spawning. Dropping the pipe without a spec cannot
+    /// authorize a preview that was cancelled while the CLI was starting.
+    pub(crate) fn run_blocking_cooperative_stdin_if(
+        &self,
+        args: &[OsString],
+        spec_line: &[u8],
+        should_send: impl FnOnce() -> bool,
+        keep_stdin: impl FnOnce(ChildStdin),
+    ) -> std::result::Result<serde_json::Value, CliError> {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
+            if !should_send() {
+                return Err(cancelled_error());
+            }
             return self.run_fake(fake.as_ref(), args, Some(spec_line), None::<fn(&[u8])>);
         }
+        let mut cancelled = false;
         let mut sent = Ok(());
-        let reply = self.run_blocking_cooperative(
+        let reply = self.run_blocking_cooperative_unlogged(
             args,
             |mut pipe| {
-                sent = pipe.write_all(spec_line).and_then(|()| pipe.flush());
+                if !should_send() {
+                    cancelled = true;
+                    return;
+                }
+                sent = pipe
+                    .write_all(spec_line)
+                    .and_then(|()| pipe.flush())
+                    .map_err(|_| CliError::new("io", "Could not send the command options."));
                 if sent.is_ok() {
                     keep_stdin(pipe);
                 }
             },
             |_| {},
-        )?;
-        sent.map_err(|_| CliError::new("io", "Could not send the clip options."))?;
+        );
+        // The CLI reports invalid input on intentional EOF before the plan.
+        if cancelled {
+            return Err(cancelled_error());
+        }
+        log_failure(args, &reply);
+        let reply = reply?;
+        sent?;
         Ok(reply)
     }
 
@@ -4832,6 +4861,21 @@ exit 3
             )
             .unwrap();
         assert_eq!(reply["query"], "synthetic-secret");
+
+        // A cancelled preview closes the newly opened pipe with zero bytes.
+        let empty = synthetic_cli(
+            dir.path(),
+            r#"wc -c > "$0.count"
+echo '{"error":{"code":"invalid_input","message":"missing plan"}}'
+exit 1"#,
+        );
+        let runner = crate::test_support::runner(empty, dir.path().into());
+        let error = runner
+            .run_blocking_cooperative_stdin_if(&[], b"plan\n", || false, |_| panic!("sent plan"))
+            .unwrap_err();
+        assert_eq!(error.code, "cancelled");
+        let count = std::fs::read_to_string(dir.path().join("synthetic-cli.count")).unwrap();
+        assert_eq!(count.trim(), "0");
 
         // A child that never reads its input (larger than a pipe holds).
         let hung = sleeping_cli(&dir.path().join("hung"));

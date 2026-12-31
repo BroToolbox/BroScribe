@@ -1306,11 +1306,11 @@ Recents store, its audio, approved local spellings (`dictation/spellings.json`),
 the mute marker, scratch WAVs and recognized atomic-write files.
 
 **Temporary dictation.** The private `temporary_result` event goes only to
-the connection that starts temporary capture or retranscription. For new
-audio, use `dictation.start_temporary`.
-A separate method makes older agents reject the request before capture.
-Clients must never retry it as an ordinary start. The choice lasts for one
-dictation and stays outside the request log. The agent checks the same text
+the connection that starts temporary capture or retranscription. New clients
+use `dictation.start_guarded` with an explicit temporary choice for new audio.
+Older agents reject this method before capture. Clients never retry it as an
+ordinary start. The choice lasts for one dictation and stays outside the
+request log. The agent checks the same text
 limits as for Recents and skips both history and retained audio, including
 when recovering text after a failure or meeting interruption. Recovered
 text carries an `incomplete_reason` and is for manual use only. Cancellation
@@ -1326,7 +1326,9 @@ Interrupted results are labelled for review. Discard clears the result.
 Settings waits for dictation to finish before switching libraries (§3.1).
 Closing the window or applying a library change clears the result and
 cancels any temporary capture still active in that window. Clipboard
-managers and approved text providers may retain their own copies.
+managers may retain copied text. This view has no pinned external editor,
+so only local processing is available here. A temporary CLI capture with a
+verified editor still requires the usual provider approvals.
 
 **Shortcut practice.** Settings → Dictation can temporarily route existing
 shortcut actions to a disposable field. Practice uses the same registered
@@ -1433,12 +1435,20 @@ The CLI checks the saved entry, history limit and provider approval before
 each send. It checks the entry again when the result arrives. A partial
 preview, a finished result or an unknown stage cannot be retried.
 
-In Dictation → Recent, only an interrupted step offers a provider retry. The action
-explains that an approved provider receives the saved text. The app passes
-the displayed entry's revision on stdin so a change to that entry cannot
-silently switch the requested step. The app keeps stdin open after the
-64-byte revision. Cancelling or leaving the tab closes the pipe so the CLI
-can stop a local provider process and remove its temporary files. This
+In Dictation → Recent, only an interrupted step offers a provider retry.
+The app resolves a plan locally and checks the displayed entry’s revision before showing
+the ordered list of approved recipients. Send for preview passes that plan
+on stdin. The CLI checks the revision, profile, applicable rewrite instructions,
+provider grants, destinations and models again before opening any provider.
+A mismatch stops the send. Manual review has no live editor to check. The
+saved app name grants no permission. A missing separate original is labelled
+as such, including after a long recognition yielded a short translation.
+
+The desktop keeps stdin open after a single line of JSON containing the
+plan and revision (`--expect-revision --plan-stdin`). The revision-only
+form still accepts the original 64 bytes. Cancelling or leaving the tab
+closes the pipe so the CLI can stop a local provider process and remove
+its temporary files. This
 cannot recall text a provider has already received. The user can compare
 the saved and proposed texts before choosing which one to keep. Leaving
 the tab drops an unconfirmed preview. A confirmed save can finish after
@@ -1535,12 +1545,73 @@ start and finish variants make older agents and workers reject a literal
 request instead of silently running the usual transformations.
 
 Live dictation runs translation and AI rewrite in the dictation worker.
-Retries run in the CLI. Both send text
+The shortcut owner pins the process, window and editor with
+`DictationOutput` before the chime. Live CLI capture also attempts to pin an
+editor. Only the ability to recheck the target crosses the private connection
+and worker pipe. The native references stay in the client. A protected or
+unverifiable target, including an unpinned test or temporary capture in the
+app, permits local recognition only. The app distinguishes an intentional
+lack of a destination from a protected field. The popup offers translation
+only when an editor could be pinned. With no editor, Try it and temporary
+dictation report a skipped transformation. For any capture started without
+a verifiable editor, a clean terminal reply with complete input and no
+outstanding challenge counts as local completion. The recognizer stays
+warm subject to unload policy and invalidation. Saved dictations keep the
+pending step and honor audio retention. The blocked step still prevents
+delivery. Temporary dictation retains neither text nor audio. A recovered
+partial preview is always incomplete, including when the final recognition
+exceeds 64 KiB. Before opening providers, the
+worker requires a fresh field check, so a denial also skips credential
+access and provider executable probes.
+
+Before **each** automatic HTTP request or provider CLI handoff, including
+compatibility resends, retries, fallbacks and the rewrite after translation,
+the worker asks the owning client via the agent to recheck protection and
+identity without reading the field. The agent accepts only the outstanding
+attempt on that connection and dictation. The worker requires a positive
+reply for its exact audio request and attempt within two seconds. It checks
+provider consent and destination again before handing over the text. A
+failed field check stops the chain and leaves the latest usable text for
+manual review (`dictation_target_blocked`). Cancellation or a dropped
+session known to the desktop connection takes priority over unsent
+positive replies, including buffered ones. The app queues the decision
+behind input received during the field check and interrupts pending writes
+on cancellation. A cancellation cannot retract a reply or text already sent.
+On macOS, Escape may reach the main loop only after the field check returns
+(*verify*). A distinct `finish_guarded`
+request prevents an older worker ignoring the check. Legacy starts without
+target evidence have no automatic provider access. Paste and Return still
+require independent observations. A change after an observation cannot be
+excluded atomically. Native focus behavior and frequency of manual fallback
+on physical desktops remain *verify*.
+
+Retries of saved text run in the CLI. Both send text
 through `RequestScope::Dictation`, which checks cancellation and applies manual
 provider approval with a fresh consent and destination check at dispatch. Audio
 and embeddings stay local. Translation and rewrite each get up to 90 seconds
 across all providers and retries. Each transform accepts only a JSON object containing
-one non-empty `text` string. `[dictation].ai_prompt` provides additional rewrite
+one non-empty `text` string. For live and saved dictation, HTTP and agent CLI
+replies with duplicate JSON keys or explicit signs of truncation, filtering,
+blocking or refusal end the step without retry or fallback. This includes
+structured signals in nested provider errors, category filters in bounded
+HTTP error bodies and the selected output inside a failed CLI response.
+Before handing a piped prompt to the writer, the worker checks cancellation
+again after starting and containing the CLI. A short write or timeout never
+produces a successful result. An available refusal still stops the chain,
+including one in a reply file or the selected JSON content of an HTTP error.
+The finish reason may be absent, null, `stop`, `end_turn` or `eos`. A separate
+stop reason can also be a literal sequence or token ID.
+An explicit interruption invalidates a candidate answer. Generic errors in
+failed HTTP or CLI calls still allow negotiation and retries. A CLI cleanup
+failure prevents delivery of that reply and preserves any terminal refusal.
+Dictation checks cancellation while draining output and waiting for input
+delivery under one deadline so the worker can remove its private files.
+A blocked reply produces no preview, suggestion or delivery. The pending
+input remains available under the usual retention rules, including a completed
+translation and the original recognition when available. Other malformed
+replies still follow the provider retry policy.
+
+`[dictation].ai_prompt` provides additional rewrite
 instructions and `[dictation].asr_model` overrides the active profile's ASR model.
 
 **Dictation shortcuts.** Unset shortcut fields resolve per platform while
@@ -1566,14 +1637,14 @@ page or Settings closing. A shortcut captures the frontmost target
 (`DictationOutput::capture_target`) before anything of BroScribe shows, plays
 the start chime and waits until `CuePlayer` reports it played (at most the
 chime's length plus 0.4 s, for a stalled device), then opens a private
-connection and sends `dictation.start` with the translation target picked so
+connection and sends `dictation.start_guarded` with the translation target picked so
 far, so the chime ends before the agent mutes system output. Global
 Escape is armed while dictation can still be cancelled, except when the
 popup's language search holds the keyboard or the dictation belongs to
 meeting notes. Notes handles Escape while the meeting view has focus so that Escape
 in another app cannot discard a stopped result. Esc closes the language
 list first. Cancel works in every state before delivery (chime,
-`dictation.start` in flight, listening, writing). The popup closes at once.
+`dictation.start_guarded` in flight, listening, writing). The popup closes at once.
 While a temporary start awaits a reply, cancellation interrupts the wait
 and closes the private connection. The agent checks that the owner is still
 connected after device selection and stops any capture that finished opening
@@ -1604,7 +1675,11 @@ destination process (§3.2).
 Before paste and again before optional Return, the original app must still be
 in front. On macOS, Windows and X11, the original editor and window must
 also match. If no target was captured or the target is BroScribe itself,
-the app only copies.
+the app may offer clipboard delivery alone. A blocked transformation or
+detected protected field skips automatic copy too. On macOS, verifying
+the field for automatic translation or rewriting requires Accessibility
+even in Copy only. Wayland cannot verify the editor, so live translation
+and rewriting are unavailable.
 Copy only never presses Return. Try it (the Dictation tab and Settings › Dictation) saves to Recents
 with `target_app = "BroScribe"` and delivers nowhere; Esc on the surface that
 started it cancels it even with every shortcut off. A failure that kept text
@@ -2268,7 +2343,15 @@ The agenda reports the selected policy or the configured app default in `policy`
 `broscribe settings dictation-literal [--hold on|off] [--toggle on|off]`
 reports both shortcut preferences and updates only the ones supplied.
 `broscribe dictate start [--temporary] [--ai] [--translate <tag>] [--duration <secs>]`
-captures microphone audio and prints the final text. If a signal report
+captures microphone audio and prints the final text. Live transformation,
+including a configured translation, requires a verifiable focused editor.
+Most terminals cannot supply one. Without one the CLI warns before capture,
+returns local recognition with a nonzero exit status for a blocked step
+and allows explicit retry only for saved text. Use `--literal` to skip
+configured translation. Native terminal focus changes remain *verify*.
+In particular, the macOS CLI runs without a GUI event loop and
+`NSWorkspace.frontmostApplication` may still report the previous app
+after a focus change (*verify*). If a signal report
 arrives during capture, JSON adds `input.first_signal_ms`, `input.mic_fallback`
 and `input.channel_fallback`. The last two flags distinguish opening the default
 mic from averaging its inputs when the requested channel is missing. The desktop measures from the shortcut or test button
@@ -2336,8 +2419,10 @@ appending it. The MCP dictation interface remains limited to status.
 
 `broscribe dictate recents retry <id>` prints a JSON preview with
 `before` and `after`. It reads a held suggestion locally. For interrupted
-steps it sends the saved text to an approved provider.
-Review the changes, then supply that complete JSON
+steps it sends the saved text to an approved provider. To review recipients
+first, use `retry <id> --plan` and pass the resulting JSON to
+`retry <id> --plan-stdin`. Held suggestions reject both planning and
+submission of a provider plan. Review the changes, then supply the complete preview JSON
 on standard input to `broscribe dictate recents apply-retry <id> --yes`
 to save the result. The first Ctrl+C requests cancellation and lets the CLI
 clean up a local provider's temporary files. A second Ctrl+C forces an exit
@@ -2358,7 +2443,8 @@ remove. A cleanup that fails leaves the setting saved, sets `cleanup_error` and 
 no tool for it.
 All of these commands accept `--json`.
 
-The agent exposes `dictation.start`, `dictation.start_temporary`, `dictation.finish`, `dictation.cancel`,
+The agent exposes `dictation.start_guarded`, `dictation.target_decision`,
+legacy `dictation.start` and `dictation.start_temporary`, `dictation.finish`, `dictation.cancel`,
 `dictation.translate`, `dictation.status`, `dictation.warmup`, `dictation.unload`, and
 `dictation.recents.list|delete|clear|retranscribe` on control IPC. Listed history pages carry
 a `next_before` cursor when more entries remain. Private `dictation_event` frames

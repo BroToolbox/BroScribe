@@ -1841,6 +1841,8 @@ impl Daemon {
         match call {
             Call::DictationStart(_)
             | Call::DictationStartTemporary(_)
+            | Call::DictationStartGuarded { .. }
+            | Call::DictationTargetDecision { .. }
             | Call::DictationRetranscribe { .. }
             | Call::DictationFinish { .. }
             | Call::DictationCancel { .. }
@@ -6481,9 +6483,35 @@ fn dictation_call(
             )
         })
     };
-    let temporary = matches!(call, Call::DictationStartTemporary(_));
+    let temporary = matches!(
+        call,
+        Call::DictationStartTemporary(_)
+            | Call::DictationStartGuarded {
+                temporary: true,
+                ..
+            }
+    );
     match call {
-        Call::DictationStart(params) | Call::DictationStartTemporary(params) => {
+        Call::DictationTargetDecision {
+            dictation_id,
+            attempt,
+            allowed,
+        } => {
+            let (owner, _) = owner()?;
+            s.dictation.target_decision(
+                owner.id,
+                &dictation_id,
+                attempt,
+                allowed
+                    && !owner.is_closed()
+                    && !s.stopping.load(Ordering::Acquire)
+                    && !s.shutdown.is_triggered(),
+            )?;
+            Ok(json!({}))
+        }
+        Call::DictationStart(params)
+        | Call::DictationStartTemporary(params)
+        | Call::DictationStartGuarded { params, .. } => {
             let (owner, events) = owner()?;
             let id = admit_dictation(s, Some(&owner))?;
             to_value(

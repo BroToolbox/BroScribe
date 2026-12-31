@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use broscribe_core::config::{Config, validate_model_id};
 use broscribe_core::dictation::{
-    DictationDeliveryRecord, DictationEntry, DictationId, DictationStage, DictationStore,
-    MAX_TEXT_BYTES, RewriteReview, validate_dictation_text,
+    DICTATION_TARGET_BLOCKED, DictationDeliveryRecord, DictationEntry, DictationId, DictationStage,
+    DictationStore, MAX_TEXT_BYTES, RewriteReview, validate_dictation_text,
 };
 use broscribe_core::dictation_config::{
     DictationAudioRetention, DictationPopupMode, DictationUnloadPolicy,
@@ -129,6 +129,7 @@ struct Active {
     partial_end: usize,
     partial: String,
     final_sent: bool,
+    target_check: Option<(WorkerFence, u64)>,
     recognized: Option<(DictationText, Option<DictationStage>)>,
     rewrite_review: Option<RewriteReview>,
 }
@@ -414,6 +415,7 @@ impl Manager {
                 partial_end: 0,
                 partial: String::new(),
                 final_sent: false,
+                target_check: None,
                 recognized: None,
                 rewrite_review: None,
             });
@@ -531,6 +533,7 @@ impl Manager {
             partial_end: 0,
             partial: String::new(),
             final_sent: false,
+            target_check: None,
             recognized: None,
             rewrite_review: None,
         };
@@ -648,6 +651,43 @@ impl Manager {
         let processing = self.finish_capture();
         self.wake.notify_one();
         Ok(processing)
+    }
+
+    /// Only the capture owner can answer the outstanding worker challenge.
+    /// This does not start a new audio request or extend either deadline.
+    pub(crate) fn target_decision(
+        &self,
+        owner: ConnectionId,
+        id: &DictationId,
+        attempt: u64,
+        allowed: bool,
+    ) -> Result<(), IpcError> {
+        let _operation = lock(&self.operation);
+        let mut state = lock(&self.state);
+        state.check_owner(owner, id)?;
+        let State { active, worker, .. } = &mut *state;
+        let active = active.as_mut().expect("checked owner");
+        let stale = || IpcError::new("dictation_processing", "No matching target check.");
+        let (fence, _) = active
+            .target_check
+            .as_ref()
+            .filter(|(_, pending)| *pending == attempt)
+            .ok_or_else(stale)?;
+        let worker = worker
+            .as_mut()
+            .filter(|w| matches!(&w.pending, Some(Pending::Finish(pending)) if pending == fence))
+            .ok_or_else(stale)?;
+        let decision = WorkerRequest::TargetDecision {
+            fence: fence.clone(),
+            attempt,
+            allowed: allowed
+                && active.params.verify_target
+                && !active.meeting_pending
+                && !active.events.is_closed()
+                && Instant::now() < worker.deadline,
+        };
+        active.target_check = None;
+        worker.write(&decision).map_err(|_| stale())
     }
 
     fn finish_capture(&self) -> bool {
@@ -1043,7 +1083,12 @@ impl Manager {
             }
             End::Failed(code) => {
                 let message = failure_message(code);
-                if let Some(event) = self.recover(&mut active, finished, message) {
+                let reason = if code == DICTATION_TARGET_BLOCKED {
+                    code
+                } else {
+                    message
+                };
+                if let Some(event) = self.recover(&mut active, finished, reason) {
                     active.send(event);
                 } else {
                     active.send(DictationEvent::Failed {
@@ -1091,6 +1136,14 @@ impl Manager {
         if result.text.trim().is_empty() {
             return None;
         }
+        // Temporary results do not carry the stage. A preview must never
+        // look like complete local recognition with a skipped transform.
+        let reason = if stage == Some(DictationStage::Preview) && reason == DICTATION_TARGET_BLOCKED
+        {
+            "Only a partial dictation preview was recovered."
+        } else {
+            reason
+        };
         match self.result_event(active, result, stage, Some(reason), None) {
             Ok(event) => Some(event),
             Err(error) => {
@@ -1344,6 +1397,13 @@ impl Manager {
                 return;
             }
         };
+        // Only a fenced terminal reply can complete an unpinned
+        // capture. No target challenge was sent, so a late decision cannot
+        // leak into the next request on this worker.
+        let local_only = matches!(&reply, Some(WorkerReply::Failed { code, .. }) if code == DICTATION_TARGET_BLOCKED)
+            && matches!(worker.pending, Some(Pending::Finish(_)))
+            && time < worker.deadline
+            && active.as_ref().is_some_and(Active::can_finish_locally);
         match reply {
             Some(reply @ (WorkerReply::Recognized { .. } | WorkerReply::TransformInput { .. })) => {
                 let active = active.as_mut().expect("fenced dictation");
@@ -1353,7 +1413,30 @@ impl Manager {
                     worker.deadline = time + TRANSFORMS_TIMEOUT;
                 }
             }
-            Some(WorkerReply::Failed { code, .. } | WorkerReply::WarmupFailed { code }) => {
+            Some(WorkerReply::CheckTarget { fence, attempt }) => {
+                let active = active.as_mut().expect("fenced dictation");
+                if !active.params.verify_target
+                    || active.target_check.is_some()
+                    || active.recognized.is_none()
+                    || time >= worker.deadline
+                    || active.events.capacity() <= 1
+                    || active
+                        .events
+                        .try_send(DictationEvent::CheckTarget {
+                            dictation_id: active.id.clone(),
+                            attempt,
+                        })
+                        .is_err()
+                {
+                    drop(state);
+                    self.end(End::Failed(DICTATION_TARGET_BLOCKED));
+                } else {
+                    active.target_check = Some((fence, attempt));
+                }
+            }
+            Some(WorkerReply::Failed { code, .. } | WorkerReply::WarmupFailed { code })
+                if !local_only =>
+            {
                 drop(state);
                 self.end(End::Failed(&code));
             }
@@ -1373,10 +1456,17 @@ impl Manager {
                             });
                         }
                     }
-                    reply @ (WorkerReply::Finished { .. } | WorkerReply::ReviewRewrite { .. }) => {
-                        let Some(result) =
-                            active.as_mut().expect("fenced dictation").final_text(reply)
-                        else {
+                    reply @ (WorkerReply::Finished { .. }
+                    | WorkerReply::ReviewRewrite { .. }
+                    | WorkerReply::Failed { .. }) => {
+                        let session = active.as_mut().expect("fenced dictation");
+                        let (result, stage, reason) = if local_only {
+                            let (result, stage) =
+                                session.recognized.take().expect("checked local input");
+                            (result, stage, Some(DICTATION_TARGET_BLOCKED))
+                        } else if let Some(result) = session.final_text(reply) {
+                            (result, Some(DictationStage::Finished), None)
+                        } else {
                             drop(state);
                             self.end(End::Failed("invalid_input"));
                             return;
@@ -1406,6 +1496,8 @@ impl Manager {
                         self.complete(
                             active,
                             result,
+                            stage,
+                            reason,
                             wav.as_ref().map(tempfile::NamedTempFile::path),
                         );
                         drop(worker);
@@ -1441,12 +1533,19 @@ impl Manager {
         }
     }
 
-    fn complete(&self, active: Active, result: DictationText, wav: Option<&Path>) {
+    fn complete(
+        &self,
+        active: Active,
+        result: DictationText,
+        stage: Option<DictationStage>,
+        reason: Option<&str>,
+        wav: Option<&Path>,
+    ) {
         if result.text.trim().is_empty() {
             self.report_failure(&active, "dictation_no_speech");
             return;
         }
-        match self.result_event(&active, result, Some(DictationStage::Finished), None, wav) {
+        match self.result_event(&active, result, stage, reason, wav) {
             Ok(event) => {
                 lock(&self.state).metrics.completed += 1;
                 active.send(event);
@@ -1564,6 +1663,7 @@ impl Manager {
         };
         let replay = active.replay.clone();
         let literal = active.params.mode == DictationMode::Literal;
+        let verify_target = active.params.verify_target;
         let (ai_rewrite, translate_to) =
             (active.params.ai_rewrite, active.params.translate_to.clone());
         active.final_sent = !recording;
@@ -1606,6 +1706,7 @@ impl Manager {
                 }
             } else {
                 WorkerRequest::Finish {
+                    verify_target,
                     fence,
                     wav: wav.path().into(),
                     ai_rewrite,
@@ -1673,6 +1774,7 @@ fn failure_message(code: &str) -> &'static str {
         "dictation_no_input" => "The microphone did not send any audio.",
         "dictation_zero_input" => "The microphone sent only silence. Check whether it is muted.",
         "dictation_no_speech" => "Audio was received but dictation produced no text.",
+        DICTATION_TARGET_BLOCKED => "BroScribe could not verify the original non-protected field.",
         "consent_required" => "The dictation text provider needs current consent.",
         "dictation_worker_timeout" => "Dictation processing timed out.",
         _ => "Dictation processing failed.",
@@ -1684,7 +1786,22 @@ impl Active {
         self.meeting_pending || self.disconnected || self.events.is_closed()
     }
 
+    fn can_finish_locally(&self) -> bool {
+        !self.params.verify_target
+            && self.target_check.is_none()
+            && self.replay.is_none()
+            && !self.interrupted()
+            && self.recognized.as_ref().is_some_and(|(result, stage)| {
+                stage.is_some()
+                    && validate_dictation_text(&result.text, result.original_text.as_deref())
+                        .is_ok()
+            })
+    }
+
     fn final_text(&mut self, reply: WorkerReply) -> Option<DictationText> {
+        if self.target_check.is_some() {
+            return None;
+        }
         match reply {
             WorkerReply::Finished { result, .. } => Some(result),
             WorkerReply::ReviewRewrite { review, .. } => {
@@ -1705,7 +1822,7 @@ impl Active {
     // Both live polling and the final drain must advance through the same
     // stages. A duplicate or out-of-order reply cannot undo a translation.
     fn note_progress(&mut self, reply: WorkerReply) {
-        let (result, stage) = match reply {
+        let (mut result, stage) = match reply {
             WorkerReply::Recognized {
                 text,
                 source_language,
@@ -1746,6 +1863,11 @@ impl Active {
             }
             _ => return,
         };
+        // As with final results, an oversized optional original from an
+        // older worker must not disqualify a complete pending input.
+        result.original_text = result
+            .original_text
+            .filter(|text| text.len() <= MAX_TEXT_BYTES);
         // Even a recognition too long for Recents starts the transform timer
         // and can produce a short translation. Check its size on recovery.
         // An oversized later reply must never displace a usable input.
@@ -1995,6 +2117,7 @@ impl Worker {
                 Some(Pending::Finish(fence)),
                 WorkerReply::Recognized { .. }
                 | WorkerReply::TransformInput { .. }
+                | WorkerReply::CheckTarget { .. }
                 | WorkerReply::ReviewRewrite { .. }
                 | WorkerReply::Finished { .. }
                 | WorkerReply::Failed { .. },
@@ -2695,6 +2818,166 @@ mod tests {
     }
 
     #[test]
+    fn target_decision_is_private_one_shot_and_fenced_even_for_temporary_capture() {
+        for (temporary, verify_target, invalidate, oversized) in [
+            (false, true, false, false),
+            (true, true, false, false),
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, false, true, false),
+            (true, false, false, true),
+        ] {
+            let fixture = Fixture::new(false, CAPTURE_LIMIT);
+            let manager = &fixture.manager;
+            let (send, mut events) = async_mpsc::channel(32);
+            let id = manager
+                .start(
+                    manager.reserve(Some(OWNER)).unwrap(),
+                    OWNER,
+                    send,
+                    DictationStart {
+                        verify_target,
+                        target_app: invalidate
+                            .then(|| broscribe_core::dictation::TEST_TARGET.into()),
+                        ai_rewrite: true,
+                        ..Default::default()
+                    },
+                    temporary,
+                    || false,
+                )
+                .unwrap()
+                .dictation_id;
+            let fence = fixture.finish(&id);
+            assert!(matches!(
+                lock(&fixture.requests).last(),
+                Some(WorkerRequest::Finish {
+                    verify_target: verify,
+                    ..
+                }) if *verify == verify_target
+            ));
+            assert!(matches!(
+                events.try_recv(),
+                Ok(DictationEvent::Processing { .. })
+            ));
+            let text = DictationText {
+                asr_model: None,
+                text: if oversized {
+                    lock(&manager.state)
+                        .active
+                        .as_mut()
+                        .unwrap()
+                        .add_partial("Partial");
+                    "x".repeat(MAX_TEXT_BYTES + 1)
+                } else {
+                    "Sample".into()
+                },
+                original_text: Some("Sample".into()),
+                source_language: None,
+                target_language: None,
+                ai_rewritten: false,
+            };
+            fixture
+                .replies
+                .send(WorkerReply::TransformInput {
+                    fence: fence.clone(),
+                    result: text,
+                })
+                .unwrap();
+            manager.tick();
+            if invalidate {
+                manager.invalidate();
+            }
+            for attempt in 1..=if verify_target { 2 } else { 0 } {
+                fixture
+                    .replies
+                    .send(WorkerReply::CheckTarget {
+                        fence: fence.clone(),
+                        attempt,
+                    })
+                    .unwrap();
+                manager.tick();
+                assert_eq!(
+                    events.try_recv().unwrap(),
+                    DictationEvent::CheckTarget {
+                        dictation_id: id.clone(),
+                        attempt
+                    }
+                );
+                assert!(manager.target_decision(OTHER, &id, attempt, true).is_err());
+                assert!(
+                    manager
+                        .target_decision(OWNER, &id, attempt - 1, true)
+                        .is_err()
+                );
+                assert!(
+                    manager
+                        .target_decision(OWNER, &DictationId::generate(), attempt, true)
+                        .is_err()
+                );
+                manager
+                    .target_decision(OWNER, &id, attempt, attempt == 1)
+                    .unwrap();
+                assert!(manager.target_decision(OWNER, &id, attempt, true).is_err());
+                assert!(matches!(lock(&fixture.requests).last(),
+                    Some(WorkerRequest::TargetDecision { fence: f, attempt: n, allowed })
+                        if *f == fence && *n == attempt && *allowed == (attempt == 1)));
+            }
+            fixture
+                .replies
+                .send(WorkerReply::Failed {
+                    fence,
+                    code: DICTATION_TARGET_BLOCKED.into(),
+                })
+                .unwrap();
+            manager.tick();
+            let status = manager.status();
+            if oversized {
+                assert_eq!((status.metrics.completed, status.metrics.failed), (0, 1));
+                assert!(
+                    matches!(events.try_recv(), Ok(DictationEvent::TemporaryResult {
+                    result, incomplete_reason: Some(reason), ..
+                }) if result.text == "Partial" && reason != DICTATION_TARGET_BLOCKED)
+                );
+                assert!(manager.store.list().unwrap().is_empty());
+                continue;
+            }
+            if verify_target {
+                assert_eq!(status.worker, DictationWorkerState::Unloaded);
+            } else {
+                assert_eq!(status.worker == DictationWorkerState::Ready, !invalidate);
+                assert_eq!((status.metrics.completed, status.metrics.failed), (1, 0));
+                assert_eq!(status.last_issue, None);
+            }
+            if temporary {
+                assert!(matches!(
+                    events.try_recv(),
+                    Ok(DictationEvent::TemporaryResult {
+                        incomplete_reason: Some(reason),
+                        ..
+                    }) if reason == DICTATION_TARGET_BLOCKED
+                ));
+                assert!(manager.store.list().unwrap().is_empty());
+            } else {
+                let DictationEvent::Completed { entry, .. } = events.try_recv().unwrap() else {
+                    panic!("expected local recognition");
+                };
+                assert_eq!(entry.text, "Sample");
+                assert_eq!(entry.stage, Some(DictationStage::AwaitingRewrite));
+                assert_eq!(
+                    entry.outcome,
+                    DictationDeliveryRecord::SavedOnly {
+                        reason: Some(DICTATION_TARGET_BLOCKED.into()),
+                    }
+                );
+                assert_eq!(
+                    manager.store.audio_path(&entry).unwrap().is_some(),
+                    !verify_target
+                );
+            }
+        }
+    }
+
+    #[test]
     fn held_rewrites_preserve_the_translation_and_respect_temporary_capture() {
         for temporary in [false, true] {
             let fixture = Fixture::new(false, CAPTURE_LIMIT);
@@ -2781,11 +3064,15 @@ mod tests {
     #[test]
     fn recovery_keeps_the_last_complete_input_without_pasting_or_restarting_the_timeout() {
         let raw = Some("Um, hello.");
+        let long = "a".repeat(MAX_TEXT_BYTES + 1);
         for (translated, meeting, temporary, original) in [
             (false, false, false, raw),
             (true, false, false, raw),
             (true, true, false, raw),
             (true, true, true, raw),
+            (false, false, false, Some(long.as_str())),
+            (true, false, false, Some(long.as_str())),
+            (true, true, true, Some(long.as_str())),
             // A long recognition can still have a short translation.
             (true, false, false, None),
         ] {
@@ -2872,18 +3159,19 @@ mod tests {
                     .unwrap();
                 manager.tick();
             }
+            let retained = original.filter(|s| s.len() <= MAX_TEXT_BYTES);
             let saved = manager.store.get(&id).unwrap();
             if temporary {
                 assert!(saved.is_none());
                 assert!(
                     matches!(events.try_recv(), Ok(DictationEvent::TemporaryResult {
                     result, incomplete_reason: Some(_), ..
-                }) if result.text == "Bonjour." && result.original_text.as_deref() == Some("Um, hello."))
+                }) if result.text == "Bonjour." && result.original_text.as_deref() == retained)
                 );
                 continue;
             }
             let entry = saved.unwrap();
-            assert_eq!(entry.original_text.as_deref(), original);
+            assert_eq!(entry.original_text.as_deref(), retained);
             assert!(matches!(
                 entry.outcome,
                 DictationDeliveryRecord::SavedOnly { reason: Some(_) }
