@@ -18,7 +18,7 @@ use broscribe_core::config::VisualContextRequests;
 use broscribe_ipc::protocol::CaptureInterval;
 
 use broscribe_platform::visual_context::{
-    ContextReader, DocumentProbe, Live, Preview, Purpose, Scope, SessionId, Target,
+    ContextReader, DictationRead, DocumentProbe, Live, Preview, Purpose, Scope, SessionId, Target,
 };
 use gpui::base::ElementExt as _;
 use gpui::{
@@ -36,6 +36,7 @@ use crate::ui::{kit, text_line};
 /// release callback that clears the panel and returns keyboard focus.
 pub(crate) struct CaptureOwner {
     lifetime: Arc<()>,
+    dictation_read: DictationRead,
     end: Entity<()>,
     profile: gpui::EntityId,
     interval: CaptureInterval,
@@ -45,6 +46,7 @@ impl CaptureOwner {
     pub(crate) fn new<T: 'static>(interval: CaptureInterval, cx: &mut Context<T>) -> Self {
         Self {
             lifetime: Arc::new(()),
+            dictation_read: DictationRead::default(),
             end: cx.new(|_| ()),
             // Each controller is tied to one app profile. Do not send a
             // data directory or a recording ID to a document adapter.
@@ -56,6 +58,7 @@ impl CaptureOwner {
     pub(crate) fn handle(&self) -> VisualCapture {
         VisualCapture {
             lifetime: Arc::downgrade(&self.lifetime),
+            dictation_read: self.dictation_read.clone(),
             end: self.end.downgrade(),
             profile: self.profile.to_string(),
             interval: self.interval.clone(),
@@ -67,6 +70,7 @@ impl CaptureOwner {
 /// Only AppState can bind the controller to checked preferences.
 pub(crate) struct VisualCapture {
     lifetime: Weak<()>,
+    dictation_read: DictationRead,
     end: gpui::WeakEntity<()>,
     profile: String,
     interval: CaptureInterval,
@@ -109,15 +113,20 @@ impl VisualPicker {
     ) -> Self {
         let purpose = capture.purpose();
         let interrupt = binding.expire.clone();
-        let session = SessionId::new(capture.lifetime, binding.token, move || {
-            if current() {
-                return true;
-            }
-            // A later restore must never revive this choice, even if the
-            // watcher coalesces the edit or never delivers a notification.
-            (binding.expire)();
-            false
-        });
+        let session = SessionId::new(
+            capture.lifetime,
+            capture.dictation_read,
+            binding.token,
+            move || {
+                if current() {
+                    return true;
+                }
+                // A later restore must never revive this choice, even if the
+                // watcher coalesces the edit or never delivers a notification.
+                (binding.expire)();
+                false
+            },
+        );
         Self {
             session,
             interrupt,
@@ -276,6 +285,7 @@ impl VisualSession {
             || &picker.requests != live.requests
             || picker.profile != selected.profile
             || picker.purpose != selected.purpose
+            || !selected.can_start()
             || !live.may_offer(selected)
         {
             return false;
@@ -368,6 +378,7 @@ impl VisualSession {
             return;
         }
         if !panel.scope.session.active()
+            || !panel.scope.can_start()
             || window.window_handle().window_id() != self.owner
             || !panel.shown(window)
         {

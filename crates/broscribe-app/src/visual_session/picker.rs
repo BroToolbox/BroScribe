@@ -32,6 +32,7 @@ impl VisualCapture {
     /// picker time. Don't retain a display name or fetch the editor value.
     pub(crate) fn for_editor(mut self, target: &TargetApp) -> Option<Self> {
         if self.purpose() != Purpose::Dictation
+            || self.dictation_read.spent()
             || target.secure_input
             || target.pid == 0
             || target.pid == std::process::id()

@@ -4891,7 +4891,7 @@
   "visual.ask": "Permitir que o BroScribe leia o texto na tela?",
   "visual.allowed": "Acesso ao texto na tela ativado",
   "visual.paused": "Acesso ao texto na tela em pausa",
-  "visual.dictation": "Uma prévia local para este ditado. Nada é salvo nem enviado.",
+  "visual.dictation": "Uma prévia local de termos por ditado. Nada é salvo nem enviado.",
   "visual.meeting": "Prévias locais durante esta reunião. Nada é salvo nem enviado.",
   "visual.source": "{app} · Janela {window} · {area}",
   "visual.whole_window": "Janela inteira",

@@ -4891,7 +4891,7 @@
   "visual.ask": "Autoriser BroScribe à lire le texte à l’écran ?",
   "visual.allowed": "Accès au texte à l’écran activé",
   "visual.paused": "Accès au texte à l’écran en pause",
-  "visual.dictation": "Un aperçu local pour cette dictée. Rien n’est enregistré ni envoyé.",
+  "visual.dictation": "Un aperçu local des termes par dictée. Rien n’est enregistré ni envoyé.",
   "visual.meeting": "Aperçus locaux pendant cette réunion. Rien n’est enregistré ni envoyé.",
   "visual.source": "{app} · Fenêtre {window} · {area}",
   "visual.whole_window": "Fenêtre entière",
