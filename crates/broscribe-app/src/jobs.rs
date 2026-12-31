@@ -2942,6 +2942,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "prepare-audio",
             "clip",
             "timeline",
+            "review-passages",
             "bookmark",
             "notes",
             "review-notes",

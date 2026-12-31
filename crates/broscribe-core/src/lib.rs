@@ -33,6 +33,7 @@ pub mod manual_actions;
 pub mod model_languages;
 pub mod names;
 pub mod ops;
+pub mod passages;
 pub mod paths;
 pub mod process;
 pub mod provider_address;

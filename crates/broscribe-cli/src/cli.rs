@@ -2496,6 +2496,16 @@ pub(crate) enum MeetingCmd {
     },
     /// List the bookmarks and recording notes, in recording-time order.
     Timeline { meeting: String },
+    /// Suggest up to five passages to listen to, without editing the meeting.
+    ReviewPassages {
+        meeting: String,
+        /// Check for speech without text, using only the recording and local detector.
+        #[arg(long)]
+        check_audio: bool,
+        /// Require the library and meeting revision shown in a previous report.
+        #[arg(long)]
+        expect: Option<String>,
+    },
     /// Bookmark a moment of a finished meeting, or remove a bookmark.
     Bookmark {
         meeting: String,

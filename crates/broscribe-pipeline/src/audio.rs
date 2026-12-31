@@ -162,7 +162,7 @@ pub fn decode_meeting_ranges(
 /// from both before and after `read`. When `verify_owned` is true, library-owned
 /// relative tracks are also verified through [`StoreRoot`] without following
 /// symlinks (checking size, SHA-256 digest, and file version across `read`).
-fn read_track_with<T>(
+pub(crate) fn read_track_with<T>(
     lib: &broscribe_core::Library,
     meeting: &broscribe_core::schema::Meeting,
     source: &TrackSource,
@@ -660,7 +660,7 @@ fn decode_checked<'a, S: PcmSink>(
 
 /// Choose a duration retry before committing any output. A streaming mix
 /// must discard both tracks' provisional samples if either needs a retry.
-fn first_decode<'a, S: PcmSink>(
+pub(crate) fn first_decode<'a, S: PcmSink>(
     chain: &'a DecoderChain,
     path: &Path,
     index: Option<usize>,

@@ -29,6 +29,7 @@ pub mod import;
 pub mod live_identity;
 pub mod manifest;
 pub mod multitrack;
+pub mod passages;
 pub mod ranges;
 mod recognition;
 pub mod record;

@@ -116,6 +116,7 @@ const CATALOG: &[(&str, Group, Access)] = &[
     ("get_library_filters", Meetings, Reads),
     ("get_live_preview", Meetings, Reads),
     ("get_meeting", Meetings, Reads),
+    ("get_meeting_passages", Meetings, Reads),
     ("get_meeting_timeline", Meetings, Reads),
     ("get_transcript", Meetings, Reads),
     ("list_library_meetings", Meetings, Reads),

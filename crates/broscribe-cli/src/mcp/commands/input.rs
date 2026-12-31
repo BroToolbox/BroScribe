@@ -328,7 +328,6 @@ pub(super) struct MeetingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PersonInput {
-    /// Person ID/name/alias/email.
     pub(super) person: String,
 }
 
@@ -738,7 +737,6 @@ pub(super) struct MeetingClipInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PersonClipInput {
-    /// Person ID/name/alias/email.
     pub(super) person: String,
     /// From list_person_samples.
     pub(super) sample_id: String,
@@ -749,7 +747,6 @@ pub(super) struct PersonClipInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UndoPersonInput {
-    /// Person ID/name/alias/email.
     pub(super) person: String,
     pub(super) undo_id: String,
 }
@@ -1071,7 +1068,6 @@ pub(super) struct ProviderModelInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PersonPhotoInput {
-    /// Person ID/name/alias/email.
     pub(super) person: String,
     /// Qualified Microsoft account (Google is provider-wide).
     pub(super) account: Option<String>,

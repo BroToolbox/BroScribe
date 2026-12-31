@@ -1,0 +1,767 @@
+//! An opt-in, read-only review of the saved transcript. Only the explicit
+//! audio check runs the detector. Checked passages live in this view alone.
+use super::*;
+use crate::views::speaker_review::playback_status_line;
+use broscribe_core::passages::{
+    Passage, PassageReason, PassageReport, PassageSource, UncheckedReason,
+};
+use gpui::component::{IconName, Selectable as _};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Default)]
+pub(super) struct Review {
+    pub(super) dialog: Option<gpui::component::dialog::DialogId>,
+    pending: Option<Pending>,
+    report: Option<Arc<PassageReport>>,
+    checked: Vec<(Passage, Assessment)>,
+    pub(super) root: PathBuf,
+    requested_audio: bool,
+    failure: Option<Key>,
+    audio_changed: bool,
+}
+
+impl Review {
+    // A delayed press must never use the same ordinal in a newer report.
+    fn current(&self, shown: &Arc<PassageReport>) -> bool {
+        self.report.as_ref().is_some_and(|r| Arc::ptr_eq(r, shown))
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.dialog.is_some() || !self.checked.is_empty()
+    }
+}
+
+struct Pending(Arc<AtomicBool>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn reason(reason: PassageReason) -> Key {
+    match reason {
+        PassageReason::PossibleOmission => Key::MeetingPassagesOmission,
+        PassageReason::Overlap => Key::MeetingPassagesOverlap,
+        PassageReason::ShortReply => Key::MeetingPassagesShort,
+        PassageReason::Unavailable => Key::MeetingPassagesGap,
+    }
+}
+
+fn track<'a>(meeting: &Meeting, id: &'a str, cx: &App) -> &'a str {
+    use broscribe_core::schema::TrackRole;
+    match meeting.tracks.iter().find(|t| t.id == id).map(|t| t.role) {
+        Some(TrackRole::Mic) => i18n::t(Key::PanelJournalTrackMic, cx),
+        Some(TrackRole::System) => i18n::t(Key::PanelJournalTrackSystem, cx),
+        _ if meeting.tracks.len() <= 1 => i18n::t(Key::PanelJournalTrackAudio, cx),
+        _ => id,
+    }
+}
+
+fn context(data: &MeetingData, passage: &Passage) -> String {
+    // One displayed line may contain minutes of speech. Find the adjacent
+    // segments within the merged turn, even for an omission without an ID.
+    let at = data
+        .lines
+        .partition_point(|line| line.start < passage.start);
+    let segment = |id: &u32| {
+        data.segment_indices
+            .get(id)
+            .map(|&i| &data.meeting.segments[i])
+    };
+    data.lines[at.saturating_sub(1)..]
+        .iter()
+        .flat_map(|line| {
+            let i = line
+                .segment_ids
+                .partition_point(|id| segment(id).is_some_and(|s| s.start < passage.start));
+            line.segment_ids[i.saturating_sub(1)..]
+                .iter()
+                .filter_map(segment)
+        })
+        .take(3)
+        .map(|s| {
+            let text = s.text.trim();
+            if text.chars().nth(100).is_none() {
+                return format!("{}  {text}", format_clock(s.start));
+            }
+            if !s.words.is_empty() && s.start < passage.start && passage.start < s.end {
+                let i = s.words.partition_point(|w| w.start < passage.start);
+                let words = &s.words[i.saturating_sub(8)..(i + 8).min(s.words.len())];
+                let excerpt = words
+                    .iter()
+                    .map(|w| w.text.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("{}  …{excerpt}…", format_clock(words[0].start))
+            } else if s.end <= passage.start {
+                let (from, _) = text.char_indices().rev().nth(99).unwrap();
+                format!("{}  …{}", format_clock(s.end), &text[from..])
+            } else {
+                format!(
+                    "{}  {}…",
+                    format_clock(s.start),
+                    text.chars().take(100).collect::<String>()
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl MeetingView {
+    pub(super) fn present_passages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open()
+            || window.has_active_dialog(cx)
+            || self.translation.active()
+            || !self
+                .data
+                .as_ref()
+                .is_some_and(|d| d.meeting.import_kind.is_meeting())
+        {
+            return;
+        }
+        let view = cx.weak_entity();
+        self.passages.dialog = Some(window.open_dialog(cx, move |dialog, window, cx| {
+            let body = view
+                .update(cx, |this, cx| this.passages_body(cx))
+                .unwrap_or_else(|_| div());
+            let closed = view.clone();
+            dialog
+                .bg(cx.theme().popover)
+                .width(window.rem_size() * 36.)
+                .p_6()
+                .entrance(gpui::component::dialog::DialogEntrance::None)
+                .close_button(false)
+                .on_ok(|_, _, _| false)
+                .on_close(move |_, _, cx| {
+                    let _ = closed.update(cx, |this, cx| this.finish_passages(cx));
+                })
+                .title(kit::dialog_title_with_close(kit::dialog_heading(
+                    "passages-heading",
+                    i18n::t(Key::MeetingPassagesTitle, cx),
+                )))
+                .scroll_body("passages-body", body)
+        }));
+        self.load_passages(None, cx);
+    }
+
+    fn finish_passages(&mut self, cx: &mut Context<Self>) {
+        self.passages.dialog = None;
+        self.passages.pending = None;
+        self.passages.report = None;
+        self.stop_passage_audio(cx);
+        cx.notify();
+    }
+
+    fn stop_passage_audio(&mut self, cx: &mut Context<Self>) {
+        if self
+            .samples
+            .active()
+            .is_some_and(|key| key.starts_with("passage-"))
+        {
+            self.stop_sample(cx);
+        }
+    }
+
+    pub(super) fn clear_passages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.passages.dialog {
+            window.close_dialog_by_id(dialog, cx);
+            self.finish_passages(cx);
+        }
+        self.passages.checked.clear();
+    }
+
+    // A fresh read needs no model. Analysis is separate, pinned to what the person saw.
+    fn load_passages(&mut self, expected: Option<&Arc<PassageReport>>, cx: &mut Context<Self>) {
+        let Some(data) = self.data.as_ref() else {
+            return;
+        };
+        if self.passages.dialog.is_none() || self.passages.pending.is_some() {
+            return;
+        }
+        let meeting = data.meeting.clone();
+        let cli = self.state.read(cx).cli().clone();
+        let root = self.state.read(cx).library().root().to_owned();
+        let mut args =
+            crate::views::settings::args(["meeting", "review-passages", self.meeting_id.as_str()]);
+        if let Some(expected) = expected {
+            if !self.passages.current(expected) {
+                return;
+            }
+            args.extend([
+                "--check-audio".into(),
+                "--expect".into(),
+                expected.revision.clone().into(),
+            ]);
+        }
+        self.stop_passage_audio(cx);
+        self.passages.root = root.clone();
+        self.passages.requested_audio = expected.is_some();
+        self.passages.failure = None;
+        self.passages.report = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.passages.pending = Some(Pending(cancel.clone()));
+        let flag = cancel.clone();
+        let failed = if expected.is_some() {
+            Key::MeetingPassagesCheckFailed
+        } else {
+            Key::MeetingPassagesFailed
+        };
+        let request = cx.background_spawn(async move {
+            let json = cli
+                .run_blocking_cancellable(&args, ChildKind::Command, flag)
+                .map_err(|e| match e.code.as_str() {
+                    "recording_changed" => Key::MeetingPassagesRecordingChanged,
+                    "passage_review_changed" => Key::MeetingPassagesChanged,
+                    _ => failed,
+                })?;
+            let report: PassageReport = serde_json::from_value(json).map_err(|_| failed)?;
+            (report.library_key == broscribe_core::ledger::library_key(&root)
+                && report.matches(&meeting))
+            .then_some(report)
+            .ok_or(Key::MeetingPassagesChanged)
+        });
+        cx.spawn(async move |this, cx| {
+            let report = request.await;
+            let _ = this.update(cx, |this, cx| {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                this.passages.pending = None;
+                if this.state.read(cx).library().root() == this.passages.root {
+                    match report {
+                        Ok(r) => {
+                            // Reading the saved metadata alone cannot clear a known mismatch.
+                            if r.speech_checked {
+                                this.passages.audio_changed = false;
+                            }
+                            this.passages.report = Some(Arc::new(r));
+                        }
+                        Err(error) => {
+                            if error == Key::MeetingPassagesRecordingChanged {
+                                this.passages.audio_changed = true;
+                                this.stop_owned_playback(cx);
+                            }
+                            this.passages.failure = Some(error);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn passages_body(&self, cx: &Context<Self>) -> Div {
+        let body = kit::stack()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .gap(kit::SPACE_3);
+        let status = |id: &'static str, kind, key| kit::status_line(id, kind, i18n::t(key, cx), cx);
+        if self.passages.pending.is_some() {
+            return body.child(status(
+                "passages-pending",
+                StatusKind::Pending,
+                Key::CommonLoading,
+            ));
+        }
+        let (Some(data), Some(report)) = (&self.data, &self.passages.report) else {
+            let error = self.passages.failure.unwrap_or(Key::MeetingPassagesFailed);
+            let retry = match error {
+                Key::MeetingPassagesChanged => Key::MeetingPassagesReload,
+                _ if self.passages.requested_audio => Key::MeetingPassagesSaved,
+                _ => Key::CommonTryAgain,
+            };
+            return body
+                .child(status("passages-failed", StatusKind::Failed, error))
+                .child(button(
+                    "passages-retry",
+                    i18n::t(retry, cx),
+                    true,
+                    cx,
+                    move |this, window, cx| {
+                        if error == Key::MeetingPassagesChanged {
+                            this.clear_passages(window, cx);
+                            this.reload(window, cx);
+                        } else {
+                            this.load_passages(None, cx);
+                        }
+                    },
+                ));
+        };
+        let available =
+            report.audio_available && matches!(data.audio, AudioSource::Available { .. });
+        let mut body = body.child(
+            text_line(
+                "passages-help",
+                Role::Note,
+                i18n::t(Key::MeetingPassagesHelp, cx),
+            )
+            .w_full(),
+        );
+        let speech = if report.speech_checked {
+            let tracks = report
+                .checked_tracks
+                .iter()
+                .map(|id| track(&data.meeting, id, cx))
+                .collect::<Vec<_>>()
+                .join(", ");
+            i18n::fmt(
+                Key::MeetingPassagesCheckedTracks,
+                &[("tracks", &tracks)],
+                cx,
+            )
+        } else {
+            i18n::t(Key::MeetingPassagesUnchecked, cx).to_owned()
+        };
+        body = body.child(text_line("passages-coverage", Role::Note, speech).w_full());
+        for (ix, (id, why)) in report.unchecked_tracks.iter().enumerate() {
+            let reason = match why {
+                UncheckedReason::PossibleEcho => Key::MeetingPassagesEcho,
+                UncheckedReason::IncompleteAudio => Key::MeetingPassagesIncomplete,
+                UncheckedReason::MeetingNotReady => Key::MeetingPassagesNotReady,
+                _ => continue,
+            };
+            let label = format!("{} · {}", track(&data.meeting, id, cx), i18n::t(reason, cx));
+            body = body.child(text_line(("passages-skipped", ix), Role::Note, label).w_full());
+        }
+        if self.passages.audio_changed {
+            body = body.child(status(
+                "passages-replaced",
+                StatusKind::Failed,
+                Key::MeetingPassagesRecordingChanged,
+            ));
+        }
+        if !available {
+            body = body.child(status(
+                "passages-no-audio",
+                StatusKind::Info,
+                Key::ReviewNoAudio,
+            ));
+        } else if matches!(
+            data.meeting.processing.status,
+            ProcessingStatus::Done | ProcessingStatus::Analyzed
+        ) && !report.speech_checked
+        {
+            if data
+                .meeting
+                .models
+                .vad
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+            {
+                body = body.child(status(
+                    "passages-no-detector",
+                    StatusKind::Info,
+                    Key::MeetingPassagesNoDetector,
+                ));
+            } else if self.passages.requested_audio && report.unchecked_tracks.is_empty() {
+                body = body.child(status(
+                    "passages-no-tracks",
+                    StatusKind::Info,
+                    Key::MeetingPassagesCheckFailed,
+                ));
+            } else if !self.passages.requested_audio {
+                let shown = report.clone();
+                body = body.child(
+                    button(
+                        "passages-check-audio",
+                        i18n::t(Key::MeetingPassagesCheckAudio, cx),
+                        true,
+                        cx,
+                        move |this, _, cx| this.load_passages(Some(&shown), cx),
+                    )
+                    .small(),
+                );
+            }
+        }
+        if report.passages.is_empty() {
+            return body.child(status(
+                "passages-empty",
+                StatusKind::Info,
+                Key::MeetingPassagesEmpty,
+            ));
+        }
+        for (ix, (id, counts)) in report.counts.iter().enumerate() {
+            let counts = counts
+                .iter()
+                .map(|(r, n)| format!("{} ×{n}", i18n::t(reason(*r), cx)))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            body = body.child(
+                text_line(
+                    ("passages-counts", ix),
+                    Role::Label,
+                    format!("{} · {counts}", track(&data.meeting, id, cx)),
+                )
+                .text_role(TextRole::Caption)
+                .text_color(cx.theme().muted_foreground)
+                .w_full(),
+            );
+        }
+        body.children(
+            (0..report.passages.len().min(5))
+                .map(|ix| self.passage_card(ix, data, report, available, cx)),
+        )
+    }
+
+    fn passage_card(
+        &self,
+        ix: usize,
+        data: &MeetingData,
+        report: &Arc<PassageReport>,
+        available: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let p = &report.passages[ix];
+        let label = if p.source == PassageSource::DevicePause {
+            Key::MeetingPassagesPause
+        } else {
+            reason(p.reason)
+        };
+        let mut time = format_clock(p.start);
+        if format_clock(p.end) != time {
+            time.push_str(&format!("–{}", format_clock(p.end)));
+        }
+        let title = format!(
+            "{time} · {} · {}",
+            track(&data.meeting, &p.track, cx),
+            i18n::t(label, cx)
+        );
+        let key = format!("passage-{ix}");
+        let playing = self.samples.is_playing(&key) || self.samples.is_pending(&key);
+        let listen = if playing {
+            Key::ReviewStop
+        } else {
+            Key::MeetingPassagesPlay
+        };
+        let control = |action: Action, label: Key| {
+            let shown = report.clone();
+            let text = i18n::t(label, cx);
+            button(
+                SharedString::from(format!("{}-{ix}", action.id())),
+                text,
+                true,
+                cx,
+                move |this, window, cx| {
+                    if this.passages.current(&shown) {
+                        this.passage_action(action, ix, &shown.passages[ix], window, cx);
+                    }
+                },
+            )
+            .small()
+            .accessibility_label(format!("{text} · {title}"))
+        };
+        let assessment = |value, label| {
+            let selected = self
+                .passages
+                .checked
+                .iter()
+                .any(|(item, choice)| item == p && *choice == value);
+            control(Action::Mark(value), label)
+                .ghost()
+                .selected(selected)
+                .when(selected, |b| b.icon(IconName::Check))
+        };
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .w_full()
+            .gap(kit::SPACE_2)
+            .when(
+                available
+                    && !self.passages.audio_changed
+                    && (p.start - 2.).max(0.) < (p.end + 2.).min(self.duration()),
+                |a| a.child(control(Action::Play, listen)),
+            )
+            .when(!data.lines.is_empty(), |a| {
+                a.child(control(Action::Show, Key::MeetingVoiceShowTranscript).ghost())
+            })
+            .child(assessment(Assessment::Correct, Key::MeetingPassagesCorrect))
+            .child(assessment(
+                Assessment::NeedsEdit,
+                Key::MeetingPassagesNeedsEdit,
+            ));
+        let nearby = context(data, p);
+        kit::stack()
+            .w_full()
+            .min_w_0()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .pt(kit::SPACE_3)
+            .child(
+                text_line(("passage-heading", ix), Role::Label, title)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w_full(),
+            )
+            .when(!nearby.is_empty(), |card| {
+                card.child(text_line(("passage-nearby", ix), Role::Label, nearby).w_full())
+            })
+            .child(actions)
+            .children(playback_status_line(
+                ("passage-status", ix),
+                &key,
+                &self.samples,
+                cx,
+            ))
+    }
+
+    fn passage_action(
+        &mut self,
+        action: Action,
+        ix: usize,
+        p: &Passage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            Action::Play => self.toggle_line_preview(
+                format!("passage-{ix}"),
+                (p.start - 2.).max(0.),
+                (p.end + 2.).min(self.duration()),
+                cx,
+            ),
+            Action::Show => {
+                if let Some(dialog) = self.passages.dialog {
+                    window.close_dialog_by_id(dialog, cx);
+                    self.finish_passages(cx);
+                    // A detector can point at an empty segment, which the
+                    // transcript omits. In that case jump to its time.
+                    let visible = p.segment_ids.iter().copied().find(|id| {
+                        self.data.as_ref().is_some_and(|data| {
+                            data.lines.iter().any(|line| line.segment_ids.contains(id))
+                        })
+                    });
+                    if let Some(segment) = visible {
+                        self.set_tab(MeetingTab::Transcript, cx);
+                        self.reveal_transcript_segment(segment, true, window, cx);
+                    } else {
+                        self.scrub = None;
+                        self.transcript_cursor = None;
+                        self.playback.finished = false;
+                        if !self.passages.audio_changed {
+                            self.seek(p.start, window, cx);
+                        }
+                        self.open_transcript_time(p.start, None, window, cx);
+                    }
+                }
+            }
+            Action::Mark(value) => {
+                let previous = self
+                    .passages
+                    .checked
+                    .iter()
+                    .position(|(item, _)| item == p)
+                    .map(|i| self.passages.checked.remove(i).1);
+                if previous != Some(value) {
+                    self.passages.checked.push((p.clone(), value));
+                }
+                cx.notify();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Assessment {
+    Correct,
+    NeedsEdit,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Play,
+    Show,
+    Mark(Assessment),
+}
+
+impl Action {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Play => "passage-play",
+            Self::Show => "passage-show",
+            Self::Mark(Assessment::Correct) => "passage-correct",
+            Self::Mark(Assessment::NeedsEdit) => "passage-edit",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{
+        click_meeting_control, open_edited_rooted, press_key, reference_audio, reply,
+    };
+    use super::*;
+    use crate::ui::a11y_tree::draw_and_read;
+
+    #[gpui::test]
+    fn review_listens_with_context_and_only_checks_audio_on_request(cx: &mut gpui::TestAppContext) {
+        let audio = tempfile::tempdir().unwrap();
+        let path = audio.path().join("test.m4a");
+        std::fs::write(&path, b"synthetic").unwrap();
+        let (view, visual, app, lib, _, dir) = open_edited_rooted(cx, |m, s| {
+            m.models.vad = Some("test-vad".into());
+            reference_audio(&path, m, s);
+        });
+        app.update(visual, |app, _| {
+            app.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
+                60.,
+            )))
+        });
+        let m = view.read_with(visual, |v, _| v.data().unwrap().meeting.clone());
+        let mut report = PassageReport::new(lib.root(), &m, true).unwrap();
+        let segment = &m.segments[1];
+        view.update_in(visual, |v, window, cx| v.play_at(10., true, window, cx));
+        visual.run_until_parked();
+        view.read_with(visual, |v, _| {
+            assert!(v.playback.loaded && !v.playback.playing)
+        });
+        report.passages.push(Passage {
+            track: segment.track.clone(),
+            start: m.duration_s,
+            end: m.duration_s,
+            segment_ids: vec![],
+            reason: PassageReason::Unavailable,
+            source: PassageSource::MissingChunk,
+        });
+        reply(dir.path(), json!(report));
+        click_meeting_control(visual, "review-passages");
+        assert!(kit::tab_to(visual, "Play with context"));
+        assert!(kit::tab_to(visual, "Show in transcript"));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        view.read_with(visual, |v, _| {
+            assert_eq!(v.playback.position_s, m.duration_s);
+            assert!(!v.playback.playing && v.transcript_cursor.is_none());
+        });
+        report.passages[0] = Passage {
+            track: segment.track.clone(),
+            start: segment.start,
+            end: segment.end,
+            segment_ids: vec![99, segment.id],
+            reason: PassageReason::Overlap,
+            source: PassageSource::SavedOverlap,
+        };
+        reply(dir.path(), json!(report));
+        click_meeting_control(visual, "review-passages");
+        let args = || std::fs::read_to_string(dir.path().join("args.log")).unwrap();
+        assert!(args().contains("meeting review-passages"));
+        assert!(!args().contains("--check-audio"));
+        click_meeting_control(visual, "passage-correct-0");
+        click_meeting_control(visual, "passage-edit-0");
+        view.read_with(visual, |v, _| {
+            assert_eq!(
+                v.passages.checked,
+                [(report.passages[0].clone(), Assessment::NeedsEdit)]
+            )
+        });
+        click_meeting_control(visual, "passage-play-0");
+        assert_eq!(
+            app.update(visual, |app, _| app.player_mut().unwrap().poll()),
+            PlayerState::Playing {
+                position_s: segment.start - 2.
+            }
+        );
+        reply(
+            dir.path(),
+            json!({"error":{"code":"recording_changed","message":"Replaced"}}),
+        );
+        click_meeting_control(visual, "passages-check-audio");
+        reply(dir.path(), json!(report));
+        click_meeting_control(visual, "passages-retry");
+        let tree = visual.update(draw_and_read);
+        assert!(tree.all("passage-play-0").is_empty());
+        assert!(!tree.all("passages-replaced").is_empty());
+        report.speech_checked = true;
+        report.checked_tracks.push(segment.track.clone());
+        reply(dir.path(), json!(report));
+        click_meeting_control(visual, "passages-check-audio");
+        assert!(args().contains(&format!("--check-audio --expect {}", report.revision)));
+        let tree = visual.update(draw_and_read);
+        assert!(
+            tree.read(tree.find("passages-coverage"))
+                .1
+                .contains("Audio")
+        );
+        kit::resize(visual, 880., 560.);
+        kit::assert_tab_region_at_both_sizes(
+            visual,
+            "Passages to review",
+            "passages-body",
+            &[
+                "Play with context",
+                "Correct",
+                "Needs an edit",
+                "Show in transcript",
+            ],
+        );
+        assert!(kit::tab_to(visual, "Show in transcript"));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        view.read_with(visual, |v, _| {
+            assert!(v.samples.active().is_none());
+            assert!(v.passages.dialog.is_none());
+            assert_eq!(v.transcript_cursor, Some(1));
+            assert_eq!(v.data().unwrap().meeting, m);
+        });
+    }
+
+    #[gpui::test]
+    fn unavailable_audio_and_stale_or_cancelled_reviews(cx: &mut gpui::TestAppContext) {
+        let (view, visual, _, lib, _, dir) = open_edited_rooted(cx, |m, _| {
+            m.segments[0].text = format!("{}line 1", "Earlier words ".repeat(20));
+            m.segments[1].speaker = m.segments[0].speaker;
+        });
+        let mut m = view.read_with(visual, |v, _| v.data().unwrap().meeting.as_ref().clone());
+        let mut saved = PassageReport::new(lib.root(), &m, false).unwrap();
+        saved.passages.push(Passage {
+            track: m.segments[0].track.clone(),
+            start: 8.,
+            end: 8.,
+            segment_ids: vec![],
+            reason: PassageReason::Unavailable,
+            source: PassageSource::MissingChunk,
+        });
+        reply(dir.path(), json!(saved));
+        click_meeting_control(visual, "review-passages");
+        let tree = visual.update(draw_and_read);
+        assert!(!tree.all("passages-no-audio").is_empty());
+        assert!(tree.all("passages-check-audio").is_empty());
+        assert!(tree.all("passage-play-0").is_empty());
+        let nearby = tree.read(tree.find("passage-nearby-0")).1;
+        assert!(nearby.contains("line 1") && nearby.contains("line 2") && nearby.contains('…'));
+        press_key(visual, "escape");
+        visual.run_until_parked();
+        view.read_with(visual, |v, _| assert!(v.passages.dialog.is_none()));
+        m.segments[0].text = "Changed".into();
+        reply(
+            dir.path(),
+            json!(PassageReport::new(lib.root(), &m, true).unwrap()),
+        );
+        click_meeting_control(visual, "review-passages");
+        assert!(
+            !visual
+                .update(draw_and_read)
+                .all("passages-failed")
+                .is_empty()
+        );
+        click_meeting_control(visual, "passages-retry");
+        view.read_with(visual, |v, _| assert!(v.passages.dialog.is_none()));
+        reply(dir.path(), json!(saved));
+        click_meeting_control(visual, "review-passages");
+        view.update_in(visual, |v, window, cx| {
+            v.load_passages(None, cx);
+            let cancel = v.passages.pending.as_ref().unwrap().0.clone();
+            v.clear_passages(window, cx);
+            assert!(cancel.load(Ordering::Acquire));
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |v, _| assert!(v.passages.report.is_none()));
+    }
+}

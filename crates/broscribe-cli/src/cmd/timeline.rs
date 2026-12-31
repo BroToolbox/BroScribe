@@ -585,6 +585,108 @@ pub(super) fn bookmark(
     )
 }
 
+pub(super) fn review_passages(
+    ctx: &mut Ctx<'_>,
+    meeting: &str,
+    check_audio: bool,
+    expect: Option<&str>,
+) -> Result<()> {
+    use broscribe_core::passages::{PassageReason, PassageReport, UncheckedReason};
+    use broscribe_core::schema::ProcessingStatus;
+    use broscribe_pipeline::passages;
+
+    let lib = ctx.library_existing(&ctx.config()?)?;
+    let id = super::meeting_id(meeting)?;
+    let saved = lib.load_meeting(&id)?;
+    let report = PassageReport::new(lib.root(), &saved, ops::recording_available(&lib, &saved))?;
+    let stale = || Error::Service {
+        code: "passage_review_changed",
+        message: "The meeting or library changed. Open the listening suggestions again.".into(),
+    };
+    if expect.is_some_and(|r| r != report.revision) {
+        return Err(stale());
+    }
+
+    let mut speech = None;
+    if check_audio
+        && report.audio_available
+        && matches!(
+            saved.processing.status,
+            ProcessingStatus::Done | ProcessingStatus::Analyzed
+        )
+        && let Some(model) = saved
+            .models
+            .vad
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+    {
+        ctx.check_request_cancelled()?;
+        // Never substitute the current profile's detector for the one
+        // recorded by the original analysis, or download a missing model.
+        let mut vad = ctx.deps.models.load_vad(model)?;
+        speech = Some(
+            passages::check_audio(&lib, &ctx.deps.decoder, &saved, vad.as_mut()).map_err(|e| {
+                if ops::is_recording_changed(&e) {
+                    recording_changed_error()
+                } else {
+                    e
+                }
+            })?,
+        );
+    }
+    let report = passages::review_passages(report, &saved, speech.as_ref());
+    ctx.check_request_cancelled()?;
+    if check_audio {
+        let current = ctx.library_existing(&ctx.config()?)?;
+        if current.root() != lib.root()
+            || !report.matches(&current.load_meeting(&id)?)
+            || report.audio_available != ops::recording_available(&current, &saved)
+        {
+            return Err(stale());
+        }
+    }
+    ctx.emit(json!(report), |out| {
+        writeln!(out, "Meeting {id} · revision {}", report.revision)?;
+        if !report.audio_available {
+            writeln!(out, "Audio unavailable.")?;
+        }
+        if report.speech_checked {
+            writeln!(
+                out,
+                "Speech checked on {}",
+                report.checked_tracks.join(", ")
+            )?;
+        } else {
+            writeln!(out, "Speech without text was not evaluated.")?;
+        }
+        for (track, reason) in &report.unchecked_tracks {
+            let detail = match reason {
+                UncheckedReason::NotRequested => continue,
+                UncheckedReason::AudioUnavailable => "audio unavailable",
+                UncheckedReason::MeetingNotReady => "meeting not ready",
+                UncheckedReason::UnknownDetector => "original detector unknown",
+                UncheckedReason::PossibleEcho => "possible system audio echo",
+                UncheckedReason::IncompleteAudio => "incomplete audio",
+            };
+            writeln!(out, "{track} unchecked ({detail})")?;
+        }
+        for p in &report.passages {
+            let reason = match p.reason {
+                PassageReason::PossibleOmission => "Possible speech without text",
+                PassageReason::Overlap => "Overlapping voices",
+                PassageReason::ShortReply => "Short reply after a speaker change",
+                PassageReason::Unavailable => "Recording interrupted",
+            };
+            write!(out, "{} {:.3}s", p.track, p.start)?;
+            if p.end > p.start {
+                write!(out, "–{:.3}s", p.end)?;
+            }
+            writeln!(out, "  {reason}")?;
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn timeline(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let id = super::meeting_id(meeting)?;
