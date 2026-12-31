@@ -146,36 +146,38 @@ fn reidentified_source(source: schema::AutoNameSource) -> bool {
     matches!(source, Voice | Captions | UiActivity)
 }
 
-// Unconfirm, rejection or grouping can leave a voice pending caption replay.
-// A recheck can promote the same person, or accept an uncontested caption
-// after the user rejects the disputed voice. Still compare all user decisions.
-fn promoted_replacement(meeting: &Meeting, expected: &Speaker, restoring: &Speaker) -> bool {
-    use schema::AutoNameSource::{Captions, Voice};
+// A recheck can replace the match left by unconfirm, rejection or
+// grouping. Compare all user decisions even when the readers disagree.
+fn replayed_replacement(meeting: &Meeting, expected: &Speaker, restoring: &Speaker) -> bool {
+    use schema::AutoNameSource::{Captions, UiActivity, Voice};
     let Some(current) = meeting.speaker(expected.id) else {
         return false;
     };
-    if current.assignment != Assignment::Auto || expected.live_suggestion_lines.is_some() {
+    if expected.live_suggestion_lines.is_some() || current.live_suggestion_lines.is_some() {
         return false;
     }
     let suggested =
         expected.assignment == Assignment::Suggested && expected.auto_source == Some(Voice);
-    if current.auto_source == Some(Captions)
+    let reader_result = match current.assignment {
+        Assignment::Auto => matches!(current.auto_source, Some(Captions | UiActivity)),
+        Assignment::Suggested => current.auto_source == Some(UiActivity),
+        Assignment::None => current.has_caption_dispute(),
+        Assignment::Confirmed => false,
+    };
+    if reader_result
         && (expected.assignment == Assignment::None || (suggested && !expected.has_caption_hold()))
     {
-        // The rejected voice may have been confirmed before the user
-        // withdrew it. Caption replay can then supply the only name.
-        let rejected = if restoring.assignment == Assignment::Confirmed {
-            restoring.named_person()
-        } else if restoring.has_caption_hold() {
-            restoring.caption_voice()
-        } else {
-            None
-        };
+        // A reader can supply a name, suggest one or leave the speaker
+        // unnamed after the user withdrew a previous identification.
+        let rejected = restoring
+            .named_person()
+            .or_else(|| restoring.suggestion.as_ref().map(|s| &s.person_id));
         if rejected.is_some_and(|id| effective_rejections(meeting, expected.id).contains(id)) {
             return true;
         }
     }
-    suggested
+    current.assignment == Assignment::Auto
+        && suggested
         && (current.auto_source == Some(Captions)
             || (!expected.has_caption_dispute() && current.auto_source == Some(Voice)))
         && expected
@@ -211,6 +213,7 @@ fn speaker_matches_allowing_reidentify(
     // Reidentification can score a restored voice without suggesting a name.
     cur_id.score = exp_id.score;
     if cur_id.assignment == Assignment::None {
+        cur_id.caption_review = exp_id.caption_review;
         return cur_id == exp_id;
     }
     let is_bg_reidentify = (cur_id.assignment == Assignment::Auto
@@ -992,26 +995,27 @@ impl MeetingChange {
         }
         for change in &self.speakers {
             let (expected, desired) = change.sides(redo);
-            let promoted = promoted_replacement(meeting, expected, desired);
+            let replayed = replayed_replacement(meeting, expected, desired);
             let prior = self
                 .group_rejections
                 .sides(redo)
                 .0
                 .get(&expected.id)
                 .unwrap_or(&expected.rejected_person_ids);
-            // A saved caption can repeat the name just rejected, clearing
-            // the pending voice. Accept only that derived rejection, with
-            // no new line evidence. Compare all explicit decisions below.
-            let rejected_caption = (expected.assignment == Assignment::None
+            // Replay can repeat the rejected name or replace its warning
+            // with a new match. Only a rejection without line evidence can
+            // come and go here. Compare all explicit decisions below.
+            let replayed_rejection = (expected.assignment == Assignment::None
                 || (expected.assignment == Assignment::Suggested
                     && expected.auto_source == Some(schema::AutoNameSource::Voice)
                     && expected.live_suggestion_lines.is_none()))
-                && expected.identity_conflict.is_none()
                 && meeting.speaker(expected.id).is_some_and(|s| {
-                    s.assignment == Assignment::None
-                        && s.identity_conflict
-                            .as_ref()
-                            .is_some_and(|c| c.rejected && c.lines.is_empty())
+                    let conflict = match (&expected.identity_conflict, &s.identity_conflict) {
+                        (None, Some(c)) if s.assignment == Assignment::None => c,
+                        (Some(c), None) if replayed => c,
+                        _ => return false,
+                    };
+                    conflict.rejected && conflict.lines.is_empty()
                 })
                 && effective_rejections(meeting, expected.id) == *prior
                 && derived_match_conflict(meeting, expected, prior);
@@ -1040,7 +1044,7 @@ impl MeetingChange {
             let expected = preserve_explicit_edit(expected.clone());
             let desired = preserve_explicit_edit(desired.clone());
             let restoring_live = super::live_speaker::live_name(&desired);
-            if rejected_caption
+            if replayed_rejection
                 || (identity.identity_conflict != expected.identity_conflict
                     && checked_speech.is_some_and(|m| derived_match_conflict(m, &expected, prior)))
             {
@@ -1048,12 +1052,13 @@ impl MeetingChange {
                     .identity_conflict
                     .clone_from(&expected.identity_conflict);
             }
-            // Learning another turn can rescore an unnamed speaker between
-            // Undo and Redo without changing an attribution or suggestion.
+            // A recheck can rescore an unnamed speaker or find disagreeing
+            // readers. Neither changes an attribution or a user decision.
             if identity.assignment == Assignment::None && expected.assignment == Assignment::None {
                 identity.score = expected.score;
+                identity.caption_review = expected.caption_review;
             }
-            if promoted || rejected_caption {
+            if replayed || replayed_rejection {
                 identity.assignment = expected.assignment;
                 identity.auto_source = expected.auto_source;
                 identity.caption_review = expected.caption_review;
@@ -2992,7 +2997,7 @@ impl ReviewEdit {
                     .iter()
                     .filter_map(|s| {
                         let (expected, desired) = s.sides(redo);
-                        promoted_replacement(meeting, expected, desired).then_some(expected.id)
+                        replayed_replacement(meeting, expected, desired).then_some(expected.id)
                     })
                     .collect::<BTreeSet<_>>();
                 if can_reidentify

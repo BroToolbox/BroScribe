@@ -124,28 +124,24 @@ pub(crate) fn plan_saved_captions(
             grouped: None,
         });
     };
+    // Rebuild reader-only disputes from verified evidence, even if a
+    // missing voice vector skipped resolution. Group members stay frozen.
+    for speaker in &mut meeting.speakers {
+        if speaker.assignment == broscribe_core::schema::Assignment::None
+            && speaker.has_caption_dispute()
+            && !meeting
+                .speaker_groups
+                .iter()
+                .any(|g| g.members.contains(&speaker.id))
+        {
+            speaker.caption_review = None;
+        }
+    }
     let raw = drop_forgotten(lib, people, meeting, &saved.roster, &saved.raw)?;
     let folded = drop_forgotten(lib, people, meeting, &saved.roster, &saved.folded)?;
     let mut grouped = None;
     let roster = &saved.roster;
-    if !raw.is_empty() || !folded.is_empty() {
-        crate::record::plan_caption_names(
-            lib, people, meeting, None, roster, &raw, embeddings, writes,
-        )?;
-        if !folded.is_empty() {
-            crate::record::plan_caption_names(
-                lib,
-                people,
-                meeting,
-                saved.view.as_ref().map(|view| (view, provisional)),
-                roster,
-                &folded,
-                embeddings,
-                writes,
-            )?;
-        }
-    }
-    if activity_mode != UiSpeakerNaming::Off {
+    let raw_act = if activity_mode != UiSpeakerNaming::Off {
         let setup = meeting_setup(meeting);
         let self_names = crate::record::self_names_for(people, roster);
         let raw_act = crate::record::reader_activity_evidence_bytes(
@@ -155,7 +151,30 @@ pub(crate) fn plan_saved_captions(
             &self_names,
             &[],
         )?;
-        let raw_act = drop_forgotten_activity(lib, people, meeting, roster, &raw_act)?;
+        drop_forgotten_activity(lib, people, meeting, roster, &raw_act)?
+    } else {
+        Vec::new()
+    };
+    if !raw.is_empty() || !folded.is_empty() {
+        let speaking = crate::record::speaking_votes(activity_mode, &raw_act);
+        crate::record::plan_caption_names(
+            lib, people, meeting, None, roster, &raw, &speaking, embeddings, writes,
+        )?;
+        if !folded.is_empty() {
+            crate::record::plan_caption_names(
+                lib,
+                people,
+                meeting,
+                saved.view.as_ref().map(|view| (view, provisional)),
+                roster,
+                &folded,
+                &speaking,
+                embeddings,
+                writes,
+            )?;
+        }
+    }
+    if activity_mode != UiSpeakerNaming::Off {
         if !raw_act.is_empty() {
             crate::record::plan_activity_names(
                 lib,
@@ -823,6 +842,298 @@ pub(crate) mod tests {
             .and_then(|s| s.speaker)
             .unwrap();
         meeting.speaker(speaker).unwrap().clone()
+    }
+
+    fn visual_meeting(fx: &Fixture, caption: Option<&str>) -> Meeting {
+        use broscribe_readers::{ActivitySignal, ReaderEvent, SpeakerActivityEvent};
+
+        let wav = fx.wav(
+            "visual.wav",
+            &[
+                (Some(1), 4.),
+                (None, 1.),
+                (Some(1), 4.),
+                (None, 1.),
+                (Some(1), 4.),
+                (None, 1.),
+            ],
+        );
+        let id = import_file(
+            &fx.env(),
+            &mut caption_models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let m = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(m.speakers.len(), 1);
+        let cue = ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+            participant_key: "sam example".into(),
+            display_name: "Sam Example".into(),
+            is_self: false,
+            signal: ActivitySignal::Speaking,
+            methods: Default::default(),
+            start_s: 0.,
+            end_s: 15.,
+        });
+        let events = format!(
+            "{}{}\n",
+            caption
+                .map(|name| saved_caption(name, 5.5))
+                .unwrap_or_default(),
+            serde_json::to_string(&cue).unwrap()
+        );
+        write_saved_captions(fx, &m.id, events);
+        m
+    }
+
+    #[test]
+    fn conflicting_visual_votes_leave_no_profile_or_link_on_replay() {
+        let fx = Fixture::new();
+        let m = visual_meeting(&fx, Some("Niko Example"));
+        for _ in 0..2 {
+            crate::reresolve::re_resolve(&fx.lib, "fake", None).unwrap();
+            let checked = fx.lib.load_meeting(&m.id).unwrap();
+            assert_eq!(checked.speakers[0].assignment, Assignment::None);
+            assert!(checked.speakers[0].has_caption_dispute());
+            assert!(checked.participants.is_empty());
+            assert!(fx.lib.list_people().unwrap().is_empty());
+            assert_eq!(checked.segments, m.segments);
+        }
+    }
+
+    #[test]
+    fn visual_votes_ignore_ui_suffixes_but_not_distinct_profiles() {
+        use broscribe_core::schema::AutoNameSource::{Captions, UiActivity};
+        let tile = "Sam Example";
+        let host = "Sam Example (Host)";
+        let unverified = "Sam Example Unverified";
+        for (caption, known, source) in [
+            ("Sam Example (she/her)", vec![], Some(Captions)),
+            (host, vec![tile], Some(Captions)),
+            (unverified, vec![unverified], Some(Captions)),
+            (host, vec![tile, host], None),
+            (host, vec!["Other Example"], Some(UiActivity)),
+        ] {
+            let fx = Fixture::new();
+            let m = visual_meeting(&fx, Some(caption));
+            for name in &known {
+                let mut person = Person::new(fx.lib.new_person_id(), *name);
+                if source == Some(UiActivity) {
+                    person.emails.push("sam.example@example.invalid".into());
+                }
+                fx.lib.write(|tx| tx.save_person(&person)).unwrap();
+            }
+            crate::reresolve::re_resolve(&fx.lib, "fake", None).unwrap();
+            let checked = second_voice(&fx, &m.id);
+            let people = fx.lib.list_people().unwrap();
+            assert_eq!(people.len(), known.len().max(1), "{caption}");
+            assert_eq!(checked.auto_source, source, "{caption}");
+            if source.is_none() {
+                assert!(checked.has_caption_dispute());
+                assert!(checked.named_person().is_none());
+            } else {
+                assert_eq!(checked.named_person(), Some(&people[0].id), "{caption}");
+            }
+        }
+    }
+
+    #[test]
+    fn visual_votes_follow_activity_mode_and_recheck_prior_names() {
+        use broscribe_core::schema::AutoNameSource;
+        let fx = Fixture::new();
+        let m = visual_meeting(&fx, Some("Niko Example"));
+        let resolve = |mode| {
+            crate::reresolve::re_resolve_with_live(
+                &fx.lib,
+                "fake",
+                None,
+                &Default::default(),
+                mode,
+            )
+            .unwrap();
+            second_voice(&fx, &m.id)
+        };
+        let named = resolve(UiSpeakerNaming::Off);
+        assert_eq!(named.auto_source, Some(AutoNameSource::Captions));
+        let preview = crate::reresolve::plan(&fx.lib, "fake", None).unwrap();
+        assert_eq!(preview[0].changes[0].after.assignment, Assignment::None);
+        assert_eq!(second_voice(&fx, &m.id), named);
+        assert!(resolve(UiSpeakerNaming::Auto).has_caption_dispute());
+        assert_eq!(
+            resolve(UiSpeakerNaming::Suggest).named_person(),
+            named.named_person()
+        );
+        assert_eq!(fx.lib.list_people().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn forgetting_a_caption_releases_conflicting_visual_votes() {
+        use broscribe_core::schema::AutoNameSource;
+        for voice in [true, false] {
+            let fx = fixture_with_auto_naming_and_grouping();
+            let m = visual_meeting(&fx, Some("Niko Example"));
+            let niko = Person::new(fx.lib.new_person_id(), "Niko Example");
+            let sam = Person::new(fx.lib.new_person_id(), "Sam Example");
+            ops::with_index(&fx.lib, |tx, idx| {
+                for p in [&niko, &sam] {
+                    tx.save_person(p)?;
+                    idx.upsert_person(tx, p)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let model = caption_models().embedder.model_id().to_owned();
+            let resolve = || {
+                let thresholds = &fx.config.identity[&fx.config.profile.speaker_embedding];
+                crate::reresolve::re_resolve(
+                    &fx.lib,
+                    if voice { &model } else { "different-model" },
+                    Some(thresholds),
+                )
+                .unwrap();
+                second_voice(&fx, &m.id)
+            };
+            assert!(resolve().has_caption_dispute());
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::forget_person(tx, idx, niko.id.as_str())
+            })
+            .unwrap();
+            if voice {
+                confirm_voice_in_another_meeting(&fx, &sam, 1.);
+            }
+            let checked = resolve();
+            assert_eq!(checked.named_person(), Some(&sam.id));
+            assert_eq!(
+                checked.auto_source,
+                Some(if voice {
+                    AutoNameSource::Voice
+                } else {
+                    AutoNameSource::UiActivity
+                })
+            );
+            assert!(!checked.has_caption_hold());
+        }
+    }
+
+    #[test]
+    fn undo_rejection_after_visual_votes_replace_an_automatic_name() {
+        use broscribe_core::schema::AutoNameSource;
+        let fx = Fixture::new();
+        let model = caption_models().embedder.model_id().to_owned();
+        let mut m = visual_meeting(&fx, None);
+        let prior = Person::new(fx.lib.new_person_id(), "Rae Example");
+        let s = &mut m.speakers[0];
+        let id = s.id;
+        s.assignment = Assignment::Auto;
+        s.person_id = Some(prior.id.clone());
+        s.auto_source = Some(AutoNameSource::Voice);
+        s.score = Some(0.99);
+        let (_, edit) = ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&prior)?;
+            tx.save_meeting(&m)?;
+            ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                ops::reject_suggestion(tx, idx, &m.id, id, None, &model, None)
+            })
+        })
+        .unwrap();
+        crate::reresolve::re_resolve(&fx.lib, &model, None).unwrap();
+        let replacement = second_voice(&fx, &m.id);
+        assert_eq!(replacement.auto_source, Some(AutoNameSource::UiActivity));
+        let mut edit = edit.unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        assert_eq!(second_voice(&fx, &m.id), m.speakers[0]);
+        edit.replay(&fx.lib, true).unwrap();
+        crate::reresolve::re_resolve(&fx.lib, &model, None).unwrap();
+        assert_eq!(second_voice(&fx, &m.id), replacement);
+    }
+
+    #[test]
+    fn undo_unconfirm_after_visual_votes_are_replayed() {
+        use UiSpeakerNaming::{Auto, Suggest};
+        let model = caption_models().embedder.model_id().to_owned();
+        for (caption, mode, weak) in [
+            (None, Auto, false),
+            (Some("Niko Example"), Auto, false),
+            (None, Suggest, false),
+            (Some("Niko Example"), Auto, true),
+        ] {
+            let fx = Fixture::new();
+            let m = visual_meeting(&fx, caption);
+            let speaker = m.speakers[0].id;
+            if weak {
+                confirm_second_voice(&fx);
+            }
+            if mode == Suggest {
+                let sam = Person::new(fx.lib.new_person_id(), "Sam Example");
+                fx.lib.write(|tx| tx.save_person(&sam)).unwrap();
+            }
+            let chosen = Person::new(fx.lib.new_person_id(), "Rae Example");
+            ops::with_index(&fx.lib, |tx, idx| {
+                tx.save_person(&chosen)?;
+                ops::name_speaker(
+                    tx,
+                    idx,
+                    &m.id,
+                    speaker,
+                    chosen.id.as_str(),
+                    Vec::new(),
+                    &model,
+                )
+            })
+            .unwrap();
+            let resolve = || {
+                crate::reresolve::re_resolve_with_live(
+                    &fx.lib,
+                    &model,
+                    None,
+                    &Default::default(),
+                    mode,
+                )
+                .unwrap()
+            };
+            resolve();
+            assert_eq!(second_voice(&fx, &m.id).assignment, Assignment::Confirmed);
+            let (_, mut edit) = ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                    ops::unconfirm_speaker(
+                        tx,
+                        idx,
+                        &m.id,
+                        speaker,
+                        Some(chosen.id.as_str()),
+                        &model,
+                        None,
+                    )
+                })
+            })
+            .unwrap();
+            if weak {
+                let pending = second_voice(&fx, &m.id);
+                assert_eq!(pending.assignment, Assignment::Suggested);
+                assert!(!pending.has_caption_hold());
+            }
+            resolve();
+            let reviewed = second_voice(&fx, &m.id);
+            if caption.is_some() {
+                assert!(reviewed.has_caption_dispute());
+            } else {
+                assert_eq!(
+                    reviewed.auto_source,
+                    Some(broscribe_core::schema::AutoNameSource::UiActivity)
+                );
+            }
+            let edit = edit.as_mut().unwrap();
+            edit.replay(&fx.lib, false)
+                .unwrap_or_else(|e| panic!("mode {mode:?}, caption {caption:?}, weak {weak}: {e}"));
+            let restored = second_voice(&fx, &m.id);
+            assert_eq!(restored.assignment, Assignment::Confirmed);
+            assert_eq!(restored.named_person(), Some(&chosen.id));
+            edit.replay(&fx.lib, true).unwrap();
+            resolve();
+            assert_eq!(second_voice(&fx, &m.id), reviewed);
+        }
     }
 
     #[test]

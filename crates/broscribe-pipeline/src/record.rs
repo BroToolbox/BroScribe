@@ -1633,20 +1633,21 @@ fn publish_pass(
             &roster,
             &caption_names,
         )?;
+        let activity_names = crate::caption_replay::drop_forgotten_activity(
+            tx.library(),
+            &people_now,
+            &meeting,
+            &roster,
+            &activity_names,
+        )?;
         apply_caption_names(
             tx,
             &mut index,
             &mut meeting,
             &roster,
             &caption_names,
+            &speaking_votes(activity_mode, &activity_names),
             &caption_embeddings,
-        )?;
-        let activity_names = crate::caption_replay::drop_forgotten_activity(
-            tx.library(),
-            &tx.library().list_people()?,
-            &meeting,
-            &roster,
-            &activity_names,
         )?;
         apply_activity_names(
             tx,
@@ -2263,6 +2264,14 @@ fn link_reader_participant(
     }
 }
 
+fn reader_name_taken(people: &[schema::Person], name: &str) -> bool {
+    use broscribe_readers::captions::folded_name;
+    let folded = folded_name(name);
+    people.iter().any(|p| {
+        folded_name(&p.name) == folded || p.aliases.iter().any(|a| folded_name(a) == folded)
+    })
+}
+
 /// A name-only person for an unknown name, marked for review. `None` when
 /// someone has that name already: the match was ambiguous, not unknown.
 fn new_reader_person(
@@ -2270,11 +2279,8 @@ fn new_reader_person(
     people: &[schema::Person],
     name: &str,
 ) -> Option<schema::Person> {
-    use broscribe_readers::captions::{folded_name, normalize_name};
-    let folded = folded_name(name);
-    if people.iter().any(|p| {
-        folded_name(&p.name) == folded || p.aliases.iter().any(|a| folded_name(a) == folded)
-    }) {
+    use broscribe_readers::captions::normalize_name;
+    if reader_name_taken(people, name) {
         return None;
     }
     let mut id = lib.new_person_id();
@@ -2338,6 +2344,10 @@ fn hold_for_review(
         conflict.unlinked_caption = Some(person.name.clone());
     }
     speaker.identity_conflict = Some(conflict);
+    clear_reader_choice(speaker);
+}
+
+fn clear_reader_choice(speaker: &mut schema::Speaker) {
     speaker.assignment = Assignment::None;
     speaker.caption_review = None;
     speaker.person_id = None;
@@ -2396,14 +2406,22 @@ fn withdraw_reader_name(meeting: &mut Meeting, id: SpeakerId, source: schema::Au
         && matches!(s.assignment, Assignment::Auto | Assignment::Suggested)
         && s.auto_source == Some(source)
     {
-        s.assignment = Assignment::None;
-        s.caption_review = None;
-        s.auto_source = None;
-        s.person_id = None;
-        s.score = None;
-        s.suggestion = None;
-        s.live_suggestion_lines = None;
+        clear_reader_choice(s);
     }
+}
+
+fn activity_match<'m, 'p>(
+    meeting: &'m Meeting,
+    name: &str,
+    people: &'p [schema::Person],
+    roster: &[broscribe_readers::RosterMember],
+) -> (
+    Candidate<&'m schema::Participant>,
+    Candidate<&'p schema::Person>,
+) {
+    reader_match(meeting, Some(name), "ui_activity", people, || {
+        broscribe_readers::activity::activity_candidate(name, people, roster, &meeting.participants)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2434,10 +2452,7 @@ pub(crate) fn plan_activity_names(
         {
             continue;
         }
-        let (link, matched) =
-            reader_match(meeting, Some(&naming.name), "ui_activity", people, || {
-                activity::activity_candidate(&naming.name, people, roster, &meeting.participants)
-            });
+        let (link, matched) = activity_match(meeting, &naming.name, people, roster);
         let needs_link = matches!(link, Candidate::Unknown);
         if matches!(matched, Candidate::Ambiguous) || matched.unique().is_some_and(|p| p.is_self) {
             if mode == UiSpeakerNaming::Auto
@@ -2533,6 +2548,32 @@ pub(crate) fn plan_activity_names(
     Ok(())
 }
 
+/// A strong indicator is an independent check on a caption only when
+/// the user permits automatic naming. Presence is always suggestion-only.
+pub(crate) type SpeakingVotes<'a> = std::collections::BTreeMap<SpeakerId, &'a str>;
+
+// Activity labels already have role and pronoun suffixes removed. Compare
+// the same spelling without changing the saved caption or its prior links.
+fn same_reader_label(caption: &str, indicator: &str) -> bool {
+    use broscribe_core::names::{clean_ui_speaker_name, folded_name};
+    let clean = clean_ui_speaker_name(caption);
+    folded_name(clean.as_deref().unwrap_or(caption)) == folded_name(indicator)
+}
+
+pub(crate) fn speaking_votes(
+    mode: broscribe_core::config::UiSpeakerNaming,
+    names: &[broscribe_readers::ActivityNaming],
+) -> SpeakingVotes<'_> {
+    if mode != broscribe_core::config::UiSpeakerNaming::Auto {
+        return SpeakingVotes::new();
+    }
+    names
+        .iter()
+        .filter(|n| n.source == broscribe_readers::ActivitySource::SpeakingIndicator)
+        .map(|n| (n.speaker_id, n.name.as_str()))
+        .collect()
+}
+
 /// Apply the individual caption votes from this recording. Replay can
 /// additionally align a provisional group (see `plan_caption_names`).
 fn apply_caption_names(
@@ -2541,6 +2582,7 @@ fn apply_caption_names(
     meeting: &mut Meeting,
     roster: &[broscribe_readers::RosterMember],
     names: &[broscribe_readers::alignment::CaptionNaming],
+    speaking: &SpeakingVotes<'_>,
     embeddings: &broscribe_readers::alignment::RangeEmbeddings,
 ) -> Result<()> {
     if names.is_empty() {
@@ -2555,6 +2597,7 @@ fn apply_caption_names(
         None,
         roster,
         names,
+        speaking,
         embeddings,
         &mut writes,
     )?;
@@ -2633,6 +2676,7 @@ pub(crate) fn plan_caption_names(
     folded: Option<(&Meeting, &[schema::SpeakerGroup])>,
     roster: &[broscribe_readers::RosterMember],
     names: &[broscribe_readers::alignment::CaptionNaming],
+    speaking: &SpeakingVotes<'_>,
     embeddings: &broscribe_readers::alignment::RangeEmbeddings,
     writes: &mut CaptionWrites,
 ) -> Result<()> {
@@ -2688,10 +2732,29 @@ pub(crate) fn plan_caption_names(
         let (person, created) = match matched {
             Candidate::One(person) => (person.clone(), false),
             Candidate::Unknown if !naming.is_self => {
-                let Some(person) = new_reader_person(lib, people, &naming.name) else {
+                // Retry a matching tile spelling before making a duplicate.
+                // Only activity can use its old link or an email local part.
+                if let Some(&name) = speaking.get(&id)
+                    && same_reader_label(&naming.name, name)
+                    && let Candidate::One(person) = activity_match(meeting, name, people, roster).1
+                    && !person.is_self
+                {
+                    let clean = alignment::CaptionNaming {
+                        name: name.into(),
+                        ..naming.clone()
+                    };
+                    if alignment::match_person(&clean, people, roster)
+                        .is_none_or(|p| p.id != person.id)
+                    {
+                        // Let the indicator stand on its own evidence.
+                        continue;
+                    }
+                    (person.clone(), false)
+                } else if let Some(person) = new_reader_person(lib, people, &naming.name) {
+                    (person, true)
+                } else {
                     continue;
-                };
-                (person, true)
+                }
             }
             _ => continue,
         };
@@ -2739,6 +2802,46 @@ pub(crate) fn plan_caption_names(
                 && hold_voice_conflict(lib, meeting, id, &person, people, &user.own)?)
         {
             continue;
+        }
+        // A combined caption cannot settle a member's individual vote.
+        // Leave the separate voices to their own evidence in that case.
+        let disagrees = |speaker_id| {
+            let Some(&name) = speaking.get(&speaker_id) else {
+                return false;
+            };
+            let (_, candidate) = activity_match(meeting, name, people, roster);
+            match candidate {
+                Candidate::Ambiguous => false,
+                Candidate::One(other) => {
+                    !other.is_self
+                        && other.id != person.id
+                        && user
+                            .own
+                            .conflict(meeting, speaker_id, Some(&other.id))
+                            .is_none()
+                }
+                Candidate::Unknown => {
+                    !same_reader_label(&naming.name, name)
+                        && user.own.lines(speaker_id).is_empty()
+                        && !reader_name_taken(people, name)
+                }
+            }
+        };
+        if !naming.is_self && !person.is_self {
+            if let Some(group) = group {
+                if group.speakers().any(disagrees) {
+                    continue;
+                }
+            } else if meeting.speaker(id).is_some_and(|s| {
+                s.caption_voice().is_none()
+                    && s.auto_source != Some(schema::AutoNameSource::Microphone)
+            }) && disagrees(id)
+            {
+                let speaker = meeting.speaker_mut(id).expect("checked above");
+                clear_reader_choice(speaker);
+                speaker.caption_review = Some(schema::CaptionReview::Disputed);
+                continue;
+            }
         }
         let (meeting_id, namespace) = (meeting.id.clone(), meeting.speaker_namespace.clone());
         let speaker = meeting
@@ -3422,6 +3525,7 @@ mod tests {
                     &mut meeting,
                     &[],
                     &[caption_name(speaker_id)],
+                    &Default::default(),
                     &broscribe_readers::alignment::RangeEmbeddings::default(),
                 )
             })
@@ -3441,6 +3545,7 @@ mod tests {
                     &mut meeting,
                     &[],
                     &[caption_name(speaker_id)],
+                    &Default::default(),
                     &broscribe_readers::alignment::RangeEmbeddings::default(),
                 )
             })
@@ -3460,6 +3565,75 @@ mod tests {
             overlap_s: 12.,
             dominance: 1.,
             ranges: vec![[0., 12.]],
+        }
+    }
+
+    #[test]
+    fn record_visual_votes_compare_people_and_preserve_stronger_decisions() {
+        use broscribe_core::config::UiSpeakerNaming::Auto;
+        use broscribe_readers::ActivitySource::{SoleVisiblePresence, SpeakingIndicator};
+        let fx = Fixture::new();
+        let id = SpeakerId::new(1).unwrap();
+        let caption = caption_name(id);
+        let mut alex = Person::new(fx.lib.new_person_id(), &caption.name);
+        alex.aliases.push("Lex Example".into());
+        let sam = Person::new(fx.lib.new_person_id(), "Sam Example");
+        let system = schema::Speaker::new(id, "system");
+        let mut rejected = system.clone();
+        rejected.rejected_person_ids.push(sam.id.clone());
+        let mut voice = system.clone();
+        voice.assignment = Assignment::Auto;
+        voice.person_id = Some(alex.id.clone());
+        voice.auto_source = Some(schema::AutoNameSource::Voice);
+        voice.score = Some(0.99);
+        for (speaker, name, source, disputed) in [
+            (system.clone(), "Sam Example", SpeakingIndicator, true),
+            (system.clone(), "Lex Example", SpeakingIndicator, false),
+            (system, "Sam Example", SoleVisiblePresence, false),
+            (rejected, "Sam Example", SpeakingIndicator, false),
+            (voice, "Sam Example", SpeakingIndicator, false),
+        ] {
+            let mut meeting = Meeting::new(
+                fx.lib.new_meeting_id().unwrap(),
+                Source::Recording,
+                schema::now(),
+            );
+            meeting.speakers.push(speaker);
+            let mut cue = activity_for(&caption);
+            cue.name = name.into();
+            cue.source = source;
+            let activity = [cue];
+            let mut people = vec![alex.clone(), sam.clone()];
+            let mut writes = CaptionWrites::default();
+            plan_caption_names(
+                &fx.lib,
+                &mut people,
+                &mut meeting,
+                None,
+                &[],
+                std::slice::from_ref(&caption),
+                &speaking_votes(Auto, &activity),
+                &Default::default(),
+                &mut writes,
+            )
+            .unwrap();
+            plan_activity_names(
+                &fx.lib,
+                &mut people,
+                &mut meeting,
+                None,
+                &[],
+                &activity,
+                &Default::default(),
+                Auto,
+                &mut writes,
+            )
+            .unwrap();
+            let checked = &meeting.speakers[0];
+            assert_eq!(checked.has_caption_dispute(), disputed);
+            assert_eq!(checked.named_person(), (!disputed).then_some(&alex.id));
+            assert_eq!(meeting.participants.len(), usize::from(!disputed));
+            assert!(writes.created.is_empty());
         }
     }
 
@@ -3517,6 +3691,7 @@ mod tests {
             None,
             &roster,
             &[caption],
+            &Default::default(),
             &Default::default(),
             &mut writes,
         )
@@ -3608,6 +3783,7 @@ mod tests {
                     &[],
                     std::slice::from_ref(&name),
                     &Default::default(),
+                    &Default::default(),
                     &mut writes,
                 )
                 .unwrap();
@@ -3691,6 +3867,7 @@ mod tests {
                             &mut meeting,
                             &[],
                             &[caption_name(speaker_id)],
+                            &Default::default(),
                             &broscribe_readers::alignment::RangeEmbeddings::default(),
                         )
                     })
@@ -3750,6 +3927,7 @@ mod tests {
                         &mut meeting,
                         &[],
                         &[caption_name(speaker_id)],
+                        &Default::default(),
                         &embeddings,
                     )
                 })

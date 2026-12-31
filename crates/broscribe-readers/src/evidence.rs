@@ -63,6 +63,7 @@ pub fn members_allow_activity(
             && g.members.iter().all(|&id| {
                 meeting.speaker(id).is_some_and(|s| {
                     !matches!(s.assignment, Assignment::Auto | Assignment::Confirmed)
+                        && !s.has_caption_hold()
                         && s.identity_conflict.is_none()
                         && !s.rejected_person_ids.contains(person)
                 })
