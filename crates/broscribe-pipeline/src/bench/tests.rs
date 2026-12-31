@@ -2,6 +2,7 @@ use super::metrics::{normalize_words as words, *};
 use super::worker::{WORKER_SCHEMA_VERSION, WorkerOptions, WorkerReport, run_worker};
 use super::*;
 use crate::testutil::Fixture;
+use broscribe_core::config::Config;
 use broscribe_core::schema::{Segment, Source, Speaker, Word};
 use broscribe_core::{PersonId, SpeakerId};
 use broscribe_models::DiarSegment;
@@ -320,14 +321,15 @@ fn candidate_specs_replace_models_by_role() {
     assert_eq!(p.asr, "whisper-large-v3-turbo");
     assert_eq!(p.speaker_embedding, "wespeaker-resnet34-lm");
     assert_eq!(p.diarization, active.diarization);
-    assert!(
-        candidate_profile(
-            "parakeet-tdt-0.6b-v3+whisper-large-v3-turbo",
-            &active,
-            &registry
-        )
-        .is_err()
-    );
+    // A duplicate role can fail before the remaining IDs are validated.
+    let duplicate = candidate_profile(
+        "parakeet-tdt-0.6b-v3+whisper-large-v3-turbo+/private/model",
+        &active,
+        &registry,
+    )
+    .unwrap_err();
+    assert_eq!(duplicate.code(), "invalid_input");
+    assert!(!duplicate.to_string().contains("/private/"));
     assert!(candidate_profile("multilingual-e5-small", &active, &registry).is_err());
     assert!(candidate_profile("no-such-model", &active, &registry).is_err());
 }
@@ -339,6 +341,7 @@ fn candidate_specs_replace_models_by_role() {
 fn audio_set(fx: &Fixture, data: &Path, checked: bool) {
     let wav = fx.wav("talk.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
     let set = BenchSet {
+        vocabulary: vec![],
         schema_version: SET_SCHEMA_VERSION,
         excerpts: vec![Excerpt {
             id: "e1".into(),
@@ -348,6 +351,7 @@ fn audio_set(fx: &Fixture, data: &Path, checked: bool) {
             end: 8.0,
             reference_text: Some("hello world".into()),
             reference_checked: checked,
+            reference_words: None,
             reference_turns: Some(vec![turn(0.0, 4.0, "hint:ana"), turn(4.0, 8.0, "hint:bo")]),
             turns_source: None,
             created_at: None,
@@ -382,6 +386,23 @@ const USAGE: FakeResourceUsage = FakeResourceUsage {
     }),
 };
 
+// Wall-clock samples can lose a bit on JSON input. Use exact binary fractions
+// for these persistence checks, including the factor over the 8 s fixture.
+fn set_fixture_times(report: &mut WorkerReport) {
+    let set = |seconds: &mut f64, value| {
+        assert!(seconds.is_finite() && *seconds >= 0.0);
+        *seconds = value;
+    };
+    set(&mut report.load_s, 0.25);
+    set(&mut report.decode_s, 0.125);
+    for excerpt in &mut report.excerpts {
+        set(&mut excerpt.processing_s, 0.5);
+        if let Some(seconds) = &mut excerpt.evidence.displayed_processing_s {
+            set(seconds, 0.625);
+        }
+    }
+}
+
 #[test]
 fn worker_report_round_trips_as_json() {
     let fx = Fixture::new();
@@ -391,9 +412,10 @@ fn worker_report_round_trips_as_json() {
         set: "s".into(),
         candidate: "active".into(),
         manifest: None,
+        thresholds: None,
         calibrate_only: false,
     };
-    let report = run_worker(&fx.env(), &provider(), &data, &opts, &USAGE).unwrap();
+    let mut report = run_worker(&fx.env(), &provider(), &data, &opts, &USAGE).unwrap();
     assert_eq!(report.schema_version, WORKER_SCHEMA_VERSION);
     assert_eq!(report.peak_rss_bytes, Some(123_456_789));
     assert_eq!(report.thresholds_source, "config");
@@ -404,6 +426,7 @@ fn worker_report_round_trips_as_json() {
     assert_eq!(x.speakers.len(), 2);
     assert!(x.turns.iter().all(|t| t.label.starts_with('S')));
 
+    set_fixture_times(&mut report);
     let text = serde_json::to_string(&report).unwrap();
     let back: WorkerReport = serde_json::from_str(&text).unwrap();
     assert_eq!(back, report);
@@ -486,6 +509,13 @@ fn benchmark_analyzes_every_source_on_the_meeting_timeline() {
     );
     assert_ne!(excerpt.turns[0].label, excerpt.turns[1].label);
     assert!(report.excerpts[1].error.is_some());
+
+    set.excerpts.truncate(1);
+    set.excerpts[0].start = 6.0;
+    save_set(&data, "s", &set).unwrap();
+    let cut = bench_excerpt(&fx, &data);
+    assert_eq!(cut.evidence.sources, ["t0", "t1"]);
+    assert_eq!(cut.speakers.len(), 1);
 }
 
 #[test]
@@ -561,6 +591,9 @@ fn benchmark_naming_excludes_confirmed_and_weak_samples_from_its_meeting() {
         }
         save_set(&data, "s", &set).unwrap();
         let excerpt = bench_excerpt(&fx, &data);
+        assert_eq!(excerpt.people_with_voiceprints, 0);
+        let view = excerpt.evidence.displayed.as_ref().unwrap();
+        assert!(view.named.is_empty() && view.pending_names == 0);
         assert!(
             excerpt
                 .speakers
@@ -587,6 +620,7 @@ fn benchmark_naming_excludes_confirmed_and_weak_samples_from_its_meeting() {
     save_set(&data, "s", &set).unwrap();
     let report = bench_active(&fx, &data);
     assert_eq!(report.people_with_voiceprints, 1);
+    assert_eq!(report.excerpts[0].people_with_voiceprints, 1);
     assert!(
         report.excerpts[0]
             .speakers
@@ -764,6 +798,7 @@ fn benchmark_paired_me_verification_holds_out_samples_from_the_evaluated_meeting
     let model = enroll(&fx, &me, &mic, None);
     calibrated(&mut fx, model);
     let excerpt = bench_excerpt(&fx, &data);
+    assert!(!excerpt.paired_mic_without_me_verification);
     assert!(
         excerpt
             .speakers
@@ -772,10 +807,32 @@ fn benchmark_paired_me_verification_holds_out_samples_from_the_evaluated_meeting
         "{:?}",
         excerpt.speakers
     );
+    let saved = fx.config.clone();
+    let disabled = run_worker(
+        &fx.env(),
+        &provider(),
+        &data,
+        &WorkerOptions {
+            set: "s".into(),
+            candidate: "active@auto:empty".into(),
+            thresholds: Some(Thresholds {
+                auto_name: Some(1.1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        &USAGE,
+    )
+    .unwrap();
+    let view = disabled.excerpts[0].evidence.displayed.as_ref().unwrap();
+    assert!(view.named.is_empty());
+    assert!(disabled.excerpts[0].paired_mic_without_me_verification);
+    assert_eq!(fx.config, saved);
     // The same sample taken from the benchmarked meeting is evaluation data:
     // the paired analysis must not verify Me with it.
     enroll(&fx, &me, &mic, Some(&id));
     let excerpt = bench_excerpt(&fx, &data);
+    assert!(excerpt.paired_mic_without_me_verification);
     assert!(
         excerpt
             .speakers
@@ -976,19 +1033,29 @@ fn calibration_only_worker_never_runs_benchmark_excerpts() {
     let data = data_dir(&fx);
     audio_set(&fx, &data, true);
     let manifest = empty_manifest(&data);
+    let no_asr = AsrProvider(|| -> Box<broscribe_models::fakes::FakeAsr> {
+        panic!("calibration must not load ASR")
+    });
     let report = run_worker(
         &fx.env(),
-        &provider(),
+        &no_asr,
         &data,
         &WorkerOptions {
             set: "s".into(),
-            candidate: "active".into(),
+            candidate: "whisper-large-v3+webrtc-vad".into(),
             manifest: Some(manifest),
+            thresholds: None,
             calibrate_only: true,
         },
         &USAGE,
     )
     .unwrap();
+    assert!(report.models.asr.is_empty() && report.models.vad.is_empty());
+    assert_eq!(report.models.diarization, fx.config.profile.diarization);
+    assert_eq!(
+        report.models.speaker_embedding,
+        fx.config.profile.speaker_embedding
+    );
     assert!(report.calibration.is_some());
     assert!(report.excerpts.is_empty());
     assert_eq!(report.decode_s, 0.0);
@@ -1014,7 +1081,7 @@ fn run_scores_candidates_and_stores_figures_only() {
         } else {
             FakeResourceUsage { usage: None }
         };
-        let report = run_worker(
+        let mut report = run_worker(
             &env,
             &provider(),
             &data,
@@ -1022,11 +1089,13 @@ fn run_scores_candidates_and_stores_figures_only() {
                 set: req.set.clone(),
                 candidate: req.candidate.clone(),
                 manifest: req.manifest.clone(),
+                thresholds: req.thresholds,
                 calibrate_only: req.calibrate_only,
             },
             &usage,
         )?;
         // Through JSON, as from a child process.
+        set_fixture_times(&mut report);
         Ok(serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap())
     };
     let out = run(&env, &data, &opts, &mut launch).unwrap();
@@ -1043,6 +1112,8 @@ fn run_scores_candidates_and_stores_figures_only() {
     assert!(a.naming_accuracy.get().is_none());
     assert!(a.estimated_manual_fixes_per_meeting.get().is_none());
     assert_eq!(a.peak_rss_bytes.get(), Some(123_456_789.0));
+    assert_eq!(a.time_to_transcript_s.get(), Some(0.5));
+    assert_eq!(a.real_time_factor.get(), Some(0.0625));
     let b = &out.results.candidates[1];
     assert_eq!(b.models.speaker_embedding, "wespeaker-resnet34-lm");
     assert!(b.metrics.as_ref().unwrap().peak_rss_bytes.get().is_none());
@@ -1109,6 +1180,7 @@ fn absent_turn_references_are_unavailable_and_manifest_turns_are_labelled() {
                 set: req.set.clone(),
                 candidate: req.candidate.clone(),
                 manifest: req.manifest.clone(),
+                thresholds: req.thresholds,
                 calibrate_only: false,
             },
             &USAGE,
@@ -1152,16 +1224,22 @@ fn absent_turn_references_are_unavailable_and_manifest_turns_are_labelled() {
     assert!(metrics.der.get().unwrap() < 0.05);
 }
 
-const FITTED: Thresholds = Thresholds {
-    auto_name: Some(0.9),
-    suggest: Some(0.7),
-    margin: Some(0.1),
-    merge: Some(0.95),
-    auto_merge: None,
-};
+fn fitted(model: &str) -> Thresholds {
+    Thresholds {
+        auto_name: Some(if model == "wespeaker-resnet34-lm" {
+            0.85
+        } else {
+            0.9
+        }),
+        suggest: Some(0.7),
+        margin: Some(0.1),
+        merge: Some(0.95),
+        auto_merge: None,
+    }
+}
 
 // Stand in for the worker's fitting step, not for the parent: its
-// thresholds are a JSON protocol input and must be persisted by model.
+// thresholds are a JSON protocol input and stay in memory per model.
 fn calibration_report(env: &Env<'_>, data: &Path, req: &WorkerRequest) -> Result<WorkerReport> {
     let mut report = run_worker(
         env,
@@ -1170,15 +1248,19 @@ fn calibration_report(env: &Env<'_>, data: &Path, req: &WorkerRequest) -> Result
         &WorkerOptions {
             set: req.set.clone(),
             candidate: req.candidate.clone(),
-            manifest: None,
-            calibrate_only: false,
+            manifest: req.manifest.clone(),
+            thresholds: req.thresholds,
+            calibrate_only: req.calibrate_only,
         },
         &USAGE,
     )?;
     if req.calibrate_only {
+        assert!(req.thresholds.is_none());
+        assert_eq!(req.candidate, report.models.speaker_embedding);
+        let thresholds = fitted(&report.models.speaker_embedding);
         report.calibration = Some(worker::WorkerCalibration {
-            thresholds: Some(FITTED),
-            report: serde_json::json!({"thresholds": FITTED, "fitted_thresholds": FITTED}),
+            thresholds: Some(thresholds),
+            report: serde_json::json!({"thresholds": thresholds, "fitted_thresholds": thresholds}),
             ..worker::WorkerCalibration::default()
         });
     }
@@ -1186,82 +1268,138 @@ fn calibration_report(env: &Env<'_>, data: &Path, req: &WorkerRequest) -> Result
 }
 
 #[test]
-fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
-    let fx = Fixture::new();
+fn calibration_is_run_local_even_on_worker_failure_and_in_reverse_order() {
+    let mut fx = Fixture::new();
     let data = data_dir(&fx);
-    audio_set(&fx, &data, true);
-    let manifest = empty_manifest(&data);
-    let env = fx.env();
-    let mut requests = Vec::new();
-    let mut launch = |req: &WorkerRequest| {
-        requests.push(req.clone());
-        if requests.len() == 1 {
-            // The user selects another embedding model while the worker
-            // is running. Only the now-active model may re-resolve.
-            let mut config = Config::load(&data)?;
-            config.profile.speaker_embedding = "wespeaker-resnet34-lm".into();
-            config.save(&data)?;
-        }
-        let mut report = calibration_report(&env, &data, req)?;
-        report.thresholds = Config::load(&data)?.thresholds(&report.models.speaker_embedding);
-        // A measuring worker reads the stored thresholds from its config.
-        report.thresholds_source = "config".into();
-        if req.calibrate_only {
-            report.thresholds_source = "calibrated".into();
-        }
-        Ok(report)
+    let (id, _, _) = paired_meeting(&fx, &data, &[(Some(0), 8.0)]);
+    let mut me = Person::new(fx.lib.new_person_id(), "Me Synthetic");
+    me.is_self = true;
+    let model = enroll(&fx, &me, &fx.wav("enrollment.wav", &[(Some(0), 5.0)]), None);
+    let guest = Person::new(fx.lib.new_person_id(), "Guest Synthetic");
+    enroll(&fx, &guest, &fx.wav("guest.wav", &[(Some(2), 5.0)]), None);
+    let people = fx.lib.list_people().unwrap();
+    let prints = || {
+        people
+            .iter()
+            .map(|p| fx.lib.load_voiceprints(&p.id).unwrap())
+            .collect::<Vec<_>>()
     };
-    let opts = RunOptions {
+    let original_prints = prints();
+    let mut meeting = fx.lib.load_meeting(&id).unwrap();
+    meeting.processing.status = schema::ProcessingStatus::Done;
+    meeting.models.speaker_embedding = Some(model.clone());
+    meeting.duration_s = 8.0;
+    // The guest's voice has a stale automatic name. Re-resolving the
+    // stored library would change this fixture.
+    let mut speaker = Speaker::new(sid(1), "t1");
+    speaker.assignment = schema::Assignment::Auto;
+    speaker.auto_source = Some(schema::AutoNameSource::Voice);
+    speaker.person_id = Some(me.id.clone());
+    speaker.talk_s = 6.0;
+    let voice = fx.lib.load_voiceprints(&guest.id).unwrap().embeddings[0]
+        .vector()
+        .unwrap();
+    speaker.centroid = Some(schema::Centroid::new(&model, &voice, 1));
+    meeting.speakers.push(speaker);
+    let mut segment = seg(0, 1, 2.0, &["ready"]);
+    segment.track = "t1".into();
+    meeting.segments.push(segment);
+    fx.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+    let before = fx.lib.load_meeting(&id).unwrap();
+    let mut set = load_set(&data, "s").unwrap();
+    set.excerpts[0].reference_words = Some(vec![
+        annotated_word("t0", 0.0, "hello", "A"),
+        annotated_word("t0", 4.0, "world", "A"),
+        annotated_word("t1", 2.0, "hello", "B"),
+        annotated_word("t1", 5.0, "world", "B"),
+    ]);
+    for word in set.excerpts[0].reference_words.as_mut().unwrap() {
+        word.unregistered = false;
+        word.person_id = Some(if word.track == "t0" {
+            me.id.clone()
+        } else {
+            guest.id.clone()
+        });
+    }
+    save_set(&data, "s", &set).unwrap();
+    fx.config.save(&data).unwrap();
+    let config = std::fs::read(Config::path(&data)).unwrap();
+    let original = fx.config.clone();
+    let env = fx.env();
+    let mut opts = RunOptions {
         set: "s".into(),
         candidates: vec![
             "wespeaker-resnet34-lm".into(),
             "active".into(),
             "whisper-large-v3-turbo".into(),
         ],
-        manifest: Some(manifest),
+        manifest: Some(empty_manifest(&data)),
         calibrate: true,
     };
-    let out = run(&env, &data, &opts, &mut launch).unwrap();
-    assert_eq!(
-        requests
-            .iter()
-            .map(|r| r.calibrate_only)
-            .collect::<Vec<_>>(),
-        [true, false, true, false, false]
-    );
-    let config = Config::load(&data).unwrap();
-    assert_eq!(config.thresholds("wespeaker-resnet34-lm"), Some(FITTED));
-    assert_eq!(
-        config.thresholds("nemo-titanet-large"),
-        Some(Thresholds {
-            auto_name: Some(0.8),
-            ..FITTED
-        })
-    );
-    assert_eq!(config.profile.speaker_embedding, "wespeaker-resnet34-lm");
-    let inactive = out.results.candidates[1].calibration.as_ref().unwrap();
-    assert!(inactive.written);
-    assert_eq!(inactive.re_resolved_changes, None);
-    assert_eq!(inactive.thresholds, config.thresholds("nemo-titanet-large"));
-    assert_eq!(
-        inactive.report["thresholds"],
-        serde_json::json!(inactive.thresholds)
-    );
-    assert_eq!(
-        inactive.report["fitted_thresholds"],
-        serde_json::json!(FITTED)
-    );
-    let active = out.results.candidates[0].calibration.as_ref().unwrap();
-    assert!(active.written);
-    assert_eq!(active.re_resolved_changes, Some(0));
-    assert!(out.results.candidates[2].calibration.is_none());
-    assert!(
-        out.results
-            .candidates
-            .iter()
-            .all(|c| c.thresholds_source == "calibrated"),
-        "thresholds stored by this run are labelled calibrated"
-    );
+    let compare = |opts: &RunOptions, fail: bool| {
+        let mut scores = BTreeMap::new();
+        let mut requests = Vec::new();
+        let mut launch = |req: &WorkerRequest| {
+            requests.push(req.clone());
+            if fail && !req.calibrate_only {
+                return Err(Error::Internal("private failure text".into()));
+            }
+            let mut report = calibration_report(&env, &data, req)?;
+            set_fixture_times(&mut report);
+            Ok(report)
+        };
+        let out = run(&env, &data, opts, &mut launch).unwrap();
+        assert_eq!(requests.iter().filter(|r| r.calibrate_only).count(), 2);
+        for c in &out.results.candidates {
+            if let Some(cal) = &c.calibration {
+                assert!(!cal.written);
+                assert_eq!(cal.re_resolved_changes, None);
+                assert_eq!(
+                    cal.report["fitted_thresholds"],
+                    serde_json::json!(fitted(&c.models.speaker_embedding))
+                );
+            }
+            if fail {
+                assert!(c.error.is_some() && c.metrics.is_none());
+            } else {
+                assert_eq!(c.thresholds_source, "calibrated");
+                let metrics = c.metrics.as_ref().unwrap();
+                assert_eq!(metrics.excerpts_failed, 0);
+                assert_eq!(metrics.annotated_excerpts, 1);
+                if c.candidate == "active" {
+                    let stages = c.excerpts[0].stages.as_ref().unwrap();
+                    assert!(stages.displayed.as_ref().unwrap().named > 0);
+                }
+                scores.insert(
+                    c.candidate.clone(),
+                    (c.thresholds, metrics.clone(), c.excerpts.clone()),
+                );
+                assert_eq!(
+                    c.thresholds,
+                    Some(env.config.clone().set_calibrated_thresholds(
+                        &c.models.speaker_embedding,
+                        fitted(&c.models.speaker_embedding)
+                    ))
+                );
+            }
+        }
+        assert!(
+            !std::fs::read_to_string(out.path)
+                .unwrap()
+                .contains("private failure")
+        );
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), before);
+        assert_eq!(fx.lib.list_people().unwrap(), people);
+        assert_eq!(prints(), original_prints);
+        assert_eq!(fx.config, original);
+        assert_eq!(std::fs::read(Config::path(&data)).unwrap(), config);
+        scores
+    };
+    let forward = compare(&opts, false);
+    assert_eq!(forward.len(), 3);
+    opts.candidates.reverse();
+    assert_eq!(compare(&opts, false), forward);
+    assert!(compare(&opts, true).is_empty());
 }
 
 #[test]
@@ -1313,7 +1451,7 @@ fn merged_wordless_cluster_scores_as_the_kept_speaker() {
             speaker: sid(2),
         },
     ];
-    let turns = super::worker::merge_turns(&mut m, "fake", Some(0.9), None, &diar).unwrap();
+    let (turns, _) = super::worker::merge_turns(&mut m, "fake", Some(0.9), None, &diar).unwrap();
     assert_eq!(m.speakers.len(), 1, "the clusters merge");
     let kept = m.speakers[0].id.to_string();
     assert!(
@@ -1353,10 +1491,125 @@ fn calibration_library_links_hints_to_existing_people_without_touching_the_libra
     assert_eq!(std::fs::read(&vps_path).ok(), vps_before);
 }
 
+struct AsrProvider<F>(F);
+impl<F, A> broscribe_models::ModelProvider for AsrProvider<F>
+where
+    F: Fn() -> Box<A> + Send + Sync,
+    A: broscribe_models::Asr + Send + 'static,
+{
+    fn load(&self, profile: &Profile) -> Result<broscribe_models::ModelSet> {
+        let mut set = provider().load(profile)?;
+        set.asr = (self.0)();
+        Ok(set)
+    }
+    fn load_speakers(
+        &self,
+        profile: &Profile,
+    ) -> Result<broscribe_models::adapters::SpeakerModels> {
+        provider().load_speakers(profile)
+    }
+    fn load_vad(&self, id: &str) -> Result<Box<dyn broscribe_models::Vad + Send>> {
+        provider().load_vad(id)
+    }
+    fn load_asr(&self, _: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
+        Ok((self.0)())
+    }
+    fn load_embedder(&self, id: &str) -> Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+        provider().load_embedder(id)
+    }
+}
+
+#[test]
+fn invalid_worker_thresholds_are_rejected_before_loading_models() {
+    let fx = Fixture::new();
+    let data = data_dir(&fx);
+    audio_set(&fx, &data, true);
+    let models = AsrProvider(|| -> Box<broscribe_models::fakes::FakeAsr> {
+        panic!("invalid thresholds must not load a model")
+    });
+    let opts = WorkerOptions {
+        set: "s".into(),
+        candidate: "active".into(),
+        thresholds: Some(Thresholds {
+            merge: Some(0.8),
+            auto_merge: Some(0.5),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(matches!(
+        run_worker(&fx.env(), &models, &data, &opts, &USAGE),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn english_timing_is_specific_to_each_word_and_track() {
+    use broscribe_models::{Asr, AsrOutput, AsrToken};
+    use evidence::Timing::{Estimated, Measured};
+
+    struct RepeatedNo(std::cell::Cell<bool>);
+    impl Asr for RepeatedNo {
+        fn accepts_hotwords(&self) -> bool {
+            false
+        }
+        fn transcribe(&self, _: &[f32]) -> Result<AsrOutput> {
+            let first = self.0.replace(false);
+            Ok(AsrOutput {
+                text: "no no".into(),
+                tokens: vec![
+                    AsrToken {
+                        inferred_start: false,
+                        inferred_end: false,
+                        text: " no".into(),
+                        start_s: 0.25,
+                        duration_s: Some(0.08),
+                    },
+                    AsrToken {
+                        inferred_start: false,
+                        inferred_end: false,
+                        text: " no".into(),
+                        start_s: 2.25,
+                        duration_s: (!first).then_some(0.08),
+                    },
+                ],
+            })
+        }
+    }
+
+    let fx = Fixture::new();
+    let data = data_dir(&fx);
+    paired_meeting(&fx, &data, &[(Some(0), 8.0)]);
+    let report = run_worker(
+        &fx.env(),
+        &AsrProvider(|| Box::new(RepeatedNo(true.into()))),
+        &data,
+        &WorkerOptions {
+            set: "s".into(),
+            candidate: "active".into(),
+            ..Default::default()
+        },
+        &USAGE,
+    )
+    .unwrap();
+    let e = &report.excerpts[0];
+    assert!(e.error.is_none());
+    let timings = |track: &str| {
+        e.evidence
+            .words
+            .iter()
+            .filter(|w| w.track == track)
+            .map(|w| w.timing)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(timings("t0"), [Measured, Estimated]);
+    assert_eq!(timings("t1"), [Measured, Measured]);
+}
+
 #[test]
 fn every_excerpt_sets_its_own_hotwords() {
     use broscribe_core::schema::Participant;
-    use broscribe_models::{Asr, AsrOutput, ModelProvider, ModelSet, SpeakerEmbedder};
+    use broscribe_models::{Asr, AsrOutput};
     use std::sync::{Arc, Mutex};
 
     struct HotwordAsr {
@@ -1367,48 +1620,44 @@ fn every_excerpt_sets_its_own_hotwords() {
         fn transcribe(&self, samples_16k: &[f32]) -> broscribe_core::Result<AsrOutput> {
             self.inner.transcribe(samples_16k)
         }
+        fn transcribe_with_language(
+            &self,
+            samples: &[f32],
+            hint: Option<&str>,
+        ) -> Result<(AsrOutput, broscribe_models::AsrLanguage)> {
+            let language = match hint {
+                Some(lang) => broscribe_models::AsrLanguage::Accepted(lang.into()),
+                None => broscribe_models::AsrLanguage::Detected("en".into()),
+            };
+            Ok((self.inner.transcribe(samples)?, language))
+        }
         fn accepts_hotwords(&self) -> bool {
             true
+        }
+        fn hotword_counts(&self) -> Option<broscribe_models::adapters::HotwordCounts> {
+            let log = self.log.lock().unwrap();
+            let terms = log.last()?;
+            Some(broscribe_models::adapters::HotwordCounts {
+                received_terms: terms.len(),
+                applied_terms: terms.len().min(1),
+                prompt_tokens: terms.first().map_or(0, String::len),
+            })
         }
         fn set_hotwords(&mut self, terms: &[String]) -> broscribe_core::Result<()> {
             self.log.lock().unwrap().push(terms.to_vec());
             Ok(())
         }
     }
-    struct HotwordProvider(Arc<Mutex<Vec<Vec<String>>>>);
-    impl ModelProvider for HotwordProvider {
-        fn load(&self, profile: &Profile) -> broscribe_core::Result<ModelSet> {
-            let mut set = provider().load(profile)?;
-            set.asr = Box::new(HotwordAsr {
-                inner: broscribe_models::fakes::FakeAsr::new(&["hello", "world"]),
-                log: self.0.clone(),
-            });
-            Ok(set)
-        }
-        fn load_vad(
-            &self,
-            model_id: &str,
-        ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
-            provider().load_vad(model_id)
-        }
-        fn load_asr(
-            &self,
-            model_id: &str,
-        ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
-            provider().load_asr(model_id)
-        }
-        fn load_embedder(
-            &self,
-            model_id: &str,
-        ) -> broscribe_core::Result<Box<dyn SpeakerEmbedder + Send>> {
-            provider().load_embedder(model_id)
-        }
-    }
-
     let fx = Fixture::new();
     let data = data_dir(&fx);
     let (id, _, _) = paired_meeting(&fx, &data, &[(Some(0), 8.0)]);
     let mut meeting = fx.lib.load_meeting(&id).unwrap();
+    meeting.languages.push(schema::LanguageSpan {
+        lang: "fr".into(),
+        from_s: 0.0,
+        to_s: 8.0,
+    });
+    meeting.hotwords.push("private phrase".into());
     meeting.participants.push(Participant {
         name: Some("Zed Quillon".into()),
         ..Participant::default()
@@ -1421,13 +1670,20 @@ fn every_excerpt_sets_its_own_hotwords() {
     outside.meeting_id = None;
     outside.audio_path = Some(fx.wav("other.wav", &[(Some(1), 4.0)]));
     outside.end = 4.0;
+    set.vocabulary = vec!["approved term".into()];
     set.excerpts.push(outside);
     save_set(&data, "s", &set).unwrap();
 
     let log = Arc::new(Mutex::new(Vec::new()));
+    let models = AsrProvider(|| {
+        Box::new(HotwordAsr {
+            inner: broscribe_models::fakes::FakeAsr::new(&["hello", "world"]),
+            log: log.clone(),
+        })
+    });
     let report = run_worker(
         &fx.env(),
-        &HotwordProvider(log.clone()),
+        &models,
         &data,
         &WorkerOptions {
             set: "s".into(),
@@ -1441,48 +1697,971 @@ fn every_excerpt_sets_its_own_hotwords() {
         report.excerpts.iter().all(|x| x.error.is_none()),
         "{report:?}"
     );
-    let log = log.lock().unwrap();
-    assert_eq!(log.len(), 2, "hotwords are set once per excerpt: {log:?}");
+    let original = log.lock().unwrap().clone();
+    assert_eq!(
+        original.len(),
+        2,
+        "hotwords are set once per excerpt: {log:?}"
+    );
     let has_zed = |terms: &Vec<String>| terms.iter().any(|t| t == "Zed Quillon");
     assert_eq!(
-        log.iter().filter(|t| has_zed(t)).count(),
+        original.iter().filter(|t| has_zed(t)).count(),
         1,
         "only the meeting's excerpt sees its attendee: {log:?}"
     );
+    for suffix in ["en:empty", "en:approved", "preserve:empty", "auto:empty"] {
+        log.lock().unwrap().clear();
+        let report = run_worker(
+            &fx.env(),
+            &models,
+            &data,
+            &WorkerOptions {
+                set: "s".into(),
+                candidate: format!("whisper-large-v3-turbo@{suffix}"),
+                ..Default::default()
+            },
+            &USAGE,
+        )
+        .unwrap();
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let expected = if suffix.ends_with("approved") {
+            set.vocabulary.clone()
+        } else {
+            vec![]
+        };
+        assert!(calls.iter().all(|c| c == &expected));
+        let result = &report.excerpts[0];
+        assert!(result.prompt.verified);
+        assert_eq!(result.prompt.received_terms, Some(expected.len()));
+        assert_eq!(result.prompt.applied_terms, Some(expected.len()));
+        assert_eq!(result.prompt.discarded_terms, Some(0));
+        assert_eq!(
+            result.prompt.prompt_tokens,
+            Some(expected.iter().map(String::len).sum())
+        );
+        let l = result.language;
+        assert!(l.regions > 0);
+        if suffix.starts_with("en") {
+            assert_eq!(l.accepted_en, l.regions);
+        }
+        if suffix.starts_with("auto") {
+            assert_eq!((l.requested, l.detected), (0, l.regions));
+        }
+        if suffix.starts_with("preserve") {
+            assert_eq!((l.accepted_en, l.accepted), (0, l.regions));
+        }
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), meeting);
+    }
+
+    // Preserve automatic spans as detection, including alongside a forced span.
+    meeting.languages[0].to_s = 2.0;
+    for (from_s, lang) in [(2.0, "auto"), (5.0, "und")] {
+        meeting.languages.push(schema::LanguageSpan {
+            lang: lang.into(),
+            from_s,
+            to_s: from_s + 3.0,
+        });
+    }
+    fx.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+    let report = run_worker(
+        &fx.env(),
+        &models,
+        &data,
+        &WorkerOptions {
+            set: "s".into(),
+            candidate: "whisper-large-v3@preserve:empty".into(),
+            ..Default::default()
+        },
+        &USAGE,
+    )
+    .unwrap();
+    let l = report.excerpts[0].language;
+    assert!(l.detected >= 2 && l.accepted > 0);
+    assert_eq!(
+        (l.requested, l.regions),
+        (l.accepted, l.detected + l.accepted)
+    );
+
+    // Receiving every term is insufficient when the decoder drops one.
+    set.vocabulary.push("another term".into());
+    save_set(&data, "s", &set).unwrap();
+    let report = run_worker(
+        &fx.env(),
+        &models,
+        &data,
+        &WorkerOptions {
+            set: "s".into(),
+            candidate: "whisper-large-v3-turbo@en:approved".into(),
+            ..Default::default()
+        },
+        &USAGE,
+    )
+    .unwrap();
+    let prompt = report.excerpts[0].prompt;
+    assert_eq!(prompt.received_terms, Some(2));
+    assert_eq!(prompt.applied_terms, Some(1));
+    assert_eq!(prompt.discarded_terms, Some(1));
+    assert!(!prompt.verified);
 }
 
 #[test]
-fn calibration_reresolves_active_replacement_when_raw_config_names_retired_model() {
+fn calibration_rejects_a_copy_of_evaluation_audio_before_launch() {
     let fx = Fixture::new();
     let data = data_dir(&fx);
     audio_set(&fx, &data, true);
-    Config::update(&data, |config| {
-        config.profile.speaker_embedding = "nemo-titanet-small".into();
-        Ok(())
-    })
+    let copy = data.join("copy.wav");
+    std::fs::copy(
+        load_set(&data, "s").unwrap().excerpts[0]
+            .audio_path
+            .as_ref()
+            .unwrap(),
+        &copy,
+    )
     .unwrap();
     let manifest = empty_manifest(&data);
-    let env = fx.env();
-    let mut launch = |req: &WorkerRequest| calibration_report(&env, &data, req);
+    fsutil::write_json_atomic(
+        &manifest,
+        &serde_json::json!({
+            "format":manifest::FORMAT, "version":1, "meetings":[{"audio_path":copy}]
+        }),
+    )
+    .unwrap();
     let opts = RunOptions {
         set: "s".into(),
         candidates: vec!["active".into()],
         manifest: Some(manifest),
         calibrate: true,
     };
-    let out = run(&env, &data, &opts, &mut launch).unwrap();
-    let cal = out.results.candidates[0].calibration.as_ref().unwrap();
-    assert_eq!(cal.model, "nemo-titanet-large");
-    assert!(cal.written);
-    assert!(cal.re_resolved_changes.is_some());
-    let raw = Config::load(&data).unwrap();
-    assert_eq!(raw.profile.speaker_embedding, "nemo-titanet-small");
-    assert_eq!(
-        raw.thresholds("nemo-titanet-large"),
-        Some(Thresholds {
-            auto_name: Some(0.8),
-            ..FITTED
-        })
+    let err = run(&fx.env(), &data, &opts, &mut |_| unreachable!()).unwrap_err();
+    assert!(err.to_string().contains("recordings overlap"), "{err}");
+    std::fs::remove_file(&copy).unwrap();
+    let err = run(&fx.env(), &data, &opts, &mut |_| unreachable!()).unwrap_err();
+    assert!(!err.to_string().contains("copy.wav"), "{err}");
+    assert!(
+        !err.to_string().contains(&data.display().to_string()),
+        "{err}"
     );
-    assert_eq!(cal.thresholds, raw.thresholds("nemo-titanet-large"));
+}
+
+fn annotated_word(track: &str, start: f64, word: &str, speaker: &str) -> ReferenceWord {
+    ReferenceWord {
+        track: track.into(),
+        start,
+        end: start + 0.8,
+        word: word.into(),
+        speaker: Some(speaker.into()),
+        uncertain: false,
+        overlap: false,
+        person_id: None,
+        unregistered: true,
+    }
+}
+
+#[test]
+fn english_author_swap_at_zero_wer_is_visible_and_results_are_private() {
+    let fx = Fixture::new();
+    let data = data_dir(&fx);
+    audio_set(&fx, &data, true);
+    let mut set = load_set(&data, "s").unwrap();
+    set.vocabulary = vec!["confidential-term".into()];
+    let e = &mut set.excerpts[0];
+    e.id = "private-excerpt".into();
+    e.reference_words = Some(vec![
+        annotated_word("t0", 0.0, "hello", "private-A"),
+        annotated_word("t0", 4.0, "world", "private-B"),
+    ]);
+    save_set(&data, "s", &set).unwrap();
+    let env = fx.env();
+    let mut worker = bench_active(&fx, &data);
+    let original = worker.excerpts[0].evidence.words[0].speaker;
+    let other = worker.excerpts[0].evidence.words[1].speaker;
+    assert_ne!(original, other);
+    let options = RunOptions {
+        set: "s".into(),
+        candidates: vec!["active".into()],
+        ..Default::default()
+    };
+    for (speaker, correct, wrong, absent) in
+        [(original, 2, 0, 0), (other, 1, 1, 0), (None, 1, 0, 1)]
+    {
+        worker.excerpts[0].evidence.words[0].speaker = speaker;
+        let result = run(&env, &data, &options, &mut |_| Ok(worker.clone())).unwrap();
+        let metrics = result.results.candidates[0].metrics.as_ref().unwrap();
+        assert_eq!(metrics.wer.get(), Some(0.0));
+        let words = metrics.annotated.as_ref().unwrap();
+        assert_eq!(words.wer.get(), Some(0.0));
+        let shown = words.counts.displayed.unwrap();
+        // There are no independent enrollments to test naming against.
+        assert!(shown.names.is_none());
+        assert!(words.counts.calibration.names.is_none());
+        assert_eq!(
+            (
+                shown.recognized.correct,
+                shown.recognized.wrong,
+                shown.recognized.absent
+            ),
+            (correct, wrong, absent)
+        );
+        assert_eq!(shown.human_time.correct, 2);
+        assert_eq!(
+            words.displayed_text_and_voice.get(),
+            Some(correct as f64 / 2.0)
+        );
+        assert_eq!(metrics.der_no_collar.as_ref().unwrap().get(), Some(0.0));
+        for json in [
+            serde_json::to_string(&result).unwrap(),
+            std::fs::read_to_string(result.path).unwrap(),
+        ] {
+            for forbidden in [
+                "private-",
+                "confidential-term",
+                "hello",
+                "world",
+                "talk.wav",
+                "hint:ana",
+                "/home/",
+            ] {
+                assert!(!json.contains(forbidden), "leaked {forbidden}");
+            }
+        }
+    }
+}
+
+fn word_evidence(words: &[ReferenceWord]) -> evidence::Evidence {
+    let mut m = Meeting::new(
+        MeetingId::parse("m-000001").unwrap(),
+        Source::Import,
+        schema::now(),
+    );
+    let mut turns = vec![];
+    let mut sources = BTreeSet::new();
+    for (i, w) in words.iter().enumerate() {
+        let n = match w.speaker.as_deref() {
+            Some("A") => 1,
+            Some("C") => 3,
+            _ => 2,
+        };
+        if m.speaker(sid(n)).is_none() {
+            m.speakers.push(Speaker::new(sid(n), &w.track));
+        }
+        let mut segment = seg(i as u32, n, w.start, &[&w.word]);
+        segment.track.clone_from(&w.track);
+        sources.insert(w.track.clone());
+        m.segments.push(segment);
+        turns.push(crate::Turn {
+            start: w.start,
+            end: w.end,
+            speaker: sid(n),
+        });
+    }
+    let mut e = evidence::Evidence::raw(&m, turns, &Default::default());
+    e.sources = sources.into_iter().collect();
+    e.displayed = Some(evidence::View::default());
+    e
+}
+
+fn evaluate_words(reference: &[ReferenceWord], evidence: &evidence::Evidence) -> WordScore {
+    let mut total = None;
+    annotated::evaluate(reference, evidence, true, &mut total).unwrap();
+    total.unwrap().score()
+}
+
+#[test]
+fn english_two_tracks_ignore_cross_track_order_and_detect_same_track_overlap() {
+    let mut reference = vec![
+        annotated_word("mic", 0.0, "We’ll", "A"),
+        annotated_word("sys", 0.0, "No", "B"),
+        annotated_word("mic", 1.0, "ship", "A"),
+        annotated_word("mic", 2.0, "Friday", "A"),
+    ];
+    let mut e = word_evidence(&reference);
+    e.words.reverse();
+    let score = evaluate_words(&reference, &e);
+    assert_eq!(score.wer.get(), Some(0.0));
+    assert_eq!(score.counts.cross_track_overlap, 2);
+    assert_eq!(score.counts.same_track_overlap, 0);
+    assert_eq!(score.counts.raw.near_switch.correct, 3);
+    assert_eq!(score.counts.raw.recognized.correct, 4);
+    assert_eq!(score.displayed_text_and_voice.get(), Some(1.0));
+    e.words[3].track = "sys".into();
+    assert!(evaluate_words(&reference, &e).wer.get().unwrap() > 0.0);
+    reference[1].track = "mic".into();
+    let score = evaluate_words(&reference, &word_evidence(&reference));
+    assert_eq!(score.counts.cross_track_overlap, 0);
+    assert_eq!(score.counts.same_track_overlap, 2);
+    assert_eq!(score.counts.raw.human_time.uncertain, 2);
+}
+
+#[test]
+fn english_repetitions_timing_uncertainty_and_omissions_keep_the_denominator() {
+    let mut reference: Vec<_> = [
+        "We’ll", "ship", "on", "Friday", "we", "can’t", "ship", "on", "Friday",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, w)| annotated_word("t0", i as f64, w, "A"))
+    .collect();
+    reference[4].uncertain = true;
+    let mut e = word_evidence(&reference);
+    e.words[0].text = "well".into();
+    e.words[1].timing = evidence::Timing::Estimated;
+    e.words[2].timing = evidence::Timing::Region;
+    e.words[3].start = 3.9;
+    e.words[3].end = 3.95;
+    e.words[5].text = "can".into();
+    e.words.pop();
+    let score = evaluate_words(&reference, &e);
+    let c = score.counts;
+    assert_eq!(c.edits.substitutions, 2);
+    assert_eq!(c.edits.deletions, 1);
+    assert_eq!(c.uncertain_reference, 1);
+    assert_eq!(
+        (c.estimated_time, c.missing_time, c.disjoint_time),
+        (1, 1, 1)
+    );
+    assert_eq!(c.raw.recognized.uncertain, 4);
+    assert_eq!(score.displayed_text_and_voice.get(), Some(2.0 / 9.0));
+    assert_eq!(words("we’ll"), words("well"));
+    let repeated = [
+        annotated_word("t0", 0.0, "yes", "A"),
+        annotated_word("t0", 1.0, "yes", "B"),
+    ];
+    let mut h = word_evidence(&repeated);
+    h.words.remove(0);
+    let score = evaluate_words(&repeated, &h);
+    assert_eq!(score.counts.raw.recognized.correct, 1);
+    assert_eq!(score.counts.edits.deletions, 1);
+    assert_eq!(score.displayed_text_and_voice.get(), Some(0.5));
+    h.words.push(h.words[0].clone());
+    h.words.push(h.words[0].clone());
+    assert_eq!(evaluate_words(&repeated, &h).counts.edits.insertions, 1);
+}
+
+#[test]
+fn english_named_and_anonymous_outcomes_require_independent_truth() {
+    let mut reference = [
+        annotated_word("t0", 0.0, "can", "A"),
+        annotated_word("t0", 1.0, "ship", "B"),
+    ];
+    reference[0].unregistered = false;
+    reference[0].person_id = Some(PersonId::parse("p-000001").unwrap());
+    let mut e = word_evidence(&reference);
+    let names = |e: &evidence::Evidence| {
+        evaluate_words(&reference, e)
+            .counts
+            .displayed
+            .unwrap()
+            .names
+            .unwrap()
+    };
+    assert_eq!(names(&e).missing, 1);
+    assert_eq!(names(&e).kept_anonymous, 1);
+    e.displayed
+        .as_mut()
+        .unwrap()
+        .named
+        .insert(sid(1), "p-000001".into());
+    e.displayed
+        .as_mut()
+        .unwrap()
+        .named
+        .insert(sid(2), "p-000001".into());
+    assert_eq!(names(&e).correct, 1);
+    assert_eq!(names(&e).wrong, 1);
+    e.displayed = None;
+    let unavailable = evaluate_words(&reference, &e);
+    assert!(unavailable.counts.displayed.is_none());
+    assert_eq!(unavailable.displayed_text_and_voice.get(), None);
+}
+
+#[test]
+fn english_display_matches_saved_meeting_while_calibration_folds_at_point_five() {
+    use broscribe_core::{index::Index, ops};
+    use schema::{Centroid, ProcessingStatus, Track, TrackRole};
+    let fx = Fixture::new();
+    let people = [
+        Person::new(fx.lib.new_person_id(), "Aster Example"),
+        Person::new(fx.lib.new_person_id(), "Birch Example"),
+    ];
+    fx.lib
+        .write(|tx| {
+            for p in &people {
+                tx.save_person(p)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let before = fx.lib.list_people().unwrap();
+    for (similarity, auto_merge, conflict, mic, groups, pending) in [
+        (0.65f32, Some(0.8), false, false, 2, 1),
+        (0.90, Some(0.8), false, false, 1, 0),
+        (0.90, None, false, false, 2, 1),
+        (0.90, Some(0.8), true, false, 2, 0),
+        (0.90, Some(0.8), false, true, 2, 0),
+    ] {
+        let thresholds = Thresholds {
+            merge: Some(0.5),
+            auto_merge,
+            ..Default::default()
+        };
+        let mut m = Meeting::new(
+            fx.lib.new_meeting_id().unwrap(),
+            Source::Import,
+            schema::now(),
+        );
+        m.processing.status = ProcessingStatus::Analyzed;
+        m.duration_s = 6.0;
+        m.tracks = vec![Track {
+            id: "sys".into(),
+            role: TrackRole::System,
+        }];
+        if mic {
+            m.tracks.push(Track {
+                id: "mic".into(),
+                role: TrackRole::Mic,
+            });
+            m.setup = Some("headphones".into());
+        }
+        for (i, person) in people.iter().enumerate() {
+            let n = i as u32 + 1;
+            let track = if i == 1 && mic { "mic" } else { "sys" };
+            let mut s = Speaker::new(sid(n), track);
+            let cos = if i == 0 { 1.0 } else { similarity };
+            s.centroid = Some(Centroid::new("fake", &[cos, (1.0 - cos * cos).sqrt()], 1));
+            s.talk_s = 3.0;
+            if conflict {
+                s.assignment = Assignment::Confirmed;
+                s.person_id = Some(person.id.clone());
+            }
+            m.speakers.push(s);
+            let mut segment = seg(n, n, i as f64 * 3.0, &["ready"]);
+            segment.track = track.into();
+            m.segments.push(segment);
+        }
+        let mut engine = m.clone();
+        let mut displayed = m.clone();
+        let view = evidence::display(
+            &mut displayed,
+            "fake",
+            &Default::default(),
+            &[],
+            Some(&thresholds),
+            true,
+        )
+        .unwrap();
+        assert_eq!(view.pending_merges, pending);
+        assert_eq!(ops::effective_speakers(&displayed).count(), groups);
+        assert_eq!(displayed.segments, m.segments);
+        let (_, remap) =
+            worker::merge_turns(&mut engine, "fake", thresholds.merge, None, &[]).unwrap();
+        if similarity == 0.65 {
+            assert_eq!(engine.speakers.len(), 1);
+            assert_eq!(remap.len(), 1);
+            assert_eq!(view.group(sid(2)), sid(2));
+        }
+        fx.lib
+            .write(|tx| {
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                let mut index = Index::open(tx.root())?;
+                crate::finish::finish_meeting(
+                    tx,
+                    &mut index,
+                    &m.id,
+                    "fake",
+                    Some(&thresholds),
+                    broscribe_core::config::UiSpeakerNaming::Off,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let saved = fx.lib.load_meeting(&m.id).unwrap();
+        assert_eq!(
+            ops::effective_attribution(&saved),
+            ops::effective_attribution(&displayed)
+        );
+        assert_eq!(ops::effective_speakers(&saved).count(), groups);
+        assert_eq!(
+            ops::duplicate_suggestions(&saved, "fake", Some(&thresholds), &BTreeMap::new())
+                .unwrap()
+                .len(),
+            pending
+        );
+        assert_eq!(view.group(sid(2)), ops::effective_speaker(&saved, sid(2)));
+        assert_eq!(view.named.len(), if conflict { 2 } else { 0 });
+    }
+    assert_eq!(fx.lib.list_people().unwrap(), before);
+}
+
+#[test]
+fn english_helper_cost_is_incomplete_and_unsupported_choices_are_not_run() {
+    let fx = Fixture::new();
+    let data = data_dir(&fx);
+    audio_set(&fx, &data, true);
+    let env = fx.env();
+    let opts = RunOptions {
+        set: "s".into(),
+        candidates: vec![
+            "cohere-transcribe-2.0@auto:empty".into(),
+            "cohere-transcribe-2.0@en:empty".into(),
+            "active@en:empty".into(),
+            "active@auto:approved".into(),
+            "active@auto:empty".into(),
+            "whisper-large-v3-turbo@auto:empty".into(),
+        ],
+        ..Default::default()
+    };
+    let mut launches = 0;
+    let out = run(&env, &data, &opts, &mut |req| {
+        launches += 1;
+        calibration_report(&env, &data, req)
+    })
+    .unwrap();
+    assert_eq!(launches, 4);
+    let results = &out.results.candidates;
+    for c in &results[..2] {
+        let m = c.metrics.as_ref().unwrap();
+        assert_eq!(m.wer.get(), Some(0.0));
+        assert!(m.annotated.is_none());
+        let usage = m.execution.as_ref().unwrap();
+        assert!(!usage.cost_complete);
+        assert_eq!(usage.worker_cpu_s.get(), Some(1.5));
+        assert!(usage.cpu_s.get().is_none());
+        assert!(m.peak_rss_bytes.get().is_none());
+    }
+    // A fake adapter accepting the call but reporting no hint cannot
+    // validate the explicit-English condition.
+    assert!(
+        !results[1]
+            .metrics
+            .as_ref()
+            .unwrap()
+            .execution
+            .as_ref()
+            .unwrap()
+            .language_verified
+    );
+    assert!(results[2].metrics.is_none() && results[3].metrics.is_none());
+    assert!(
+        results[4]
+            .metrics
+            .as_ref()
+            .unwrap()
+            .execution
+            .as_ref()
+            .unwrap()
+            .cost_complete
+    );
+    let whisper = results[5].metrics.as_ref().unwrap();
+    let usage = whisper.execution.as_ref().unwrap();
+    assert_eq!(usage.worker_cpu_s.get(), Some(1.5));
+    assert!(usage.worker_peak_rss_bytes.get().is_some());
+    let registry = Registry::builtin().unwrap();
+    if registry
+        .require(&results[5].models.asr)
+        .unwrap()
+        .may_use_metal()
+    {
+        assert!(!usage.cost_complete);
+        assert_eq!(
+            usage.cpu_s,
+            Metric::unavailable("incomplete cost: Metal GPU usage unavailable")
+        );
+        assert!(whisper.peak_rss_bytes.get().is_none());
+    } else {
+        assert!(usage.cost_complete);
+        assert_eq!(usage.cpu_s, usage.worker_cpu_s);
+        assert_eq!(whisper.peak_rss_bytes, usage.worker_peak_rss_bytes);
+    }
+}
+
+#[test]
+fn english_annotations_require_review_and_valid_tracks_and_intervals() {
+    let fx = Fixture::new();
+    let data = data_dir(&fx);
+    audio_set(&fx, &data, false);
+    let mut set = load_set(&data, "s").unwrap();
+    let opts = RunOptions {
+        set: "s".into(),
+        candidates: vec!["active".into()],
+        ..Default::default()
+    };
+    set.schema_version = 1;
+    save_set(&data, "s", &set).unwrap();
+    let old = load_set(&data, "s").unwrap();
+    assert_eq!(old.schema_version, 1);
+    assert!(old.excerpts[0].reference_words.is_none());
+    for (checked, track) in [(false, "t0"), (true, "unknown")] {
+        set.excerpts[0].reference_checked = checked;
+        set.excerpts[0].reference_words = Some(vec![annotated_word(track, 0.0, "hello", "A")]);
+        save_set(&data, "s", &set).unwrap();
+        let out = run(&fx.env(), &data, &opts, &mut |_| {
+            Ok(bench_active(&fx, &data))
+        })
+        .unwrap();
+        assert!(
+            out.results.candidates[0]
+                .metrics
+                .as_ref()
+                .unwrap()
+                .annotated
+                .is_none()
+        );
+    }
+    set.excerpts[0].reference_words = Some(vec![annotated_word("t0", 8.0, "secret", "A")]);
+    save_set(&data, "s", &set).unwrap();
+    assert!(
+        !load_set(&data, "s")
+            .unwrap_err()
+            .to_string()
+            .contains("secret")
+    );
+}
+
+#[test]
+fn english_alignment_recovers_minimum_edit_counts_and_keeps_internal_apostrophes() {
+    use super::alignment::{Token, pairs};
+    let tokens = |words: &[String]| {
+        words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| Token::new(w, i as f64, i as f64 + 0.5))
+            .collect::<Vec<_>>()
+    };
+    for text in [
+        "",
+        "one",
+        "one two",
+        "one two three",
+        "three two one",
+        "one one two two",
+    ] {
+        for other in [
+            "",
+            "one",
+            "one two two",
+            "three one",
+            "one two three four",
+            "two one two one",
+        ] {
+            let (r, h) = (words(text), words(other));
+            let indices = pairs(&tokens(&r), &tokens(&h));
+            let aligned = indices.iter().flatten().count();
+            let sub = indices
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| p.is_some_and(|j| r[*i] != h[j]))
+                .count();
+            assert_eq!(
+                r.len() + h.len() - 2 * aligned + sub,
+                word_errors(&r, &h).edits()
+            );
+        }
+    }
+    let token = |text| Token::new(text, 0.0, 1.0).text;
+    assert_ne!(token("we’ll"), token("well"));
+    assert_ne!(token("we’ll"), token("we will"));
+    assert_eq!(token("can't"), token("can’t"));
+    assert_ne!(token("can’t"), token("can"));
+    assert_eq!(token("U.S."), "u.s");
+    assert_eq!(token("1,000.50"), "1,000.50");
+    assert_eq!(token("Jean-Luc"), "jean-luc");
+    assert_eq!(token("你好"), "你好");
+}
+
+#[test]
+fn english_saved_caption_evidence_is_never_silently_discarded() {
+    let fx = Fixture::new();
+    let data = data_dir(&fx);
+    let (id, _, _) = paired_meeting(&fx, &data, &[(Some(0), 8.0)]);
+    let dir = fx.lib.meeting_dir(&id).unwrap();
+    std::fs::write(dir.join("captions.jsonl"), "synthetic unverified evidence").unwrap();
+    let excerpt = bench_excerpt(&fx, &data);
+    assert!(excerpt.evidence.displayed.is_none());
+    assert!(!excerpt.turns.is_empty());
+    assert!(!excerpt.text.is_empty());
+}
+
+#[test]
+fn english_unavailable_timing_keeps_text_without_certifying_authorship() {
+    let reference = [annotated_word("t0", 0.0, "ship", "A")];
+    let mut e = word_evidence(&reference);
+    e.words[0].timing = evidence::Timing::Region;
+    let score = evaluate_words(&reference, &e);
+    assert_eq!(score.wer.get(), Some(0.0));
+    assert_eq!(score.counts.raw.recognized.uncertain, 1);
+    assert!(score.displayed_text_and_voice.get().is_none());
+    let turns = [turn(0.0, 0.8, "A")];
+    let stages = e.stages(Some(&turns), (0.0, 1.0));
+    assert_eq!(stages.reference_turns_under_1s, Some(1));
+    assert_eq!(stages.reference_speakers_under_1s, Some(1));
+    assert_eq!(stages.reference_turns_up_to_1_5s, Some(1));
+    assert_eq!(
+        stages.raw.clusters_per_speaker.unwrap(),
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn english_simultaneous_identical_words_do_not_inherit_reference_order() {
+    let mut reference = [
+        annotated_word("t0", 0.0, "shipping", "A"),
+        annotated_word("t0", 1.0, "ready", "B"),
+        annotated_word("t0", 2.0, "yes", "A"),
+        annotated_word("t0", 2.0, "yes", "B"),
+    ];
+    let mut evidence = word_evidence(&reference);
+    evidence.words.pop();
+    for _ in 0..2 {
+        let score = evaluate_words(&reference, &evidence);
+        assert_eq!(score.wer.get(), Some(0.25));
+        assert_eq!(score.counts.edits.deletions, 1);
+        assert_eq!(score.counts.correct_text, 3);
+        assert_eq!(score.counts.ambiguous_alignment, 1);
+        let voice = score.counts.displayed.unwrap().recognized;
+        assert_eq!(
+            voice,
+            annotated::VoiceCounts {
+                correct: 2,
+                uncertain: 1,
+                ..Default::default()
+            }
+        );
+        reference.swap(2, 3);
+    }
+}
+
+#[test]
+fn english_global_assignment_resolves_a_local_duration_tie() {
+    // A overlaps S1 and S2 for three seconds each, B only S1 for three.
+    let mut reference = [
+        annotated_word("t0", 0.0, "can", "A"),
+        annotated_word("t0", 3.0, "ship", "A"),
+        annotated_word("t0", 6.0, "today", "B"),
+    ];
+    for r in &mut reference {
+        r.end = r.start + 3.0;
+    }
+    let mut e = word_evidence(&reference);
+    for (i, group) in [1, 2, 1].into_iter().enumerate() {
+        e.turns[i].speaker = sid(group);
+        e.words[i].speaker = Some(sid(group));
+    }
+    let score = evaluate_words(&reference, &e);
+    let counts = score.counts.displayed.unwrap().recognized;
+    assert_eq!((counts.correct, counts.wrong, counts.uncertain), (2, 1, 0));
+    assert_eq!(score.displayed_text_and_voice.get(), Some(2.0 / 3.0));
+}
+
+#[test]
+fn english_balanced_collapse_has_invariant_aggregate_loss() {
+    let reference = ["we", "can", "ship", "no", "we", "can’t"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| annotated_word("t0", i as f64, text, if i < 3 { "A" } else { "B" }))
+        .collect::<Vec<_>>();
+    let mut e = word_evidence(&reference);
+    e.displayed.as_mut().unwrap().remap.insert(sid(2), sid(1));
+    let score = evaluate_words(&reference, &e);
+    assert_eq!(score.wer.get(), Some(0.0));
+    assert_eq!(score.counts.raw.recognized.correct, 6);
+    let displayed = score.counts.displayed.unwrap();
+    for counts in [displayed.recognized, displayed.human_time] {
+        assert_eq!((counts.correct, counts.wrong, counts.uncertain), (3, 3, 0));
+    }
+    assert_eq!(score.displayed_text_and_voice.get(), Some(0.5));
+
+    // The overlap tie remains, but there are now either two or three
+    // correct attributions among five recognized words.
+    e.words.pop();
+    let score = evaluate_words(&reference, &e);
+    let counts = score.counts.displayed.unwrap().recognized;
+    assert_eq!((counts.correct, counts.wrong, counts.uncertain), (0, 0, 5));
+    assert_eq!(
+        score.counts.displayed.unwrap().recognized_correct_range,
+        Some([2, 3])
+    );
+    assert!(score.displayed_text_and_voice.get().is_none());
+
+    // A separate voice has an unambiguous attribution even when the
+    // collapsed pair has no single aggregate score.
+    let mut extended = reference;
+    extended.push(annotated_word("t0", 6.0, "later", "C"));
+    let mut e = word_evidence(&extended);
+    e.displayed.as_mut().unwrap().remap.insert(sid(2), sid(1));
+    e.words.remove(5);
+    let shown = evaluate_words(&extended, &e).counts.displayed.unwrap();
+    assert_eq!(shown.recognized.correct, 1);
+    assert_eq!(shown.recognized.uncertain, 5);
+    assert_eq!(shown.recognized_correct_range, Some([3, 4]));
+}
+
+#[test]
+fn benchmark_excludes_standalone_enrollment_by_track_hash_for_me_and_guests() {
+    for own in [true, false] {
+        let mut fx = Fixture::new();
+        let data = data_dir(&fx);
+        let (_, mic, system) = paired_meeting(&fx, &data, &[(Some(0), 8.0)]);
+        let wav = if own { mic } else { system };
+        let mut person = Person::new(fx.lib.new_person_id(), "Synthetic Voice");
+        person.is_self = own;
+        let model = enroll(&fx, &person, &wav, None);
+        calibrated(&mut fx, model);
+        let mut prints = fx.lib.load_voiceprints(&person.id).unwrap();
+        for (hash, named) in [
+            ("b".repeat(64), true),
+            (crate::audio::file_sha256(&wav).unwrap().0, false),
+        ] {
+            prints.embeddings[0].source.sha256 = Some(hash);
+            fx.lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+            let e = bench_excerpt(&fx, &data);
+            assert_eq!(
+                e.speakers
+                    .iter()
+                    .any(|s| s.person.as_deref() == Some(person.id.as_str())),
+                named
+            );
+            assert_eq!(
+                e.evidence
+                    .displayed
+                    .unwrap()
+                    .named
+                    .values()
+                    .any(|p| p == person.id.as_str()),
+                named
+            );
+            assert_eq!(fx.lib.load_voiceprints(&person.id).unwrap(), prints);
+        }
+    }
+}
+
+#[test]
+fn english_coactive_clusters_contribute_once_after_grouping() {
+    let mut reference = [
+        annotated_word("t0", 0.0, "ship", "A"),
+        annotated_word("t0", 0.4, "no", "B"),
+    ];
+    reference[0].end = 0.4;
+    reference[1].end = 1.0;
+    let mut e = word_evidence(&reference);
+    e.words.remove(0);
+    e.words[0].speaker = Some(sid(1));
+    e.turns[1].speaker = sid(1);
+    e.turns.push(crate::Turn {
+        speaker: sid(2),
+        start: 0.0,
+        end: 0.4,
+    });
+    e.displayed.as_mut().unwrap().remap.insert(sid(2), sid(1));
+    e.calibration.remap.insert(sid(2), sid(1));
+    let counts = evaluate_words(&reference, &e).counts;
+    assert_eq!(counts.raw.human_time.uncertain, 1);
+    for stage in [counts.calibration, counts.displayed.unwrap()] {
+        assert_eq!(stage.recognized.correct, 1);
+        assert_eq!(stage.human_time.uncertain, 0);
+    }
+}
+
+#[test]
+fn english_decimal_ties_are_invariant_to_recording_offset() {
+    for (shift, start) in [(0.0, 0.25), (1.0, 8.19), (500.0, 20.20), (2700.0, 0.25)] {
+        let mut words = [
+            annotated_word("t0", shift + start - 0.05, "yes", "A"),
+            annotated_word("t0", shift + start + 0.05, "yes", "B"),
+        ];
+        words[0].end = shift + start + 0.20;
+        words[1].end = shift + start + 0.30;
+        let mut e = word_evidence(&words);
+        e.words.truncate(1);
+        e.words[0].start = shift + f64::from(start as f32);
+        e.words[0].end = e.words[0].start + 0.25;
+        for _ in 0..2 {
+            let counts = evaluate_words(&words, &e).counts;
+            assert_eq!(counts.ambiguous_alignment, 1);
+            assert_eq!(counts.raw.recognized.uncertain, 1);
+            words.reverse();
+        }
+    }
+}
+
+#[test]
+fn english_equal_start_uses_end_time_and_unknown_authors_do_not_prove_a_switch() {
+    let mut words = [
+        annotated_word("t0", 2.0, "okay", "A"),
+        annotated_word("t0", 2.0, "sure", "B"),
+    ];
+    words[0].end = 2.6;
+    words[1].end = 2.4;
+    let mut e = word_evidence(&words);
+    e.words[0].start = 2.3;
+    e.words[0].end = 2.6;
+    e.words[1].end = 2.3;
+    assert_eq!(evaluate_words(&words, &e).wer.get(), Some(0.0));
+    words.reverse();
+    assert_eq!(evaluate_words(&words, &e).wer.get(), Some(0.0));
+    words[0].speaker = None;
+    words[0].uncertain = true;
+    assert_eq!(
+        evaluate_words(&words, &e).counts.raw.near_switch,
+        Default::default()
+    );
+}
+
+#[test]
+fn english_text_edit_omits_only_publication_preview() {
+    let fx = Fixture::new();
+    let data = data_dir(&fx);
+    let (id, _, _) = paired_meeting(&fx, &data, &[(Some(0), 8.0)]);
+    let mut m = fx.lib.load_meeting(&id).unwrap();
+    let mut line = seg(1, 1, 1.0, &["can't"]);
+    line.original_text = Some("can".into());
+    m.speakers.push(Speaker::new(sid(1), "t0"));
+    m.segments.push(line);
+    fx.lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    let e = bench_excerpt(&fx, &data);
+    assert!(e.evidence.displayed.is_none());
+    assert!(!e.turns.is_empty() && !e.evidence.words.is_empty());
+    assert_eq!(fx.lib.load_meeting(&id).unwrap(), m);
+}
+
+#[test]
+fn english_checked_silence_is_neutral_but_cannot_verify_conditions_alone() {
+    let fx = Fixture::new();
+    let data = data_dir(&fx);
+    audio_set(&fx, &data, true);
+    let mut set = load_set(&data, "s").unwrap();
+    set.excerpts.push(Excerpt {
+        id: "e2".into(),
+        audio_path: Some(fx.wav("silence.wav", &[(None, 8.0)])),
+        reference_text: Some(String::new()),
+        reference_words: Some(vec![]),
+        reference_turns: None,
+        ..set.excerpts[0].clone()
+    });
+    let opts = RunOptions {
+        set: "s".into(),
+        candidates: vec!["active@auto:empty".into()],
+        ..Default::default()
+    };
+    for (speech, checked, expected) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        set.excerpts.last_mut().unwrap().reference_checked = checked;
+        if !speech {
+            set.excerpts.remove(0);
+        }
+        save_set(&data, "s", &set).unwrap();
+        let out = run(&fx.env(), &data, &opts, &mut |req| {
+            calibration_report(&fx.env(), &data, req)
+        })
+        .unwrap();
+        let c = &out.results.candidates[0];
+        let execution = c.metrics.as_ref().unwrap().execution.as_ref().unwrap();
+        assert_eq!(execution.language_verified, expected);
+        assert_eq!(execution.vocabulary_verified, expected);
+        assert!(!c.excerpts.last().unwrap().prompt.unwrap().verified);
+    }
 }

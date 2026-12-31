@@ -814,6 +814,20 @@ impl PeopleSamples {
         }
     }
 
+    /// People with at least one usable sample under the benchmark resolver's
+    /// exact meeting filter. The caller has already excluded audio hashes.
+    pub fn benchmark_people_count(&self, excluded: &[MeetingId], dim: usize) -> usize {
+        use identity::SamplePoolEntry;
+        // Check coverage only. Mixed pools still score exactly as in production.
+        self.filtered_entries(SampleFilter::ForBenchmark(excluded))
+            .filter(|p| {
+                p.confirmed()
+                    .chain(p.weak())
+                    .any(|(v, norm)| v.len() == dim && norm.is_finite() && norm > 0.0)
+            })
+            .count()
+    }
+
     /// Evaluation pool excluding all evidence from the held-out meeting,
     /// including confirmed hints and enrollment derived from that meeting.
     #[cfg(any(test, feature = "test-support"))]
@@ -1221,6 +1235,28 @@ impl TrackedPeopleSamples {
 /// damaged file cannot block identification for the rest of the library.
 pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> {
     load_person_samples_inner(lib, model, None, false, false).map(|tracked| tracked.samples)
+}
+
+/// Benchmark pool without samples of the evaluated audio, including
+/// standalone enrollments with no meeting ID. Filter before decoding so
+/// normal identity resolution needs no additional per-sample metadata.
+pub fn load_person_samples_excluding_audio(
+    lib: &Library,
+    model: &str,
+    hashes: &[String],
+) -> Result<PeopleSamples> {
+    let mut load = |id: &PersonId| {
+        let mut prints = lib.load_voiceprints(id)?;
+        prints.embeddings.retain(|vp| {
+            vp.source
+                .sha256
+                .as_ref()
+                .is_none_or(|hash| !hashes.contains(hash))
+        });
+        Ok(prints)
+    };
+    load_person_samples_from(lib, model, None, false, false, None, &mut load)
+        .map(|tracked| tracked.samples)
 }
 
 /// Strict variant of [`load_person_samples`] for background re-resolution

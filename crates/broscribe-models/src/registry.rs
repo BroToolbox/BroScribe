@@ -95,6 +95,11 @@ impl ModelEntry {
         broscribe_core::model_languages::supports_language(&self.languages, lang)
     }
 
+    /// Whether this build can run the speech recognizer on the Metal GPU.
+    pub fn may_use_metal(&self) -> bool {
+        cfg!(feature = "metal") && self.runtime == crate::whisper::RUNTIME
+    }
+
     /// Whether this speech model decodes in the language it is given. The
     /// others detect it themselves and ignore the choice.
     pub fn takes_language(&self) -> bool {

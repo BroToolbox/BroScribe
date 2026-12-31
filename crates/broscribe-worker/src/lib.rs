@@ -630,11 +630,15 @@ mod tests {
                 text: "a b".into(),
                 tokens: vec![
                     broscribe_models::AsrToken {
+                        inferred_start: false,
+                        inferred_end: false,
                         text: "\u{2581}a".into(),
                         start_s: 0.0,
                         duration_s: Some(0.1),
                     },
                     broscribe_models::AsrToken {
+                        inferred_start: false,
+                        inferred_end: false,
                         text: "\u{2581}b".into(),
                         start_s: last,
                         duration_s: Some(0.1),

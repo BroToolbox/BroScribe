@@ -1,6 +1,5 @@
 //! Identity re-resolution with the current naming thresholds, one meeting
-//! at a time: `identity re-resolve`, calibration (`identity calibrate`,
-//! `bench … --calibrate`) and the queue's identity reevaluation
+//! at a time: `identity re-resolve`, calibration (`identity calibrate`) and the queue's identity reevaluation
 //! ([`crate::reidentify`]) share it.
 //!
 //! The resolver leaves out a meeting's own weak samples, its caption samples

@@ -97,7 +97,7 @@ fn stream<'d>(
     if let Some(ffmpeg) = forced {
         ffmpeg.decode_track(path, index, &mut sink)?;
     } else {
-        let (_, retry) = first_decode(chain, path, Some(index), &mut sink, |s| {
+        let (_, retry, _) = first_decode(chain, path, Some(index), &mut sink, |s| {
             s.inner.resample.emitted_s()
         })?;
         if let Some(ffmpeg) = retry {

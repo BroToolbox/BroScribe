@@ -445,7 +445,7 @@ fn recognize(
     check_cancelled(cancelled)?;
     let cleanup_language = match consensus {
         Some(AsrLanguage::Accepted(code) | AsrLanguage::Detected(code)) => Some(code),
-        Some(AsrLanguage::Unreported) | None => None,
+        Some(AsrLanguage::Skipped | AsrLanguage::Unreported) | None => None,
     };
     Ok((text.join(" "), cleanup_language))
 }

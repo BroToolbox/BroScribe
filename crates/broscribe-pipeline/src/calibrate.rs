@@ -38,11 +38,11 @@ use broscribe_core::schema::{
     Segment, Source, Speaker, Track, TrackRole,
 };
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId, ops};
-use broscribe_models::ModelSet;
+use broscribe_models::{Diarizer, ModelSet, SpeakerEmbedder};
 use serde::Serialize;
 
 use crate::Env;
-use crate::analyze::{AnalyzeOptions, TRACK_ID, Turn, analyze, speaker_ids, speaker_ranges};
+use crate::analyze::{self, TRACK_ID, Turn, speaker_ids, speaker_ranges};
 use crate::audio::{CheckedFiles, decode_16k};
 use crate::batch::{HintPick, MeetingFailure, pick_hint_person};
 use crate::finish::{apply_merge, title_from_path};
@@ -178,19 +178,21 @@ impl CalData {
 /// Metadata only: nothing is written and no voice is attached.
 struct Registry {
     people: Vec<Person>,
+    next_temporary: Option<usize>,
 }
 
 impl Registry {
-    fn new(lib: &Library, manifest: &Manifest) -> Result<Self> {
+    fn new(lib: &Library, manifest: &Manifest, stable_ids: bool) -> Result<Self> {
         let mut reg = Self {
             people: lib.list_people()?,
+            next_temporary: stable_ids.then_some(0),
         };
         for mp in &manifest.people {
             if match_person(&reg.people, mp.name.as_deref(), mp.email.as_deref()).is_some() {
                 continue;
             }
             let name = mp.name.clone().or_else(|| mp.email.clone());
-            let mut p = Person::new(reg.new_id(lib), name.unwrap_or_default());
+            let mut p = Person::new(reg.new_id(lib)?, name.unwrap_or_default());
             p.emails.extend(mp.email.clone());
             reg.people.push(p);
         }
@@ -198,16 +200,22 @@ impl Registry {
     }
 
     /// An ID free in the user's library and among the transient people.
-    fn new_id(&self, lib: &Library) -> PersonId {
+    fn new_id(&mut self, lib: &Library) -> Result<PersonId> {
         loop {
-            let id = lib.new_person_id();
+            let id = if let Some(next) = &mut self.next_temporary {
+                let id = PersonId::parse(&format!("p-{next:06x}"))?;
+                *next += 1;
+                id
+            } else {
+                lib.new_person_id()
+            };
             if !self.people.iter().any(|p| p.id == id) {
-                return id;
+                return Ok(id);
             }
         }
     }
 
-    fn resolve(&mut self, lib: &Library, setup: &SetupProgress, g: &HintGroup) -> PersonId {
+    fn resolve(&mut self, lib: &Library, setup: &SetupProgress, g: &HintGroup) -> Result<PersonId> {
         let pick = pick_hint_person(
             &self.people,
             setup,
@@ -216,7 +224,7 @@ impl Registry {
             g.name.as_deref(),
             g.email.as_deref(),
         );
-        match pick {
+        Ok(match pick {
             HintPick::Existing(id) => id,
             HintPick::Promote(id) => {
                 if let Some(p) = self.people.iter_mut().find(|p| p.id == id) {
@@ -225,14 +233,14 @@ impl Registry {
                 id
             }
             HintPick::New { name, emails } => {
-                let mut p = Person::new(self.new_id(lib), name);
+                let mut p = Person::new(self.new_id(lib)?, name);
                 p.is_self = g.is_self;
                 p.emails = emails;
                 let id = p.id.clone();
                 self.people.push(p);
                 id
             }
-        }
+        })
     }
 }
 
@@ -279,11 +287,31 @@ pub fn calibrate(
     data_dir: &Path,
     opts: &CalibrateOptions,
 ) -> Result<CalibrationReport> {
+    calibrate_speakers(
+        env,
+        models.diarizer.as_ref(),
+        models.embedder.as_ref(),
+        manifest,
+        data_dir,
+        opts,
+        false,
+    )
+}
+
+pub(crate) fn calibrate_speakers(
+    env: &Env<'_>,
+    diarizer: &dyn Diarizer,
+    embedder: &dyn SpeakerEmbedder,
+    manifest: &Manifest,
+    data_dir: &Path,
+    opts: &CalibrateOptions,
+    stable_ids: bool,
+) -> Result<CalibrationReport> {
     // Entries with the user's own name or e-mail (`setup`) are the user.
     let mut marked = manifest.clone();
     marked.mark_self(&env.config.setup);
     let manifest = &marked;
-    let model = models.embedder.model_id().to_owned();
+    let model = embedder.model_id().to_owned();
     let mut report = CalibrationReport {
         model: model.clone(),
         meetings: manifest.meetings.len(),
@@ -292,7 +320,7 @@ pub fn calibrate(
     };
     let tmp = tempfile::tempdir().map_err(|e| Error::io("creating a temporary library", e))?;
     let temp = Library::open(tmp.path())?;
-    let mut registry = Registry::new(env.lib, manifest)?;
+    let mut registry = Registry::new(env.lib, manifest, stable_ids)?;
 
     // One entry per recording (by SHA-256): the same file listed twice, by
     // the same path or another, would otherwise sit on both sides of a split.
@@ -340,25 +368,37 @@ pub fn calibrate(
         let analyzed = (|| -> Result<CalData> {
             let decoded = decode_16k(env.decoders, &entry.audio_path)?;
             checked.check(&entry.audio_path, sha, bytes)?;
-            let analysis = analyze(&decoded.samples, models, AnalyzeOptions { run_asr: false })?;
+            let analysis = analyze::assemble(
+                &decoded.samples,
+                Default::default(),
+                analyze::label_turns(&diarizer.diarize(&decoded.samples)?),
+                Some(embedder),
+            )?;
             let groups = group_hints(&entry.hints, &registry.people);
             let ids: Vec<PersonId> = groups
                 .iter()
                 .map(|g| registry.resolve(env.lib, &env.config.setup, g))
-                .collect();
+                .collect::<Result<_>>()?;
             let (people, labelled) = embed_hints(
                 &decoded.samples,
                 &analysis.diar_segments,
                 &analysis.speakers,
                 &groups,
-                models.embedder.as_ref(),
+                embedder,
             )?;
             let started_at = entry
                 .started_at
                 .or(decoded.info.created_at)
                 .or_else(|| crate::finish::file_mtime(&entry.audio_path))
                 .unwrap_or_else(schema::now);
-            let mut m = Meeting::new(temp.new_meeting_id()?, Source::Import, started_at);
+            // Date ties are broken by ID. Keep the same manifest order across
+            // independent benchmark workers, including new people in score ties.
+            let id = if stable_ids {
+                MeetingId::parse(&format!("m-{n:06x}"))?
+            } else {
+                temp.new_meeting_id()?
+            };
+            let mut m = Meeting::new(id, Source::Import, started_at);
             m.source_id = entry.source_id.clone();
             m.title = entry
                 .title

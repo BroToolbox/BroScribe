@@ -245,7 +245,7 @@ languages = ["*", "yue"]
 # whisper.cpp ggml conversion of OpenAI's MIT-licensed weights.
 license = "MIT"
 license_verified = true
-# Hotwords become Whisper's initial prompt (at most 224 tokens).
+# Hotwords become Whisper's initial prompt (up to 223 tokens in this model's 448-token context).
 accepts_hotwords = true
 # Whisper has no live role: while it is the profile's ASR model the live
 # preview runs this model, installed with the profile.

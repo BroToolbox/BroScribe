@@ -51,6 +51,11 @@ pub struct AsrToken {
     /// BPE piece; a leading `▁` or space starts a new word.
     pub text: String,
     pub start_s: f32,
+    /// The adapter supplied a fallback start (for example an unknown
+    /// Whisper timestamp). Kept in memory only, independent of duration.
+    pub inferred_start: bool,
+    /// The adapter clipped the end, even if a positive duration remains.
+    pub inferred_end: bool,
     pub duration_s: Option<f32>,
 }
 
@@ -64,9 +69,20 @@ pub struct AsrOutput {
 /// an instruction to the decoder, not a prediction about the audio.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AsrLanguage {
+    /// The call ended before text decoding, even if language detection ran.
+    Skipped,
+    /// Text decoding ran but the adapter cannot attest to a language.
     Unreported,
     Accepted(String),
     Detected(String),
+}
+
+/// Counts only. A decoder may drop oversized or duplicate terms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HotwordCounts {
+    pub received_terms: usize,
+    pub applied_terms: usize,
+    pub prompt_tokens: usize,
 }
 
 pub trait Asr {
@@ -89,6 +105,9 @@ pub trait Asr {
         samples_16k: &[f32],
         language: Option<&str>,
     ) -> Result<(AsrOutput, AsrLanguage)> {
+        if samples_16k.is_empty() {
+            return Ok((AsrOutput::default(), AsrLanguage::Skipped));
+        }
         let output = self.transcribe_with(samples_16k, language)?;
         Ok((output, AsrLanguage::Unreported))
     }
@@ -116,7 +135,19 @@ pub trait Asr {
             .collect()
     }
 
+    /// Request in-memory provenance for word boundaries during analysis.
+    /// Only the benchmark observer opts in. Decoding is unchanged.
+    fn retain_word_timing_provenance(&self) -> bool {
+        false
+    }
+
     fn accepts_hotwords(&self) -> bool;
+
+    /// Terms received, terms kept and tokens in the current decoder prompt.
+    /// No text leaves the adapter. None means it cannot attest to these counts.
+    fn hotword_counts(&self) -> Option<HotwordCounts> {
+        None
+    }
 
     /// Biases recognition towards `terms` (attendee names, known people,
     /// configured terms; earlier terms take priority when the runtime's prompt
@@ -161,6 +192,12 @@ pub struct ModelSet {
     pub embedder: Box<dyn SpeakerEmbedder + Send>,
 }
 
+/// Diarization and embeddings for calibration without speech recognition.
+pub struct SpeakerModels {
+    pub diarizer: Box<dyn Diarizer + Send>,
+    pub embedder: Box<dyn SpeakerEmbedder + Send>,
+}
+
 /// Speech recognition alone, independent of any installed speaker models.
 pub struct SpeechModels {
     pub vad: Box<dyn Vad + Send>,
@@ -178,6 +215,16 @@ pub struct EphemeralModels {
 pub trait ModelProvider: Send + Sync {
     /// Loads the profile's models; `Error::ModelMissing` when one is not installed.
     fn load(&self, profile: &Profile) -> Result<ModelSet>;
+
+    /// Speaker-only calibration. Providers with independent model files
+    /// override this so missing speech models cannot prevent a fit.
+    fn load_speakers(&self, profile: &Profile) -> Result<SpeakerModels> {
+        let set = self.load(profile)?;
+        Ok(SpeakerModels {
+            diarizer: set.diarizer,
+            embedder: set.embedder,
+        })
+    }
 
     /// Loads just the profile's speech detector and recognizer.
     fn load_speech(&self, profile: &Profile) -> Result<SpeechModels> {

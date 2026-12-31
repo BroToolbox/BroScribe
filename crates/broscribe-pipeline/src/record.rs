@@ -61,21 +61,22 @@ impl MeEvidence {
             .into_iter()
             .find(|p| p.is_self)
             .map(|p| p.id);
-        let prints = match &person {
-            Some(id) => lib
-                .load_voiceprints(id)?
-                .embeddings
-                .into_iter()
-                .filter(|v| v.model == model && v.strength == schema::Strength::Confirmed)
-                .filter(|v| {
-                    v.source
-                        .meeting_id
-                        .as_ref()
-                        .is_none_or(|id| !held_out.contains(id))
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let mut prints = Vec::new();
+        if let Some(id) = &person {
+            let saved = lib.load_voiceprints(id)?;
+            // A misplaced file must neither verify Me nor suppress mic speech as echo.
+            if ops::validate_voiceprints_owner(id, &saved).is_ok() {
+                prints = saved.embeddings;
+            }
+        }
+        prints.retain(|v| {
+            v.model == model
+                && v.strength == schema::Strength::Confirmed
+                && v.source
+                    .meeting_id
+                    .as_ref()
+                    .is_none_or(|id| !held_out.contains(id))
+        });
         Ok(Self {
             model: model.to_owned(),
             held_out: held_out.to_vec(),
@@ -83,6 +84,21 @@ impl MeEvidence {
             person,
             prints,
         })
+    }
+
+    /// Only for fresh benchmark analysis. Standalone enrollments can
+    /// have a recording hash without a source meeting.
+    /// Without component hashes no enrollment is safe to use.
+    pub(crate) fn excluding_audio(mut self, hashes: Option<&[String]>) -> Self {
+        self.prints.retain(|p| {
+            hashes.is_some_and(|excluded| {
+                p.source
+                    .sha256
+                    .as_ref()
+                    .is_none_or(|h| !excluded.contains(h))
+            })
+        });
+        self
     }
 
     /// Line and reader samples cannot verify Me where they were recorded.
@@ -262,15 +278,23 @@ pub(crate) fn analyze_tracks_with(
         return merge(mic_analysis, system_analysis, echo_report);
     }
     let model = models.embedder.model_id();
-    let me_vectors = me
+    // A short mic segment can inherit Me without a score. Only enable that
+    // path with samples usable by the active embedder and its f32 cosine.
+    let me_vectors: Vec<_> = me
         .prints
         .iter()
-        .map(schema::Voiceprint::vector)
-        .collect::<Result<Vec<_>>>()?;
+        .filter(|p| p.dim == models.embedder.dim())
+        .filter_map(|p| p.vector().ok())
+        .filter(|v| {
+            let norm_sq = v.iter().map(|x| x * x).sum::<f32>();
+            norm_sq.is_finite() && norm_sq > 0.0
+        })
+        .collect();
     let threshold = env.thresholds(model).and_then(|t| t.auto_name);
     let mut speakers = Vec::new();
-    // No calibration means no destructive voice decisions and no inferred Me.
-    let Some(threshold) = threshold.filter(|_| !me_vectors.is_empty()) else {
+    // A threshold above one disables automatic naming, including inferred
+    // Me on short segments and voice-based echo rejection.
+    let Some(threshold) = threshold.filter(|&t| t <= 1.0 && !me_vectors.is_empty()) else {
         if !mic_analysis.segments.is_empty() {
             let id = SpeakerId::new(2)?;
             let mut speaker = schema::Speaker::new(id, "mic");
@@ -289,7 +313,9 @@ pub(crate) fn analyze_tracks_with(
             speakers.push(speaker);
         }
         mic_analysis.speakers = speakers;
-        return merge(mic_analysis, system_analysis, echo_report);
+        let (mut analysis, echo) = merge(mic_analysis, system_analysis, echo_report)?;
+        analysis.paired_mic_without_me_verification = true;
+        return Ok((analysis, echo));
     };
     let remote_vectors: std::collections::BTreeMap<SpeakerId, Vec<f32>> = system_analysis
         .speakers

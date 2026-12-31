@@ -222,7 +222,11 @@ fn playback_mix_with(
             &mut checked,
             verify_owned,
             |path, _| {
-                Ok(decode_whole_with(decoders, path, Some(source.track_index), stop)?.samples)
+                Ok(
+                    decode_whole_with(decoders, path, Some(source.track_index), stop)?
+                        .0
+                        .samples,
+                )
             },
         )?;
         let skip = offset.saturating_neg().max(0) as usize;
@@ -605,39 +609,43 @@ fn decode_parts_with(
 }
 
 fn decode_whole(chain: &DecoderChain, path: &Path, index: Option<usize>) -> Result<DecodedAudio> {
-    decode_whole_with(chain, path, index, &|| false)
+    decode_whole_with(chain, path, index, &|| false).map(|(audio, _)| audio)
 }
 
-fn decode_whole_with(
-    chain: &DecoderChain,
+/// Retain the successful decoder's name for benchmark process accounting.
+pub(crate) fn decode_whole_with<'a>(
+    chain: &'a DecoderChain,
     path: &Path,
     index: Option<usize>,
     stop: &dyn Fn() -> bool,
-) -> Result<DecodedAudio> {
+) -> Result<(DecodedAudio, &'a str)> {
     let new = || CancelSink {
         inner: Resample16k::new(),
         stop,
     };
-    let (sink, info, redecoded_with_ffmpeg) =
+    let (sink, info, redecoded_with_ffmpeg, decoder) =
         decode_checked(chain, path, index, new, |s| s.inner.emitted_s())?;
-    Ok(DecodedAudio {
-        samples: sink.inner.finish(),
-        info,
-        redecoded_with_ffmpeg,
-    })
+    Ok((
+        DecodedAudio {
+            samples: sink.inner.finish(),
+            info,
+            redecoded_with_ffmpeg,
+        },
+        decoder,
+    ))
 }
 
 /// Fills a sink from `new`, with the duration check of [`decode_16k`]; `true`
 /// when ffmpeg decoded the file again.
-fn decode_checked<S: PcmSink>(
-    chain: &DecoderChain,
+fn decode_checked<'a, S: PcmSink>(
+    chain: &'a DecoderChain,
     path: &Path,
     index: Option<usize>,
     new: impl Fn() -> S,
     emitted_s: impl Fn(&S) -> Option<f64>,
-) -> Result<(S, MediaInfo, bool)> {
+) -> Result<(S, MediaInfo, bool, &'a str)> {
     let mut sink = new();
-    let (info, retry) = first_decode(chain, path, index, &mut sink, emitted_s)?;
+    let (info, retry, decoder) = first_decode(chain, path, index, &mut sink, emitted_s)?;
     if let Some(ffmpeg) = retry {
         drop(sink);
         let mut sink = new();
@@ -645,9 +653,9 @@ fn decode_checked<S: PcmSink>(
             None => ffmpeg.decode(path, &mut sink)?,
             Some(i) => ffmpeg.decode_track(path, i, &mut sink)?,
         };
-        return Ok((sink, info, true));
+        return Ok((sink, info, true, ffmpeg.name()));
     }
-    Ok((sink, info, false))
+    Ok((sink, info, false, decoder))
 }
 
 /// Choose a duration retry before committing any output. A streaming mix
@@ -658,7 +666,11 @@ fn first_decode<'a, S: PcmSink>(
     index: Option<usize>,
     sink: &mut S,
     emitted_s: impl Fn(&S) -> Option<f64>,
-) -> Result<(MediaInfo, Option<&'a dyn broscribe_platform::MediaDecoder>)> {
+) -> Result<(
+    MediaInfo,
+    Option<&'a dyn broscribe_platform::MediaDecoder>,
+    &'a str,
+)> {
     let (info, used_decoder) = match index {
         None => chain.decode_with_name(path, sink)?,
         Some(i) => chain.decode_track_with_name(path, i, sink)?,
@@ -677,7 +689,7 @@ fn first_decode<'a, S: PcmSink>(
                     container_s = info.duration_s,
                     "decoded duration differs from the container's; decoding again with ffmpeg"
                 );
-                return Ok((info, Some(ffmpeg.as_ref())));
+                return Ok((info, Some(ffmpeg.as_ref()), used_decoder));
             }
             None => tracing::warn!(
                 container = %info.container,
@@ -688,7 +700,7 @@ fn first_decode<'a, S: PcmSink>(
             ),
         }
     }
-    Ok((info, None))
+    Ok((info, None, used_decoder))
 }
 
 fn duration_mismatch(emitted: Option<f64>, container: Option<f64>) -> bool {

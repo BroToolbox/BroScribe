@@ -34,6 +34,7 @@ pub use store::{Health, ModelStore, OrphanedModel, VerifiedMarker};
 #[cfg(any(test, feature = "test-support"))]
 pub use text_embedding::FakeTextEmbedder;
 pub use text_embedding::{HttpEmbedder, RTEN_RUNTIME, RtenTextEmbedder, TextEmbedder};
+pub use transcribe::RUNTIME as TRANSCRIBE_RUNTIME;
 pub use webrtc_vad::WebRtcVad;
 pub use whisper::WhisperAsr;
 
