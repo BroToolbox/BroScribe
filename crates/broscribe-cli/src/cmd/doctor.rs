@@ -740,6 +740,23 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
                 ));
             }
         }
+        let missing_open = state
+            .journal_issues
+            .iter()
+            .filter(|issue| {
+                issue.code == broscribe_ipc::recording_words::JOURNAL_OPEN_CHUNK_MISSING
+            })
+            .count();
+        if missing_open > 0 {
+            checks.push(Check::optional(
+                broscribe_ipc::recording_words::JOURNAL_OPEN_CHUNK_MISSING,
+                State::Problem,
+                format!(
+                    "{missing_open} affected. {}",
+                    broscribe_ipc::recording_words::journal_open_chunk_missing_guidance()
+                ),
+            ));
+        }
     }
 
     let (library_check, due_deletions) = match &lib {
@@ -860,11 +877,36 @@ const REPAIR_ORDER: [RepairScopeArg; 4] = [
     RepairScopeArg::Index,
 ];
 
-#[derive(Default, Serialize)]
+#[derive(Default)]
 struct RepairTargets {
     temps: Option<Vec<lifecycle::OrphanTemp>>,
     identity: Option<Vec<ops::IdentityRepairTarget>>,
     index: Option<IndexRepairScope>,
+}
+
+impl Serialize for RepairTargets {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct PrivateScope<'a> {
+            temps: Option<Vec<lifecycle::OrphanTempConfirmation<'a>>>,
+            identity: Option<&'a [ops::IdentityRepairTarget]>,
+            index: Option<&'a IndexRepairScope>,
+        }
+        PrivateScope {
+            temps: self.temps.as_ref().map(|items| {
+                items
+                    .iter()
+                    .map(lifecycle::OrphanTemp::confirmation_record)
+                    .collect()
+            }),
+            identity: self.identity.as_deref(),
+            index: self.index.as_ref(),
+        }
+        .serialize(serializer)
+    }
 }
 
 fn repair_preview(
@@ -1045,7 +1087,7 @@ pub(super) fn library_repair(
             match scope {
                 RepairScopeArg::Temps => {
                     let removed = if let Some(targets) = &targets.temps {
-                        lifecycle::sweep_admitted_orphan_temps(&lib, probe, targets)?
+                        lifecycle::sweep_admitted_orphan_temps(&lib, data_dir, probe, targets)?
                     } else {
                         lifecycle::sweep_orphan_temps(&lib, data_dir, probe)?
                     };

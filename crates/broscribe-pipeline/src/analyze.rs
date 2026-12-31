@@ -54,16 +54,59 @@ pub struct Turn {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Analysis {
     pub segments: Vec<Segment>,
+    /// Optional per-occurrence timing evidence. Lives only for this analysis.
+    pub(crate) inferred_times: InferredTimes,
     pub speakers: Vec<Speaker>,
     /// Diarized turns, sorted by start.
     pub diar_segments: Vec<Turn>,
     pub duration_s: f64,
+    /// The non-room mic bypassed voice verification. In-memory evidence only.
+    pub(crate) paired_mic_without_me_verification: bool,
     /// `processing.echo_report` of a mic + system pair.
     pub echo_report: Option<serde_json::Value>,
 }
 
 /// One ASR region: its range, its words and the recognised text.
 pub type AsrRegion = (Range, Vec<Word>, String);
+
+/// Segment ID → which words have inferred boundaries. Segments with no
+/// inferred words have no entry. The normal pipeline does not collect it.
+pub(crate) type InferredTimes = BTreeMap<u32, Vec<bool>>;
+
+#[derive(Default, Debug)]
+pub(crate) struct Transcription {
+    pub regions: Vec<AsrRegion>,
+    inferred: Option<Vec<bool>>,
+}
+
+impl Transcription {
+    pub fn finish(self, samples: &[f32], turns: Vec<Turn>, speakers: Vec<Speaker>) -> Analysis {
+        let segments = segments_from(self.regions, &turns);
+        let mut inferred_times = InferredTimes::new();
+        if let Some(flags) = self.inferred {
+            // Attribution splits runs without dropping or reordering words.
+            let mut at = 0;
+            for segment in &segments {
+                let end = at + segment.words.len();
+                let run = &flags[at..end];
+                if run.contains(&true) {
+                    inferred_times.insert(segment.id, run.to_vec());
+                }
+                at = end;
+            }
+            debug_assert_eq!(at, flags.len());
+        }
+        Analysis {
+            segments,
+            inferred_times,
+            speakers,
+            diar_segments: turns,
+            duration_s: samples.len() as f64 / f64::from(TARGET_RATE),
+            paired_mic_without_me_verification: false,
+            echo_report: None,
+        }
+    }
+}
 
 /// Analyzes one track. Inference only: call it outside the library lock.
 pub fn analyze(samples: &[f32], models: &mut ModelSet, opts: AnalyzeOptions) -> Result<Analysis> {
@@ -77,7 +120,7 @@ fn run_asr_and_diarization(
     diarizer: &mut (dyn broscribe_models::Diarizer + Send),
     languages: &[LanguageSpan],
     progress: Option<&dyn ProgressSink>,
-) -> (Result<Vec<AsrRegion>>, Result<Vec<DiarSegment>>) {
+) -> (Result<Transcription>, Result<Vec<DiarSegment>>) {
     std::thread::scope(|s| {
         let diar_handle = s.spawn(move || diarizer.diarize(samples));
         let asr_res = transcribe_regions(samples, vad, asr, languages, progress);
@@ -110,7 +153,10 @@ pub fn analyze_with_languages(
             progress,
         )
     } else {
-        (Ok(Vec::new()), models.diarizer.diarize(samples))
+        (
+            Ok(Transcription::default()),
+            models.diarizer.diarize(samples),
+        )
     };
     assemble(
         samples,
@@ -158,22 +204,15 @@ pub fn analyze_ephemeral_models(
 
 pub(crate) fn assemble(
     samples: &[f32],
-    asr_regions: Vec<AsrRegion>,
+    transcription: Transcription,
     diar_segments: Vec<Turn>,
     embedder: Option<&dyn SpeakerEmbedder>,
 ) -> Result<Analysis> {
-    let segments = segments_from(asr_regions, &diar_segments);
     let speakers = match embedder {
         Some(embedder) => build_speakers(samples, &diar_segments, embedder)?,
         None => clusters(&diar_segments),
     };
-    Ok(Analysis {
-        segments,
-        speakers,
-        diar_segments,
-        duration_s: samples.len() as f64 / f64::from(TARGET_RATE),
-        echo_report: None,
-    })
+    Ok(transcription.finish(samples, diar_segments, speakers))
 }
 
 /// VAD, then ASR per speech region (cut at [`MAX_ASR_S`] and at language-span
@@ -185,7 +224,7 @@ pub(crate) fn transcribe_regions(
     asr: &dyn Asr,
     languages: &[LanguageSpan],
     progress: Option<&dyn ProgressSink>,
-) -> Result<Vec<AsrRegion>> {
+) -> Result<Transcription> {
     transcribe_segments(
         samples,
         vad.offline_segments(samples)?,
@@ -203,7 +242,7 @@ pub(crate) fn transcribe_segments(
     asr: &dyn Asr,
     languages: &[LanguageSpan],
     progress: Option<&dyn ProgressSink>,
-) -> Result<Vec<AsrRegion>> {
+) -> Result<Transcription> {
     let mut pieces = Vec::new();
     let mut inputs = Vec::new();
     for seg in speech.regions {
@@ -235,7 +274,7 @@ pub(crate) fn transcribe_segments(
         inputs.iter().map(|(samples, _)| samples.len()).sum(),
     ));
     if inputs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Transcription::default());
     }
     let outputs = asr.transcribe_batch(&inputs, &mut |samples| tell(Recognition::Done(samples)))?;
     if outputs.len() != pieces.len() {
@@ -245,14 +284,16 @@ pub(crate) fn transcribe_segments(
             pieces.len()
         )));
     }
-    Ok(pieces
+    let mut inferred = asr.retain_word_timing_provenance().then(Vec::new);
+    let regions = pieces
         .into_iter()
         .zip(outputs)
         .map(|((start, end), out)| {
-            let words = tokens_to_words(&out.tokens, start);
+            let words = assemble_words(&out.tokens, start, inferred.as_mut());
             ((start, end), words, out.text)
         })
-        .collect())
+        .collect();
+    Ok(Transcription { regions, inferred })
 }
 
 /// Cuts `range` at language-span boundaries; pieces outside every span
@@ -442,6 +483,18 @@ fn split_even((start, end): Range, max: f64) -> Vec<Range> {
 /// duration, else the next token's start, else +[`DEFAULT_WORD_S`]. Times
 /// are shifted by `offset_s` (the segment start).
 pub fn tokens_to_words(tokens: &[AsrToken], offset_s: f64) -> Vec<Word> {
+    assemble_words(tokens, offset_s, None)
+}
+
+/// Only the first piece sets the start. A later piece can supply the
+/// final end, but cannot turn an inferred start into a measured one.
+fn assemble_words(
+    tokens: &[AsrToken],
+    offset_s: f64,
+    mut inferred: Option<&mut Vec<bool>>,
+) -> Vec<Word> {
+    let mut estimated_start = false;
+    let mut estimated_end = false;
     let mut words: Vec<Word> = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         let start = f64::from(t.start_s);
@@ -455,18 +508,35 @@ pub fn tokens_to_words(tokens: &[AsrToken], offset_s: f64) -> Vec<Word> {
         };
         let starts_word = t.text.starts_with(['\u{2581}', ' ']);
         let piece = t.text.trim_start_matches(['\u{2581}', ' ']);
+        let inferred_end = t.inferred_end || !t.duration_s.is_some_and(|d| d > 0.0);
         match words.last_mut() {
-            // A bare `▁` token opens a word that the next pieces fill.
             Some(last) if !starts_word || last.text.is_empty() => {
                 last.text.push_str(piece);
+                if end >= last.end {
+                    estimated_end = inferred_end;
+                }
                 last.end = last.end.max(end);
             }
-            _ => words.push(Word {
-                text: piece.to_owned(),
-                start,
-                end,
-            }),
+            last => {
+                if let Some(flags) = &mut inferred
+                    && last.is_some_and(|w| !w.text.trim().is_empty())
+                {
+                    flags.push(estimated_start || estimated_end);
+                }
+                estimated_start = t.inferred_start;
+                estimated_end = inferred_end;
+                words.push(Word {
+                    text: piece.to_owned(),
+                    start,
+                    end,
+                });
+            }
         }
+    }
+    if let Some(flags) = inferred
+        && words.last().is_some_and(|w| !w.text.trim().is_empty())
+    {
+        flags.push(estimated_start || estimated_end);
     }
     words.retain(|w| !w.text.trim().is_empty());
     for w in &mut words {
@@ -913,6 +983,8 @@ mod tests {
 
     fn tok(text: &str, start: f32, dur: Option<f32>) -> AsrToken {
         AsrToken {
+            inferred_start: false,
+            inferred_end: false,
             text: text.into(),
             start_s: start,
             duration_s: dur,
@@ -924,6 +996,25 @@ mod tests {
             start,
             end,
             speaker: SpeakerId::new(n).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_measured_suffix_cannot_recover_an_inferred_word_start() {
+        for inferred_start in [false, true] {
+            let mut first = tok(" can", 0.0, None);
+            first.inferred_start = inferred_start;
+            let tokens = [
+                first,
+                tok("'t", 1.6, Some(0.2)),
+                tok(" Friday", 2.0, Some(0.4)),
+                tok(".", 2.4, None),
+            ];
+            let mut flags = Vec::new();
+            let words = assemble_words(&tokens, 0.0, Some(&mut flags));
+            assert_eq!(words, tokens_to_words(&tokens, 0.0));
+            assert_eq!(words[0].text, "can't");
+            assert_eq!(flags, [inferred_start, true]);
         }
     }
 
@@ -1244,6 +1335,7 @@ mod tests {
             };
             transcribe_segments(&samples, speech, &asr, languages, None)
                 .unwrap()
+                .regions
                 .into_iter()
                 .map(|(range, _, _)| range)
                 .collect::<Vec<_>>()

@@ -296,6 +296,13 @@ where
         self.get()?.load_ephemeral(profile)
     }
 
+    fn load_speakers(
+        &self,
+        profile: &Profile,
+    ) -> Result<broscribe_models::adapters::SpeakerModels> {
+        self.get()?.load_speakers(profile)
+    }
+
     fn load_vad(&self, model_id: &str) -> Result<Box<dyn Vad + Send>> {
         self.get()?.load_vad(model_id)
     }
@@ -492,6 +499,8 @@ fn run_parsed_inner(
     let before_command = |error: Error| {
         if cmd::retention::is_policy_preview(&cli.command) {
             cmd::retention::preview_admission_error(error)
+        } else if let cli::Command::Bench { action } = &cli.command {
+            action.startup_error(error, "cannot access benchmark profile")
         } else {
             error
         }

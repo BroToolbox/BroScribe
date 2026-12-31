@@ -9,31 +9,32 @@
 //! The report carries hypothesis text, so it travels only through the
 //! worker's stdout pipe; it is never logged or stored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use broscribe_core::config::Thresholds;
-use broscribe_core::schema::{self, LanguageSpan, Meeting, Source, TrackRole};
+use broscribe_core::config::{SpeakerNaming, SpeakerNamingPreset, Thresholds};
+use broscribe_core::schema::{self, Meeting, Source, TrackRole};
 use broscribe_core::{Error, Library, MeetingId, Result, SpeakerId, ops};
 use broscribe_models::{ModelProvider, ModelSet, Registry};
 use broscribe_platform::ResourceUsage;
 use serde::{Deserialize, Serialize};
 
+use super::conditions::{self, Conditions, LanguageCounts, Observations, PromptCounts};
+use super::evidence::{self, Evidence, View};
 use super::metrics::{HypIdentity, LabelledTurn};
-use super::{CandidateModels, Excerpt, SourceKey, candidate_profile, load_set};
+use super::{CandidateModels, Excerpt, SourceKey, load_set, resolve_profile};
 use crate::Env;
 use crate::audio::{
-    CheckedFiles, TARGET_RATE, TrackSource, decode_16k, decode_meeting_track, meeting_tracks,
-    slice_s,
+    CheckedFiles, TARGET_RATE, TrackSource, decode_whole_with, meeting_tracks, slice_s,
 };
-use crate::calibrate::{CalibrateOptions, CalibrationReport, calibrate};
+use crate::calibrate::{CalibrateOptions, CalibrationReport, calibrate_speakers};
 use crate::finish::apply_merge;
 use crate::manifest::{self, ManifestSource};
 use crate::multitrack::analyze_decoded;
 
 /// Version of the worker's JSON report; the parent refuses others.
-pub const WORKER_SCHEMA_VERSION: u32 = 1;
+pub const WORKER_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkerOptions {
@@ -41,10 +42,11 @@ pub struct WorkerOptions {
     pub candidate: String,
     pub manifest: Option<PathBuf>,
     pub calibrate_only: bool,
+    pub thresholds: Option<Thresholds>,
 }
 
 /// The worker's stdout document.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkerReport {
     pub schema_version: u32,
     pub candidate: String,
@@ -56,14 +58,16 @@ pub struct WorkerReport {
     pub thresholds_source: String,
     #[serde(default)]
     pub calibration: Option<WorkerCalibration>,
-    /// People with voiceprints of the candidate's embedding model; naming
-    /// cannot be judged without any.
+    /// Largest pool after both filters, for compatibility only.
     pub people_with_voiceprints: usize,
     pub load_s: f64,
     /// Decoding the recordings (shared by all candidates; not part of
     /// `processing_s`).
     #[serde(default)]
     pub decode_s: f64,
+    /// False for an external or unrecognized decoder, or a legacy report.
+    #[serde(default)]
+    pub decoding_in_process: bool,
     pub excerpts: Vec<WorkerExcerpt>,
     /// `getrusage(RUSAGE_SELF)` peak resident memory, in bytes.
     #[serde(default)]
@@ -114,6 +118,18 @@ pub struct WorkerCalibration {
 /// One excerpt's hypothesis, times in the recording's timeline.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerExcerpt {
+    pub(super) evidence: Evidence,
+    /// Available for this recording after both audio and meeting exclusions.
+    #[serde(default)]
+    pub people_with_voiceprints: usize,
+    #[serde(default)]
+    pub degraded_voiceprints: bool,
+    #[serde(default)]
+    pub incomplete_source_hashes: bool,
+    #[serde(default)]
+    pub paired_mic_without_me_verification: bool,
+    pub language: LanguageCounts,
+    pub prompt: PromptCounts,
     pub id: String,
     pub audio_s: f64,
     /// Audio to final transcript: ASR, diarization, merge and resolve.
@@ -135,6 +151,13 @@ impl WorkerExcerpt {
     fn failed(e: &Excerpt, err: &Error) -> Self {
         Self {
             id: e.id.clone(),
+            evidence: Evidence::default(),
+            people_with_voiceprints: 0,
+            degraded_voiceprints: false,
+            incomplete_source_hashes: false,
+            paired_mic_without_me_verification: false,
+            language: LanguageCounts::default(),
+            prompt: PromptCounts::default(),
             audio_s: 0.0,
             processing_s: 0.0,
             text: String::new(),
@@ -142,7 +165,11 @@ impl WorkerExcerpt {
             speakers: Vec::new(),
             error: Some(WorkerError {
                 code: err.code().to_owned(),
-                message: err.to_string(),
+                message: if err.to_string().ends_with(ops::RECORDING_CHANGED) {
+                    ops::RECORDING_CHANGED.to_owned()
+                } else {
+                    err.code().to_owned()
+                },
             }),
         }
     }
@@ -157,78 +184,145 @@ pub fn run_worker(
     opts: &WorkerOptions,
     usage: &dyn ResourceUsage,
 ) -> Result<WorkerReport> {
+    if let Some(t) = opts.thresholds {
+        t.validate().map_err(Error::InvalidInput)?;
+    }
     let registry = Registry::load(data_dir)?;
-    let profile = candidate_profile(&opts.candidate, &env.config.profile, &registry)?;
+    let profile = resolve_profile(
+        &opts.candidate,
+        &env.config.profile,
+        &registry,
+        opts.calibrate_only,
+    )?;
     let set = load_set(data_dir, &opts.set)?;
 
     let started = Instant::now();
-    let mut models = provider.load(&profile)?;
-    let load_s = started.elapsed().as_secs_f64();
-    let model = models.embedder.model_id().to_owned();
-    let mut models_used = CandidateModels::from(&profile);
-    models_used.speaker_embedding.clone_from(&model);
-
-    let mut thresholds = env.config.thresholds(&model);
-    let mut thresholds_source = if thresholds.is_some() {
-        "config"
-    } else {
-        "none"
-    };
-    let mut calibration = None;
     if opts.calibrate_only {
         let Some(manifest_path) = &opts.manifest else {
             return Err(Error::InvalidInput(
                 "bench worker --calibrate-only needs --manifest".into(),
             ));
         };
+        let models = provider.load_speakers(&profile)?;
+        let load_s = started.elapsed().as_secs_f64();
+        let model = models.embedder.model_id();
+        if model != profile.speaker_embedding {
+            return Err(Error::Internal(
+                "calibration embedding model mismatch".into(),
+            ));
+        }
         env.say(format_args!("calibrating {model}"));
-        let cal = match calibrate_in_temp(env, &mut models, manifest_path) {
+        let mut config = env.config.clone();
+        config.profile.clone_from(&profile);
+        let env = &Env {
+            config: &config,
+            ..*env
+        };
+        let cal = match calibrate_in_temp(env, &models, manifest_path) {
             Ok(report) => {
                 let fitted = report.fitted_thresholds;
-                if let Some(t) = fitted {
-                    thresholds = Some(t);
-                    thresholds_source = "calibrated";
-                }
                 WorkerCalibration {
                     thresholds: fitted,
-                    reason: report.reason.clone(),
+                    reason: fitted
+                        .is_none()
+                        .then(|| "insufficient calibration evidence".into()),
                     error: None,
-                    report: serde_json::to_value(&report)
-                        .map_err(|e| Error::Internal(format!("serialising calibration: {e}")))?,
+                    report: serde_json::json!({
+                        "meetings":report.meetings, "analyzed":report.analyzed,
+                        "issues_count":report.issues.len(),
+                        "duplicates_count":report.duplicates.len(),
+                        "failed_count":report.failed.len(),
+                        "splits":report.splits, "enrollment":report.enrollment,
+                        "fitting":report.fitting, "evaluation":report.evaluation,
+                    }),
                 }
             }
             Err(e) => WorkerCalibration {
-                error: Some(format!("{}: {e}", e.code())),
+                error: Some(e.code().to_owned()),
                 ..WorkerCalibration::default()
             },
         };
-        calibration = Some(cal);
+        return Ok(WorkerReport {
+            schema_version: WORKER_SCHEMA_VERSION,
+            candidate: opts.candidate.clone(),
+            models: CandidateModels::from(&profile),
+            thresholds: cal.thresholds,
+            thresholds_source: if cal.thresholds.is_some() {
+                "calibrated"
+            } else {
+                "none"
+            }
+            .into(),
+            calibration: Some(cal),
+            load_s,
+            ..Default::default()
+        });
     }
 
-    let people = ops::load_person_samples(env.lib, &model)?;
-    let people_with_voiceprints = people.all().len();
-    // Excerpts grouped by recording so each one is decoded once.
-    let mut order: Vec<usize> = if opts.calibrate_only {
-        Vec::new()
-    } else {
-        (0..set.excerpts.len()).collect()
+    let mut models = provider.load(&profile)?;
+    let load_s = started.elapsed().as_secs_f64();
+    let model = models.embedder.model_id().to_owned();
+    let mut models_used = CandidateModels::from(&profile);
+    models_used.speaker_embedding.clone_from(&model);
+
+    // Paired Me verification also reads Env::thresholds. Give it the same
+    // frozen effective values as both resolvers, without a config write.
+    let mut config = env.config.clone();
+    config.profile.clone_from(&profile);
+    if let Some(t) = opts.thresholds {
+        config.identity.insert(model.clone(), t);
+        config.set_speaker_naming(
+            &model,
+            SpeakerNaming {
+                preset: SpeakerNamingPreset::Custom,
+                auto_name: t.auto_name,
+                suggest: t.suggest,
+                margin: t.margin,
+            },
+        )?;
+    }
+    let env = &Env {
+        config: &config,
+        ..*env
     };
+    let thresholds = env.config.thresholds(&model);
+    let thresholds_source = if thresholds.is_some() {
+        "config"
+    } else {
+        "none"
+    };
+    let mut people_with_voiceprints = 0;
+    // Excerpts grouped by recording so each one is decoded once.
+    let mut order: Vec<usize> = (0..set.excerpts.len()).collect();
     order.sort_by_key(|&i| set.excerpts[i].source_key());
+    let (_, conditions) = Conditions::parse(&opts.candidate)?;
+    let observations = std::sync::Arc::default();
+    let native_batch = registry.require(&profile.asr)?.runtime == broscribe_models::sherpa::RUNTIME;
+    models.asr = conditions::observe(
+        models.asr,
+        native_batch,
+        std::sync::Arc::clone(&observations),
+    );
     let mut audio = AudioCache::default();
     let mut out: Vec<Option<WorkerExcerpt>> = vec![None; order.len()];
     for (n, &i) in order.iter().enumerate() {
         let e = &set.excerpts[i];
-        env.say(format_args!("[{}/{}] excerpt {}", n + 1, order.len(), e.id));
+        env.say(format_args!("[{}/{}] excerpt", n + 1, order.len()));
+        *observations.lock().unwrap() = Observations::default();
         let done = process_excerpt(
             env,
             e,
             &mut models,
             &model,
-            &people,
             thresholds.as_ref(),
             &mut audio,
+            conditions,
+            &set.vocabulary,
+            &observations,
         );
-        out[i] = Some(done.unwrap_or_else(|err| WorkerExcerpt::failed(e, &err)));
+        let result = done.unwrap_or_else(|err| WorkerExcerpt::failed(e, &err));
+        people_with_voiceprints = people_with_voiceprints.max(result.people_with_voiceprints);
+        out[i] = Some(result);
     }
 
     let (peak_rss_bytes, cpu_s, usage_error) = match usage.self_usage() {
@@ -237,7 +331,7 @@ pub fn run_worker(
             Some(u.user_cpu_s + u.system_cpu_s),
             None,
         ),
-        Err(e) => (None, None, Some(e.to_string())),
+        Err(_) => (None, None, Some("worker resource usage unavailable".into())),
     };
     Ok(WorkerReport {
         schema_version: WORKER_SCHEMA_VERSION,
@@ -245,10 +339,11 @@ pub fn run_worker(
         models: models_used,
         thresholds,
         thresholds_source: thresholds_source.to_owned(),
-        calibration,
+        calibration: None,
         people_with_voiceprints,
         load_s,
         decode_s: audio.decode_s,
+        decoding_in_process: !audio.possible_helper,
         excerpts: out.into_iter().flatten().collect(),
         peak_rss_bytes,
         cpu_s,
@@ -262,7 +357,7 @@ pub fn run_worker(
 /// to existing identities as normal calibration would.
 fn calibrate_in_temp(
     env: &Env<'_>,
-    models: &mut ModelSet,
+    models: &broscribe_models::adapters::SpeakerModels,
     manifest_path: &Path,
 ) -> Result<CalibrationReport> {
     let manifest = manifest::read(manifest_path)?;
@@ -275,12 +370,14 @@ fn calibrate_in_temp(
         progress: None,
         ..*env
     };
-    calibrate(
+    calibrate_speakers(
         &temp_env,
-        models,
+        models.diarizer.as_ref(),
+        models.embedder.as_ref(),
         &manifest,
         &data,
         &CalibrateOptions::default(),
+        true,
     )
 }
 
@@ -311,34 +408,73 @@ struct AudioCache {
     tracks: Vec<DecodedTrack>,
     /// The source meeting, or library meetings matching an outside file's hash.
     held_out: Vec<MeetingId>,
+    hashes: Vec<String>,
+    incomplete_source_hashes: bool,
+    // Load once per recording, before timing either identity branch.
+    people: ops::PeopleSamples,
+    eligible: usize,
+    possible_helper: bool,
     decode_s: f64,
 }
 
 impl AudioCache {
+    fn decode(&mut self, env: &Env<'_>, path: &Path, index: Option<usize>) -> Result<Vec<f32>> {
+        let (audio, decoder) = decode_whole_with(env.decoders, path, index, &|| false)?;
+        // A preceding decoder may have run and fallen back. A duration
+        // retry also reports FFmpeg as the successful decoder.
+        let native = |name| {
+            matches!(
+                name,
+                broscribe_platform::symphonia_decoder::SymphoniaDecoder::NAME
+                    | "avfoundation"
+                    | "media-foundation"
+            )
+        };
+        self.possible_helper |= !native(decoder)
+            || env
+                .decoders
+                .0
+                .iter()
+                .take_while(|d| d.name() != decoder)
+                .any(|d| !native(d.name()));
+        Ok(audio.samples)
+    }
+
     fn get(
         &mut self,
         env: &Env<'_>,
         e: &Excerpt,
         record: Option<&Meeting>,
-    ) -> Result<(&[DecodedTrack], &[MeetingId])> {
+        model: &str,
+        dim: usize,
+    ) -> Result<()> {
         let key = e.source_key();
         if self.key.as_ref() != Some(&key) {
             self.key = None;
             self.tracks.clear();
             self.held_out.clear();
+            self.hashes.clear();
+            self.people = ops::PeopleSamples::default();
             let t = Instant::now();
             let mut checked = CheckedFiles::default();
             if let Some(record) = record {
                 self.held_out.push(record.id.clone());
                 for source in meeting_tracks(record) {
-                    let samples =
-                        decode_meeting_track(env.lib, env.decoders, record, &source, &mut checked)?;
+                    // Older records may lack a digest. Check even owned
+                    // copies against the exact bytes used for exclusion.
+                    let path =
+                        crate::confirm::resolve_confirmation_track_path(env.lib, record, &source)?;
+                    checked.check(&path, &source.sha256, source.bytes)?;
+                    let (hash, bytes) = checked.hash(&path)?;
+                    let samples = self.decode(env, &path, Some(source.track_index))?;
+                    checked.check(&path, &hash, bytes)?;
+                    self.hashes.push(hash);
                     self.tracks.push((source, samples));
                 }
             } else if let Some(path) = &e.audio_path {
                 let (sha256, bytes) = checked.hash(path)?;
-                self.held_out = meetings_with_audio(env.lib, &sha256)?;
-                let samples = decode_16k(env.decoders, path)?.samples;
+                self.hashes.push(sha256.clone());
+                let samples = self.decode(env, path, None)?;
                 // The meetings held out are those of the audio read.
                 checked.check(path, &sha256, bytes)?;
                 self.tracks.push((
@@ -353,32 +489,81 @@ impl AudioCache {
                     samples,
                 ));
             }
+            let (linked, incomplete) = linked_audio(env.lib, &mut self.hashes)?;
+            self.incomplete_source_hashes = incomplete;
+            self.held_out.extend(linked);
+            self.held_out.sort();
+            self.held_out.dedup();
             self.decode_s += t.elapsed().as_secs_f64();
             if self.tracks.is_empty() {
                 return Err(Error::NotFound(
                     "benchmark recording is deleted or missing".into(),
                 ));
             }
+            if !incomplete {
+                self.people =
+                    ops::load_person_samples_excluding_audio(env.lib, model, &self.hashes)?;
+            }
+            // Degradation can demote automatic names across the whole pool,
+            // including speakers whose own voiceprints are intact.
+            self.eligible = if self.people.is_degraded() {
+                0
+            } else {
+                self.people.benchmark_people_count(&self.held_out, dim)
+            };
             self.key = Some(key);
         }
-        Ok((&self.tracks, &self.held_out))
+        Ok(())
     }
 }
 
-/// Meetings whose recording (or one of its sources) has this content hash.
-fn meetings_with_audio(lib: &Library, sha256: &str) -> Result<Vec<MeetingId>> {
-    let mut out = Vec::new();
+/// Follow all known copies, including different AAC encodings of the
+/// same original tracks. A composite fingerprint alone cannot identify
+/// standalone enrollments from its components. A linked Reference import
+/// can supply those missing hashes. Inspect metadata only, in one scan.
+/// On return, `hashes` contains the sorted, distinct linked hashes.
+pub(super) fn linked_audio(
+    lib: &Library,
+    hashes: &mut Vec<String>,
+) -> Result<(Vec<MeetingId>, bool)> {
+    let mut by_hash = BTreeMap::<String, Vec<usize>>::new();
+    let mut records = Vec::new();
+    let mut composites = BTreeSet::new();
+    let mut resolved = BTreeSet::new();
     for dir in lib.list_meeting_dirs()? {
         let m = lib.load_meeting_without_segments_at(&dir)?;
-        if m.recording.as_ref().is_some_and(|r| {
-            r.sha256 == sha256
-                || r.source_sha256.as_deref() == Some(sha256)
-                || r.sources.iter().any(|s| s.sha256 == sha256)
-        }) {
-            out.push(m.id);
+        let Some(r) = m.recording else { continue };
+        if let Some(key) = &r.source_sha256 {
+            composites.insert(key.clone());
+            if !r.sources.is_empty() && r.sources.iter().all(|s| !s.sha256.is_empty()) {
+                resolved.insert(key.clone());
+            }
         }
+        let keys: Vec<_> = std::iter::once(r.sha256)
+            .chain(r.source_sha256)
+            .chain(r.sources.into_iter().map(|s| s.sha256))
+            .filter(|h| !h.is_empty())
+            .collect();
+        for key in &keys {
+            by_hash.entry(key.clone()).or_default().push(records.len());
+        }
+        records.push((m.id, keys));
     }
-    Ok(out)
+    let mut known = BTreeSet::new();
+    let mut meetings = BTreeSet::new();
+    while let Some(hash) = hashes.pop() {
+        if let Some(indices) = by_hash.remove(&hash) {
+            for i in indices {
+                let (id, keys) = &mut records[i];
+                meetings.insert(id.clone());
+                hashes.append(keys);
+            }
+        }
+        known.insert(hash);
+    }
+    let incomplete = composites.difference(&resolved).any(|h| known.contains(h));
+    hashes.extend(known);
+    Ok((meetings.into_iter().collect(), incomplete))
 }
 
 /// Only for constructing the in-memory meeting. Never exclude samples by this ID.
@@ -391,29 +576,30 @@ fn outside_meeting_id() -> MeetingId {
 /// setup and echo handling, participant tracks as one person), merge once,
 /// then resolve against the library's people, excluding samples taken from
 /// this meeting or from the same audio.
+#[allow(clippy::too_many_arguments)]
 fn process_excerpt(
     env: &Env<'_>,
     e: &Excerpt,
     models: &mut ModelSet,
     model: &str,
-    people: &ops::PeopleSamples,
     thresholds: Option<&Thresholds>,
     audio: &mut AudioCache,
+    conditions: Conditions,
+    approved: &[String],
+    observations: &std::sync::Mutex<Observations>,
 ) -> Result<WorkerExcerpt> {
     let record = e
         .meeting_id
         .as_ref()
         .map(|id| env.lib.load_meeting(id))
         .transpose()?;
-    let (tracks, held_out) = audio.get(env, e, record.as_ref())?;
+    audio.get(env, e, record.as_ref(), model, models.embedder.dim())?;
+    let (tracks, held_out, people) = (&audio.tracks, &audio.held_out, &audio.people);
     // Always replaced, so one excerpt's names never carry into the next.
-    if models.asr.accepts_hotwords() {
-        let terms = match &record {
-            Some(r) => crate::reprocess::hotwords(env.lib, &env.config.hotwords, r)?,
-            None => crate::reprocess::library_hotwords(Some(env.lib), &env.config.hotwords)?,
-        };
-        models.asr.set_hotwords(&terms)?;
-    }
+    let mut prompt = conditions.configure(models.asr.as_mut(), approved, || match &record {
+        Some(r) => crate::reprocess::hotwords(env.lib, &env.config.hotwords, r),
+        None => crate::reprocess::library_hotwords(Some(env.lib), &env.config.hotwords),
+    })?;
     let mut m = Meeting::new(
         e.meeting_id.clone().unwrap_or_else(outside_meeting_id),
         Source::Import,
@@ -431,31 +617,17 @@ fn process_excerpt(
         }
         None => (None, None),
     };
-    // Each track's part of the excerpt, offset on the excerpt's timeline.
-    let roles: Vec<TrackRole> = tracks
-        .iter()
-        .map(|(source, _)| {
-            record.as_ref().map_or(TrackRole::Mixed, |r| {
-                crate::reprocess::track_role(r, &source.track)
-            })
-        })
-        .collect();
-    // A mic + system pair stays a pair even when the excerpt clips one side
-    // to nothing: the empty side is analyzed as silence (the pair analyzer
-    // pads it to the common timeline), as production analyzes the whole
-    // recording, and finalization's mic protection assumes paired analysis.
-    let pair = crate::multitrack::mic_system_pair(roles.iter().copied());
+    // Keep every slot, even outside the excerpt. Both pairing and the
+    // anonymous track scores depend on the complete recording's sources.
     let mut inputs = Vec::new();
     let mut slices: Vec<&[f32]> = Vec::new();
-    let mut labels: Vec<&str> = Vec::new();
     let mut audio_s: f64 = 0.0;
-    for (i, ((source, samples), role)) in tracks.iter().zip(roles).enumerate() {
+    for (source, samples) in tracks {
+        let role = record.as_ref().map_or(TrackRole::Mixed, |r| {
+            crate::reprocess::track_role(r, &source.track)
+        });
         let from = (e.start - source.offset_s).max(0.0);
         let slice = slice_s(samples, from, e.end - source.offset_s);
-        let paired = pair.is_some_and(|(mic, system)| i == mic || i == system);
-        if slice.is_empty() && !paired {
-            continue;
-        }
         let offset_s = if slice.is_empty() {
             0.0
         } else {
@@ -470,7 +642,6 @@ fn process_excerpt(
             offset_s,
         });
         slices.push(slice);
-        labels.push(&source.track);
     }
     if audio_s == 0.0 {
         return Err(Error::InvalidInput(format!(
@@ -478,22 +649,25 @@ fn process_excerpt(
             e.id
         )));
     }
-    let languages: Vec<LanguageSpan> = record
-        .iter()
-        .flat_map(|r| &r.languages)
-        .map(|l| LanguageSpan {
-            lang: l.lang.clone(),
-            from_s: l.from_s - e.start,
-            to_s: l.to_s - e.start,
-        })
-        .filter(|l| l.to_s > 0.0)
-        .collect();
+    let languages = conditions.spans(
+        record.as_ref().map_or(&[], |r| r.languages.as_slice()),
+        e.start,
+        audio_s,
+    );
     // Held out from every identity decision: this meeting and any meeting
     // recorded from the same audio, so no evaluation-derived sample (Me's
     // included) verifies or names a speaker.
     let t = Instant::now();
     let analysis = analyze_decoded(
-        env, &inputs, &slices, models, &languages, setup, handling, held_out,
+        env,
+        &inputs,
+        &slices,
+        models,
+        &languages,
+        setup,
+        handling,
+        held_out,
+        (!audio.incomplete_source_hashes).then_some(audio.hashes.as_slice()),
     )?;
     // Analysis labels tracks `t<i>` by input; keep the meeting's track IDs
     // (roles and setup refer to them) and move times to the recording's clock.
@@ -501,12 +675,16 @@ fn process_excerpt(
         track
             .strip_prefix('t')
             .and_then(|i| i.parse::<usize>().ok())
-            .and_then(|i| labels.get(i))
-            .map(|l| (*l).to_owned())
+            .and_then(|i| tracks.get(i))
+            .map(|(source, _)| source.track.clone())
             .ok_or_else(|| Error::Internal("analysis returned an unknown track".into()))
     };
     for mut speaker in analysis.speakers {
         speaker.track = label(&speaker.track)?;
+        for [start, end] in &mut speaker.clean_speech {
+            *start += e.start;
+            *end += e.start;
+        }
         if let Some(centroid) = &mut speaker.centroid {
             for range in &mut centroid.ranges {
                 range[0] += e.start as f32;
@@ -535,20 +713,50 @@ fn process_excerpt(
         turn.end += e.start;
     }
     m.duration_s = e.start + audio_s;
+    let analysis_s = t.elapsed().as_secs_f64();
+    let mut evidence = Evidence::raw(&m, diar, &analysis.inferred_times);
+    evidence.sources = tracks
+        .iter()
+        .map(|(source, _)| source.track.clone())
+        .collect();
+    if !audio.incomplete_source_hashes
+        && !people.is_degraded()
+        && evidence::can_replay(env, record.as_ref())
+    {
+        let mut fresh = m.clone();
+        let start = Instant::now();
+        if let Ok(view) = evidence::display(
+            &mut fresh,
+            model,
+            people,
+            held_out,
+            thresholds,
+            env.config.calendar.invitees_for_suggestions(),
+        ) {
+            evidence.displayed = Some(view);
+            evidence.displayed_processing_s = Some(analysis_s + start.elapsed().as_secs_f64());
+        } else {
+            evidence.display_failed = true;
+        }
+    }
+
+    // Historical calibration is a separate branch from the raw analysis.
+    let start = Instant::now();
     let floor = m.roster_floor();
-    let turns = merge_turns(
+    let (turns, remap) = merge_turns(
         &mut m,
         model,
         thresholds.and_then(|t| t.merge),
         floor,
-        &diar,
+        &evidence.turns,
     )?;
     // The production finalization policy: the paired microphone keeps the
     // two-track pass's decisions.
     // Benchmarks keep every independent roster prior, as shipped by default,
     // holding out `held_out` directly without cloning the voiceprint corpus.
     crate::finish::resolve_identities_excluding(&mut m, model, people, held_out, thresholds, true)?;
-    let processing_s = t.elapsed().as_secs_f64();
+    let processing_s = analysis_s + start.elapsed().as_secs_f64();
+    evidence.calibration = View::resolved(&m, remap);
     let speakers = m
         .speakers
         .iter()
@@ -567,7 +775,17 @@ fn process_excerpt(
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
+    let language = observations.lock().unwrap().language;
+    // Prompt counts describe preparation. Only a decode can attest to delivery.
+    prompt.verified &= language.regions > 0;
     Ok(WorkerExcerpt {
+        evidence,
+        people_with_voiceprints: audio.eligible,
+        degraded_voiceprints: people.is_degraded(),
+        incomplete_source_hashes: audio.incomplete_source_hashes,
+        paired_mic_without_me_verification: analysis.paired_mic_without_me_verification,
+        language,
+        prompt,
         id: e.id.clone(),
         audio_s,
         processing_s,
@@ -587,10 +805,10 @@ pub(super) fn merge_turns(
     merge: Option<f32>,
     floor: Option<usize>,
     diar: &[crate::Turn],
-) -> Result<Vec<LabelledTurn>> {
+) -> Result<(Vec<LabelledTurn>, BTreeMap<SpeakerId, SpeakerId>)> {
     let remap: BTreeMap<SpeakerId, SpeakerId> =
         apply_merge(m, model, merge, floor)?.into_iter().collect();
-    Ok(diar
+    let turns = diar
         .iter()
         .map(|turn| LabelledTurn {
             start: turn.start,
@@ -601,5 +819,6 @@ pub(super) fn merge_turns(
                 .unwrap_or(turn.speaker)
                 .to_string(),
         })
-        .collect())
+        .collect();
+    Ok((turns, remap))
 }

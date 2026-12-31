@@ -282,6 +282,19 @@ pub enum Call {
     /// before capture rather than create a Recent.
     #[serde(rename = "dictation.start_temporary")]
     DictationStartTemporary(crate::dictation::DictationStart),
+    /// A legacy agent must reject the start, even if translation is selected
+    /// only after capture begins or inherited from the profile.
+    #[serde(rename = "dictation.start_guarded")]
+    DictationStartGuarded {
+        params: crate::dictation::DictationStart,
+        temporary: bool,
+    },
+    #[serde(rename = "dictation.target_decision")]
+    DictationTargetDecision {
+        dictation_id: broscribe_core::dictation::DictationId,
+        attempt: u64,
+        allowed: bool,
+    },
     /// Reuse the private result channel, never an old agent's capture path.
     #[serde(rename = "dictation.recents.retranscribe")]
     DictationRetranscribe {
@@ -439,7 +452,18 @@ pub enum Call {
         session_id: String,
         request_id: RequestId,
     },
-    /// Discard one journal with no recorded library identity.
+    /// Read-only preview for resolving a blocked journal (such as saving
+    /// remaining audio when a created open chunk is missing). Never mutates
+    /// disk state and returns a confirmation `preview_token`.
+    #[serde(rename = "record.resolve_journal_preview")]
+    RecordResolveJournalPreview {
+        session_id: String,
+        resolution: JournalResolution,
+        library_root: std::path::PathBuf,
+    },
+    /// Resolve one blocked journal with explicit confirmation: discard a
+    /// legacy or unrecoverable journal, or save remaining audio when a
+    /// created open chunk is missing (preserving all original journal files).
     #[serde(rename = "record.resolve_journal")]
     RecordResolveJournal {
         session_id: String,
@@ -447,6 +471,8 @@ pub enum Call {
         resolution: JournalResolution,
         library_root: std::path::PathBuf,
         confirmed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_preview: Option<String>,
     },
     /// Session-scoped AX observations; ignored outside the active recording.
     /// A batch must carry the session's current reader incarnation
@@ -659,6 +685,8 @@ impl Call {
     /// The wire method name.
     pub fn method(&self) -> &'static str {
         match self {
+            Call::DictationStartGuarded { .. } => "dictation.start_guarded",
+            Call::DictationTargetDecision { .. } => "dictation.target_decision",
             Call::DictationStart(_) => "dictation.start",
             Call::DictationStartTemporary(_) => "dictation.start_temporary",
             Call::DictationRetranscribe { .. } => "dictation.recents.retranscribe",
@@ -694,6 +722,7 @@ impl Call {
             Call::RecordDiscard { .. } => "record.discard",
             Call::RecordProcessNow { .. } => "record.process_now",
             Call::RecordRetry { .. } => "record.retry",
+            Call::RecordResolveJournalPreview { .. } => "record.resolve_journal_preview",
             Call::RecordResolveJournal { .. } => "record.resolve_journal",
             Call::ReaderEvents { .. } => "reader_events",
             Call::ReaderAttach { .. } => "reader.attach",
@@ -736,6 +765,8 @@ impl Call {
             self,
             Call::DictationStart(_)
                 | Call::DictationStartTemporary(_)
+                | Call::DictationStartGuarded { .. }
+                | Call::DictationTargetDecision { .. }
                 | Call::DictationRetranscribe { .. }
                 | Call::DictationFinish { .. }
                 | Call::DictationCancel { .. }
@@ -761,6 +792,7 @@ impl Call {
                 | Call::AppShow
                 | Call::RecordStatus
                 | Call::RecordLive { .. }
+                | Call::RecordResolveJournalPreview { .. }
                 | Call::DetectStatus
                 | Call::CalendarUpcoming { .. }
                 | Call::PermissionsStatus
@@ -1370,6 +1402,7 @@ pub enum WorkerProblem {
 #[serde(rename_all = "snake_case")]
 pub enum JournalResolution {
     Discard,
+    SavePartial,
 }
 
 /// A journal recovery could not bring to the stopped state; never queued,
@@ -2516,6 +2549,15 @@ mod extension_tests {
                 resolution: JournalResolution::Discard,
                 library_root: "chosen-library".into(),
                 confirmed: true,
+                expect_preview: None,
+            },
+            Call::RecordResolveJournal {
+                session_id: "s-1".into(),
+                request_id: rid.clone(),
+                resolution: JournalResolution::SavePartial,
+                library_root: "chosen-library".into(),
+                confirmed: true,
+                expect_preview: Some("preview-sha".into()),
             },
         ] {
             let request = Request::new(call);
@@ -2526,6 +2568,16 @@ mod extension_tests {
                 request
             );
         }
+        let preview_req = Request::new(Call::RecordResolveJournalPreview {
+            session_id: "s-1".into(),
+            resolution: JournalResolution::SavePartial,
+            library_root: "chosen-library".into(),
+        });
+        assert!(!preview_req.call.is_mutating());
+        assert_eq!(
+            Request::parse(&preview_req.to_line().unwrap()).unwrap(),
+            preview_req
+        );
         // An older client's `adopt` is refused, never run as a discard.
         let line = Request::new(Call::RecordResolveJournal {
             session_id: "s-1".into(),
@@ -2533,6 +2585,7 @@ mod extension_tests {
             resolution: JournalResolution::Discard,
             library_root: "chosen-library".into(),
             confirmed: true,
+            expect_preview: None,
         })
         .to_line()
         .unwrap();

@@ -146,6 +146,11 @@ impl Detector {
         self.machine.state(app_id)
     }
 
+    /// The generation of `app_id`'s open `Asking` prompt, or `None` when not asking.
+    pub fn asking_generation(&self, app_id: &str) -> Option<u64> {
+        self.machine.asking_generation(app_id)
+    }
+
     /// Whether `app_id` is currently latched quiet for an ongoing mic hold.
     pub fn is_off_held(&self, app_id: &str) -> bool {
         self.machine.is_off_held(app_id)

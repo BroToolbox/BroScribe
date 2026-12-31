@@ -471,12 +471,103 @@ fn replace(
     Ok(())
 }
 
+type PublishedOutputObserver =
+    Box<dyn FnMut(&Path, crate::cleanup::FileIdentity, crate::ledger::Mark) -> Result<()>>;
+
+thread_local! {
+    static PUBLISHED_OUTPUT_OBSERVER: std::cell::RefCell<Option<PublishedOutputObserver>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the previous thread-local published-output observer on drop.
+pub struct OutputObserverGuard {
+    previous: Option<PublishedOutputObserver>,
+}
+
+impl Drop for OutputObserverGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        PUBLISHED_OUTPUT_OBSERVER.with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
+    }
+}
+
+/// Registers a thread-local observer notified right when an encoder publishes
+/// a new output file via [`publish_new_file`] or [`note_published_output`], so
+/// callers can durably record the file's real [`crate::cleanup::FileIdentity`]
+/// and content [`crate::ledger::Mark`] before the encoder returns.
+pub fn observe_published_output(
+    observer: impl FnMut(&Path, crate::cleanup::FileIdentity, crate::ledger::Mark) -> Result<()>
+    + 'static,
+) -> OutputObserverGuard {
+    let previous =
+        PUBLISHED_OUTPUT_OBSERVER.with(|slot| slot.borrow_mut().replace(Box::new(observer)));
+    OutputObserverGuard { previous }
+}
+
+/// Notifies any active [`observe_published_output`] observer with the real
+/// [`crate::cleanup::FileIdentity`] and full-file [`crate::ledger::Mark::FullFile`]
+/// read from the opened output handle `file`. No-op when no observer is active.
+pub fn note_published_output(path: &Path, file: &mut File) -> Result<()> {
+    let observer = PUBLISHED_OUTPUT_OBSERVER.with(|slot| slot.borrow_mut().take());
+    let Some(observer) = observer else {
+        return Ok(());
+    };
+    struct Restore(Option<PublishedOutputObserver>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(obs) = self.0.take() {
+                PUBLISHED_OUTPUT_OBSERVER.with(|slot| {
+                    *slot.borrow_mut() = Some(obs);
+                });
+            }
+        }
+    }
+    let mut restore = Restore(Some(observer));
+    let identity =
+        crate::cleanup::FileIdentity::from_file(file).map_err(|e| Error::io_at(path, e))?;
+    let mark = crate::ledger::full_handle_mark(path, file)?;
+    let res = restore.0.as_mut().expect("observer present")(path, identity, mark);
+    drop(restore);
+    res
+}
+
 /// Finishes an exclusive link or rename attempt, copying the synced scratch
 /// handle into an exclusive destination when that operation is unsupported.
 /// The caller owns scratch cleanup and any destination directory sync.
 pub fn publish_new_file(path: &Path, file: &mut File, published: io::Result<()>) -> Result<()> {
     let mut destination_may_exist = false;
-    publish_new_file_tracked_identity(path, file, published, &mut destination_may_exist).map(|_| ())
+    let id = publish_new_file_tracked_identity(path, file, published, &mut destination_may_exist)?;
+    let has_observer = PUBLISHED_OUTPUT_OBSERVER.with(|slot| slot.borrow().is_some());
+    if has_observer {
+        let expected_id = id.ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{} could not verify published file identity",
+                path.display()
+            ))
+        })?;
+        if crate::cleanup::FileIdentity::from_file(file).ok() == Some(expected_id) {
+            note_published_output(path, file)?;
+        } else {
+            let meta = fs::symlink_metadata(path).map_err(|e| Error::io_at(path, e))?;
+            if !meta.file_type().is_file() {
+                return Err(Error::InvalidInput(format!(
+                    "{} changed immediately after publication; it stays in place",
+                    path.display()
+                )));
+            }
+            let mut copied = File::open(path).map_err(|e| Error::io_at(path, e))?;
+            if crate::cleanup::FileIdentity::from_file(&copied).ok() != Some(expected_id) {
+                return Err(Error::InvalidInput(format!(
+                    "{} changed immediately after publication; it stays in place",
+                    path.display()
+                )));
+            }
+            note_published_output(path, &mut copied)?;
+        }
+    }
+    Ok(())
 }
 
 fn publish_new_file_tracked_identity(
@@ -732,6 +823,12 @@ pub fn orphan_temps(
     probe: &dyn ProcessProbe,
     min_age: Duration,
 ) -> Result<Vec<PathBuf>> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io_at(dir, e)),
+    }
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1315,5 +1412,34 @@ mod tests {
         let err = create_anonymous_private_file_unix(noop_dir.path(), |_| Ok(())).unwrap_err();
         assert_eq!(err.code(), "io");
         assert_eq!(fs::read_dir(noop_dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn note_published_output_restores_observer_after_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.bin");
+        let good = dir.path().join("good.bin");
+        fs::write(&bad, b"unreadable-handle").unwrap();
+        fs::write(&good, b"valid-published-bytes").unwrap();
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_obs = std::sync::Arc::clone(&seen);
+        let _guard = observe_published_output(move |path, _id, mark| {
+            seen_obs
+                .lock()
+                .unwrap()
+                .push((path.to_path_buf(), mark.is_full_file()));
+            Ok(())
+        });
+
+        // Write-only handle causes `full_handle_mark` to fail reading before the
+        // observer runs; the TLS observer must still be restored for subsequent calls.
+        let mut write_only = fs::OpenOptions::new().write(true).open(&bad).unwrap();
+        assert!(note_published_output(&bad, &mut write_only).is_err());
+
+        let mut readable = File::open(&good).unwrap();
+        note_published_output(&good, &mut readable).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![(good, true)]);
     }
 }

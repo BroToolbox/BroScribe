@@ -280,8 +280,10 @@ impl Asr for TranscribeAsr {
         audio: &[f32],
         language: Option<&str>,
     ) -> Result<(AsrOutput, AsrLanguage)> {
-        if audio.is_empty() {
-            return Ok((AsrOutput::default(), AsrLanguage::Unreported));
+        // Match broscribe-transcribe's exact silence check before session.run.
+        // A nonzero input can still decode to an empty transcript.
+        if audio.iter().all(|&sample| sample == 0.0) {
+            return Ok((AsrOutput::default(), AsrLanguage::Skipped));
         }
         let code = language_for(&self.entry, language);
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
@@ -344,6 +346,8 @@ fn assemble(text: String, words: Vec<TimedWord>, samples: usize) -> AsrOutput {
         }
         previous = start;
         tokens.push(AsrToken {
+            inferred_start: false,
+            inferred_end: end != word.end_ms,
             text: format!(" {}", word.text.trim()),
             start_s: start as f32 / 1000.0,
             duration_s: Some((end - start) as f32 / 1000.0),
@@ -465,6 +469,13 @@ mod tests {
             asr.worker.lock().unwrap().is_none(),
             "failed CPU worker must be cleared and reaped"
         );
+        for silence in [&[][..], &[0.0, -0.0]] {
+            assert_eq!(
+                asr.transcribe_with_language(silence, Some("en")).unwrap(),
+                (AsrOutput::default(), AsrLanguage::Skipped)
+            );
+        }
+        assert!(asr.worker.lock().unwrap().is_none());
         let (recovered, language) = asr
             .transcribe_with_language(&[0.1; 160], Some("pt-BR"))
             .unwrap();
@@ -500,6 +511,8 @@ mod tests {
         assert_eq!(result.tokens[0].text, " One,");
         assert_eq!(result.tokens[1].start_s, 0.44);
         assert_eq!(result.tokens[1].duration_s, Some(0.56));
+        assert!(!result.tokens[0].inferred_end);
+        assert!(result.tokens[1].inferred_end);
         for broken in [words(), vec![]] {
             let result = assemble("One, two. Three!".into(), broken, 16000);
             assert!(result.tokens.is_empty());

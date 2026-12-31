@@ -79,13 +79,14 @@ fn one_voice_turns(
     asr: &dyn broscribe_models::Asr,
     languages: &[LanguageSpan],
     progress: Option<&dyn ProgressSink>,
-) -> Result<(Vec<analyze::AsrRegion>, Vec<Turn>)> {
+) -> Result<(analyze::Transcription, Vec<Turn>)> {
     // Here ASR boundaries double as voice evidence. Context would count
     // silence as talk time and could qualify a short reply for embedding.
     let speech = broscribe_models::OfflineSpeech::unpadded(vad.voice_segments(samples)?);
     let regions = analyze::transcribe_segments(samples, speech, asr, languages, progress)?;
     let id = SpeakerId::new(1)?;
     let turns = regions
+        .regions
         .iter()
         .map(|((a, b), _, _)| Turn {
             start: *a,
@@ -109,13 +110,7 @@ pub(crate) fn one_voice_transcript_with(
     progress: Option<&dyn ProgressSink>,
 ) -> Result<Analysis> {
     let (regions, turns) = one_voice_turns(samples, vad, asr, languages, progress)?;
-    Ok(Analysis {
-        segments: analyze::segments_from(regions, &turns),
-        speakers: Vec::new(),
-        diar_segments: turns,
-        duration_s: samples.len() as f64 / f64::from(TARGET_RATE),
-        echo_report: None,
-    })
+    Ok(regions.finish(samples, turns, Vec::new()))
 }
 
 /// Most 3 s slices sampled across a single-person track for voice-conflict
@@ -165,13 +160,7 @@ pub(crate) fn single_person(
     {
         let turns = analyze::label_turns(&models.diarizer.diarize(samples)?);
         let speakers = analyze::build_speakers(samples, &turns, models.embedder.as_ref())?;
-        return Ok(Analysis {
-            segments: analyze::segments_from(regions, &turns),
-            speakers,
-            diar_segments: turns,
-            duration_s: samples.len() as f64 / f64::from(TARGET_RATE),
-            echo_report: None,
-        });
+        return Ok(regions.finish(samples, turns, speakers));
     }
     let mut speaker = broscribe_core::schema::Speaker::new(SpeakerId::new(1)?, "t0");
     speaker.talk_s = turns.iter().map(|t| t.end - t.start).sum();
@@ -182,13 +171,7 @@ pub(crate) fn single_person(
     } else {
         vec![speaker]
     };
-    Ok(Analysis {
-        segments: analyze::segments_from(regions, &turns),
-        speakers,
-        diar_segments: turns,
-        duration_s: samples.len() as f64 / f64::from(TARGET_RATE),
-        echo_report: None,
-    })
+    Ok(regions.finish(samples, turns, speakers))
 }
 
 pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -198,6 +181,19 @@ pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
     let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
     let norm = (a.iter().map(|x| x * x).sum::<f32>() * b.iter().map(|x| x * x).sum::<f32>()).sqrt();
     if norm > 0.0 { dot / norm } else { -1.0 }
+}
+
+/// Keep timing evidence paired with its word through trimming and clipping.
+fn retain_words(
+    segment: &mut broscribe_core::schema::Segment,
+    flags: Option<&mut Vec<bool>>,
+    keep: impl Fn(&broscribe_core::schema::Word) -> bool,
+) {
+    if let Some(flags) = flags {
+        let mut words = segment.words.iter();
+        flags.retain(|_| keep(words.next().unwrap()));
+    }
+    segment.words.retain(keep);
 }
 
 /// Merge without mixing PCM or sharing track-local speaker IDs. Negative
@@ -231,6 +227,9 @@ pub(crate) fn append(
             centroid.ranges.retain(|r| r[1] > r[0]);
         }
     }
+    // Give each appended segment a distinct temporary ID before sorting.
+    // The pair may already have lost some segments to clipping.
+    let mut next = out.segments.last().map_or(0, |s| s.id + 1);
     for mut segment in track.segments {
         segment.start += offset;
         segment.end += offset;
@@ -249,7 +248,13 @@ pub(crate) fn append(
             word.start = (word.start + offset).max(0.0);
             word.end += offset;
         }
-        segment.words.retain(|w| w.end > 0.0);
+        let mut flags = track.inferred_times.remove(&segment.id);
+        retain_words(&mut segment, flags.as_mut(), |w| w.end > 0.0);
+        segment.id = next;
+        if let Some(flags) = flags {
+            out.inferred_times.insert(next, flags);
+        }
+        next += 1;
         out.segments.push(segment);
     }
     for mut turn in track.diar_segments {
@@ -268,16 +273,22 @@ pub(crate) fn append(
 pub(crate) fn empty() -> Analysis {
     Analysis {
         segments: Vec::new(),
+        inferred_times: Default::default(),
         speakers: Vec::new(),
         diar_segments: Vec::new(),
         duration_s: 0.0,
+        paired_mic_without_me_verification: false,
         echo_report: None,
     }
 }
 pub(crate) fn sort(out: &mut Analysis) {
     out.segments
         .sort_by(|a, b| a.start.total_cmp(&b.start).then(a.track.cmp(&b.track)));
+    let mut original = std::mem::take(&mut out.inferred_times);
     for (id, segment) in out.segments.iter_mut().enumerate() {
+        if let Some(flags) = original.remove(&segment.id) {
+            out.inferred_times.insert(id as u32, flags);
+        }
         segment.id = id as u32;
     }
     out.diar_segments
@@ -342,6 +353,7 @@ pub(crate) fn analyze_sources_streaming(
         env,
         sources,
         &offsets,
+        |_| true,
         |i, source| decode(i, source).map(std::borrow::Cow::Owned),
         models,
         languages,
@@ -393,6 +405,7 @@ pub(crate) fn analyze_decoded(
     setup: Option<broscribe_dsp::Setup>,
     handling: Option<broscribe_dsp::EchoHandling>,
     held_out: &[MeetingId],
+    excluded_audio: Option<&[String]>,
 ) -> Result<Analysis> {
     if audio.len() != sources.len() {
         return Err(Error::InvalidInput(
@@ -403,11 +416,13 @@ pub(crate) fn analyze_decoded(
         .iter()
         .map(|s| offset_frames(s.offset_s))
         .collect::<Result<Vec<_>>>()?;
-    let me = me_evidence(env, sources, models.embedder.model_id(), held_out)?;
+    let me = me_evidence(env, sources, models.embedder.model_id(), held_out)?
+        .map(|me| me.excluding_audio(excluded_audio));
     analyze_sources_core(
         env,
         sources,
         &offsets,
+        |i| !audio[i].is_empty(),
         |i, _| Ok(std::borrow::Cow::Borrowed(audio[i])),
         models,
         languages,
@@ -423,6 +438,7 @@ fn analyze_sources_core<'a>(
     env: &crate::Env<'_>,
     sources: &[ManifestSource],
     offsets: &[i64],
+    in_range: impl Fn(usize) -> bool,
     mut get_track: impl FnMut(usize, &ManifestSource) -> Result<std::borrow::Cow<'a, [f32]>>,
     models: &mut ModelSet,
     languages: &[LanguageSpan],
@@ -432,7 +448,10 @@ fn analyze_sources_core<'a>(
     mut on_track: impl FnMut(usize, &[f32], &Analysis, &ModelSet) -> Result<()>,
 ) -> Result<Analysis> {
     let mut out = empty();
-    let pair = mic_system_pair(sources.iter().map(|s| s.role));
+    // Pair before clipping. A lone visible side retains its silent partner
+    // for the common DSP timeline. Skip a pair entirely outside the excerpt.
+    let pair = mic_system_pair(sources.iter().map(|s| s.role))
+        .filter(|&(mic, system)| in_range(mic) || in_range(system));
     env.recognition(Recognition::Tracks(sources.len()));
     if let Some((mic, system)) = pair {
         let mic_samples = get_track(mic, &sources[mic])?;
@@ -462,7 +481,7 @@ fn analyze_sources_core<'a>(
         on_track(system, &sys_samples, &out, models)?;
     }
     for (i, source) in sources.iter().enumerate() {
-        if pair.is_some_and(|(mic, system)| i == mic || i == system) {
+        if !in_range(i) || pair.is_some_and(|(mic, system)| i == mic || i == system) {
             continue;
         }
         let samples = get_track(i, source)?;
@@ -551,6 +570,7 @@ fn analyze_mic_system_pair(
     analysis.echo_report = Some(crate::record::echo_report_json(&echo)?);
     // Padding establishes a common DSP timeline, not extra source audio.
     // Constrain even ASR hallucinations in padding to the original support.
+    let collect_timing = models.asr.retain_word_timing_provenance();
     for (track, i, samples) in [("mic", mic, mic_samples), ("system", system, sys_samples)] {
         let from = sources[i].offset_s.max(0.0);
         let to = (sources[i].offset_s + samples.len() as f64 / f64::from(TARGET_RATE)).max(0.0);
@@ -563,11 +583,21 @@ fn analyze_mic_system_pair(
             }
             segment.speech_overlap.retain(|[start, end]| end > start);
             let original_words = segment.words.len();
-            for word in &mut segment.words {
+            for (index, word) in segment.words.iter_mut().enumerate() {
+                // Ignore f32 rounding of token starts and durations when
+                // classifying a boundary. Always clip the actual timestamp.
+                if collect_timing && (from - word.start > 8e-6 || word.end - to > 8e-6) {
+                    let flags = analysis
+                        .inferred_times
+                        .entry(segment.id)
+                        .or_insert_with(|| vec![false; original_words]);
+                    flags[index] = true;
+                }
                 word.start = word.start.max(from);
                 word.end = word.end.min(to);
             }
-            segment.words.retain(|w| w.end > w.start);
+            let flags = analysis.inferred_times.get_mut(&segment.id);
+            retain_words(segment, flags, |w| w.end > w.start);
             if segment.words.len() != original_words {
                 segment.text.clear();
                 for (i, word) in segment.words.iter().enumerate() {
@@ -605,7 +635,13 @@ fn analyze_mic_system_pair(
             }
         }
     }
-    analysis.segments.retain(|s| s.end > s.start);
+    analysis.segments.retain(|s| {
+        let keep = s.end > s.start;
+        if !keep {
+            analysis.inferred_times.remove(&s.id);
+        }
+        keep
+    });
     analysis.diar_segments.retain(|t| t.end > t.start);
     for speaker in &mut analysis.speakers {
         let diar_talk: f64 = analysis
@@ -1453,6 +1489,7 @@ mod participant_tests {
                 None,
                 None,
                 &[],
+                Some(&[]),
             )
             .unwrap_err();
             assert_eq!(err.code(), "invalid_input", "{offset}: {err}");

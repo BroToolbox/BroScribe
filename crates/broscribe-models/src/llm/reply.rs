@@ -254,6 +254,33 @@ pub(super) fn check_reply(value: &mut Value, schema: &Value) -> Result<(), Strin
     check_schema(value, schema)
 }
 
+/// Whether `text` contains internal model reasoning tags or control tokens
+/// that must never be published in a summary or template document.
+pub(crate) fn contains_internal_model_markup(text: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "<think>",
+        "</think>",
+        "<thinking>",
+        "</thinking>",
+        "<thought>",
+        "</thought>",
+        "<reasoning>",
+        "</reasoning>",
+        "<scratchpad>",
+        "</scratchpad>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|eot_id|>",
+        "<|start_header_id|>",
+        "<|end_header_id|>",
+        "<|begin_of_text|>",
+        "<|end_of_text|>",
+    ];
+    let lower = text.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 /// A suggested title that can be shown as written: one short line without
 /// control characters, placeholders or the labels of this prompt (`S?` is a
 /// speaker nobody could tell), which nothing would turn into names. Any other
@@ -269,6 +296,7 @@ fn usable_title(title: &str, ctx: &ReplyContext<'_>) -> Option<String> {
     let usable = !title.is_empty()
         && title.chars().count() <= MAX_TITLE
         && !title.chars().any(is_name_control)
+        && !contains_internal_model_markup(title)
         && !title.contains("{{")
         && !title
             .split(|c: char| !c.is_alphanumeric() && c != '?')
@@ -295,9 +323,23 @@ pub fn check_enrichment(value: &Value, ctx: &ReplyContext<'_>) -> Verdict<Enrich
     };
     let max_at = ctx.duration_s.max(0.0) + 1.0;
     let at_ok = |at: f64| at.is_finite() && (0.0..=max_at).contains(&at);
+    if contains_internal_model_markup(&reply.summary) {
+        return Verdict::Reject("summary: contains internal model content".into());
+    }
     for (i, d) in reply.decisions.iter().enumerate() {
         if d.text.trim().is_empty() {
             return Verdict::Reject(format!("decisions[{i}]: empty text"));
+        }
+        if contains_internal_model_markup(&d.text) {
+            return Verdict::Reject(format!("decisions[{i}]: contains internal model content"));
+        }
+        if d.by_name
+            .as_deref()
+            .is_some_and(contains_internal_model_markup)
+        {
+            return Verdict::Reject(format!(
+                "decisions[{i}].by_name: contains internal model content"
+            ));
         }
         if !at_ok(d.at_s) {
             return Verdict::Reject(format!("decisions[{i}]: at_s outside the meeting"));
@@ -306,6 +348,17 @@ pub fn check_enrichment(value: &Value, ctx: &ReplyContext<'_>) -> Verdict<Enrich
     for (i, a) in reply.actions.iter().enumerate() {
         if a.text.trim().is_empty() {
             return Verdict::Reject(format!("actions[{i}]: empty text"));
+        }
+        if contains_internal_model_markup(&a.text) {
+            return Verdict::Reject(format!("actions[{i}]: contains internal model content"));
+        }
+        if a.owner_name
+            .as_deref()
+            .is_some_and(contains_internal_model_markup)
+        {
+            return Verdict::Reject(format!(
+                "actions[{i}].owner_name: contains internal model content"
+            ));
         }
         if !at_ok(a.at_s) {
             return Verdict::Reject(format!("actions[{i}]: at_s outside the meeting"));
@@ -321,6 +374,9 @@ pub fn check_enrichment(value: &Value, ctx: &ReplyContext<'_>) -> Verdict<Enrich
     ] {
         if list.iter().any(|s| s.trim().is_empty()) {
             return Verdict::Reject(format!("{name}: empty entry"));
+        }
+        if list.iter().any(|s| contains_internal_model_markup(s)) {
+            return Verdict::Reject(format!("{name}: contains internal model content"));
         }
     }
 
@@ -404,6 +460,9 @@ pub fn check_template(value: &Value, ctx: &ReplyContext<'_>) -> Verdict<Template
     };
     if reply.markdown.trim().is_empty() {
         return Verdict::Reject("markdown: empty".into());
+    }
+    if contains_internal_model_markup(&reply.markdown) {
+        return Verdict::Reject("markdown: contains internal model content".into());
     }
     if reply.markdown.chars().count() > MAX_TEMPLATE_MARKDOWN {
         return Verdict::Reject("markdown: too long".into());
@@ -797,5 +856,67 @@ mod tests {
             check_translation(&json!({"segments": [{"id": 1, "text": ""}]}), &blank),
             Verdict::Accept(_)
         ));
+    }
+
+    #[test]
+    fn rejects_internal_model_markup_in_enrichment_and_template_replies() {
+        let s = speakers();
+        let ctx = ReplyContext {
+            speakers: &s,
+            line_labels: &[],
+            duration_s: 60.0,
+        };
+        for leaked in [
+            "<think>chain of thought</think>Final summary.",
+            "Summary with </THINK> leaked.",
+            "Decision <|im_end|> leaked.",
+            "Action <reasoning>internal</reasoning>",
+            "Note <|eot_id|> tail.",
+        ] {
+            let mut v = sample();
+            v["summary"] = json!(leaked);
+            match check_enrichment(&v, &ctx) {
+                Verdict::Reject(why) => {
+                    assert!(why.contains("internal model content"), "{why}");
+                    assert!(!why.contains("chain of thought"), "{why}");
+                }
+                other => panic!("expected reject for {leaked:?}, got {other:?}"),
+            }
+
+            let mut v = sample();
+            v["decisions"][0]["text"] = json!(leaked);
+            assert!(matches!(check_enrichment(&v, &ctx), Verdict::Reject(_)));
+
+            let mut v = sample();
+            v["decisions"][0]["by_name"] = json!(leaked);
+            assert!(matches!(check_enrichment(&v, &ctx), Verdict::Reject(_)));
+
+            let mut v = sample();
+            v["actions"][0]["text"] = json!(leaked);
+            assert!(matches!(check_enrichment(&v, &ctx), Verdict::Reject(_)));
+
+            let mut v = sample();
+            v["actions"][0]["owner_name"] = json!(leaked);
+            assert!(matches!(check_enrichment(&v, &ctx), Verdict::Reject(_)));
+
+            let mut v = sample();
+            v["topics"] = json!([leaked]);
+            assert!(matches!(check_enrichment(&v, &ctx), Verdict::Reject(_)));
+
+            match check_template(&json!({"markdown": leaked}), &ctx) {
+                Verdict::Reject(why) => {
+                    assert!(why.contains("internal model content"), "{why}");
+                }
+                other => panic!("expected template reject for {leaked:?}, got {other:?}"),
+            }
+        }
+
+        // Internal markup in title is silently dropped rather than published.
+        let mut v = sample();
+        v["title"] = json!("<think>plan</think> Release");
+        let Verdict::Accept(r) = check_enrichment(&v, &ctx) else {
+            panic!("expected accept with dropped title");
+        };
+        assert_eq!(r.title, None);
     }
 }

@@ -217,6 +217,12 @@ impl Session {
         self.origin == Origin::Test
     }
 
+    pub(crate) fn can_verify_target(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(TargetApp::can_verify_for_dictation)
+    }
+
     /// Whether Esc or the popup's Cancel would still drop the dictation.
     pub fn can_cancel(&self) -> bool {
         self.is_active() && !self.delivering
@@ -258,6 +264,12 @@ pub enum Notice {
 enum Input {
     Hotkey(HotkeyAction, Instant),
     Link(u64, LinkEvent, Instant),
+    TargetDecision {
+        serial: u64,
+        dictation_id: DictationId,
+        attempt: u64,
+        allowed: bool,
+    },
 }
 
 pub struct DictationController {
@@ -320,6 +332,7 @@ pub(crate) struct TemporaryText {
     pub text: String,
     pub original: Option<String>,
     pub incomplete: bool,
+    pub target_blocked: bool,
 }
 
 impl EventEmitter<TemporaryText> for DictationController {}
@@ -337,6 +350,24 @@ impl DictationController {
                     .update(cx, |this, cx| match input {
                         Input::Hotkey(action, at) => this.hotkey(action, at, cx),
                         Input::Link(serial, event, at) => this.link_event(serial, event, at, cx),
+                        Input::TargetDecision {
+                            serial,
+                            dictation_id,
+                            attempt,
+                            allowed,
+                        } => {
+                            if let Some(session) = &this.session
+                                && session.serial == serial
+                                && session.started.as_ref() == Some(&dictation_id)
+                                && !session.ipc_ended
+                                && session.can_cancel()
+                            {
+                                session.send(LinkCommand::TargetDecision {
+                                    attempt,
+                                    allowed: allowed && !this.shortcut_interrupted,
+                                });
+                            }
+                        }
                     })
                     .is_err()
                 {
@@ -718,7 +749,9 @@ impl DictationController {
         {
             notices.push(Notice::InputMonitoring);
         }
-        if config.after_action == DictationAfterAction::Paste
+        if (config.after_action == DictationAfterAction::Paste
+            || config.ai_enabled
+            || config.translation_target().is_some())
             && self.capabilities.requires_accessibility_for_paste
             && missing(self.permissions.accessibility)
         {
@@ -943,6 +976,10 @@ impl DictationController {
         };
         let params = DictationStart {
             mode,
+            verify_target: self
+                .session
+                .as_ref()
+                .is_some_and(Session::can_verify_target),
             target_app: target_app.filter(|app| !app.trim().is_empty() && app.len() <= 512),
             emit_partials: !embedded && config.popup == DictationPopupMode::WithText,
             ai_rewrite: mode == DictationMode::Ai,
@@ -1128,6 +1165,26 @@ impl DictationController {
                 cx.emit(LiveInput);
                 return;
             }
+            LinkEvent::Dictation(DictationEvent::CheckTarget {
+                dictation_id,
+                attempt,
+            }) => {
+                if session.started.as_ref() == Some(&dictation_id) && !session.ipc_ended {
+                    let allowed = !self.shortcut_interrupted
+                        && session.can_cancel()
+                        && session.target.as_ref().is_some_and(|pinned| {
+                            self.platform.output.verify_dictation_target(pinned)
+                        });
+                    // Process Escape and interruptions queued during the
+                    // synchronous field check before releasing this decision.
+                    let _ = self.input_tx.unbounded_send(Input::TargetDecision {
+                        serial,
+                        dictation_id,
+                        attempt,
+                        allowed,
+                    });
+                }
+            }
             LinkEvent::Dictation(DictationEvent::Processing { .. }) => {
                 if !session.is_active() {
                     return;
@@ -1157,9 +1214,8 @@ impl DictationController {
                     self.fail(Failure::Failed, cx);
                     return;
                 }
-                let incomplete = incomplete_reason.is_some();
                 if let Some(practice) = self.practice {
-                    if incomplete || result.text.trim().is_empty() {
+                    if incomplete_reason.is_some() || result.text.trim().is_empty() {
                         self.fail(Failure::TemporaryIncomplete, cx);
                         return;
                     }
@@ -1180,6 +1236,9 @@ impl DictationController {
                     self.settle(Phase::Done(Done::Temporary), cx);
                     return;
                 }
+                let target_blocked = incomplete_reason.as_deref()
+                    == Some(broscribe_core::dictation::DICTATION_TARGET_BLOCKED);
+                let incomplete = incomplete_reason.is_some() && !target_blocked;
                 cx.emit(TemporaryText {
                     owner,
                     id: dictation_id,
@@ -1188,6 +1247,7 @@ impl DictationController {
                         .filter(|text| !text.trim().is_empty() && *text != result.text),
                     text: result.text,
                     incomplete,
+                    target_blocked,
                 });
                 self.settle(
                     if incomplete {
@@ -1256,9 +1316,8 @@ impl DictationController {
                 }
                 let failure = match error.as_ref() {
                     Some(e)
-                        if matches!(session.origin, Origin::Temporary(_))
-                            && (e.code == IpcError::UNSUPPORTED_VERSION
-                                || e.is_missing_method("dictation.start_temporary")) =>
+                        if e.code == IpcError::UNSUPPORTED_VERSION
+                            || e.is_missing_method("dictation.start_guarded") =>
                     {
                         Failure::UpdateAgent
                     }
@@ -1438,10 +1497,11 @@ impl DictationController {
             self.fail(Failure::ReviewRewrite, cx);
             return;
         }
-        if matches!(
-            entry.outcome,
-            DictationDeliveryRecord::SavedOnly { reason: Some(_) }
-        ) {
+        if let DictationDeliveryRecord::SavedOnly {
+            reason: Some(reason),
+        } = &entry.outcome
+            && !(test && reason == broscribe_core::dictation::DICTATION_TARGET_BLOCKED)
+        {
             self.fail(Failure::KeptInRecent, cx);
             return;
         }

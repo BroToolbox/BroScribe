@@ -170,13 +170,10 @@ async fn serve_while_checking<F: Future>(check: F, mut service: impl FnMut()) ->
     }
 }
 
-impl DictationOutput for LinuxDictationOutput {
-    fn capture_target(&self) -> Result<TargetApp> {
-        self.capture_target_at(Instant::now())
-    }
-
-    fn capture_target_at(&self, triggered: Instant) -> Result<TargetApp> {
-        let release = super::hotkey::take_toggle_release(triggered)?;
+impl LinuxDictationOutput {
+    fn observe_target(
+        release: Option<futures::channel::oneshot::Receiver<()>>,
+    ) -> Result<TargetApp> {
         check_session()?;
         let (conn, root) = x11::connect()?;
         let at = Atoms::new(&conn).map_err(error)?.reply().map_err(error)?;
@@ -198,6 +195,17 @@ impl DictationOutput for LinuxDictationOutput {
             target.secure_input = true;
         }
         Ok(target)
+    }
+}
+
+impl DictationOutput for LinuxDictationOutput {
+    fn capture_target(&self) -> Result<TargetApp> {
+        // A recheck must not consume the release of a newer shortcut.
+        Self::observe_target(None)
+    }
+
+    fn capture_target_at(&self, triggered: Instant) -> Result<TargetApp> {
+        Self::observe_target(super::hotkey::take_toggle_release(triggered)?)
     }
 
     fn is_secure_input(&self) -> Result<bool> {

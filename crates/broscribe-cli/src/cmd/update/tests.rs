@@ -5346,3 +5346,97 @@ fn update_check_json_surfaces_schema_2_release_notes_i18n() {
         "Transcrição mais rápida"
     );
 }
+
+#[test]
+fn synthetic_update_interrupt_and_rollback_preserves_saved_library_and_index() {
+    use broscribe_core::{
+        Library,
+        index::Index,
+        schema::{Handling, Meeting, ProcessingStatus, Recording, RecordingState, Source, now},
+    };
+
+    let mut world = World::new();
+    world.enable();
+    world.start_agent();
+
+    // Populate the agent's real BroScribe Library outside the installation tree with a saved
+    // recording, owned audio file, meeting.md and healthy SQLite index.
+    let lib_root = world.agent().model().library.clone();
+    let lib = Library::open(&lib_root).unwrap();
+    let mut meeting = Meeting::new(lib.new_meeting_id().unwrap(), Source::Recording, now());
+    meeting.title = Some("Pre-Update Saved Recording".into());
+    meeting.processing.status = ProcessingStatus::Done;
+    meeting.recording = Some(Recording {
+        state: RecordingState::Available,
+        handling: Handling::Copy,
+        path: PathBuf::from("audio.m4a"),
+        original_path: None,
+        sha256: broscribe_core::schema::sha256_hex(b"synthetic-two-track-audio"),
+        bytes: b"synthetic-two-track-audio".len() as u64,
+        source_sha256: None,
+        sources: Vec::new(),
+        retention_override: None,
+        delete_after: None,
+    });
+    let audio_path = lib
+        .write(|tx| {
+            let dir = tx.create_meeting_dir(&meeting)?;
+            let audio = dir.join("audio.m4a");
+            std::fs::write(&audio, b"synthetic-two-track-audio")
+                .map_err(|e| broscribe_core::Error::io_at(&audio, e))?;
+            tx.save_meeting(&meeting)?;
+            Index::open(tx.root())?.upsert_meeting(tx, &meeting)?;
+            Ok(audio)
+        })
+        .unwrap();
+
+    // 1. Stage v11 over v10, crash mid-replacement -> hold stays durable, recover rolls back to v10.
+    world.stage(11);
+    world
+        .platform
+        .set_fault(Some(FakeFault::CrashBeforeChange(0)));
+    let deps = world.deps(true);
+    let crashed = catch_unwind(AssertUnwindSafe(|| {
+        run_cli(&deps, &["update", "install", "--yes"])
+    }));
+    assert!(
+        crashed.is_err(),
+        "simulated crash mid-replacement must unwind"
+    );
+    world.platform.set_fault(None);
+    let (_, status) = world.run(&["update", "status"]);
+    assert_eq!(status["update"]["state"], "interrupted");
+    assert!(world.agent().hold().is_some());
+
+    let (code, recovered) = world.run(&["update", "recover"]);
+    assert_eq!(code, 0, "{recovered}");
+    assert_eq!(recovered["state"], "rolled_back");
+    assert_eq!(world.installed(), identity(10));
+    assert_eq!(world.agent().hold(), None);
+
+    // 2. Clean install v10 -> v11, then explicit rollback back to v10.
+    world.stage(11);
+    let (code, installed) = world.run(&["update", "install", "--yes"]);
+    assert_eq!(code, 0, "{installed}");
+    assert_eq!(world.installed(), identity(11));
+    let (code, rolled_back) = world.run(&["update", "rollback", "--yes"]);
+    assert_eq!(code, 0, "{rolled_back}");
+    assert_eq!(rolled_back["state"], "rolled_back");
+    assert_eq!(world.installed(), identity(10));
+    assert_eq!(world.agent().hold(), None);
+
+    // 3. Real Library, saved audio bytes, and rebuilt Index remain intact after both rollbacks.
+    assert_eq!(
+        lib.list_meeting_ids().unwrap(),
+        std::slice::from_ref(&meeting.id)
+    );
+    assert_eq!(
+        std::fs::read(&audio_path).unwrap(),
+        b"synthetic-two-track-audio"
+    );
+    assert!(Index::health(&lib_root).unwrap().is_current());
+    std::fs::remove_dir_all(lib_root.join(broscribe_core::paths::INDEX_DIR)).unwrap();
+    let rebuilt = lib.write(|tx| Index::rebuild(tx)).unwrap();
+    assert_eq!(rebuilt.meetings, 1);
+    assert!(Index::health(&lib_root).unwrap().is_current());
+}

@@ -657,6 +657,7 @@ impl FullHarness {
             session_id: session_id.clone(),
             journal_dir,
             cutoff: None,
+            partial_rescue: None,
         };
         let queue = Queue::open(self.lib.root()).unwrap();
         let _ = self

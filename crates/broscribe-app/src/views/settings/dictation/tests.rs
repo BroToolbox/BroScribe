@@ -343,7 +343,7 @@ fn translation_without_a_consented_ai_shows_where_to_turn_one_on(cx: &mut TestAp
     );
     assert_eq!(
         text(visual, "settings-dictation-translate-note"),
-        "Speak any language; the text comes out in Français · French. In the popup you can switch to any other."
+        "Translate into Français · French when BroScribe can verify the destination field."
     );
     let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
     let mut consented = Config::load(&data_dir).unwrap();

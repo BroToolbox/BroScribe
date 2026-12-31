@@ -1062,7 +1062,16 @@ fn record_job(
             )))
         }
         Err(e) => {
-            let _ = lease.fail(env.lib, e.to_string());
+            if matches!(
+                e.code(),
+                broscribe_core::confirmation::CHANGED_CODE
+                    | broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS
+                    | broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION
+            ) {
+                let _ = lease.fail_terminal(env.lib, e.to_string());
+            } else {
+                let _ = lease.fail(env.lib, e.to_string());
+            }
             let _ = lease.release(env.lib);
             Err(e)
         }
@@ -1838,7 +1847,11 @@ fn reidentify_job(
             Ok(Outcome::Done(out.message))
         }
         Err(e) => {
-            let _ = lease.fail(env.lib, e.to_string());
+            if e.code() == broscribe_core::confirmation::CHANGED_CODE {
+                let _ = lease.fail_terminal(env.lib, e.to_string());
+            } else {
+                let _ = lease.fail(env.lib, e.to_string());
+            }
             let _ = lease.release(env.lib);
             Err(e)
         }
@@ -5885,6 +5898,7 @@ mod record_worker_tests {
                         session_id: session.into(),
                         journal_dir: journal_dir.clone(),
                         cutoff,
+                        partial_rescue: None,
                     })
                     .unwrap(),
                 )
@@ -5949,6 +5963,7 @@ mod record_worker_tests {
                             chunks: BTreeMap::from([(broscribe_ipc::Track::Mic, 0)]),
                             recording_s: 2.0,
                         }),
+                        partial_rescue: None,
                     })
                     .unwrap(),
                 )?;
@@ -5960,6 +5975,7 @@ mod record_worker_tests {
                         session_id: session.into(),
                         journal_dir: journal_dir.clone(),
                         cutoff: None,
+                        partial_rescue: None,
                     })
                     .unwrap(),
                 )?;
@@ -6111,6 +6127,7 @@ mod record_worker_tests {
                     session_id: session.into(),
                     journal_dir,
                     cutoff: None,
+                    partial_rescue: None,
                 })
                 .unwrap(),
                 expected,
@@ -6186,6 +6203,7 @@ mod record_worker_tests {
                 ]),
                 recording_s: 2.0,
             }),
+            partial_rescue: None,
         };
         let queue = Queue::open(fixture.lib.root()).unwrap();
         let id = fixture
@@ -6248,6 +6266,7 @@ mod record_worker_tests {
                 session_id: session.into(),
                 journal_dir: journal_dir.clone(),
                 cutoff,
+                partial_rescue: None,
             })
             .unwrap()
         };
@@ -6500,6 +6519,7 @@ mod record_worker_tests {
             session_id: "final-worker".into(),
             journal_dir: dir.clone(),
             cutoff: None,
+            partial_rescue: None,
         };
         use broscribe_core::ledger::{Kind, Owner, Store};
         Store::journal(dir.parent().unwrap(), fx.lib.root())
@@ -6558,6 +6578,7 @@ mod record_worker_tests {
             session_id: "empty-worker".into(),
             journal_dir: dir.clone(),
             cutoff: None,
+            partial_rescue: None,
         };
         let queue = Queue::open(fx.lib.root()).unwrap();
         let id = fx
@@ -15158,5 +15179,319 @@ mod follow_up_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn partial_rescue_worker_ambiguity_preserves_meeting_and_originals_until_restore_and_retry() {
+        use broscribe_capture::journal::{self, JournalWriter, SessionMeta, Track as CaptureTrack};
+        use broscribe_core::{
+            activity::{self, ActivityState, RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE},
+            cleanup,
+            config::Retention,
+            index::Index,
+            lifecycle, ops,
+            queue::{JobState, MAX_ATTEMPTS, PruneCriteria, Queue, RECORD_FINAL_KIND},
+            schema,
+        };
+        use broscribe_models::{
+            Asr, ModelProvider, ModelSet, SpeakerEmbedder, SpeechSegment, Vad,
+            fakes::FakeModelProvider,
+        };
+
+        struct SplitMicVad;
+        impl Vad for SplitMicVad {
+            fn segments(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {
+                let end = samples.len() as f64 / 16_000.0;
+                if end < 2.8 {
+                    return Ok(vec![SpeechSegment {
+                        start_s: 0.0,
+                        end_s: end,
+                    }]);
+                }
+                Ok(vec![
+                    SpeechSegment {
+                        start_s: 0.0,
+                        end_s: 0.95,
+                    },
+                    SpeechSegment {
+                        start_s: 2.15,
+                        end_s: end,
+                    },
+                ])
+            }
+        }
+
+        struct SplitProvider;
+        impl ModelProvider for SplitProvider {
+            fn load(&self, profile: &broscribe_core::config::Profile) -> Result<ModelSet> {
+                let mut set = FakeModelProvider::default().load(profile)?;
+                set.vad = Box::new(SplitMicVad);
+                Ok(set)
+            }
+            fn load_vad(&self, _model_id: &str) -> Result<Box<dyn Vad + Send>> {
+                Ok(Box::new(SplitMicVad))
+            }
+            fn load_asr(&self, model_id: &str) -> Result<Box<dyn Asr + Send>> {
+                FakeModelProvider::default().load_asr(model_id)
+            }
+            fn load_embedder(&self, model_id: &str) -> Result<Box<dyn SpeakerEmbedder + Send>> {
+                FakeModelProvider::default().load_embedder(model_id)
+            }
+        }
+
+        let mut fx = Fixture::new();
+        fx.lib = Library::open(fx._tmp.path().join("lib"))
+            .unwrap()
+            .with_cleanup_profile(fx._tmp.path());
+        fx.chain = broscribe_platform::DecoderChain::new(vec![Box::new(
+            broscribe_platform::encoder::FakeEncodedDecoder,
+        )]);
+        let lib_root = fx.lib.root().canonicalize().unwrap();
+        let jroot = lifecycle::journal_root(fx._tmp.path());
+        let sid = "s-worker-ambiguous";
+        let mut w = JournalWriter::create(
+            &jroot,
+            sid,
+            SessionMeta {
+                library_root: Some(lib_root.clone()),
+                ..SessionMeta::default()
+            },
+            2.0,
+            std::process::id(),
+        )
+        .unwrap();
+        for track in CaptureTrack::ALL {
+            w.begin_segment(track, 0, None, 16_000, 0).unwrap();
+            w.append(track, 0, &vec![0.15; 32_000]).unwrap();
+        }
+        w.bookmark(55_000_000, Some("Remove me".into())).unwrap();
+        w.append(CaptureTrack::Mic, 2_000_000_000, &vec![0.2; 19_200])
+            .unwrap();
+        w.append(CaptureTrack::System, 2_000_000_000, &vec![0.25; 19_200])
+            .unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+
+        let sys_open = journal::chunk_path(&dir, CaptureTrack::System, 1);
+        let sys_bak = fx._tmp.path().join("sys-worker.bak");
+        std::fs::rename(&sys_open, &sys_bak).unwrap();
+
+        // 1. Run confirmed partial rescue through the real worker (`work_job`).
+        let preview = journal::inspect_partial_rescue(&dir, &lib_root).unwrap();
+        let q = Queue::open(fx.lib.root()).unwrap();
+        let partial_input = serde_json::json!({
+            "session_id": sid,
+            "journal_dir": dir,
+            "cutoff": null,
+            "partial_rescue": {
+                "preview_token": preview.preview_token,
+                "missing_chunks": preview.missing_chunks,
+            }
+        });
+        let job_id = fx
+            .lib
+            .write(|tx| q.enqueue(tx, RECORD_FINAL_KIND, sid, partial_input))
+            .unwrap();
+        let opts = options(&fx);
+        let partial_summary = work_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            &opts,
+            &job_id,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(partial_summary.failed, 0);
+        assert_eq!(partial_summary.imported.len(), 1);
+        let id = partial_summary.imported[0].clone();
+
+        // 2. Edit title, notes, delete bookmark, and edit mic transcript text.
+        let before = fx.lib.load_meeting(&id).unwrap();
+        let mic_seg = before
+            .segments
+            .iter()
+            .find(|s| s.track == "mic" && !s.text.trim().is_empty())
+            .expect("mic segment");
+        const USER_EDIT: &str = "Private manual correction that must not leak.";
+        fx.lib
+            .write(|tx| {
+                let mut index = Index::open(tx.root())?;
+                let mut m = tx.library().load_meeting(&id)?;
+                m.title = Some("Worker Ambiguity Title".into());
+                m.title_source = Some(schema::TitleSource::User);
+                m.notes_body = Some("Worker notes stay intact.".into());
+                tx.save_meeting(&m)?;
+                index.upsert_meeting(tx, &m)?;
+                ops::edit_bookmark(tx, &mut index, &id, &before.bookmarks[0], true, None)?;
+                ops::edit_transcript_text(
+                    tx,
+                    &mut index,
+                    &id,
+                    &[ops::SegmentTextEdit {
+                        fingerprint: ops::segment_fingerprint(mic_seg),
+                        text: USER_EDIT.into(),
+                    }],
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let edited = fx.lib.load_meeting(&id).unwrap();
+        let mdir = fx.lib.meeting_dir(&id).unwrap();
+        let snap_json = std::fs::read(mdir.join(broscribe_core::paths::MEETING_JSON)).unwrap();
+        let snap_md = std::fs::read(mdir.join(broscribe_core::paths::MEETING_MD)).unwrap();
+        let snap_audio =
+            std::fs::read(mdir.join(&edited.recording.as_ref().unwrap().path)).unwrap();
+
+        // 3. Missing chunk returns; full job runs through real worker with SplitVad ->
+        // fails terminally without auto-retry, without mutating meeting/originals, and
+        // without contradictory Left::UnverifiedChunk diagnostic.
+        std::fs::rename(&sys_bak, &sys_open).unwrap();
+        assert_eq!(
+            journal::recover_orphans(&jroot, &lib_root)
+                .unwrap()
+                .recovered
+                .len(),
+            1
+        );
+        let full_input = serde_json::json!({
+            "session_id": sid,
+            "journal_dir": dir,
+            "cutoff": null,
+            "partial_rescue": null,
+        });
+        fx.lib
+            .write(|tx| q.restart_finished(tx, RECORD_FINAL_KIND, sid, full_input.clone()))
+            .unwrap();
+        let amb_summary = work_job(&fx.env(), &SplitProvider, &opts, &job_id, &mut |_| {}).unwrap();
+        assert_eq!(amb_summary.failed, 1);
+        assert!(amb_summary.imported.is_empty());
+
+        let job = q.get(&job_id).unwrap();
+        assert_eq!(job.state, JobState::Failed);
+        assert!(
+            job.attempts >= MAX_ATTEMPTS,
+            "ambiguous edit failure must be terminal so automatic workers never loop"
+        );
+        let stored_err = job.error.as_deref().unwrap();
+        assert_eq!(stored_err, RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE);
+        assert!(!stored_err.contains(USER_EDIT));
+        assert!(!stored_err.contains(&fx._tmp.path().display().to_string()));
+        assert_eq!(
+            activity::failed_job_cause(RECORD_FINAL_KIND, Some(stored_err)),
+            Some(RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE)
+        );
+        assert_eq!(
+            broscribe_ipc::recording_words::transcription_cause(Some(stored_err)),
+            Some(RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE)
+        );
+        assert!(
+            !job.recording_recovery
+                .iter()
+                .any(|item| item.reason == cleanup::Left::UnverifiedChunk),
+            "intact-audio edit conflict must not report Left::UnverifiedChunk: {:?}",
+            job.recording_recovery
+        );
+
+        let snap = activity::snapshot(&fx.lib, &fx.probe, schema::now()).unwrap();
+        let row = snap
+            .items
+            .iter()
+            .find(|item| item.id == job_id.as_str())
+            .expect("failed job must stay visible in Activity");
+        assert_eq!(row.state, ActivityState::Failed);
+        assert!(
+            !snap
+                .items
+                .iter()
+                .any(|item| item.id == "recording-recovery"),
+            "no contradictory recording-recovery receipt should exist for intact audio"
+        );
+
+        // Automatic work_queue claims nothing while terminally failed.
+        let idle = work_queue(&fx.env(), &SplitProvider, &opts, &mut |_| {}).unwrap();
+        assert_eq!(idle.failed, 0);
+        assert!(idle.imported.is_empty());
+
+        // Saved partial meeting bytes and journal originals are untouched.
+        assert_eq!(
+            std::fs::read(mdir.join(broscribe_core::paths::MEETING_JSON)).unwrap(),
+            snap_json
+        );
+        assert_eq!(
+            std::fs::read(mdir.join(broscribe_core::paths::MEETING_MD)).unwrap(),
+            snap_md
+        );
+        assert_eq!(
+            std::fs::read(mdir.join(&edited.recording.as_ref().unwrap().path)).unwrap(),
+            snap_audio
+        );
+        assert!(dir.join(journal::MANIFEST_FILE).is_file());
+
+        // Queue pruning and immediate retention preserve both failed job, partial meeting, and journal.
+        let pruned = fx
+            .lib
+            .write(|tx| {
+                q.prune(
+                    tx,
+                    &fx.probe,
+                    &PruneCriteria {
+                        done: true,
+                        failed: true,
+                        min_age: std::time::Duration::ZERO,
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert!(pruned.removed.is_empty());
+        let mut cfg = fx.config.clone();
+        cfg.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        let ret = crate::retention::apply(
+            &fx.lib,
+            &cfg,
+            &fx.probe,
+            &crate::retention::RetentionOptions {
+                journal_root: Some(jroot),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ret.deleted.is_empty());
+        assert!(dir.join(journal::MANIFEST_FILE).is_file());
+
+        // 4. Restoring the edited line + explicit retry upgrades cleanly to full audio!
+        let edited_seg = edited
+            .segments
+            .iter()
+            .find(|s| s.text == USER_EDIT)
+            .expect("edited segment");
+        let fp = ops::segment_fingerprint(edited_seg);
+        fx.lib
+            .write(|tx| {
+                let mut index = Index::open(tx.root())?;
+                ops::restore_transcript_text(tx, &mut index, &id, &[fp], None, None)?;
+                Ok(())
+            })
+            .unwrap();
+        fx.lib
+            .write(|tx| q.restart_finished(tx, RECORD_FINAL_KIND, sid, full_input))
+            .unwrap();
+        let retried = work_job(&fx.env(), &SplitProvider, &opts, &job_id, &mut |_| {}).unwrap();
+        assert_eq!(retried.failed, 0);
+        assert_eq!(retried.imported, vec![id.clone()]);
+        assert_eq!(q.get(&job_id).unwrap().state, JobState::Done);
+        let upgraded = fx.lib.load_meeting(&id).unwrap();
+        assert!(upgraded.processing.missing_audio_gaps.is_empty());
+        assert!(upgraded.processing.partial_rescue_token.is_none());
+        assert!(upgraded.bookmarks.is_empty());
+        assert_eq!(upgraded.title.as_deref(), Some("Worker Ambiguity Title"));
+        assert_eq!(
+            upgraded.notes_body.as_deref(),
+            Some("Worker notes stay intact.")
+        );
     }
 }

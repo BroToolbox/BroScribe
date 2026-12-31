@@ -1673,8 +1673,8 @@ impl Run<'_, '_> {
         meeting.processing = Processing {
             status: ProcessingStatus::Analyzed,
             duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-            error: None,
             echo_report: analysis.echo_report,
+            ..Processing::default()
         };
         let mut ext = crate::finish::audio_ext(path);
         let staged = if let Some(mut staged_pcm) = source_audio {

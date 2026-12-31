@@ -56,6 +56,66 @@ fn started(fakes: &DictationFakes, cx: &mut TestAppContext) -> DictationId {
     id
 }
 
+#[gpui::test]
+fn live_checks_use_the_pinned_field_and_never_switch_to_a_new_editor(cx: &mut TestAppContext) {
+    for protected in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_state, fakes) = setup(cx, dir.path(), quiet);
+        fakes.output.target.lock().unwrap().secure_input = protected;
+        assert!(fakes.monitor.emit(HotkeyAction::Toggle));
+        cx.run_until_parked();
+        let id = started(&fakes, cx);
+        assert_eq!(
+            fakes.link.starts.lock().unwrap()[0].verify_target,
+            !protected
+        );
+        let check = |attempt, expected, cx: &mut TestAppContext| {
+            send(
+                &fakes,
+                LinkEvent::Dictation(DictationEvent::CheckTarget {
+                    dictation_id: id.clone(),
+                    attempt,
+                }),
+                cx,
+            );
+            assert_eq!(
+                commands(&fakes),
+                [LinkCommand::TargetDecision {
+                    attempt,
+                    allowed: expected
+                }]
+            );
+        };
+        fakes.output.target.lock().unwrap().secure_input = false;
+        check(1, !protected, cx);
+        fakes.output.target.lock().unwrap().control =
+            Some(broscribe_platform::FocusedControl::new(2_u32));
+        check(2, false, cx);
+        assert!(fakes.output.take_deliveries().is_empty());
+        // Simulate Escape already in the FIFO when a successful probe
+        // returns. GPUI cannot process it until this update yields.
+        fakes.output.target.lock().unwrap().control =
+            Some(broscribe_platform::FocusedControl::new(1_u32));
+        fakes.controller.update(cx, |ctl, cx| {
+            let now = Instant::now();
+            ctl.input_tx
+                .unbounded_send(Input::Hotkey(HotkeyAction::Cancel, now))
+                .unwrap();
+            ctl.link_event(
+                ctl.serial,
+                LinkEvent::Dictation(DictationEvent::CheckTarget {
+                    dictation_id: id,
+                    attempt: 3,
+                }),
+                now,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(commands(&fakes), [LinkCommand::Cancel]);
+    }
+}
+
 fn edit_config(state: &Entity<AppState>, cx: &mut TestAppContext, edit: impl FnOnce(&mut Config)) {
     let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
     let mut config = Config::load(&data_dir).unwrap();
@@ -277,6 +337,32 @@ fn try_it_saves_to_recent_and_never_pastes_into_broscribe(cx: &mut TestAppContex
     );
     assert!(fakes.output.take_deliveries().is_empty());
     assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Saved)));
+}
+
+#[gpui::test]
+fn copy_only_still_needs_accessibility_for_automatic_transforms(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), |c| {
+        c.dictation.after_action = DictationAfterAction::Copy;
+    });
+    fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Denied;
+    fakes
+        .controller
+        .update(cx, |ctl, cx| ctl.refresh_permissions(cx));
+    let notice = |cx: &mut TestAppContext| {
+        fakes.controller.read_with(cx, |ctl, cx| {
+            ctl.notices(cx).contains(&Notice::Accessibility)
+        })
+    };
+    assert!(!notice(cx));
+    edit_config(&state, cx, |c| c.dictation.ai_enabled = true);
+    assert!(notice(cx));
+    edit_config(&state, cx, |c| {
+        c.dictation.ai_enabled = false;
+        c.dictation.translate =
+            broscribe_core::dictation_config::DictationTranslateMode::Language("fr".into());
+    });
+    assert!(notice(cx));
 }
 
 #[gpui::test]

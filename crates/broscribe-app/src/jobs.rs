@@ -1450,6 +1450,12 @@ pub fn answered_cause_in(locale: Locale, code: &str) -> Option<&'static str> {
         "lease_lost" => Key::FeedbackCauseLease,
         "inference" => Key::FeedbackCauseInference,
         "internal" => Key::FeedbackCauseInternal,
+        broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS => {
+            Key::FeedbackAgentUpgradeEditsAmbiguous
+        }
+        broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION => {
+            Key::FeedbackAgentPartialRescueRegression
+        }
         _ => return None,
     };
     Some(i18n::t_in(locale, key))
@@ -1483,6 +1489,12 @@ pub(crate) fn answer_in(locale: Locale, code: &str, message: &str) -> String {
         "invalid_manifest" => Key::FeedbackCauseManifest,
         "account_exists" => Key::FeedbackCauseAccount,
         "model_cache_has_other_files" if locale != Locale::EnUs => Key::FeedbackCauseCacheBusy,
+        broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS => {
+            Key::FeedbackAgentUpgradeEditsAmbiguous
+        }
+        broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION => {
+            Key::FeedbackAgentPartialRescueRegression
+        }
         _ => return refusal_text_in(locale, message),
     };
     i18n::t_in(locale, key).to_owned()
@@ -1527,6 +1539,12 @@ pub(crate) fn known_refusal(message: &str) -> Option<Key> {
     use broscribe_core::publication;
     let message = refusal_body(message);
     Some(match message {
+        broscribe_core::activity::RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE => {
+            Key::FeedbackAgentUpgradeEditsAmbiguous
+        }
+        broscribe_core::activity::PARTIAL_RESCUE_REGRESSION_CAUSE => {
+            Key::FeedbackAgentPartialRescueRegression
+        }
         publication::PROVIDER_APPROVAL_CHANGED | publication::TEMPLATE_PROVIDER_CHANGED => {
             Key::FeedbackCauseProviderChanged
         }
@@ -2649,22 +2667,51 @@ impl CliRunner {
         spec_line: &[u8],
         keep_stdin: impl FnOnce(ChildStdin),
     ) -> std::result::Result<serde_json::Value, CliError> {
+        self.run_blocking_cooperative_stdin_if(args, spec_line, || true, keep_stdin)
+    }
+
+    /// Recheck after spawning. Dropping the pipe without a spec cannot
+    /// authorize a preview that was cancelled while the CLI was starting.
+    pub(crate) fn run_blocking_cooperative_stdin_if(
+        &self,
+        args: &[OsString],
+        spec_line: &[u8],
+        should_send: impl FnOnce() -> bool,
+        keep_stdin: impl FnOnce(ChildStdin),
+    ) -> std::result::Result<serde_json::Value, CliError> {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
+            if !should_send() {
+                return Err(cancelled_error());
+            }
             return self.run_fake(fake.as_ref(), args, Some(spec_line), None::<fn(&[u8])>);
         }
+        let mut cancelled = false;
         let mut sent = Ok(());
-        let reply = self.run_blocking_cooperative(
+        let reply = self.run_blocking_cooperative_unlogged(
             args,
             |mut pipe| {
-                sent = pipe.write_all(spec_line).and_then(|()| pipe.flush());
+                if !should_send() {
+                    cancelled = true;
+                    return;
+                }
+                sent = pipe
+                    .write_all(spec_line)
+                    .and_then(|()| pipe.flush())
+                    .map_err(|_| CliError::new("io", "Could not send the command options."));
                 if sent.is_ok() {
                     keep_stdin(pipe);
                 }
             },
             |_| {},
-        )?;
-        sent.map_err(|_| CliError::new("io", "Could not send the clip options."))?;
+        );
+        // The CLI reports invalid input on intentional EOF before the plan.
+        if cancelled {
+            return Err(cancelled_error());
+        }
+        log_failure(args, &reply);
+        let reply = reply?;
+        sent?;
         Ok(reply)
     }
 
@@ -4832,6 +4879,21 @@ exit 3
             )
             .unwrap();
         assert_eq!(reply["query"], "synthetic-secret");
+
+        // A cancelled preview closes the newly opened pipe with zero bytes.
+        let empty = synthetic_cli(
+            dir.path(),
+            r#"wc -c > "$0.count"
+echo '{"error":{"code":"invalid_input","message":"missing plan"}}'
+exit 1"#,
+        );
+        let runner = crate::test_support::runner(empty, dir.path().into());
+        let error = runner
+            .run_blocking_cooperative_stdin_if(&[], b"plan\n", || false, |_| panic!("sent plan"))
+            .unwrap_err();
+        assert_eq!(error.code, "cancelled");
+        let count = std::fs::read_to_string(dir.path().join("synthetic-cli.count")).unwrap();
+        assert_eq!(count.trim(), "0");
 
         // A child that never reads its input (larger than a pipe holds).
         let hung = sleeping_cli(&dir.path().join("hung"));

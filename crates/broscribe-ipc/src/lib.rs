@@ -26,12 +26,13 @@ pub mod protocol;
 pub mod recording_words;
 
 pub use agent::{AgentPing, AgentReadiness};
+pub use broscribe_core::schema::MissingAudioGap;
 pub use capture::{
     CaptureEngine, CaptureEvents, CaptureHealth, CaptureNotice, CaptureOutputs, CaptureWarning,
     ChunkCutoff, DiskHealth, DiskLevel, LiveSink, OrphanFailure, OrphanRecovery, SessionConfig,
     SessionHandle, SessionStatus, StoppedSession, TrackHealth, TrackState,
 };
-pub use jobs::{BATCH_JOBS_ENV, RecordJobInput, RetentionStop, WorkerLine};
+pub use jobs::{BATCH_JOBS_ENV, PartialRescueInput, RecordJobInput, RetentionStop, WorkerLine};
 pub use live::{
     Frame, LiveEvent, LiveFrame, LiveSegment, LiveSpeaker, Track, read_frame, write_frame,
     write_frame_compact_into,

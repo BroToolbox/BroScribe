@@ -2643,6 +2643,8 @@ impl AudioEncoder for FakeEncoder {
         }
         let doc = json!({ "sample_rate": settings.sample_rate, "tracks": json_tracks });
         std::fs::write(out, doc.to_string()).map_err(|e| Error::io_at(out, e))?;
+        let mut file = std::fs::File::open(out).map_err(|e| Error::io_at(out, e))?;
+        broscribe_core::fsutil::note_published_output(out, &mut file)?;
         lock(&self.calls).push(encoded.iter().map(|t| t.title.clone()).collect());
         Ok(encoded)
     }

@@ -239,6 +239,7 @@ fn seed_journals(data_dir: &Path) {
         recovered,
         owned: true,
         file_id: None,
+        original_file_id: None,
         mark: None,
     };
     let segment = journal::Segment {

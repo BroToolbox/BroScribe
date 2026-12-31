@@ -945,6 +945,13 @@ fn apply_journal_issue_overlay(
             locale,
         )
         .to_owned();
+    } else if issue.code == recording_words::JOURNAL_OPEN_CHUNK_MISSING {
+        // Missing created open chunk: awaits explicit user choice (Try again,
+        // Save remaining, or Discard) rather than automatic retrying.
+        item.state = ActivityState::DoneWithProblems;
+        item.actions
+            .retain(|a| !matches!(a.verb, ActivityVerb::Retry | ActivityVerb::Discard));
+        item.progress.words = i18n::t_in(locale, Key::ActivityDaemonOpenChunkMissing).to_owned();
     } else {
         // Tier C: transient I/O issue auto-retried by sweep_orphans -> Queued.
         item.state = ActivityState::Queued;
@@ -1479,16 +1486,27 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             return false;
         }
         // Tier 3: authoritative unresolved journal_issue overlays this row
-        // (including terminal DoneRecently/Stopped final jobs).
+        // (including terminal DoneRecently/Stopped final jobs), except an
+        // active or failed queue job for `journal_open_chunk_missing` keeps
+        // its own running/queued state or specific failure cause (such as
+        // `recording_upgrade_edits_ambiguous` or `partial_rescue_regression`)
+        // instead of being masked by the generic missing-open-chunk notice.
         if let Some(issue) = daemon_issues.get(session_id.as_str()) {
-            apply_journal_issue_overlay(
-                item,
-                issue,
-                daemon_stopped.get(session_id.as_str()).copied(),
-                locale,
-            );
-            reconciled_final_job_ids
-                .insert(JobId::for_key(RECORD_FINAL_KIND, &session_id).to_string());
+            let preserve_queue_row = issue.code == recording_words::JOURNAL_OPEN_CHUNK_MISSING
+                && matches!(
+                    item.state,
+                    ActivityState::Queued | ActivityState::Running | ActivityState::Failed
+                );
+            if !preserve_queue_row {
+                apply_journal_issue_overlay(
+                    item,
+                    issue,
+                    daemon_stopped.get(session_id.as_str()).copied(),
+                    locale,
+                );
+                reconciled_final_job_ids
+                    .insert(JobId::for_key(RECORD_FINAL_KIND, &session_id).to_string());
+            }
             covered_sessions.insert(session_id);
             return true;
         }
@@ -2059,7 +2077,14 @@ fn project_pending_recordings(
                 item.state == ActivityState::DoneWithProblems
             };
             PendingPhase::Discarding { blocked }
-        } else if let Some(issue) = issue {
+        } else if let Some(issue) = issue.filter(|issue| {
+            !(issue.code == recording_words::JOURNAL_OPEN_CHUNK_MISSING
+                && !item.id.starts_with("daemon-issue:")
+                && matches!(
+                    item.state,
+                    ActivityState::Running | ActivityState::Queued | ActivityState::Failed
+                ))
+        }) {
             if issue.corrupt {
                 PendingPhase::Failed {
                     retryable: false,
@@ -2070,6 +2095,13 @@ fn project_pending_recordings(
             } else if recording_words::journal_library_issue(&issue.code).is_some() {
                 PendingPhase::LibraryBlocked {
                     unknown: issue.code == recording_words::JOURNAL_LIBRARY_UNKNOWN,
+                }
+            } else if issue.code == recording_words::JOURNAL_OPEN_CHUNK_MISSING {
+                PendingPhase::Failed {
+                    retryable: true,
+                    save_failed: true,
+                    cause: Some(i18n::t_in(locale, Key::ActivityDaemonOpenChunkMissing).to_owned()),
+                    missing_model_id: None,
                 }
             } else {
                 PendingPhase::Retrying {
@@ -4202,5 +4234,142 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn open_chunk_missing_preserves_progressive_failures_and_never_reports_automatic_retry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::jobs::activity::{
+            DaemonActivitySnapshot, QueueSnapshotState, StoppedSessionPhase, StoppedSessionSnapshot,
+        };
+        use crate::views::panel::{SaveFailure, save_failure};
+        use broscribe_ipc::{StoppedRecordingState, recording_words};
+        use gpui::AppContext as _;
+
+        let (_dir, state) = activity_state(cx);
+        let imports = cx.new(|_| ImportRuns::default());
+        let feed = state.read_with(cx, |s, _| s.activity().clone());
+
+        let s_ambig = "s-20261230-010101-1111";
+        let s_run = "s-20261230-010102-2222";
+        let s_stand = "s-20261230-010103-3333";
+        let j_ambig = JobId::for_key(RECORD_FINAL_KIND, s_ambig).to_string();
+        let j_run = JobId::for_key(RECORD_FINAL_KIND, s_run).to_string();
+
+        let mut ambig_item = ActivityItem::new(
+            j_ambig.clone(),
+            ActivityKind::Transcription,
+            broscribe_core::activity::FINAL_SAVE_FAILED,
+            ActivityState::Failed,
+            broscribe_core::activity::RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE,
+            broscribe_core::schema::now(),
+        );
+        ambig_item.session_id = Some(s_ambig.into());
+        ambig_item.copy_meta = Some(ActivityCopyMeta {
+            job_kind: Some(RECORD_FINAL_KIND.into()),
+            cause: Some(broscribe_core::activity::RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE.into()),
+            ..Default::default()
+        });
+        let mut run_item = transient(
+            j_run.clone(),
+            "Transcribing a recording".into(),
+            ActivityState::Running,
+            None,
+        );
+        run_item.session_id = Some(s_run.into());
+        run_item.copy_meta = Some(ActivityCopyMeta {
+            job_kind: Some(RECORD_FINAL_KIND.into()),
+            ..Default::default()
+        });
+
+        let issue = |sid: &str| JournalIssue {
+            session_id: sid.into(),
+            code: recording_words::JOURNAL_OPEN_CHUNK_MISSING.into(),
+            corrupt: false,
+        };
+        feed.update(cx, |f, cx| {
+            f.set_local_items("test-r4-open-chunk", vec![ambig_item, run_item], cx);
+            f.set_queue_snapshot_state_for_tests(
+                QueueSnapshotState::Loaded {
+                    queue_unreadable: false,
+                    unreadable_job_ids: HashSet::new(),
+                },
+                cx,
+            );
+            f.authorize_daemon_for_tests(
+                DaemonActivitySnapshot {
+                    journal_issues: vec![issue(s_ambig), issue(s_run), issue(s_stand)],
+                    stopped: vec![StoppedSessionSnapshot {
+                        session_id: s_stand.into(),
+                        title: Some("Stand".into()),
+                        stopped_at: chrono::Utc::now(),
+                        stop_reason: None,
+                        conflict_paths: None,
+                        frozen_journal_folder: None,
+                        phase: StoppedSessionPhase::Failed { error: None },
+                    }],
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+
+        cx.update(|cx| {
+            let app = state.read(cx);
+            let events = JobEvents::of(app, true);
+            let items = visible_items(app, &events, cx);
+
+            let ambig = items.iter().find(|i| i.id == j_ambig.as_str()).unwrap();
+            assert_eq!(ambig.state, ActivityState::Failed);
+            assert!(
+                !ambig
+                    .copy_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.daemon_managed_non_dismissible)
+            );
+            let detail = queue_failure_detail(ambig, None, None, None)
+                .expect("specific failure detail must not be masked");
+            assert!(detail.resolve(Locale::EnUs).contains(i18n::t_in(
+                Locale::EnUs,
+                Key::FeedbackAgentUpgradeEditsAmbiguous
+            )));
+
+            let running = items.iter().find(|i| i.id == j_run.as_str()).unwrap();
+            assert_eq!(running.state, ActivityState::Running);
+
+            let today = today_activity_snapshot(app, cx);
+            let stand_row = today
+                .pending_recordings
+                .iter()
+                .find(|r| r.session_id == s_stand)
+                .unwrap();
+            assert!(
+                matches!(stand_row.phase, PendingPhase::Failed { .. }),
+                "standalone open-chunk-missing must not show Retrying: {:?}",
+                stand_row.phase
+            );
+            let ambig_row = today
+                .pending_recordings
+                .iter()
+                .find(|r| r.session_id == s_ambig)
+                .unwrap();
+            assert!(matches!(ambig_row.phase, PendingPhase::Failed { .. }));
+            let run_row = today
+                .pending_recordings
+                .iter()
+                .find(|r| r.session_id == s_run)
+                .unwrap();
+            assert_eq!(run_row.phase, PendingPhase::Transcribing);
+            let _ = rows_from(app, imports.read(cx), &events, cx);
+        });
+
+        assert_eq!(
+            save_failure(
+                &StoppedRecordingState::Failed { error: None },
+                Some(&issue(s_stand))
+            ),
+            Some(SaveFailure::Manual)
+        );
     }
 }

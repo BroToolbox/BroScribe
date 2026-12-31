@@ -12,7 +12,9 @@ use crate::{
 };
 use broscribe_core::{Error, Result};
 use broscribe_ipc::live::{LiveAction, LiveAttributeParams, LiveIdentitySettings, LiveSnapshot};
-use broscribe_ipc::recording_words::{JOURNAL_LIBRARY_UNKNOWN, journal_library_issue};
+use broscribe_ipc::recording_words::{
+    JOURNAL_LIBRARY_UNKNOWN, JOURNAL_OPEN_CHUNK_MISSING, journal_library_issue,
+};
 use broscribe_ipc::{
     AutoStopStatus, Call, Event, IpcError, JournalResolution, NotificationRequest,
     ParticipantAction, RecordAutoStopParams, RecordStartParams, RequestId, StoppedRecording,
@@ -129,6 +131,17 @@ fn auto_stop_call(
 /// retried: only one whose processing failed. An unknown or saved session
 /// is `stale_session`, any other state `not_retryable`; nothing is sent.
 fn retryable(state: &Value, session: &str) -> Result<()> {
+    let missing_open_chunk = state["journal_issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|issue| {
+            issue["session_id"].as_str() == Some(session)
+                && issue["code"].as_str() == Some(JOURNAL_OPEN_CHUNK_MISSING)
+        });
+    if missing_open_chunk {
+        return Ok(());
+    }
     let stopped: Vec<StoppedRecording> = match state.get("stopped") {
         None | Some(Value::Null) => Vec::new(),
         Some(list) => serde_json::from_value(list.clone())
@@ -173,33 +186,39 @@ pub(crate) fn retry(ctx: &mut Ctx<'_>, session: String) -> Result<()> {
     super::daemon::emit(ctx, value)
 }
 
-fn resolve_journal(ctx: &mut Ctx<'_>, session: String, yes: bool, dry_run: bool) -> Result<()> {
+fn resolve_journal(
+    ctx: &mut Ctx<'_>,
+    session: String,
+    resolution: JournalResolutionArg,
+    yes: bool,
+    dry_run: bool,
+    expect_preview: Option<String>,
+) -> Result<()> {
     if !yes && !dry_run {
         return Err(Error::InvalidInput(
             "confirm with --yes or preview with --dry-run".into(),
         ));
     }
-    let state = crate::mcp::recording_call(ctx, Call::Status)?;
-    let code = state["journal_issues"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|issue| issue["session_id"].as_str() == Some(&session))
-        .and_then(|issue| issue["code"].as_str());
-    match code {
-        Some(JOURNAL_LIBRARY_UNKNOWN) => {}
-        Some(code) if journal_library_issue(code).is_some() => {
-            return Err(Error::Service {
-                code: broscribe_ipc::recording_words::JOURNAL_LIBRARY_MISMATCH,
-                message: journal_library_issue(code).unwrap_or_default().into(),
-            });
-        }
-        _ => {
-            return Err(Error::InvalidInput(format!(
-                "{session} is not a recording with an unknown library"
-            )));
-        }
+    if dry_run && expect_preview.is_some() {
+        return Err(Error::InvalidInput(
+            "--expect-preview cannot be used with --dry-run".into(),
+        ));
     }
+    if yes
+        && matches!(resolution, JournalResolutionArg::SavePartial)
+        && expect_preview
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .is_none()
+    {
+        return Err(Error::Service {
+            code: "confirmation_required",
+            message: "preview with --dry-run first and pass --expect-preview <token> with --yes"
+                .into(),
+        });
+    }
+    let state = crate::mcp::recording_call(ctx, Call::Status)?;
     let library_root = state["library"]
         .as_str()
         .map(std::path::PathBuf::from)
@@ -212,48 +231,180 @@ fn resolve_journal(ctx: &mut Ctx<'_>, session: String, yes: bool, dry_run: bool)
     {
         crate::mcp::check_library_path(requested, &library_root)?;
     }
-    if dry_run {
-        let root = broscribe_core::lifecycle::journal_root(ctx.data_dir());
-        let folder = broscribe_core::lifecycle::session_dir(&root, &session)?;
-        let preview = json!({
-            "dry_run": true, "session_id": session, "resolution": JournalResolution::Discard, "library": library_root,
-        });
-        return ctx.emit(preview, |out| {
-            writeln!(
-                out,
-                "Would discard the journal for {session} if its session ledger verifies it. Audio from older versions stays on disk in {}.",
-                folder.display()
-            )?;
-            Ok(())
-        });
-    }
-    let value = crate::mcp::recording_call(
-        ctx,
-        Call::RecordResolveJournal {
-            session_id: session,
-            request_id: RequestId::random(),
-            resolution: JournalResolution::Discard,
-            library_root,
-            confirmed: yes,
-        },
-    )?;
-    let retained = value["status"] == "left_in_place";
-    let folder = value["folder"].as_str().map(str::to_owned);
-    ctx.emit(value, |out| {
-        if retained {
-            writeln!(
-                out,
-                "{}",
-                broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
-            )?;
-            if let Some(folder) = &folder {
-                writeln!(out, "Recording folder: {folder}")?;
+    let code = state["journal_issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|issue| issue["session_id"].as_str() == Some(&session))
+        .and_then(|issue| issue["code"].as_str());
+
+    match resolution {
+        JournalResolutionArg::SavePartial => {
+            if dry_run {
+                let mut value = crate::mcp::recording_call(
+                    ctx,
+                    Call::RecordResolveJournalPreview {
+                        session_id: session.clone(),
+                        resolution: JournalResolution::SavePartial,
+                        library_root,
+                    },
+                )?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("dry_run".into(), json!(true));
+                }
+                let token = value["preview_token"].as_str().unwrap_or("").to_owned();
+                let missing = value["missing_chunks"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let recoverable_s = value["recoverable_duration_s"].as_f64().unwrap_or(0.0);
+                return ctx.emit(value, |out| {
+                    writeln!(
+                        out,
+                        "Partial save preview for {session} ({recoverable_s:.1}s recoverable). Original files will stay on disk."
+                    )?;
+                    for gap in &missing {
+                        let track = gap["track"].as_str().unwrap_or("audio");
+                        let at_s = gap["at_s"].as_f64().unwrap_or(0.0);
+                        match gap["known_min_duration_s"].as_f64() {
+                            Some(min_s) => writeln!(
+                                out,
+                                "  - Missing {track} segment starting at {at_s:.1}s (at least {min_s:.1}s missing; total duration unknown)"
+                            )?,
+                            None => writeln!(
+                                out,
+                                "  - Missing {track} segment starting at {at_s:.1}s (duration unknown)"
+                            )?,
+                        }
+                    }
+                    writeln!(out, "Confirm with: --yes --expect-preview {token}")?;
+                    Ok(())
+                });
             }
-        } else {
-            writeln!(out, "Recording journal discard requested.")?;
+            let value = crate::mcp::recording_call(
+                ctx,
+                Call::RecordResolveJournal {
+                    session_id: session,
+                    request_id: RequestId::random(),
+                    resolution: JournalResolution::SavePartial,
+                    library_root,
+                    confirmed: yes,
+                    expect_preview,
+                },
+            )?;
+            let status = value["status"].as_str().unwrap_or("queued").to_owned();
+            ctx.emit(value, |out| {
+                if status == "already_saved" {
+                    writeln!(
+                        out,
+                        "Remaining recording audio is already saved. Original files stay on disk."
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "Partial recording save queued. Original files stay on disk."
+                    )?;
+                }
+                Ok(())
+            })
         }
-        Ok(())
-    })
+        JournalResolutionArg::Discard => {
+            match code {
+                Some(JOURNAL_LIBRARY_UNKNOWN) | Some(JOURNAL_OPEN_CHUNK_MISSING) | None => {}
+                Some(other) if journal_library_issue(other).is_some() => {
+                    return Err(Error::Service {
+                        code: broscribe_ipc::recording_words::JOURNAL_LIBRARY_MISMATCH,
+                        message: journal_library_issue(other).unwrap_or_default().into(),
+                    });
+                }
+                _ => {
+                    return Err(Error::InvalidInput(format!(
+                        "{session} is not a recording journal eligible for discard resolution"
+                    )));
+                }
+            }
+            if dry_run {
+                if code != Some(JOURNAL_LIBRARY_UNKNOWN) {
+                    let mut preview = crate::mcp::recording_call(
+                        ctx,
+                        Call::RecordResolveJournalPreview {
+                            session_id: session.clone(),
+                            resolution: JournalResolution::Discard,
+                            library_root,
+                        },
+                    )?;
+                    if let Some(obj) = preview.as_object_mut() {
+                        obj.insert("dry_run".into(), json!(true));
+                    }
+                    let token = preview["preview_token"].as_str().map(str::to_owned);
+                    let already_saved = preview["already_saved_meeting_id"]
+                        .as_str()
+                        .map(str::to_owned);
+                    let preserved = preview["originals_preserved"] == true;
+                    return ctx.emit(preview, |out| {
+                        if preserved {
+                            writeln!(out, "The original audio for {session} will stay on disk.")?;
+                        } else if let Some(id) = &already_saved {
+                            writeln!(
+                                out,
+                                "Saved meeting {id} stays in the library. Check its audio first. Discarding {session} would delete the original files and prevent recovery of the missing audio. Unlisted external files stay on disk."
+                            )?;
+                        } else {
+                            writeln!(
+                                out,
+                                "No meeting has been saved for {session}. Discarding would delete all remaining audio from this recording. Unlisted external files stay on disk."
+                            )?;
+                        }
+                        if let Some(token) = &token {
+                            writeln!(out, "Confirm with: --yes --expect-preview {token}")?;
+                        }
+                        Ok(())
+                    });
+                }
+                let root = broscribe_core::lifecycle::journal_root(ctx.data_dir());
+                let folder = broscribe_core::lifecycle::session_dir(&root, &session)?;
+                let preview = json!({
+                    "dry_run": true, "session_id": session, "resolution": JournalResolution::Discard, "library": library_root,
+                });
+                return ctx.emit(preview, |out| {
+                    writeln!(
+                        out,
+                        "Would discard the journal for {session} if its session ledger verifies it. Audio from older versions stays on disk in {}.",
+                        folder.display()
+                    )?;
+                    Ok(())
+                });
+            }
+            let value = crate::mcp::recording_call(
+                ctx,
+                Call::RecordResolveJournal {
+                    session_id: session,
+                    request_id: RequestId::random(),
+                    resolution: JournalResolution::Discard,
+                    library_root,
+                    confirmed: yes,
+                    expect_preview,
+                },
+            )?;
+            let retained = value["status"] == "left_in_place";
+            let folder = value["folder"].as_str().map(str::to_owned);
+            ctx.emit(value, |out| {
+                if retained {
+                    writeln!(
+                        out,
+                        "{}",
+                        broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
+                    )?;
+                    if let Some(folder) = &folder {
+                        writeln!(out, "Recording folder: {folder}")?;
+                    }
+                } else {
+                    writeln!(out, "Recording journal discard requested.")?;
+                }
+                Ok(())
+            })
+        }
+    }
 }
 
 // ---- live follow ----
@@ -571,11 +722,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: RecordCmd) -> Result<()> {
         RecordCmd::Retry { session } => return retry(ctx, session),
         RecordCmd::ResolveJournal {
             session,
-            resolution: JournalResolutionArg::Discard,
+            resolution,
             yes,
             dry_run,
+            expect_preview,
         } => {
-            return resolve_journal(ctx, session, yes, dry_run);
+            return resolve_journal(ctx, session, resolution, yes, dry_run, expect_preview);
         }
         RecordCmd::Pause { session } => Call::RecordPause {
             session_id: fenced_session(&data_dir, session)?,

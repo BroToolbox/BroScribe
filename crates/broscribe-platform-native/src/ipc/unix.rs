@@ -67,9 +67,12 @@ impl framing::Wire for Wire {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     let millis = poll_millis(Some(deadline))?;
                     match broscribe_platform_unix::pipe::wait_writable(self.0.as_fd(), millis) {
-                        Ok(_) => {}
-                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                        Err(e) => return Err(e),
+                        // Return to framing to recheck cancellation before
+                        // attempting another write, even on a ready socket.
+                        Ok(true) => return Err(e),
+                        Ok(false) => return Err(timed_out()),
+                        Err(wait) if wait.kind() == ErrorKind::Interrupted => return Err(e),
+                        Err(wait) => return Err(wait),
                     }
                 }
                 result => return result,

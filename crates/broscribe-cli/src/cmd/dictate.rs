@@ -1,6 +1,6 @@
 //! The starting connection owns capture and receives the private result.
 
-use std::io::{ErrorKind, IsTerminal, Read as _};
+use std::io::{BufRead as _, ErrorKind, IsTerminal, Read as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use broscribe_ipc::dictation::{
     DictationStatus, DictationWorkerState, MAX_CAPTURE_SECONDS, RECOGNITION_TIMEOUT,
     TRANSFORMS_TIMEOUT, WORKER_TIMEOUT,
 };
+use broscribe_pipeline::dictation::RetryExpectation;
 use broscribe_platform_native::ipc::{ANSWER_TIMEOUT, CallError, CancelToken, Client, Endpoint};
 use serde_json::Value;
 
@@ -24,12 +25,6 @@ use crate::cli::{DictateCmd, DictateRecentsCmd, SpellingCmd};
 use super::daemon::{call_error, connect};
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
-    let replay = matches!(
-        &action,
-        DictateCmd::Recents {
-            action: DictateRecentsCmd::Retranscribe { .. }
-        }
-    );
     let call = match action {
         DictateCmd::Start {
             temporary,
@@ -175,63 +170,49 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
             action:
                 DictateRecentsCmd::Retry {
                     id,
+                    plan,
+                    plan_stdin,
                     expect_revision,
-                }
-                | DictateRecentsCmd::Retranscribe {
+                },
+        } => {
+            let id = DictationId::parse(&id)?;
+            if plan {
+                let plan = broscribe_pipeline::dictation::retry_plan(ctx.data_dir(), &id)?;
+                return ctx.emit(value(&plan)?, |out| {
+                    serde_json::to_writer_pretty(&mut *out, &plan)?;
+                    writeln!(out)
+                });
+            }
+            let cancel = ctx.request_cancel.clone().unwrap_or_default();
+            let expected = retry_expectation(ctx, expect_revision, plan_stdin, &cancel)?;
+            watch_preview(ctx, &cancel);
+            let preview = broscribe_pipeline::dictation::retry(
+                ctx.data_dir(),
+                &id,
+                expected.as_ref(),
+                &cancel,
+                ctx.deps.secrets.as_ref(),
+                &ctx.deps.execution,
+            )?;
+            return emit_preview(ctx, &preview);
+        }
+        DictateCmd::Recents {
+            action:
+                DictateRecentsCmd::Retranscribe {
                     id,
                     expect_revision,
                 },
         } => {
-            let cancel = ctx.request_cancel.clone().unwrap_or_default();
-            let revision = if !expect_revision {
-                None
-            } else if ctx.request_input.is_some() || ctx.request_cancel.is_some() {
-                Some(ctx.input_bytes("saved dictation revision", 64)?)
-            } else {
-                // The desktop keeps this pipe open until it discards the
-                // preview. Wait for the revision only, never for EOF.
-                let mut bytes = vec![0; 64];
-                std::io::stdin()
-                    .read_exact(&mut bytes)
-                    .map_err(|e| Error::io("reading the saved dictation revision", e))?;
-                super::models::watch_pull_stdin(cancel.clone(), None);
-                Some(bytes)
-            };
-            // A provider can own a separate process group. Give it the same
-            // cleanup path on a terminal interrupt as on desktop cancellation.
-            if ctx.env_selectors == crate::EnvSelectors::Process && ctx.request_cancel.is_none() {
-                super::enrich::watch_interrupts(
-                    cancel.clone(),
-                    "Stopping the preview. Press Ctrl-C again to quit immediately.",
-                    ctx.background_notes(),
-                );
-            }
             let id = DictationId::parse(&id)?;
-            let preview = if replay {
-                retranscribe(ctx, &id, revision.as_deref(), &cancel)?
+            let cancel = ctx.request_cancel.clone().unwrap_or_default();
+            let revision = if expect_revision {
+                Some(read_revision(ctx, &cancel)?)
             } else {
-                broscribe_pipeline::dictation::retry(
-                    ctx.data_dir(),
-                    &id,
-                    revision.as_deref(),
-                    &cancel,
-                    ctx.deps.secrets.as_ref(),
-                    &ctx.deps.execution,
-                )?
+                None
             };
-            if !ctx.json {
-                ctx.note(format_args!(
-                    "Review the proposed text. To save it, pass this JSON on stdin to broscribe dictate recents apply-retry {} --yes.",
-                    preview.id
-                ));
-            }
-            return ctx.emit_try_lazy(
-                || value(&preview),
-                |out| {
-                    serde_json::to_writer_pretty(&mut *out, &preview)?;
-                    writeln!(out)
-                },
-            );
+            watch_preview(ctx, &cancel);
+            let preview = retranscribe(ctx, &id, revision.as_deref(), &cancel)?;
+            return emit_preview(ctx, &preview);
         }
         DictateCmd::Recents {
             action: DictateRecentsCmd::ApplyRetry { id, yes },
@@ -364,6 +345,87 @@ fn request_unload(data_dir: &std::path::Path) -> Result<Option<DictationStatus>>
     }
 }
 
+/// Desktop requests leave stdin open after a fixed revision or a single
+/// compact plan line. EOF then cancels the provider through the same flag as
+/// Ctrl-C. Terminal --plan-stdin accepts ordinary (including pretty) JSON.
+fn retry_expectation(
+    ctx: &Ctx<'_>,
+    expect_revision: bool,
+    plan_stdin: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<RetryExpectation>> {
+    if !expect_revision && !plan_stdin {
+        return Ok(None);
+    }
+    if !plan_stdin {
+        return read_revision(ctx, cancel)
+            .map(RetryExpectation::Revision)
+            .map(Some);
+    }
+    let limit = broscribe_ipc::MAX_LINE_BYTES as u64;
+    let bytes = if !expect_revision || ctx.request_input.is_some() || ctx.request_cancel.is_some() {
+        ctx.input_bytes("dictation retry input", limit)?
+    } else {
+        let mut line = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(limit)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| Error::io("reading the saved dictation plan", e))?;
+        if !line.ends_with(b"\n") {
+            return Err(Error::InvalidInput(
+                "Incomplete dictation retry plan.".into(),
+            ));
+        }
+        super::models::watch_pull_stdin(cancel.clone(), None);
+        line
+    };
+    Ok(Some(RetryExpectation::Plan(
+        serde_json::from_slice(&bytes)
+            .map_err(|_| Error::InvalidInput("Invalid dictation retry plan.".into()))?,
+    )))
+}
+
+fn read_revision(ctx: &Ctx<'_>, cancel: &Arc<AtomicBool>) -> Result<Vec<u8>> {
+    if ctx.request_input.is_some() || ctx.request_cancel.is_some() {
+        return ctx.input_bytes("saved dictation revision", 64);
+    }
+    let mut bytes = vec![0; 64];
+    std::io::stdin()
+        .read_exact(&mut bytes)
+        .map_err(|e| Error::io("reading the saved dictation revision", e))?;
+    super::models::watch_pull_stdin(cancel.clone(), None);
+    Ok(bytes)
+}
+
+fn watch_preview(ctx: &Ctx<'_>, cancel: &Arc<AtomicBool>) {
+    // A provider can own a separate process group. Give it the same
+    // cleanup path on a terminal interrupt as on desktop cancellation.
+    if ctx.env_selectors == crate::EnvSelectors::Process && ctx.request_cancel.is_none() {
+        super::enrich::watch_interrupts(
+            cancel.clone(),
+            "Stopping the preview. Press Ctrl-C again to quit immediately.",
+            ctx.background_notes(),
+        );
+    }
+}
+
+fn emit_preview(ctx: &mut Ctx<'_>, preview: &DictationRetryPreview) -> Result<()> {
+    if !ctx.json {
+        ctx.note(format_args!(
+            "Review the proposed text. To save it, pass this JSON on stdin to broscribe dictate recents apply-retry {} --yes.",
+            preview.id
+        ));
+    }
+    ctx.emit_try_lazy(
+        || value(preview),
+        |out| {
+            serde_json::to_writer_pretty(&mut *out, preview)?;
+            writeln!(out)
+        },
+    )
+}
+
 fn retranscribe(
     ctx: &Ctx<'_>,
     id: &DictationId,
@@ -465,24 +527,43 @@ fn retranscribe(
 fn start(
     ctx: &mut Ctx<'_>,
     client: &mut Client,
-    params: DictationStart,
+    mut params: DictationStart,
     temporary: bool,
     duration: Option<u64>,
 ) -> Result<()> {
     const EVENT_POLL: Duration = Duration::from_millis(100);
     let triggered = Instant::now();
-    let call = if temporary {
-        Call::DictationStartTemporary(params)
-    } else {
-        Call::DictationStart(params)
-    };
+    // Live CLI capture can inherit a configured translation too. A terminal
+    // without a verifiable editor can still recognize locally and retry a
+    // saved step explicitly. Never infer permission from its process name.
+    let output = broscribe_platform_native::NativePlatform::dictation_output();
+    let pinned = (params.mode != DictationMode::Literal)
+        .then(|| output.capture_target_at(triggered).ok())
+        .flatten()
+        .filter(broscribe_platform::TargetApp::can_verify_for_dictation);
+    params.verify_target = pinned.is_some();
+    if !params.verify_target
+        && params.mode != DictationMode::Literal
+        && (params.ai_rewrite
+            || params.translate_to.is_some()
+            || ctx
+                .raw_config()
+                .is_ok_and(|c| c.dictation.translation_target().is_some()))
+    {
+        ctx.note(if temporary {
+            "No verifiable editor. Recognition only. Temporary dictation leaves no saved step to retry."
+        } else {
+            "No verifiable editor. Recognition only. Review any saved step with dictate recents retry."
+        });
+    }
+    let call = Call::DictationStartGuarded { params, temporary };
     let method = call.method();
     let started: DictationStarted = match client.call(call) {
         Ok(reply) => from_value(reply)?,
-        Err(CallError::Remote(error)) if temporary && error.is_missing_method(method) => {
+        Err(CallError::Remote(error)) if error.is_missing_method(method) => {
             return Err(service(
                 "helper_outdated",
-                "Update and restart BroScribe Agent to use temporary dictation.",
+                "Update and restart BroScribe Agent to verify dictation targets.",
             ));
         }
         Err(error) => return Err(call_error(error)),
@@ -605,6 +686,7 @@ fn start(
                     reason: Some(reason),
                 } = &entry.outcome
                 {
+                    let reason = recovery_message(reason);
                     ctx.note(format!(
                         "Dictation incomplete. Recovered text was saved. {reason}"
                     ));
@@ -630,7 +712,8 @@ fn start(
                 payload["id"] = Value::String(dictation_id.into());
                 if let Some(reason) = incomplete_reason {
                     ctx.note(format!(
-                        "Dictation incomplete. Recovered text was not saved. {reason}"
+                        "Dictation incomplete. Recovered text was not saved. {}",
+                        recovery_message(&reason)
                     ));
                     ctx.exit_code = Some(1);
                     payload["incomplete_reason"] = Value::String(reason);
@@ -657,6 +740,20 @@ fn start(
                 if dictation_id == started.dictation_id =>
             {
                 return Err(Error::Internal("Unexpected dictation result type.".into()));
+            }
+            DictationEvent::CheckTarget {
+                dictation_id,
+                attempt,
+            } if dictation_id == started.dictation_id => {
+                let allowed = pinned
+                    .as_ref()
+                    .is_some_and(|target| output.verify_dictation_target(target))
+                    && ctx.check_request_cancelled().is_ok();
+                let _ = client.call(Call::DictationTargetDecision {
+                    dictation_id,
+                    attempt,
+                    allowed,
+                });
             }
             DictationEvent::Processing { dictation_id } if dictation_id == started.dictation_id => {
                 processing = true
@@ -686,6 +783,14 @@ fn start(
             }
             _ => {}
         }
+    }
+}
+
+fn recovery_message(reason: &str) -> &str {
+    if reason == broscribe_core::dictation::DICTATION_TARGET_BLOCKED {
+        "Could not verify the original field. Automatic text processing stopped."
+    } else {
+        reason
     }
 }
 

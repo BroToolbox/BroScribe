@@ -1639,6 +1639,12 @@ pub fn save_failure(
                 unknown: i.code == broscribe_ipc::recording_words::JOURNAL_LIBRARY_UNKNOWN,
             })
         }
+        (
+            StoppedRecordingState::Failed { .. } | StoppedRecordingState::Retrying { .. },
+            Some(i),
+        ) if i.code == broscribe_ipc::recording_words::JOURNAL_OPEN_CHUNK_MISSING => {
+            Some(SaveFailure::Manual)
+        }
         (state, None) if is_recovery_placeholder(state) => None,
         (StoppedRecordingState::Retrying { attempts, .. }, _) => Some(SaveFailure::Automatic {
             attempts: *attempts,
@@ -1668,6 +1674,10 @@ pub(crate) fn stopped_cause_key(cause: &str) -> Option<Key> {
     use broscribe_core::{activity, publication};
     use broscribe_ipc::recording_words;
     Some(match cause {
+        activity::RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE => {
+            Key::FeedbackAgentUpgradeEditsAmbiguous
+        }
+        activity::PARTIAL_RESCUE_REGRESSION_CAUSE => Key::FeedbackAgentPartialRescueRegression,
         recording_words::RECORDING_FOLDER_CONFLICT => Key::FeedbackAgentFolderConflict,
         recording_words::RECORDING_REFERENCE_UNMATCHED => Key::FeedbackAgentRestoreReference,
         activity::FINAL_SAVE_AUDIO_MISSING => Key::FeedbackAgentRestoreAudio,
@@ -3369,6 +3379,35 @@ mod tests {
             let recovery = save_failure_text_in(SaveFailure::Manual, Some(&missing), locale);
             assert!(recovery.starts_with(i18n::t_in(locale, Key::FeedbackAgentCaptureMissing)));
             assert!(recovery.ends_with(i18n::t_in(locale, Key::FeedbackAgentRestoreAudio)));
+
+            for (code, cause, key) in [
+                (
+                    broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS,
+                    activity::RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE,
+                    Key::FeedbackAgentUpgradeEditsAmbiguous,
+                ),
+                (
+                    broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION,
+                    activity::PARTIAL_RESCUE_REGRESSION_CAUSE,
+                    Key::FeedbackAgentPartialRescueRegression,
+                ),
+            ] {
+                let refusal = IpcError::new(code, "opaque /synthetic/private");
+                assert_eq!(control_error_in(locale, &refusal), i18n::t_in(locale, key));
+                assert_eq!(
+                    control_error(&refusal),
+                    i18n::t_in(Locale::EnUs, key),
+                    "English control_error must also hide opaque diagnostic text for {code}"
+                );
+                assert_eq!(
+                    stopped_cause_in(locale, Some(cause)),
+                    Some(i18n::t_in(locale, key))
+                );
+                assert_eq!(
+                    stopped_cause_in(Locale::EnUs, Some(cause)),
+                    Some(i18n::t_in(Locale::EnUs, key))
+                );
+            }
             assert!(!recovery.contains(i18n::t_in(locale, Key::FeedbackAgentKept)));
             assert_eq!(
                 stopped_cause_in(locale, Some("opaque /synthetic/private")),
@@ -4355,6 +4394,61 @@ mod tests {
             );
         }
         assert!(h.agent.calls().is_empty());
+    }
+
+    #[gpui::test]
+    fn discard_preview_distinguishes_unsaved_audio_and_waits_for_confirmation(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::kit::dialog_gate::click;
+        use broscribe_ipc::recording_words::JOURNAL_OPEN_CHUNK_MISSING;
+
+        let h = Harness::new(cx);
+        let Event::State(mut state) = daemon_state(None, json!([]), json!([])) else {
+            unreachable!()
+        };
+        state.journal_issues = vec![JournalIssue {
+            session_id: "s-gap".into(),
+            code: JOURNAL_OPEN_CHUNK_MISSING.into(),
+            corrupt: false,
+        }];
+        h.event_on_open_library(cx, Event::State(state));
+        let window = h.second_window(cx);
+        let vcx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        for (saved, warning) in [
+            (None, "delete all remaining audio"),
+            (Some("m-saved"), "The saved meeting stays"),
+        ] {
+            h.agent.answer(move |_| {
+                Ok(json!({
+                    "preview_token": saved.unwrap_or("unsaved"),
+                    "already_saved_meeting_id": saved,
+                    "originals_preserved": false,
+                }))
+            });
+            click(vcx, "open-chunk-discard-s-gap", Role::Button);
+            let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+            assert!(
+                tree.read(tree.find("legacy-journal-effect"))
+                    .1
+                    .contains(warning)
+            );
+            if saved.is_none() {
+                vcx.simulate_keystrokes("escape");
+                vcx.run_until_parked();
+                let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+                assert_eq!(
+                    tree.read(tree.find("status-resolvejournal-s-gap-")).1,
+                    "Nothing was removed."
+                );
+            }
+        }
+        click(vcx, "legacy-journal-confirm", Role::Button);
+        assert!(matches!(&h.agent.calls()[..], [
+            Call::RecordResolveJournalPreview { .. },
+            Call::RecordResolveJournalPreview { .. },
+            Call::RecordResolveJournal { session_id, confirmed: true, expect_preview: Some(token), .. }
+        ] if session_id == "s-gap" && token == "m-saved"));
     }
 
     #[gpui::test]

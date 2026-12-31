@@ -879,6 +879,41 @@ fn render_meeting_md_as(meeting: &Meeting, people: &PeopleLookup, pending: bool)
         out.push_str(body);
         out.push_str("\n\n");
     }
+    if !meeting.processing.missing_audio_gaps.is_empty() {
+        out.push_str("## Missing audio\n\n");
+        let recovery_available = meeting.processing.partial_rescue_token.is_some()
+            && meeting
+                .recording
+                .as_ref()
+                .is_none_or(|r| r.state != RecordingState::Deleted);
+        if recovery_available {
+            out.push_str(
+                "This recording was saved without an unavailable audio segment. The original recording files were left on disk so full recovery can still run if the missing segment returns.\n\n",
+            );
+        } else {
+            out.push_str(
+                "This recording was saved without an unavailable audio segment. The missing segment is recorded below for reference.\n\n",
+            );
+        }
+        for gap in &meeting.processing.missing_audio_gaps {
+            let track = match gap.track {
+                crate::schema::TrackRole::Mic => "Microphone",
+                crate::schema::TrackRole::System => "System audio",
+                crate::schema::TrackRole::Mixed => "Mixed audio",
+                crate::schema::TrackRole::Participant => "Participant audio",
+            };
+            let place = if gap.at_end { " (end of track)" } else { "" };
+            let span = match gap.known_min_duration_s {
+                Some(min_s) => format!("at least {min_s:.1}s missing; total duration unknown"),
+                None => "duration unknown".into(),
+            };
+            out.push_str(&format!(
+                "- [{}] {track}{place}: {span}\n",
+                format_hms(gap.at_s)
+            ));
+        }
+        out.push('\n');
+    }
     out.push_str("## Transcript\n\n");
     for turn in transcript_turns(meeting, &attribution, people) {
         if !meeting.import_kind.is_meeting() {

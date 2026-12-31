@@ -6,6 +6,7 @@
 //! Inference and response handling stay outside that lock.
 
 pub mod agent_cli;
+pub mod budget;
 pub mod chain;
 pub mod detect;
 #[cfg(any(test, feature = "test-support"))]
@@ -29,12 +30,24 @@ use serde_json::Value;
 use crate::execution::ExecutionContext;
 
 pub use agent_cli::{AgentCliProvider, check_consent};
-pub use chain::{Attempt, ChainOutput, Verdict, complete_or_note, complete_with_fallback};
+pub use budget::{
+    ABNORMAL_FINISH_MARKER, CONSERVATIVE_SINGLE_SHOT_FLOOR_TOKENS, CONTEXT_LIMIT_MARKER,
+    ContextCapacity, DEFAULT_CONSERVATIVE_CONTEXT_TOKENS, MAX_ADAPTIVE_SHRINK_ATTEMPTS,
+    MIN_CONTEXT_TOKENS, MIN_DATA_TOKENS, MIN_OUTPUT_RESERVE_TOKENS, PromptBudget,
+    TRUNCATED_REPLY_MARKER, context_limit_error, estimate_request_tokens, estimate_tokens,
+    is_truncated_reply_error, parse_context_limit_error, schema_overhead_tokens,
+    shrink_context_tokens, truncated_reply_error,
+};
+pub use chain::{
+    Attempt, ChainOutput, Verdict, complete_once_or_note, complete_or_note, complete_with_fallback,
+    is_oversize_reply_error,
+};
 pub use detect::{Availability, Detection, SearchPaths, detect};
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::FakeLlm;
 pub use http::{OpenAiHttpProvider, api_key_secret, http_endpoint_is_local, normalized_origin};
 pub use models::{ListedModel, ModelList, ModelSource, list_models_scoped};
+pub use process::PROMPT_NOT_READ;
 pub use registry::{
     ModelListFormat, ModelListing, ProviderEntry, ProviderPurpose, ProviderRegistry,
     ProviderRuntime, ReportedModel, StderrHeader,
@@ -74,6 +87,33 @@ pub trait LlmProvider: Send + Sync {
     fn word_list(&self) -> bool {
         false
     }
+    /// Effective context capacity already known for this provider without
+    /// making a network call.
+    fn context_capacity(&self) -> ContextCapacity {
+        ContextCapacity::UNKNOWN
+    }
+    /// Sets an in-memory per-run dispatch context cap (e.g. after an adaptive
+    /// geometric shrink without an explicit server limit) so the transport
+    /// enforces the active planned window on final dispatch without promoting
+    /// an estimate to a verified session limit.
+    fn set_dispatch_context_limit(&self, _limit_tokens: Option<usize>) {}
+    /// Probes the provider for active session or model context capacity
+    /// without sending any transcript or meeting data. Consent, approval,
+    /// transcript-staleness and cancellation refusals propagate as `Err`;
+    /// unsupported or unreachable metadata endpoints yield `Ok(UNKNOWN)`.
+    fn discover_context_capacity(
+        &self,
+        _timeout: Duration,
+        scope: &RequestScope<'_>,
+    ) -> Result<ContextCapacity> {
+        scope.check_cancelled()?;
+        Ok(self.context_capacity())
+    }
+    /// Estimated tokens of the authorized Word list block that `outbound.rs`
+    /// will append for this provider on a transcript request, or 0 when none.
+    fn word_list_tokens(&self, _library: &broscribe_core::Library) -> usize {
+        0
+    }
     /// Sends `prompt` and returns the reply, already checked against `schema`,
     /// with the model the vendor reported. Errors never contain prompt or
     /// reply text, nor reported model text.
@@ -88,6 +128,7 @@ pub trait LlmProvider: Send + Sync {
     ) -> Result<Completion> {
         scope.check_cancelled()?;
         scope.check_notes(self.word_list())?;
+        scope.check_dictation_source()?;
         let reply = self.complete_json(prompt, schema, timeout);
         scope.check_cancelled()?;
         reply

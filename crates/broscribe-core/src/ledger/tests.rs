@@ -353,6 +353,7 @@ fn r43_a_journal_folder_without_its_session_record_never_matches() {
             library: None,
         },
         recording_sha256: None,
+        file_id: None,
         legacy: Some(false),
     };
     assert!(matches!(check(&store, &entry), Check::Changed));

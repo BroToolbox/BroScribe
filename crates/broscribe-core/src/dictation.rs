@@ -34,6 +34,8 @@ const RECENTS: &str = "recents.json";
 const AUDIO: &str = "audio";
 const PRIVATE_FILE_MODE: u32 = 0o600;
 pub const DICTATION_BUSY: &str = "dictation_busy";
+/// Also the stable saved-only reason when live processing stops at the field check.
+pub const DICTATION_TARGET_BLOCKED: &str = "dictation_target_blocked";
 /// The history was emptied, but some of its audio could not be deleted.
 pub const DICTATION_AUDIO_LEFT: &str = "dictation_audio_left";
 const LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(5);
@@ -328,6 +330,16 @@ pub enum RetentionChange {
 #[derive(Clone, Debug)]
 pub struct DictationStore {
     root: PathBuf,
+}
+
+/// Local disclosure before a manual retry. Neither fingerprint contains
+/// plaintext. Only the displayed providers can receive the saved step.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DictationRetryPlan {
+    pub revision: String,
+    pub providers: Vec<String>,
+    pub confirmation: String,
 }
 
 /// Keep deletion and replacement serialized with the short clipboard handoff.

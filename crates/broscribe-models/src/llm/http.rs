@@ -4,6 +4,7 @@
 //! logged.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use broscribe_core::config::{ProviderConfig, validate_model_name};
@@ -14,14 +15,33 @@ use serde_json::{Value, json};
 use crate::execution::ExecutionContext;
 
 use super::agent_cli::check_consent;
-use super::json::{parse_dictation_text, parse_json_text};
+use super::budget::{
+    ABNORMAL_FINISH_MARKER, ContextCapacity, DEFAULT_CONSERVATIVE_CONTEXT_TOKENS, ModelsProbeMatch,
+    PromptBudget, PropsProbeMatch, check_terminal_statuses, context_limit_error,
+    inspect_http_content_filter_error, inspect_http_context_error, parse_llamacpp_props_probe,
+    parse_ollama_ps_capacity, parse_openai_models_probe, schema_overhead_tokens,
+    truncated_reply_error, value_content_filtered, value_has_content_filter_error,
+    value_has_explicit_refusal,
+};
+use super::json::{
+    DictationReply, check_dictation_failure, parse_dictation_envelope, parse_dictation_text,
+    parse_json_text, parse_unique_json,
+};
 use super::registry::{ProviderEntry, ProviderRuntime};
 use super::reply::check_reply;
 use super::{Completion, LlmProvider};
-use crate::outbound::{OutboundProvider, RequestScope, provider_dispatch};
+use crate::outbound::{
+    OutboundProvider, RequestScope, provider_dispatch, provider_dispatch_metadata,
+};
 
 /// Maximum compressed and decompressed bytes accepted from an LLM HTTP reply.
 const MAX_REPLY_BYTES: u64 = 32 << 20;
+/// Maximum bytes accepted from metadata capacity-discovery probes.
+const MAX_CAPACITY_PROBE_BYTES: u64 = 4 << 20;
+/// Maximum error-body bytes inspected in memory only for context-limit hints.
+const MAX_ERROR_HINT_BYTES: u64 = 8 << 10;
+/// Maximum time spent on one metadata capacity-discovery GET request.
+const CAPACITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `SecretStore` key of a provider's API key (shared with remote text embeddings).
 pub fn api_key_secret(provider_id: &str) -> String {
@@ -32,6 +52,7 @@ pub fn api_key_secret(provider_id: &str) -> String {
 /// alike are sent.
 pub(crate) struct JsonEndpoint {
     pub id: String,
+    pub base_url: String,
     pub url: String,
     pub remote: bool,
     pub model: String,
@@ -80,6 +101,7 @@ impl JsonEndpoint {
         let agent = execution.http_agent(&url)?.clone();
         Ok(Self {
             id: entry.id.clone(),
+            base_url: base.trim().trim_end_matches('/').to_owned(),
             url,
             remote,
             model: model.to_owned(),
@@ -122,10 +144,43 @@ impl JsonEndpoint {
             Ok(req.send(body(ending).to_string()))
         })?;
         check_cancelled()?;
-        let reply = read_reply_with_limit(&self.id, sent, self.reply_limit);
+        let reply = read_reply_with_limit(
+            &self.id,
+            sent,
+            self.reply_limit,
+            matches!(scope, Some(RequestScope::Dictation { .. })),
+        );
         check_cancelled()?;
         reply
     }
+}
+
+#[derive(Debug, Default)]
+struct CapacityProbeState {
+    probed: bool,
+    post_load_probed: bool,
+    capacity: ContextCapacity,
+    /// Optional per-run adaptive dispatch cap set by the planner after a
+    /// geometric shrink without an explicit server limit. Kept strictly
+    /// separate from `capacity` so an estimate never masquerades as a
+    /// verified session limit.
+    dispatch_limit: Option<usize>,
+}
+
+enum ProbeOutcome {
+    Body(String),
+    NotAvailable,
+    TransportError,
+}
+
+enum ChatPostOutcome {
+    Ok {
+        text: String,
+        sent_payload: Option<(String, String)>,
+    },
+    HttpStatus(u16),
+    ContextLimit(Option<usize>),
+    ContentFiltered,
 }
 
 #[derive(Debug)]
@@ -138,6 +193,9 @@ pub struct OpenAiHttpProvider {
     /// following a 400/422 rejection (e.g. reasoning models that forbid
     /// `temperature: 0`).
     temperature_unsupported: AtomicBool,
+    /// Discovered or runtime-tightened context capacity for this provider
+    /// instance. Never persisted in `ProviderEntry` or config fingerprints.
+    capacity: Mutex<CapacityProbeState>,
 }
 
 pub fn http_endpoint_is_local(base_url: &str) -> Result<bool> {
@@ -204,12 +262,105 @@ impl OpenAiHttpProvider {
             )?,
             json_schema_unsupported: AtomicBool::new(false),
             temperature_unsupported: AtomicBool::new(false),
+            capacity: Mutex::new(CapacityProbeState::default()),
         })
     }
 
     pub(super) fn with_outbound(mut self, outbound: OutboundProvider) -> Self {
         self.http.outbound = Some(outbound);
         self
+    }
+
+    #[cfg(test)]
+    fn tighten_capacity(&self, limit: usize) {
+        self.capacity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .capacity
+            .tighten(limit);
+    }
+
+    /// Tightens the known session capacity from a runtime context-limit error
+    /// without ever raising an unknown or smaller effective window above its
+    /// current ceiling (`DEFAULT_CONSERVATIVE_CONTEXT_TOKENS` when unknown).
+    fn tighten_capacity_from_error(&self, limit: usize) {
+        let mut state = self.capacity.lock().unwrap_or_else(PoisonError::into_inner);
+        let ceiling = state
+            .capacity
+            .effective_tokens()
+            .unwrap_or(DEFAULT_CONSERVATIVE_CONTEXT_TOKENS);
+        if limit <= ceiling {
+            state.capacity.tighten(limit);
+        }
+    }
+
+    fn dispatch_budget(&self) -> (ContextCapacity, Option<usize>) {
+        let state = self.capacity.lock().unwrap_or_else(PoisonError::into_inner);
+        (state.capacity, state.dispatch_limit)
+    }
+
+    /// Loopback servers mounted at `/` or `/v1` (llama.cpp, LM Studio, Ollama)
+    /// may expose active session context limits on origin-root metadata paths.
+    /// Remote hosts and custom non-`/v1` base paths are never probed outside
+    /// `base_url`.
+    fn local_origin_for_session_probes(&self) -> Option<String> {
+        if self.http.remote {
+            return None;
+        }
+        let addr = parse_provider_address(&self.http.base_url).ok()?;
+        let after_scheme = addr.trimmed.split_once("://").map_or("", |(_, rest)| rest);
+        let base_path = match after_scheme.find('/') {
+            Some(idx) => after_scheme[idx..].trim_end_matches('/'),
+            None => "",
+        };
+        if !matches!(base_path, "" | "/v1") {
+            return None;
+        }
+        normalized_origin(&self.http.base_url).ok()
+    }
+
+    fn probe_get(
+        &self,
+        url: &str,
+        send_auth: bool,
+        timeout: Duration,
+        scope: &RequestScope<'_>,
+    ) -> Result<ProbeOutcome> {
+        let mut req = self
+            .http
+            .agent
+            .get(url)
+            .config()
+            .max_redirects(0)
+            .https_only(crate::http::is_https(url))
+            .timeout_global(Some(timeout))
+            .build();
+        if send_auth && let Some(key) = &self.http.api_key {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+        let probe_scope = (self.http.outbound.is_some()).then_some(scope);
+        // Never sends transcript, notes, or word list; `provider_dispatch_metadata`
+        // enforces consent, destination, job lease, and cancellation without
+        // mutating the Word-list provenance of an earlier prompt send.
+        let sent = provider_dispatch_metadata(
+            self.http.outbound.as_ref(),
+            Some(&self.http.model),
+            probe_scope,
+            || Ok(req.call()),
+        )?;
+        scope.check_cancelled()?;
+        let mut resp = match sent {
+            Ok(resp) => resp,
+            Err(_) => return Ok(ProbeOutcome::TransportError),
+        };
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Ok(ProbeOutcome::NotAvailable);
+        }
+        match crate::http::read_bounded_utf8(resp.body_mut(), MAX_CAPACITY_PROBE_BYTES) {
+            Ok(text) => Ok(ProbeOutcome::Body(text)),
+            Err(_) => Ok(ProbeOutcome::NotAvailable),
+        }
     }
 }
 
@@ -229,11 +380,22 @@ fn read_reply_with_limit(
     id: &str,
     sent: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     limit: u64,
+    dictation: bool,
 ) -> Result<std::result::Result<String, u16>> {
     let mut resp =
         sent.map_err(|e| Error::Inference(format!("{id}: request failed ({})", error_kind(&e))))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
+        // Check before even a 400/422 can trigger a compatibility resend.
+        if dictation && let Ok(text) = crate::http::read_bounded_utf8(resp.body_mut(), limit) {
+            let failure = DictationReply::TransportError;
+            check_dictation_failure(parse_dictation_envelope(&text, failure).and_then(|body| {
+                match message_content(&body) {
+                    Some(content) => parse_dictation_envelope(content, failure),
+                    None => Ok(body),
+                }
+            }))?;
+        }
         return Ok(Err(status));
     }
     let text = crate::http::read_bounded_utf8(resp.body_mut(), limit).map_err(|e| {
@@ -413,21 +575,65 @@ pub fn request_body(
     body
 }
 
-/// The JSON reply in `choices[0].message.content`, with the response's
-/// top-level `model` when it is a valid model name.
-fn reply_content(id: &str, text: &str, scope: Option<&RequestScope<'_>>) -> Result<Completion> {
-    let body: Value = serde_json::from_str(text)
-        .map_err(|_| Error::Schema(format!("{id}: the server reply is not JSON")))?;
-    let content = body
-        .pointer("/choices/0/message/content")
+fn message_content(body: &Value) -> Option<&str> {
+    body.pointer("/choices/0/message/content")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::Schema(format!("{id}: the server reply has no message content")))?;
-    let value = if matches!(scope, Some(RequestScope::Dictation { .. })) {
-        parse_dictation_text(content)
+}
+
+/// The JSON reply in `choices[0].message.content`, with the response's
+/// top-level `model` when it is a valid model name. Rejects truncated
+/// responses (`finish_reason: "length"` / `"max_tokens"`), duplicate keys,
+/// structured refusals/content filters, and reasoning-only empty replies for
+/// non-dictation scopes so partial or refused outputs are never published as
+/// complete summaries or documents.
+fn reply_content(id: &str, text: &str, scope: Option<&RequestScope<'_>>) -> Result<Completion> {
+    let dictation = matches!(scope, Some(RequestScope::Dictation { .. }));
+    let body: Value = if dictation {
+        parse_dictation_envelope(text, DictationReply::Candidate)?
+    } else {
+        parse_unique_json(text)
+            .ok_or_else(|| Error::Schema(format!("{id}: the server reply is not JSON")))?
+    };
+    if !dictation {
+        let explicit_refusal = value_has_explicit_refusal(&body);
+        let transcript_error_filter = matches!(scope, Some(RequestScope::Transcript { .. }))
+            && value_has_content_filter_error(&body);
+        check_terminal_statuses(
+            id,
+            body.pointer("/choices/0/finish_reason"),
+            &[
+                body.pointer("/choices/0/stop_reason")
+                    .and_then(Value::as_str),
+                body.pointer("/stop_reason").and_then(Value::as_str),
+            ],
+            explicit_refusal || value_content_filtered(&body) || transcript_error_filter,
+        )?;
+    }
+    let content = message_content(&body);
+    let content = match content {
+        Some(c) if !c.trim().is_empty() || dictation => c,
+        _ => {
+            if !dictation {
+                let has_reasoning = body
+                    .pointer("/choices/0/message/reasoning_content")
+                    .or_else(|| body.pointer("/choices/0/message/reasoning"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| !r.trim().is_empty());
+                if has_reasoning {
+                    return Err(truncated_reply_error(id));
+                }
+            }
+            return Err(Error::Schema(format!(
+                "{id}: the server reply has no message content"
+            )));
+        }
+    };
+    let value = if dictation {
+        parse_dictation_text(content)?
     } else {
         parse_json_text(content)
-    }
-    .ok_or_else(|| Error::Schema(format!("{id}: the reply is not JSON")))?;
+            .ok_or_else(|| Error::Schema(format!("{id}: the reply is not JSON")))?
+    };
     let reported_model = body
         .get("model")
         .and_then(Value::as_str)
@@ -456,6 +662,46 @@ impl LlmProvider for OpenAiHttpProvider {
         (self.http.outbound.as_ref()).is_some_and(OutboundProvider::word_list)
     }
 
+    fn context_capacity(&self) -> ContextCapacity {
+        self.capacity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .capacity
+    }
+
+    fn set_dispatch_context_limit(&self, limit_tokens: Option<usize>) {
+        self.capacity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dispatch_limit = limit_tokens;
+    }
+
+    fn discover_context_capacity(
+        &self,
+        timeout: Duration,
+        scope: &RequestScope<'_>,
+    ) -> Result<ContextCapacity> {
+        scope.check_cancelled()?;
+        {
+            let state = self.capacity.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.probed {
+                return Ok(state.capacity);
+            }
+        }
+        let (discovered, _) = self.probe_context_capacity(timeout, scope)?;
+        let mut state = self.capacity.lock().unwrap_or_else(PoisonError::into_inner);
+        state.capacity.merge(discovered);
+        state.probed = true;
+        Ok(state.capacity)
+    }
+
+    fn word_list_tokens(&self, library: &broscribe_core::Library) -> usize {
+        self.http
+            .outbound
+            .as_ref()
+            .map_or(0, |outbound| outbound.word_list_tokens(library))
+    }
+
     fn complete_json(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion> {
         self.complete(prompt, schema, timeout, None)
     }
@@ -471,7 +717,224 @@ impl LlmProvider for OpenAiHttpProvider {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ChatFormat {
+    structured: bool,
+    include_temperature: bool,
+}
+
 impl OpenAiHttpProvider {
+    fn probe_context_capacity(
+        &self,
+        timeout: Duration,
+        scope: &RequestScope<'_>,
+    ) -> Result<(ContextCapacity, bool)> {
+        scope.check_cancelled()?;
+        let deadline = std::time::Instant::now() + timeout;
+        let next_timeout = || {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            (!left.is_zero()).then(|| left.min(CAPACITY_PROBE_TIMEOUT))
+        };
+        let mut discovered = ContextCapacity::UNKNOWN;
+        let mut unreachable = false;
+        let mut timed_out = false;
+        // Anonymous `/props` (omitting `model_alias`/`model`) is accepted only
+        // when `/models` confirmed `self.http.model` as the sole active model
+        // without conflicts, other listed models, or `not-loaded` state.
+        let mut allow_anonymous_props = false;
+
+        if let Some(t) = next_timeout() {
+            if let Ok(models_url) = endpoint_url(&self.http.base_url, "models") {
+                match self.probe_get(&models_url, true, t, scope)? {
+                    ProbeOutcome::Body(text) => {
+                        if let ModelsProbeMatch::Matched {
+                            capacity,
+                            sole_active_model,
+                        } = parse_openai_models_probe(&text, &self.http.model)
+                        {
+                            discovered.merge(capacity);
+                            allow_anonymous_props = sole_active_model;
+                        }
+                    }
+                    ProbeOutcome::TransportError => unreachable = true,
+                    ProbeOutcome::NotAvailable => {}
+                }
+            }
+        } else {
+            timed_out = true;
+        }
+
+        if !unreachable
+            && !timed_out
+            && !discovered.has_session_limit()
+            && let Some(origin) = self.local_origin_for_session_probes()
+        {
+            enum LocalProbe {
+                Props,
+                ModelsList,
+                OllamaPs,
+            }
+            let local_probes = [
+                ("props", LocalProbe::Props),
+                ("api/v1/models", LocalProbe::ModelsList),
+                ("api/v0/models", LocalProbe::ModelsList),
+                ("api/ps", LocalProbe::OllamaPs),
+            ];
+            for (path, kind) in local_probes {
+                if discovered.has_session_limit() {
+                    break;
+                }
+                let Some(t) = next_timeout() else {
+                    timed_out = true;
+                    break;
+                };
+                let Ok(url) = endpoint_url(&origin, path) else {
+                    continue;
+                };
+                match self.probe_get(&url, false, t, scope)? {
+                    ProbeOutcome::Body(text) => match kind {
+                        LocalProbe::Props => {
+                            match parse_llamacpp_props_probe(&text, &self.http.model) {
+                                PropsProbeMatch::Matched(cap) => discovered.merge(cap),
+                                PropsProbeMatch::Anonymous(cap) if allow_anonymous_props => {
+                                    discovered.merge(cap);
+                                }
+                                PropsProbeMatch::Anonymous(_) | PropsProbeMatch::Unmatched => {}
+                            }
+                        }
+                        LocalProbe::ModelsList => {
+                            if let ModelsProbeMatch::Matched { capacity, .. } =
+                                parse_openai_models_probe(&text, &self.http.model)
+                            {
+                                discovered.merge(capacity);
+                            }
+                        }
+                        LocalProbe::OllamaPs => {
+                            discovered.merge(parse_ollama_ps_capacity(&text, &self.http.model));
+                        }
+                    },
+                    ProbeOutcome::TransportError => break,
+                    ProbeOutcome::NotAvailable => {}
+                }
+            }
+        }
+
+        Ok((discovered, !timed_out))
+    }
+
+    fn post_chat(
+        &self,
+        prompt: &str,
+        schema: &Value,
+        schema_tokens: usize,
+        format: ChatFormat,
+        timeout: Duration,
+        scope: Option<&RequestScope<'_>>,
+    ) -> Result<ChatPostOutcome> {
+        let mut req = self
+            .http
+            .agent
+            .post(&self.http.url)
+            .config()
+            .max_redirects(0)
+            .https_only(crate::http::is_https(&self.http.url))
+            .timeout_global(Some(timeout))
+            .build()
+            .header("Content-Type", "application/json");
+        if let Some(key) = &self.http.api_key {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+        let check_cancelled = || match scope {
+            None | Some(RequestScope::Windows { .. }) => Ok(()),
+            Some(scope) => scope.check_cancelled(),
+        };
+        let (cap, dispatch_limit) = self.dispatch_budget();
+        let enforce_transcript_budget = matches!(scope, Some(RequestScope::Transcript { .. }));
+        let mut sent_payload = None;
+        let sent = provider_dispatch(
+            self.http.outbound.as_ref(),
+            Some(&self.http.model),
+            scope,
+            |ending| {
+                let body = request_body(
+                    &self.http.model,
+                    &format!("{prompt}{ending}"),
+                    schema,
+                    format.structured,
+                    format.include_temperature,
+                );
+                let serialized = body.to_string();
+                // Ensure the exact serialized payload (including authorized
+                // `<vocabulary>`, JSON escaping, and `json_object` fallback
+                // schema) fits the active effective/shrunk context limit (or
+                // conservative 8k default when capacity is unknown) before
+                // sending.
+                if enforce_transcript_budget {
+                    let known = cap.effective_tokens();
+                    let base_limit = known.unwrap_or(DEFAULT_CONSERVATIVE_CONTEXT_TOKENS);
+                    let limit = dispatch_limit.map_or(base_limit, |d| d.min(base_limit));
+                    if !PromptBudget::fits_dispatched_wire(
+                        limit,
+                        cap.max_output_tokens,
+                        &serialized,
+                        prompt,
+                        ending,
+                        schema_tokens,
+                    ) {
+                        return Err(context_limit_error(&self.http.id, known));
+                    }
+                    sent_payload = Some((serialized.clone(), ending.to_owned()));
+                }
+                Ok(req.send(serialized))
+            },
+        )?;
+        check_cancelled()?;
+        if matches!(scope, Some(RequestScope::Dictation { .. })) {
+            let reply = read_reply_with_limit(&self.http.id, sent, self.http.reply_limit, true);
+            check_cancelled()?;
+            return reply.map(|result| match result {
+                Ok(text) => ChatPostOutcome::Ok {
+                    text,
+                    sent_payload: None,
+                },
+                Err(status) => ChatPostOutcome::HttpStatus(status),
+            });
+        }
+        let mut resp = sent.map_err(|e| {
+            Error::Inference(format!(
+                "{}: request failed ({})",
+                self.http.id,
+                error_kind(&e)
+            ))
+        })?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            if enforce_transcript_budget && matches!(status, 400 | 413 | 422) {
+                // Inspect bounded error text in memory only; never log or return it.
+                let hint_body =
+                    crate::http::read_bounded_utf8(resp.body_mut(), MAX_ERROR_HINT_BYTES).ok();
+                if inspect_http_content_filter_error(hint_body.as_deref()) {
+                    return Ok(ChatPostOutcome::ContentFiltered);
+                }
+                if let Some(reported) = inspect_http_context_error(status, hint_body.as_deref()) {
+                    return Ok(ChatPostOutcome::ContextLimit(reported));
+                }
+            }
+            return Ok(ChatPostOutcome::HttpStatus(status));
+        }
+        let text = crate::http::read_bounded_utf8(resp.body_mut(), self.http.reply_limit).map_err(
+            |e| {
+                Error::Inference(format!(
+                    "{}: reading the reply failed ({})",
+                    self.http.id,
+                    error_kind(&e)
+                ))
+            },
+        )?;
+        check_cancelled()?;
+        Ok(ChatPostOutcome::Ok { text, sent_payload })
+    }
+
     fn complete(
         &self,
         prompt: &str,
@@ -482,15 +945,7 @@ impl OpenAiHttpProvider {
         let started = std::time::Instant::now();
         let use_structured = !self.json_schema_unsupported.load(Ordering::Relaxed);
         let use_temperature = !self.temperature_unsupported.load(Ordering::Relaxed);
-        let body = |ending: &str, structured, include_temperature| {
-            request_body(
-                &self.http.model,
-                &format!("{prompt}{ending}"),
-                schema,
-                structured,
-                include_temperature,
-            )
-        };
+        let schema_tokens = schema_overhead_tokens(schema);
         let mut attempts = Vec::with_capacity(3);
         attempts.push((use_structured, use_temperature));
         if use_temperature {
@@ -506,25 +961,43 @@ impl OpenAiHttpProvider {
             } else {
                 timeout.saturating_sub(started.elapsed())
             };
-            match self.http.post(
-                |ending| body(ending, structured, include_temperature),
+            match self.post_chat(
+                prompt,
+                schema,
+                schema_tokens,
+                ChatFormat {
+                    structured,
+                    include_temperature,
+                },
                 left,
                 scope,
             )? {
-                Ok(text) => {
-                    succeeded = Some((text, structured, include_temperature));
+                ChatPostOutcome::Ok { text, sent_payload } => {
+                    succeeded = Some((text, sent_payload, structured, include_temperature));
                     break;
+                }
+                ChatPostOutcome::ContextLimit(reported) => {
+                    if let Some(limit) = reported {
+                        self.tighten_capacity_from_error(limit);
+                    }
+                    return Err(context_limit_error(&self.http.id, reported));
+                }
+                ChatPostOutcome::ContentFiltered => {
+                    return Err(Error::Inference(format!(
+                        "{}: {ABNORMAL_FINISH_MARKER}",
+                        self.http.id
+                    )));
                 }
                 // Reasoning models reject `temperature: 0` with 400/422, and
                 // servers without structured outputs reject `json_schema`.
-                // Every resend goes through `post` (consent + cancellation).
-                Err(400 | 422) if idx + 1 < attempts.len() => continue,
-                Err(status) => {
+                // Every resend goes through `post_chat` (consent + cancellation).
+                ChatPostOutcome::HttpStatus(400 | 422) if idx + 1 < attempts.len() => continue,
+                ChatPostOutcome::HttpStatus(status) => {
                     return Err(Error::Inference(format!("{}: HTTP {status}", self.http.id)));
                 }
             }
         }
-        let (text, structured, include_temperature) =
+        let (text, sent_payload, structured, include_temperature) =
             succeeded.expect("attempts is non-empty and terminates via break or return");
         let mut reply = reply_content(&self.http.id, &text, scope)?;
         check_reply(&mut reply.value, schema)
@@ -540,6 +1013,59 @@ impl OpenAiHttpProvider {
         if !include_temperature && structured == use_structured {
             self.temperature_unsupported.store(true, Ordering::Relaxed);
         }
+        // Cold local servers (e.g. Ollama before the first request loads the
+        // model) may expose the active session window only after the first
+        // completion. Confirm once after the first 2xx transcript reply (after
+        // refusal/schema checks) and trigger a replan if what was just sent
+        // exceeded the newly revealed session window.
+        if let Some(scope @ RequestScope::Transcript { .. }) = scope
+            && let Some((serialized, ending)) = sent_payload
+            && self.local_origin_for_session_probes().is_some()
+        {
+            let needs_post_load_probe = {
+                let state = self.capacity.lock().unwrap_or_else(PoisonError::into_inner);
+                state.probed && !state.capacity.has_session_limit() && !state.post_load_probed
+            };
+            if needs_post_load_probe {
+                let left = timeout.saturating_sub(started.elapsed());
+                if !left.is_zero() {
+                    match self.probe_context_capacity(left, scope) {
+                        Ok((discovered, completed)) => {
+                            let mut state =
+                                self.capacity.lock().unwrap_or_else(PoisonError::into_inner);
+                            state.capacity.merge(discovered);
+                            if completed || state.capacity.has_session_limit() {
+                                state.post_load_probed = true;
+                            }
+                            if let Some(revealed) = state.capacity.session_tokens {
+                                let max_out = state.capacity.max_output_tokens;
+                                drop(state);
+                                if !PromptBudget::fits_dispatched_wire(
+                                    revealed,
+                                    max_out,
+                                    &serialized,
+                                    prompt,
+                                    &ending,
+                                    schema_tokens,
+                                ) {
+                                    return Err(context_limit_error(&self.http.id, Some(revealed)));
+                                }
+                            }
+                        }
+                        Err(e) if e.code() == "consent_required" => {
+                            // Consent changed while this already-authorized
+                            // reply was in flight: zero probe GETs were sent
+                            // and the finished reply stays usable (design §8.4).
+                            self.capacity
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .post_load_probed = true;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
         Ok(reply)
     }
 }
@@ -550,7 +1076,7 @@ pub(crate) mod tests {
     fn dictation_reply_requires_one_complete_json_object() {
         let scope = RequestScope::Dictation {
             cancelled: None,
-            retry: None,
+            source: crate::outbound::DictationSource::Live(&|| true),
         };
         let body = |content| json!({"choices": [{"message": {"content": content}}]}).to_string();
         for content in [
@@ -562,6 +1088,111 @@ pub(crate) mod tests {
         }
         let reply = reply_content("test", &body(r#"{"text":"one"}"#), Some(&scope)).unwrap();
         assert_eq!(reply.value, json!({"text": "one"}));
+        let content = r#"{"text":"synthetic"}"#;
+        for choice in [
+            json!({"finish_reason":"length", "message":{"content":content}}),
+            json!({"finish_reason":"recitation", "message":{"content":content}}),
+            json!({"finish_reason":"model_length", "message":{"content":content}}),
+            json!({"finishReason":"aborted", "message":{"content":content}}),
+            json!({"error":{"type":"safety"}, "message":{"content":content}}),
+            json!({"prompt_filter_result":{"category":{"filtered":true}}, "message":{"content":content}}),
+            json!({"error":{"refusal":"private"}, "message":{"content":content}}),
+            json!({"error":{"innererror":{"truncated":true}}, "message":{"content":content}}),
+            json!({"error":{"inner_error":{"blocked":true}}, "message":{"content":content}}),
+            json!({"finish_reason":"stop", "stop_reason":"max_tokens", "message":{"content":content}}),
+            json!({"finish_reason":"content_filter", "message":{"content":content}}),
+            json!({"message":{"refusal":"private", "content":content}}),
+            json!({"content_filter_results":{"category":{"filtered":true}}, "message":{"content":content}}),
+            json!({"message":{"content":content,"prompt_filter_results":[{"content_filter_results":{"category":{"filtered":true}}}]}}),
+            json!({"error":{"innererror":{"code":"ResponsibleAIPolicyViolation"}}, "message":{"content":content}}),
+        ] {
+            let body = json!({"choices":[choice]}).to_string();
+            let error = reply_content("test", &body, Some(&scope)).unwrap_err();
+            assert_eq!(error.code(), "dictation_reply_blocked");
+            assert!(!error.to_string().contains("private"));
+        }
+        let duplicate =
+            r#"{"choices":[{"message":{"content":"{}","content":"{\"text\":\"last\"}"}}]}"#;
+        assert!(reply_content("test", duplicate, Some(&scope)).is_err());
+        for stop in [json!(null), json!(128009), json!("<|end|>")] {
+            let body = json!({"choices":[{"finish_reason":"stop", "stop_reason":stop,
+                "content_filter_results":{"category":{"filtered":false}},
+                "message":{"refusal":null, "content":content}}]})
+            .to_string();
+            assert_eq!(
+                reply_content("test", &body, Some(&scope)).unwrap().value["text"],
+                "synthetic"
+            );
+        }
+
+        // Dictation scope preserves original HTTP 400/422 compatibility retries
+        // and HTTP 413 status handling without context-limit short-circuiting.
+        let reg = ProviderRegistry::builtin().unwrap();
+        let schema = json!({"type":"object","required":["text"],"properties":{"text":{"type":"string"}},"additionalProperties":false});
+        let ctx_err = json!({
+            "error": {
+                "code": "context_length_exceeded",
+                "message": "The maximum context length is 4096 tokens",
+                "n_ctx": 4096
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let ok_http = json!({
+            "choices": [{"finish_reason": "stop", "message": {"content": r#"{"text":"Hello"}"#}}]
+        })
+        .to_string()
+        .into_bytes();
+        let (base, server) = serve_sequence(vec![
+            (400, String::new(), ctx_err.clone()),
+            (422, String::new(), ctx_err.clone()),
+            (200, String::new(), ok_http),
+            (413, String::new(), ctx_err),
+        ]);
+        let profile = tempfile::tempdir().unwrap();
+        let entry = reg.get("openai-http").unwrap();
+        let mut config = broscribe_core::config::Config::default();
+        config.providers.insert(
+            entry.id.clone(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("local-model".into()),
+                base_url: Some(base),
+                ..Default::default()
+            },
+        );
+        config.save(profile.path()).unwrap();
+        let p = OpenAiHttpProvider::new(
+            entry,
+            config.provider(&entry.id).unwrap(),
+            None,
+            None,
+            &ctx(),
+        )
+        .unwrap()
+        .with_outbound(
+            OutboundProvider::capture(
+                profile.path(),
+                &config,
+                entry,
+                crate::outbound::Selection::Explicit,
+                Some("local-model"),
+            )
+            .unwrap(),
+        );
+        let out = p
+            .complete_scoped("Hello.", &schema, Duration::from_secs(5), &scope)
+            .unwrap();
+        assert_eq!(out.value, json!({"text": "Hello"}));
+        assert_eq!(p.context_capacity().session_tokens, None);
+        let err_413 = p
+            .complete_scoped("Hello.", &schema, Duration::from_secs(5), &scope)
+            .unwrap_err();
+        assert!(err_413.to_string().contains("HTTP 413"), "{err_413}");
+        assert_eq!(crate::llm::parse_context_limit_error(&err_413), None);
+        assert_eq!(p.context_capacity().session_tokens, None);
+        assert_eq!(server.join().unwrap().len(), 4);
     }
 
     use std::io::{BufRead, BufReader, Read, Write};
@@ -872,6 +1503,58 @@ pub(crate) mod tests {
             )
             .unwrap_err();
         assert_eq!(failure.code(), "consent_required");
+        assert!(server.join().unwrap().contains("json_schema"));
+    }
+
+    #[test]
+    fn dictation_checks_focus_again_on_http_compatibility_resend() {
+        use crate::outbound::{DictationSource, Selection};
+        use broscribe_core::config::Config;
+        let profile = tempfile::tempdir().unwrap();
+        let id = "openai-http";
+        let (base, server) = serve_once(400, "{}".into());
+        let mut config = Config::default();
+        config.providers.insert(
+            id.into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some(base),
+                ..Default::default()
+            },
+        );
+        config.save(profile.path()).unwrap();
+        let registry = ProviderRegistry::builtin().unwrap();
+        let entry = registry.get(id).unwrap();
+        let provider =
+            OpenAiHttpProvider::new(entry, config.provider(id).unwrap(), None, None, &ctx())
+                .unwrap()
+                .with_outbound(
+                    OutboundProvider::capture(
+                        profile.path(),
+                        &config,
+                        entry,
+                        Selection::Explicit,
+                        Some("synthetic-model"),
+                    )
+                    .unwrap(),
+                );
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let verify = || checks.fetch_add(1, Ordering::Relaxed) == 0;
+        let failure = provider
+            .complete_scoped(
+                "Synthetic.",
+                &json!({}),
+                Duration::from_secs(2),
+                &RequestScope::Dictation {
+                    cancelled: None,
+                    source: DictationSource::Live(&verify),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(failure.code(), "dictation_target_blocked");
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
         assert!(server.join().unwrap().contains("json_schema"));
     }
 
@@ -1364,5 +2047,722 @@ pub(crate) mod tests {
         dup.append("etag", "\"v1\"".parse().unwrap());
         dup.append("etag", "\"v2\"".parse().unwrap());
         assert_eq!(header_etag(&dup), None);
+    }
+
+    fn serve_routed(
+        max_requests: usize,
+        mut route: impl FnMut(&str, &str) -> (u16, String, String) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..max_requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_request(&mut stream);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let (status, headers, body) = route(path, &req);
+                seen.push(req);
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+            seen
+        });
+        (format!("http://127.0.0.1:{port}/v1"), handle)
+    }
+
+    #[test]
+    fn discovers_session_capacity_separately_from_model_max_without_sending_transcript() {
+        let reg = ProviderRegistry::builtin().unwrap();
+        let entry = reg.get("openai-http").unwrap();
+
+        // 1. llama.cpp server: `/v1/models` advertises 131k n_ctx_train while
+        //    `/props` reports active session n_ctx = 4096. Session wins, and
+        //    no Authorization header is sent to origin-root `/props`.
+        let (base, server) = serve_routed(2, |path, _req| match path {
+            "/v1/models" => (
+                200,
+                String::new(),
+                r#"{"data":[{"id":"local","meta":{"n_ctx_train":131072}}]}"#.into(),
+            ),
+            "/props" => (
+                200,
+                String::new(),
+                r#"{"default_generation_settings":{"n_ctx":4096}}"#.into(),
+            ),
+            _ => (404, String::new(), String::new()),
+        });
+        let cfg = ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("local".into()),
+            base_url: Some(base),
+            ..Default::default()
+        };
+        let p = OpenAiHttpProvider::new(entry, &cfg, Some("sk-local-secret".into()), None, &ctx())
+            .unwrap();
+        assert_eq!(p.context_capacity(), ContextCapacity::UNKNOWN);
+        let cap = p
+            .discover_context_capacity(Duration::from_secs(5), &RequestScope::Direct)
+            .unwrap();
+        assert_eq!(cap.session_tokens, Some(4_096));
+        assert_eq!(cap.model_max_tokens, Some(131_072));
+        assert_eq!(cap.effective_tokens(), Some(4_096));
+        assert_eq!(p.context_capacity(), cap);
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].starts_with("GET /v1/models "));
+        assert!(
+            reqs[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-local-secret")
+        );
+        assert!(reqs[1].starts_with("GET /props "));
+        assert!(!reqs[1].to_ascii_lowercase().contains("authorization:"));
+        assert!(reqs.iter().all(|r| !r.contains("chat/completions")));
+
+        // 2. LM Studio v1 `/api/v1/models` and v0 `/api/v0/models` distinguish
+        //    active loaded session window from max_context_length.
+        let (base, server) = serve_routed(3, |path, _| {
+            match path {
+            "/v1/models" => (200, String::new(), r#"{"data":[{"id":"qwen2.5-7b"}]}"#.into()),
+            "/api/v1/models" => (
+                200,
+                String::new(),
+                r#"{"models":[{"key":"qwen2.5-7b","max_context_length":32768,"loaded_instances":[{"id":"qwen2.5-7b","config":{"context_length":8192}}]}]}"#.into(),
+            ),
+            _ => (404, String::new(), String::new()),
+        }
+        });
+        let cfg = ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("qwen2.5-7b".into()),
+            base_url: Some(base),
+            ..Default::default()
+        };
+        let p = OpenAiHttpProvider::new(entry, &cfg, None, None, &ctx()).unwrap();
+        let cap = p
+            .discover_context_capacity(Duration::from_secs(5), &RequestScope::Direct)
+            .unwrap();
+        assert_eq!(cap.session_tokens, Some(8_192));
+        assert_eq!(cap.model_max_tokens, Some(32_768));
+        assert_eq!(cap.effective_tokens(), Some(8_192));
+        server.join().unwrap();
+
+        // 3. Ollama: `/api/ps` exposes active session context_length = 4096.
+        let (base, server) = serve_routed(5, |path, _| match path {
+            "/v1/models" => (
+                200,
+                String::new(),
+                r#"{"data":[{"id":"llama3:latest"}]}"#.into(),
+            ),
+            "/api/ps" => (
+                200,
+                String::new(),
+                r#"{"models":[{"name":"llama3:latest","context_length":4096}]}"#.into(),
+            ),
+            _ => (404, String::new(), String::new()),
+        });
+        let cfg = ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("llama3".into()),
+            base_url: Some(base),
+            ..Default::default()
+        };
+        let p = OpenAiHttpProvider::new(entry, &cfg, None, None, &ctx()).unwrap();
+        let cap = p
+            .discover_context_capacity(Duration::from_secs(5), &RequestScope::Direct)
+            .unwrap();
+        assert_eq!(cap.effective_tokens(), Some(4_096));
+        server.join().unwrap();
+
+        // 4. vLLM: `/v1/models` exposes active max_model_len = 32768 directly
+        //    in 1 request without probing local-only paths.
+        let (base, server) = serve_routed(1, |path, _| match path {
+            "/v1/models" => (
+                200,
+                String::new(),
+                r#"{"data":[{"id":"synthetic-32k","max_model_len":32768}]}"#.into(),
+            ),
+            _ => (404, String::new(), String::new()),
+        });
+        let cfg = ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("synthetic-32k".into()),
+            base_url: Some(base),
+            ..Default::default()
+        };
+        let p = OpenAiHttpProvider::new(entry, &cfg, None, None, &ctx()).unwrap();
+        let cap = p
+            .discover_context_capacity(Duration::from_secs(5), &RequestScope::Direct)
+            .unwrap();
+        assert_eq!(cap.effective_tokens(), Some(32_768));
+        assert_eq!(server.join().unwrap().len(), 1);
+
+        // 5. Unknown server (all probes 404) yields UNKNOWN without failing.
+        let (base, server) = serve_routed(5, |_, _| (404, String::new(), String::new()));
+        let cfg = ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("unknown-srv".into()),
+            base_url: Some(base),
+            ..Default::default()
+        };
+        let p = OpenAiHttpProvider::new(entry, &cfg, None, None, &ctx()).unwrap();
+        let cap = p
+            .discover_context_capacity(Duration::from_secs(5), &RequestScope::Direct)
+            .unwrap();
+        assert_eq!(cap, ContextCapacity::UNKNOWN);
+        server.join().unwrap();
+
+        // 6. Wrong model on loopback (`/v1/models` sole entry names
+        //    `another-model` and `/props` either names `another-model` or is
+        //    anonymous `{"n_ctx": 65536}`) must NEVER be attributed to
+        //    `target-model`.
+        for props_body in [
+            r#"{"model_alias":"another-model","default_generation_settings":{"n_ctx":65536}}"#,
+            r#"{"n_ctx":65536}"#,
+        ] {
+            let props_body = props_body.to_owned();
+            let (base, server) = serve_routed(5, move |path, _| match path {
+                "/v1/models" => (
+                    200,
+                    String::new(),
+                    r#"{"data":[{"id":"another-model","max_model_len":65536}]}"#.into(),
+                ),
+                "/props" => (200, String::new(), props_body.clone()),
+                _ => (404, String::new(), String::new()),
+            });
+            let cfg = ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("target-model".into()),
+                base_url: Some(base),
+                ..Default::default()
+            };
+            let p = OpenAiHttpProvider::new(entry, &cfg, None, None, &ctx()).unwrap();
+            let cap = p
+                .discover_context_capacity(Duration::from_secs(5), &RequestScope::Direct)
+                .unwrap();
+            assert_eq!(cap, ContextCapacity::UNKNOWN);
+            server.join().unwrap();
+        }
+
+        // 7. `/v1/models` lists another model, but `/props` explicitly names
+        //    the requested `model_alias`: unequivocal match IS accepted.
+        let (base, server) = serve_routed(2, |path, _| match path {
+            "/v1/models" => (
+                200,
+                String::new(),
+                r#"{"data":[{"id":"other-only","loaded_context_length":65536}]}"#.into(),
+            ),
+            "/props" => (
+                200,
+                String::new(),
+                r#"{"model_alias":"target-model","n_ctx":32768}"#.into(),
+            ),
+            _ => (404, String::new(), String::new()),
+        });
+        let cfg = ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("target-model".into()),
+            base_url: Some(base),
+            ..Default::default()
+        };
+        let p = OpenAiHttpProvider::new(entry, &cfg, None, None, &ctx()).unwrap();
+        let cap = p
+            .discover_context_capacity(Duration::from_secs(5), &RequestScope::Direct)
+            .unwrap();
+        assert_eq!(cap.effective_tokens(), Some(32_768));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn capacity_discovery_refuses_revoked_consent_and_never_follows_redirects() {
+        use crate::outbound::Selection;
+        use broscribe_core::config::Config;
+
+        let reg = ProviderRegistry::builtin().unwrap();
+        let entry = reg.get("openai-http").unwrap();
+
+        // 1. Revoked consent blocks discovery before opening any socket.
+        let untouched = TcpListener::bind("127.0.0.1:0").unwrap();
+        untouched.set_nonblocking(true).unwrap();
+        let base = format!("http://{}/v1", untouched.local_addr().unwrap());
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.providers.insert(
+            entry.id.clone(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("m".into()),
+                base_url: Some(base),
+                ..Default::default()
+            },
+        );
+        config.save(profile.path()).unwrap();
+        let p = OpenAiHttpProvider::new(
+            entry,
+            config.provider(&entry.id).unwrap(),
+            None,
+            None,
+            &ctx(),
+        )
+        .unwrap()
+        .with_outbound(
+            OutboundProvider::capture(
+                profile.path(),
+                &config,
+                entry,
+                Selection::Explicit,
+                Some("m"),
+            )
+            .unwrap(),
+        );
+        Config::update(profile.path(), |c| {
+            c.providers.get_mut(&entry.id).unwrap().enabled = false;
+            Ok(())
+        })
+        .unwrap();
+        let err = p
+            .discover_context_capacity(Duration::from_secs(5), &RequestScope::Direct)
+            .unwrap_err();
+        assert_eq!(err.code(), "consent_required");
+        assert_eq!(
+            untouched.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // 2. Redirect on `/v1/models` is never followed.
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let other_loc = format!(
+            "Location: http://{}/v1/models\r\n",
+            other.local_addr().unwrap()
+        );
+        let (base, server) = serve_routed(5, move |path, _| {
+            if path == "/v1/models" {
+                (307, other_loc.clone(), String::new())
+            } else {
+                (404, String::new(), String::new())
+            }
+        });
+        let cfg = ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("m".into()),
+            base_url: Some(base),
+            ..Default::default()
+        };
+        let p = OpenAiHttpProvider::new(entry, &cfg, None, None, &ctx()).unwrap();
+        let cap = p
+            .discover_context_capacity(Duration::from_secs(5), &RequestScope::Direct)
+            .unwrap();
+        assert_eq!(cap, ContextCapacity::UNKNOWN);
+        server.join().unwrap();
+        assert_eq!(
+            other.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn context_limit_http_errors_tighten_capacity_without_leaking_body_or_poisoning_caches() {
+        use crate::outbound::AutoApproval;
+        use broscribe_core::Library;
+        use broscribe_core::schema::{Meeting, Source};
+
+        let lib_dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(lib_dir.path()).unwrap();
+        let id = lib.new_meeting_id().unwrap();
+        let meeting = Meeting::new(id, Source::Import, broscribe_core::schema::now());
+        lib.write(|tx| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        let scope = RequestScope::Transcript {
+            library: &lib,
+            snapshot: &meeting,
+            job: None,
+            auto: AutoApproval::Manual,
+            cancelled: None,
+            from_word_list: false,
+        };
+
+        let reg = ProviderRegistry::builtin().unwrap();
+        let schema = json!({"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}});
+        let bytes_413 = json!({
+            "error": {"message": "Payload too large: 24000 bytes > 16384 bytes"}
+        })
+        .to_string()
+        .into_bytes();
+        let huge_ctx_err = json!({
+            "error": {
+                "code": "context_length_exceeded",
+                "message": "The maximum context length is 32768 tokens",
+                "n_ctx": 32768
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let ctx_err_body = json!({
+            "error": {
+                "code": 400,
+                "type": "exceed_context_size_error",
+                "message": "request (5200 tokens) exceeds the available context size (4096 tokens): SECRET_PROMPT_TEXT",
+                "n_ctx": 4096
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let ok_reply = json!({
+            "choices": [{"message": {"role": "assistant", "content": r#"{"summary":"ok"}"#}}]
+        })
+        .to_string()
+        .into_bytes();
+
+        let (base, server) = serve_sequence(vec![
+            (413, String::new(), bytes_413),
+            (400, String::new(), huge_ctx_err),
+            (400, String::new(), ctx_err_body),
+            (200, String::new(), ok_reply),
+        ]);
+        let profile = tempfile::tempdir().unwrap();
+        let entry = reg.get("openai-http").unwrap();
+        let mut config = broscribe_core::config::Config::default();
+        config.providers.insert(
+            entry.id.clone(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("local-model".into()),
+                base_url: Some(base),
+                ..Default::default()
+            },
+        );
+        config.save(profile.path()).unwrap();
+        let p = OpenAiHttpProvider::new(
+            entry,
+            config.provider(&entry.id).unwrap(),
+            None,
+            None,
+            &ctx(),
+        )
+        .unwrap()
+        .with_outbound(
+            OutboundProvider::capture(
+                profile.path(),
+                &config,
+                entry,
+                crate::outbound::Selection::Explicit,
+                Some("local-model"),
+            )
+            .unwrap(),
+        );
+
+        // 1. HTTP 413 byte limit is never parsed as a token window.
+        let err = p
+            .complete_scoped("oversized bytes", &schema, Duration::from_secs(5), &scope)
+            .unwrap_err();
+        assert_eq!(crate::llm::parse_context_limit_error(&err), Some(None));
+        assert_eq!(p.context_capacity().session_tokens, None);
+
+        // 2. Context error claiming 32k never expands an unknown (8k ceiling) window.
+        let err = p
+            .complete_scoped("oversized huge", &schema, Duration::from_secs(5), &scope)
+            .unwrap_err();
+        assert_eq!(
+            crate::llm::parse_context_limit_error(&err),
+            Some(Some(32_768))
+        );
+        assert_eq!(p.context_capacity().session_tokens, None);
+
+        // 3. Smaller explicit context limit (4096 <= 8192) tightens without leaking body.
+        let err = p
+            .complete_scoped("oversized prompt", &schema, Duration::from_secs(5), &scope)
+            .unwrap_err();
+        assert!(!err.to_string().contains("SECRET_PROMPT_TEXT"), "{err}");
+        assert_eq!(
+            crate::llm::parse_context_limit_error(&err),
+            Some(Some(4_096))
+        );
+        assert_eq!(p.context_capacity().effective_tokens(), Some(4_096));
+
+        // 4. Next call STILL uses `json_schema` and `temperature: 0` (caches unpoisoned).
+        let out = p
+            .complete_scoped("short prompt", &schema, Duration::from_secs(5), &scope)
+            .unwrap();
+        assert_eq!(out.value, json!({"summary": "ok"}));
+        let reqs = server.join().unwrap();
+        assert_eq!(
+            reqs.len(),
+            4,
+            "must not retry temperature/json_schema on context errors"
+        );
+        assert!(reqs[3].contains("\"json_schema\"") && reqs[3].contains("\"temperature\":0"));
+    }
+
+    #[test]
+    fn truncated_finish_reason_and_reasoning_only_replies_are_rejected() {
+        // finish_reason: "length" is rejected even if content looks like valid JSON.
+        let truncated = json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"content": r#"{"summary":"Cut off"}"#}
+            }]
+        })
+        .to_string();
+        let err = reply_content("openai-http", &truncated, None).unwrap_err();
+        assert!(crate::llm::is_truncated_reply_error(&err), "{err}");
+
+        // Reasoning-only empty content is rejected as truncated.
+        let reasoning_only = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": "", "reasoning_content": "Internal chain of thought"}
+            }]
+        })
+        .to_string();
+        let err = reply_content("openai-http", &reasoning_only, None).unwrap_err();
+        assert!(crate::llm::is_truncated_reply_error(&err), "{err}");
+
+        // content_filter finish_reason is rejected even when JSON looks valid.
+        let filtered = json!({
+            "choices": [{
+                "finish_reason": "content_filter",
+                "message": {"content": r#"{"summary":"Partial filtered output"}"#}
+            }]
+        })
+        .to_string();
+        let err = reply_content("openai-http", &filtered, None).unwrap_err();
+        assert_eq!(err.code(), "inference");
+        assert!(err.to_string().contains("did not finish normally"), "{err}");
+
+        // Valid JSON solely inside <think>...</think> is rejected, while valid
+        // final JSON after a closed <think>...</think> block is accepted.
+        let inside_think = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": "<think>\n{\"summary\":\"Internal draft only.\"}\n</think>"}
+            }]
+        })
+        .to_string();
+        assert!(reply_content("openai-http", &inside_think, None).is_err());
+
+        let after_think = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": "<think>Draft reasoning</think>\n{\"summary\":\"Final published answer.\"}"}
+            }]
+        })
+        .to_string();
+        let ok = reply_content("openai-http", &after_think, None).unwrap();
+        assert_eq!(ok.value, json!({"summary": "Final published answer."}));
+
+        // Explicit `stop_reason` truncation or filter is rejected both alone and
+        // alongside `finish_reason: "stop"`, while numeric/literal stop tokens pass.
+        for bad in [
+            json!({"choices": [{"stop_reason": "max_tokens", "message": {"content": r#"{"summary":"Cut"}"#}}]}),
+            json!({"choices": [{"finish_reason": "stop", "stop_reason": "max_tokens", "message": {"content": r#"{"summary":"Cut"}"#}}]}),
+            json!({"choices": [{"finish_reason": "stop", "stop_reason": "content_filter", "message": {"content": r#"{"summary":"Cut"}"#}}]}),
+        ] {
+            assert!(reply_content("openai-http", &bad.to_string(), None).is_err());
+        }
+        for good in [
+            json!({"choices": [{"stop_reason": 1337, "message": {"content": r#"{"summary":"Done"}"#}}]}),
+            json!({"choices": [{"stop_reason": "<|eot_id|>", "message": {"content": r#"{"summary":"Done"}"#}}]}),
+            json!({"choices": [{"finish_reason": "stop", "stop_reason": "###", "message": {"content": r#"{"summary":"Done"}"#}}]}),
+        ] {
+            let ok = reply_content("openai-http", &good.to_string(), None).unwrap();
+            assert_eq!(ok.value, json!({"summary": "Done"}));
+        }
+    }
+
+    #[test]
+    fn dispatch_time_transcript_budget_blocks_oversized_vocabulary_before_sending() {
+        use crate::outbound::{AutoApproval, Selection};
+        use broscribe_core::Library;
+        use broscribe_core::config::Config;
+        use broscribe_core::schema::{Meeting, Segment, Source};
+
+        let profile = tempfile::tempdir().unwrap();
+        let lib_dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(lib_dir.path()).unwrap();
+        let id = lib.new_meeting_id().unwrap();
+        let mut meeting = Meeting::new(id.clone(), Source::Import, broscribe_core::schema::now());
+        meeting
+            .segments
+            .push(Segment::new(0, "t0", None, 0.0, 4.0, "Hello."));
+        lib.write(|tx| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+
+        let untouched = TcpListener::bind("127.0.0.1:0").unwrap();
+        untouched.set_nonblocking(true).unwrap();
+        let base = format!("http://{}/v1", untouched.local_addr().unwrap());
+
+        let reg = ProviderRegistry::builtin().unwrap();
+        let entry = reg.get("openai-http").unwrap();
+        let mut config = Config::default();
+        // ~3,800 chars of hotwords (~1,000+ tokens) added to config.
+        config.hotwords = (0..180).map(|i| format!("TermAlpha{i:03}Corp")).collect();
+        config.providers.insert(
+            entry.id.clone(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("local-4k".into()),
+                base_url: Some(base),
+                word_list: true,
+                ..Default::default()
+            },
+        );
+        config.save(profile.path()).unwrap();
+
+        let p = OpenAiHttpProvider::new(
+            entry,
+            config.provider(&entry.id).unwrap(),
+            None,
+            None,
+            &ctx(),
+        )
+        .unwrap()
+        .with_outbound(
+            OutboundProvider::capture(
+                profile.path(),
+                &config,
+                entry,
+                Selection::Explicit,
+                Some("local-4k"),
+            )
+            .unwrap(),
+        );
+        p.tighten_capacity(4_096);
+        assert!(p.word_list_tokens(&lib) > 500);
+
+        // Prompt alone fits 4k (verified explicitly below), while appending the
+        // authorized `<vocabulary>` block from `outbound.rs` pushes it over 4,096.
+        let schema = crate::llm::enrichment_schema();
+        let schema_tokens = schema_overhead_tokens(&schema);
+        let prompt = "plan ".repeat(2_000);
+        let wire_without_vocab = request_body("local-4k", &prompt, &schema, true, true).to_string();
+        assert!(
+            PromptBudget::fits_dispatched_wire(
+                4_096,
+                None,
+                &wire_without_vocab,
+                &prompt,
+                "",
+                schema_tokens
+            ),
+            "control: prompt without vocabulary must fit 4k"
+        );
+        let scope = RequestScope::Transcript {
+            library: &lib,
+            snapshot: &meeting,
+            job: None,
+            auto: AutoApproval::Manual,
+            cancelled: None,
+            from_word_list: false,
+        };
+        let err = p
+            .complete_scoped(&prompt, &schema, Duration::from_secs(5), &scope)
+            .unwrap_err();
+        assert_eq!(
+            crate::llm::parse_context_limit_error(&err),
+            Some(Some(4_096))
+        );
+        assert_eq!(
+            untouched.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "oversized prompt+vocabulary must never leave the process"
+        );
+
+        // Unknown-capacity provider with an active shrunk dispatch cap (4,096)
+        // enforces the 4k cap even when payload would still fit 8,192, without
+        // promoting the shrunk cap to a verified session limit.
+        let shrunk = OpenAiHttpProvider::new(
+            entry,
+            config.provider(&entry.id).unwrap(),
+            None,
+            None,
+            &ctx(),
+        )
+        .unwrap()
+        .with_outbound(
+            OutboundProvider::capture(
+                profile.path(),
+                &config,
+                entry,
+                Selection::Explicit,
+                Some("local-4k"),
+            )
+            .unwrap(),
+        );
+        shrunk.set_dispatch_context_limit(Some(4_096));
+        assert_eq!(shrunk.context_capacity().effective_tokens(), None);
+        let err = shrunk
+            .complete_scoped(&prompt, &schema, Duration::from_secs(5), &scope)
+            .unwrap_err();
+        assert_eq!(crate::llm::parse_context_limit_error(&err), Some(None));
+        assert_eq!(
+            untouched.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "shrunk dispatch cap must block oversized vocabulary before sending"
+        );
+
+        // Unknown-capacity provider (all metadata GETs 404) still enforces the
+        // conservative 8,192-token wire cap when emoji vocabulary grows mid-run.
+        Config::update(profile.path(), |c| {
+            c.hotwords = vec![format!("New vocabulary {}", "Go🚀🚀".repeat(760))];
+            Ok(())
+        })
+        .unwrap();
+        let unknown = OpenAiHttpProvider::new(
+            entry,
+            config.provider(&entry.id).unwrap(),
+            None,
+            None,
+            &ctx(),
+        )
+        .unwrap()
+        .with_outbound(
+            OutboundProvider::capture(
+                profile.path(),
+                &config,
+                entry,
+                Selection::Explicit,
+                Some("local-4k"),
+            )
+            .unwrap(),
+        );
+        assert_eq!(unknown.context_capacity().effective_tokens(), None);
+        let medium_prompt = "discussion ".repeat(2_000);
+        let err = unknown
+            .complete_scoped(
+                &medium_prompt,
+                &crate::llm::enrichment_schema(),
+                Duration::from_secs(5),
+                &scope,
+            )
+            .unwrap_err();
+        assert_eq!(crate::llm::parse_context_limit_error(&err), Some(None));
+        assert_eq!(
+            untouched.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "unknown-capacity oversized prompt+emoji vocabulary must never leave the process"
+        );
     }
 }

@@ -613,7 +613,8 @@ fn transcribe_tracks(
                 to_s: l.to_s - offset,
             })
             .collect();
-        let mut regions = transcribe_regions(&samples[skip..], vad, asr, &languages, env.progress)?;
+        let mut regions =
+            transcribe_regions(&samples[skip..], vad, asr, &languages, env.progress)?.regions;
         for (range, words, _) in &mut regions {
             range.0 += offset;
             range.1 += offset;

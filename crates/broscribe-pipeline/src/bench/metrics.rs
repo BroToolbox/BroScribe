@@ -330,6 +330,21 @@ fn overlap_matrix(t: &Timeline) -> Vec<Vec<f64>> {
 /// One-to-one mapping of rows to columns maximising the total weight
 /// (Hungarian algorithm); pairs with no weight stay unmapped.
 pub fn max_assignment(weights: &[Vec<f64>]) -> Vec<Option<usize>> {
+    assignment(weights, f64::INFINITY)
+}
+
+/// The word benchmark also uses integer weights for exact, secondary
+/// tie-breaking. Keep the historical duration and Jaccard costs as f64.
+pub(super) fn assignment<T>(weights: &[Vec<T>], inf: T) -> Vec<Option<usize>>
+where
+    T: Copy
+        + Default
+        + PartialOrd
+        + std::ops::Neg<Output = T>
+        + std::ops::Sub<Output = T>
+        + std::ops::AddAssign
+        + std::ops::SubAssign,
+{
     let rows = weights.len();
     let cols = weights.first().map_or(0, Vec::len);
     if rows == 0 || cols == 0 {
@@ -350,9 +365,8 @@ pub fn max_assignment(weights: &[Vec<f64>]) -> Vec<Option<usize>> {
         }
     };
     let cost = |i: usize, j: usize| -w(i - 1, j - 1);
-    let inf = f64::INFINITY;
-    let mut u = vec![0.0; n + 1];
-    let mut v = vec![0.0; m + 1];
+    let mut u = vec![T::default(); n + 1];
+    let mut v = vec![T::default(); m + 1];
     let mut p = vec![0usize; m + 1];
     let mut way = vec![0usize; m + 1];
     for i in 1..=n {
@@ -411,7 +425,7 @@ pub fn max_assignment(weights: &[Vec<f64>]) -> Vec<Option<usize>> {
         } else {
             (assigned - 1, j - 1)
         };
-        if weights[r][c] > 0.0 {
+        if weights[r][c] > T::default() {
             out[r] = Some(c);
         }
     }

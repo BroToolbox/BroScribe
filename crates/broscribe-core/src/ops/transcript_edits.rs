@@ -1839,6 +1839,9 @@ pub fn split_transcript_line(
         speakers_to_reembed.retain(|id| !forgotten.contains(id));
         reconfirm_speakers.retain(|(id, _)| !forgotten.contains(id));
 
+        if !meeting.processing.missing_audio_gaps.is_empty() {
+            meeting.processing.transcript_structure_edited = true;
+        }
         meeting.set_generated_stale();
         let mut requests = Vec::new();
         if meeting
@@ -3004,6 +3007,9 @@ fn merge_lines_locked(
     let eligible = |id: &SpeakerId| !forgotten.contains(id) && has_eligible_turn(&meeting, *id);
     speakers_to_reembed.retain(eligible);
     reconfirm_speakers.retain(|(id, _)| eligible(id));
+    if !meeting.processing.missing_audio_gaps.is_empty() {
+        meeting.processing.transcript_structure_edited = true;
+    }
     meeting.set_generated_stale();
     let mut requests = Vec::new();
     let audio_available = meeting
@@ -5389,6 +5395,15 @@ mod tests {
     fn edit_split_merge_chain_undoes_and_redoes_step_by_step() {
         let mut m = test_meeting();
         m.recording = Some(available_recording());
+        m.processing
+            .missing_audio_gaps
+            .push(schema::MissingAudioGap {
+                track: schema::TrackRole::System,
+                seq: 10,
+                at_s: 50.0,
+                at_end: true,
+                known_min_duration_s: None,
+            });
         let (_tmp, lib) = merge_library(&m, &[]);
         let model = "nemo-titanet-large";
         let mut states = vec![evidence(&m)];
@@ -5444,7 +5459,9 @@ mod tests {
         // Undo all three, newest first; each step lands on the saved state.
         for step in (0..3).rev() {
             edits[step].replay(&lib, false).unwrap();
-            assert_eq!(evidence(&lib.load_meeting(&m.id).unwrap()), states[step]);
+            let restored = lib.load_meeting(&m.id).unwrap();
+            assert_eq!(evidence(&restored), states[step]);
+            assert_eq!(restored.processing.transcript_structure_edited, step == 2);
             if step == 2 {
                 assert!(queued_centroid_speakers(&lib).contains(&split.new_speaker));
             }
@@ -5452,10 +5469,9 @@ mod tests {
         // Redo them in order.
         for step in 0..3 {
             edits[step].replay(&lib, true).unwrap();
-            assert_eq!(
-                evidence(&lib.load_meeting(&m.id).unwrap()),
-                states[step + 1]
-            );
+            let restored = lib.load_meeting(&m.id).unwrap();
+            assert_eq!(evidence(&restored), states[step + 1]);
+            assert_eq!(restored.processing.transcript_structure_edited, step >= 1);
         }
         assert!(
             lib.load_meeting(&m.id)

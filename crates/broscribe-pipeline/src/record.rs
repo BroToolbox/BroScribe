@@ -61,21 +61,22 @@ impl MeEvidence {
             .into_iter()
             .find(|p| p.is_self)
             .map(|p| p.id);
-        let prints = match &person {
-            Some(id) => lib
-                .load_voiceprints(id)?
-                .embeddings
-                .into_iter()
-                .filter(|v| v.model == model && v.strength == schema::Strength::Confirmed)
-                .filter(|v| {
-                    v.source
-                        .meeting_id
-                        .as_ref()
-                        .is_none_or(|id| !held_out.contains(id))
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let mut prints = Vec::new();
+        if let Some(id) = &person {
+            let saved = lib.load_voiceprints(id)?;
+            // A misplaced file must neither verify Me nor suppress mic speech as echo.
+            if ops::validate_voiceprints_owner(id, &saved).is_ok() {
+                prints = saved.embeddings;
+            }
+        }
+        prints.retain(|v| {
+            v.model == model
+                && v.strength == schema::Strength::Confirmed
+                && v.source
+                    .meeting_id
+                    .as_ref()
+                    .is_none_or(|id| !held_out.contains(id))
+        });
         Ok(Self {
             model: model.to_owned(),
             held_out: held_out.to_vec(),
@@ -83,6 +84,21 @@ impl MeEvidence {
             person,
             prints,
         })
+    }
+
+    /// Only for fresh benchmark analysis. Standalone enrollments can
+    /// have a recording hash without a source meeting.
+    /// Without component hashes no enrollment is safe to use.
+    pub(crate) fn excluding_audio(mut self, hashes: Option<&[String]>) -> Self {
+        self.prints.retain(|p| {
+            hashes.is_some_and(|excluded| {
+                p.source
+                    .sha256
+                    .as_ref()
+                    .is_none_or(|h| !excluded.contains(h))
+            })
+        });
+        self
     }
 
     /// Line and reader samples cannot verify Me where they were recorded.
@@ -262,15 +278,23 @@ pub(crate) fn analyze_tracks_with(
         return merge(mic_analysis, system_analysis, echo_report);
     }
     let model = models.embedder.model_id();
-    let me_vectors = me
+    // A short mic segment can inherit Me without a score. Only enable that
+    // path with samples usable by the active embedder and its f32 cosine.
+    let me_vectors: Vec<_> = me
         .prints
         .iter()
-        .map(schema::Voiceprint::vector)
-        .collect::<Result<Vec<_>>>()?;
+        .filter(|p| p.dim == models.embedder.dim())
+        .filter_map(|p| p.vector().ok())
+        .filter(|v| {
+            let norm_sq = v.iter().map(|x| x * x).sum::<f32>();
+            norm_sq.is_finite() && norm_sq > 0.0
+        })
+        .collect();
     let threshold = env.thresholds(model).and_then(|t| t.auto_name);
     let mut speakers = Vec::new();
-    // No calibration means no destructive voice decisions and no inferred Me.
-    let Some(threshold) = threshold.filter(|_| !me_vectors.is_empty()) else {
+    // A threshold above one disables automatic naming, including inferred
+    // Me on short segments and voice-based echo rejection.
+    let Some(threshold) = threshold.filter(|&t| t <= 1.0 && !me_vectors.is_empty()) else {
         if !mic_analysis.segments.is_empty() {
             let id = SpeakerId::new(2)?;
             let mut speaker = schema::Speaker::new(id, "mic");
@@ -289,7 +313,9 @@ pub(crate) fn analyze_tracks_with(
             speakers.push(speaker);
         }
         mic_analysis.speakers = speakers;
-        return merge(mic_analysis, system_analysis, echo_report);
+        let (mut analysis, echo) = merge(mic_analysis, system_analysis, echo_report)?;
+        analysis.paired_mic_without_me_verification = true;
+        return Ok((analysis, echo));
     };
     let remote_vectors: std::collections::BTreeMap<SpeakerId, Vec<f32>> = system_analysis
         .speakers
@@ -533,7 +559,62 @@ pub(crate) fn run_with_publication(
             })?;
             Ok((id, None))
         }
-        result => result,
+        Err(error) => {
+            if !provisional
+                && let Ok(q) = Queue::open(env.lib.root())
+                && let Ok(job) = q.get(lease.id())
+                && let Ok(stages) =
+                    broscribe_core::queue::existing_recovery_stages(&job, &lease.job_dir(), None)
+            {
+                let mut merged = job.recording_recovery.clone();
+                for item in stages {
+                    if !merged.contains(&item) {
+                        merged.push(item);
+                    }
+                }
+                if !merged.is_empty() {
+                    if let Err(rec_err) = lease.record_recovery(env.lib, &merged) {
+                        tracing::warn!(
+                            code = rec_err.code(),
+                            "could not persist recording recovery items on failure"
+                        );
+                    }
+                    let has_unverified_chunk = merged
+                        .iter()
+                        .any(|item| item.reason == cleanup::Left::UnverifiedChunk);
+                    let source_error = matches!(
+                        error,
+                        Error::Io { .. }
+                            | Error::Schema(_)
+                            | Error::Decode(_)
+                            | Error::InvalidInput(_)
+                    ) || error.code().starts_with("journal_")
+                        || error.code() == "recording_chunks_unverified";
+                    let message = if has_unverified_chunk {
+                        "The recording is still waiting to be saved. Restore the original audio files and try again."
+                    } else if source_error {
+                        "The recording could not be finalized from the original files, so a previous encoded copy was left in place."
+                    } else {
+                        "A previous encoded copy of this recording was kept in place while finalization waits to retry."
+                    };
+                    if let Err(receipt_err) =
+                        broscribe_core::activity::CleanupReceipt::RecordingRecovery.publish_for_job(
+                            env.lib,
+                            lease.id().as_str(),
+                            message.into(),
+                            &merged,
+                        )
+                    {
+                        tracing::warn!(
+                            code = receipt_err.code(),
+                            "could not report kept recording recovery copy"
+                        );
+                    }
+                }
+            }
+            Err(error)
+        }
+        Ok(ok) => Ok(ok),
     }
 }
 
@@ -553,8 +634,18 @@ fn run_recording(
             "provisional recording requires cutoff; final recording forbids cutoff".into(),
         ));
     }
+    if provisional && input.partial_rescue.is_some() {
+        return Err(Error::InvalidInput(
+            "provisional recording forbids partial rescue".into(),
+        ));
+    }
+    if !provisional {
+        // Preserve any killed private encoder output until source completeness
+        // or an equivalent verified canonical save is confirmed.
+        lease.clear_killed_non_private_stages(env.lib)?;
+    }
     let source_id = format!("recording:{}", input.session_id);
-    let manifest = load_record_journal(env.lib, input);
+    let manifest_loaded = load_record_manifest(env.lib, input);
     let discarded = |library: &std::path::Path| {
         input.journal_dir.parent().is_some_and(|root| {
             broscribe_core::lifecycle::discard_fenced(library, root, &input.session_id)
@@ -563,9 +654,10 @@ fn run_recording(
     let mut known = KnownMeetings::default();
     // A folder left without its manifest (an interrupted cleanup or a deleted
     // recording) is not a capture: the saved meeting decides.
-    let existing = if let Ok(manifest) = &manifest {
+    let existing = if let Ok((manifest, _)) = &manifest_loaded {
         session_meeting(&mut known, env.lib, &source_id, manifest.started_at)?
     } else if !provisional
+        && input.partial_rescue.is_none()
         && !broscribe_core::lifecycle::journal_manifest_present(&input.journal_dir)?
         && !discarded(env.lib.root())
     {
@@ -583,14 +675,99 @@ fn run_recording(
     } else {
         None
     };
-    if let Some(meeting) = existing
-        .as_ref()
-        .filter(|m| m.processing.status == ProcessingStatus::Done)
+    // A confirmed journal discard keeps the gaps on the saved partial.
+    // Retry can verify that publication, but must never rebuild or clean it up.
+    if manifest_loaded.is_err()
+        && let Some(meeting) = &existing
+        && !meeting.processing.missing_audio_gaps.is_empty()
     {
-        let retained = lease.commit(env.lib, JobState::Done, |tx, _| {
+        lease.commit(env.lib, JobState::Done, |tx, _| {
+            if discarded(tx.root())
+                || broscribe_core::lifecycle::journal_manifest_present(&input.journal_dir)?
+                || !broscribe_core::lifecycle::published_session_meeting(
+                    tx.library(),
+                    &input.journal_dir,
+                    &input.session_id,
+                )?
+                .is_some_and(|saved| {
+                    saved.id == meeting.id
+                        && saved.processing.partial_rescue_token.is_none()
+                        && saved.processing.missing_audio_gaps
+                            == meeting.processing.missing_audio_gaps
+                })
+            {
+                return Err(broscribe_core::lifecycle::stale_session(&input.session_id));
+            }
+            verify_final_save(tx, input, Some(meeting.started_at.to_utc()), &meeting.id)
+        })?;
+        return Ok((meeting.id.clone(), None));
+    }
+    let existing_satisfies = existing.as_ref().filter(|m| {
+        m.processing.status == ProcessingStatus::Done
+            && (m.processing.missing_audio_gaps.is_empty()
+                || input.partial_rescue.as_ref().is_some_and(|rescue| {
+                    m.processing.partial_rescue_token.as_deref()
+                        == Some(rescue.preview_token.as_str())
+                        && m.processing.missing_audio_gaps == rescue.missing_chunks
+                }))
+    });
+    if let Some(meeting) = existing_satisfies {
+        let partial_rescue = input.partial_rescue.as_ref();
+        if let Some(rescue) = partial_rescue {
+            // Revalidate the confirmed partial state (or discard fence) before
+            // treating an earlier partial save as already complete.
+            if !meeting.processing.missing_audio_gaps.is_empty() {
+                broscribe_core::lifecycle::check_publication(
+                    env.lib.root(),
+                    &input.journal_dir,
+                    &input.session_id,
+                )?;
+                let _ = manifest_loaded?;
+            }
+            let retained = lease.commit(env.lib, JobState::Done, |tx, _| {
+                let started_at = if !meeting.processing.missing_audio_gaps.is_empty() {
+                    broscribe_core::lifecycle::check_publication(
+                        tx.root(),
+                        &input.journal_dir,
+                        &input.session_id,
+                    )?;
+                    Some(load_record_manifest(tx.library(), input)?.0.started_at)
+                } else {
+                    None
+                };
+                // Verify that meeting.json, meeting.md, search index, and the
+                // published recording AAC with its full digest are intact
+                // before returning Done (keeping the original journal untouched
+                // on any verification failure).
+                verify_final_save(tx, input, started_at, &meeting.id)?;
+                let job = lease.read_in(tx)?;
+                let mut retained = job.recording_recovery;
+                if !meeting.processing.missing_audio_gaps.is_empty() {
+                    let journal_item = cleanup::LeftItem {
+                        path: input.journal_dir.clone(),
+                        reason: cleanup::Left::UnverifiedChunk,
+                    };
+                    if !retained.contains(&journal_item) {
+                        retained.push(journal_item);
+                    }
+                    lease.set_partial_rescue_saved_token_in(
+                        tx,
+                        Some(rescue.preview_token.clone()),
+                    )?;
+                    lease.record_recovery_state_in(tx, &retained, false)?;
+                }
+                Ok(retained)
+            })?;
+            publish_record_recovery(env.lib, lease.id().as_str(), &retained);
+            return Ok((meeting.id.clone(), None));
+        }
+        let (mut retained, source_verified) = lease.commit(env.lib, JobState::Done, |tx, _| {
             let mut retained = Vec::new();
+            let mut source_verified = false;
             if !provisional {
-                retained = lease.read_in(tx)?.recording_recovery;
+                let job = lease.read_in(tx)?;
+                retained = job.recording_recovery;
+                source_verified = job.recording_source_verified;
                 if broscribe_core::lifecycle::journal_manifest_present(&input.journal_dir)? {
                     let (_, kept) = broscribe_core::lifecycle::recording_title(
                         tx.library(),
@@ -605,7 +782,7 @@ fn run_recording(
                     retained.extend(finish_record_journal(
                         tx,
                         input,
-                        manifest?.started_at,
+                        manifest_loaded?.0.started_at,
                         Some(&meeting.id),
                     )?);
                 } else {
@@ -631,10 +808,58 @@ fn run_recording(
                 {
                     retained.push(kept);
                 }
+                lease.set_partial_rescue_saved_token_in(tx, None)?;
+                lease.record_recovery_state_in(tx, &retained, source_verified)?;
             }
-            Ok(retained)
+            Ok((retained, source_verified))
         })?;
-        publish_record_recovery(env.lib, &retained);
+        if !provisional
+            && source_verified
+            && !retained
+                .iter()
+                .any(|item| item.reason == cleanup::Left::UnverifiedChunk)
+        {
+            let mut cleaned = true;
+            match lease.clear_killed_stages(env.lib) {
+                Ok(()) => {}
+                Err(Error::LeaseLost(msg)) => return Err(Error::LeaseLost(msg)),
+                Err(cleanup_err) => {
+                    cleaned = false;
+                    tracing::warn!(
+                        code = cleanup_err.code(),
+                        "could not clean prior killed stages after already-saved meeting commit"
+                    );
+                }
+            }
+            match lease.clear_verified_stages(env.lib) {
+                Ok(()) => {}
+                Err(Error::LeaseLost(msg)) => return Err(Error::LeaseLost(msg)),
+                Err(cleanup_err) => {
+                    cleaned = false;
+                    tracing::warn!(
+                        code = cleanup_err.code(),
+                        "could not clean prior verified stages after already-saved meeting commit"
+                    );
+                }
+            }
+            if cleaned {
+                retained.retain(|item| {
+                    item.reason != cleanup::Left::UnverifiedStaging
+                        || cleanup::present_or_unknown(&item.path)
+                });
+                match lease.sync_recovery_after_done(env.lib, &retained) {
+                    Ok(()) => {}
+                    Err(Error::LeaseLost(msg)) => return Err(Error::LeaseLost(msg)),
+                    Err(sync_err) => {
+                        tracing::warn!(
+                            code = sync_err.code(),
+                            "could not sync recording recovery items after post-save cleanup"
+                        );
+                    }
+                }
+            }
+        }
+        publish_record_recovery(env.lib, lease.id().as_str(), &retained);
         return Ok((meeting.id.clone(), None));
     }
     // A discarded session (or one whose journal is gone) publishes nothing;
@@ -644,21 +869,125 @@ fn run_recording(
         &input.journal_dir,
         &input.session_id,
     )?;
-    let mut manifest = manifest?;
+    let (mut manifest, partial_preview) = manifest_loaded?;
     if !provisional && manifest.state != SessionState::Stopped {
         return Err(Error::InvalidInput(
             "final recording journal is still active".into(),
         ));
     }
     let mut kept = Vec::new();
+    let mut source_complete = partial_preview.is_none();
+    let mut actual_chunk_unverified = false;
+    let mut has_unverified_open_chunk = false;
+    let mut current_chunks = Vec::new();
+    let mut chunk_durations = std::collections::BTreeMap::new();
+    if partial_preview.is_some() {
+        kept.push(cleanup::LeftItem {
+            path: input.journal_dir.clone(),
+            reason: cleanup::Left::UnverifiedChunk,
+        });
+    }
+    let prior_partial = (!provisional && partial_preview.is_none())
+        .then(|| {
+            existing.as_ref().filter(|m| {
+                m.processing.status == ProcessingStatus::Done
+                    && !m.processing.missing_audio_gaps.is_empty()
+            })
+        })
+        .flatten();
     if !provisional {
         // Use the same gaps for analysis and encoding without changing the saved journal.
         for track in CaptureTrack::ALL {
+            let role = match track {
+                CaptureTrack::Mic => TrackRole::Mic,
+                CaptureTrack::System => TrackRole::System,
+            };
+            let rates: std::collections::HashMap<u32, u32> = manifest
+                .track(track)
+                .segments
+                .iter()
+                .map(|seg| (seg.index, seg.sample_rate))
+                .collect();
             let mut gap = false;
             let chunks = &mut manifest.track_mut(track).chunks;
             let mut verified = Vec::with_capacity(chunks.len());
             for mut chunk in chunks.drain(..) {
-                if chunk.frames.is_some_and(|frames| frames > 0) {
+                let saved_chunk = prior_partial.and_then(|prior| {
+                    prior
+                        .processing
+                        .partial_rescue_chunks
+                        .iter()
+                        .find(|p| p.track == role && p.seq == chunk.seq)
+                });
+                let prior_missing = prior_partial.is_some_and(|prior| {
+                    prior
+                        .processing
+                        .missing_audio_gaps
+                        .iter()
+                        .any(|g| g.track == role && g.seq == chunk.seq)
+                });
+                if let Some(prior_chunk) = saved_chunk.filter(|_| chunk.recovered) {
+                    let needs_restore_check = chunk.frames != Some(prior_chunk.frames)
+                        || match &chunk.mark {
+                            None => true,
+                            Some(mark) if mark.is_file() => {
+                                let path =
+                                    journal::chunk_path(&input.journal_dir, track, chunk.seq);
+                                !mark.matches_file(&path)?
+                            }
+                            Some(_) => false,
+                        };
+                    if needs_restore_check
+                        && let Some(restored_mark) = journal::verify_restored_same_inode_chunk(
+                            &input.journal_dir,
+                            track,
+                            &chunk,
+                            prior_chunk,
+                        )?
+                    {
+                        // Restored original bytes on the same inode after a prior
+                        // regressive Stopped recovery crystallized altered frames
+                        // or mark (zero, below-checkpoint, above-checkpoint, or
+                        // same-length tail): accept verified frames and mark in
+                        // memory without granting disk removal authority.
+                        chunk.frames = Some(prior_chunk.frames);
+                        chunk.mark = Some(restored_mark);
+                        source_complete = false;
+                    }
+                } else if chunk.recovered
+                    && chunk.mark.is_none()
+                    && prior_missing
+                    && let Some((restored_frames, restored_mark)) =
+                        journal::verify_restored_original_open_chunk(
+                            &input.journal_dir,
+                            track,
+                            &chunk,
+                        )?
+                {
+                    // Previously missing open chunk returned on its exact original
+                    // inode after an earlier unverified-copy attempt wrote Stopped:
+                    // accept verified frames and mark in memory without granting
+                    // disk removal authority.
+                    chunk.frames = Some(restored_frames);
+                    chunk.mark = Some(restored_mark);
+                    source_complete = false;
+                }
+                if chunk.frames == Some(0) && chunk.recovered && chunk.mark.is_none() {
+                    // An open chunk truncated to zero after a non-empty
+                    // checkpoint (or unverified zero-byte replacement) must
+                    // never be accepted silently as an empty chunk.
+                    let path = journal::chunk_path(&input.journal_dir, track, chunk.seq);
+                    kept.push(cleanup::LeftItem {
+                        path,
+                        reason: cleanup::Left::UnverifiedChunk,
+                    });
+                    gap = true;
+                    source_complete = false;
+                    actual_chunk_unverified = true;
+                    has_unverified_open_chunk = true;
+                    continue;
+                }
+                if let Some(frames) = chunk.frames.filter(|&frames| frames > 0) {
                     if let Some(mark) = &chunk.mark {
                         let path = journal::chunk_path(&input.journal_dir, track, chunk.seq);
                         if !mark.is_file() {
@@ -673,10 +1002,74 @@ fn run_recording(
                                 reason: cleanup::Left::UnverifiedChunk,
                             });
                             gap = true;
+                            source_complete = false;
+                            actual_chunk_unverified = true;
                             continue;
+                        } else if !mark.is_full_content() || mark.byte_len() != Some(frames * 4) {
+                            // Require positive full-content coverage matching the
+                            // chunk's frame count before authorizing deletion of
+                            // any prior intact encoded copy.
+                            source_complete = false;
+                        }
+                    } else {
+                        // A non-empty chunk recovered without a checkpoint mark
+                        // remains usable for audio, but cannot prove full
+                        // source integrity to release a prior encoded copy.
+                        source_complete = false;
+                        if chunk.recovered {
+                            if prior_missing {
+                                chunk.mark = journal::verify_checkpoint_covered_copy(
+                                    &input.journal_dir,
+                                    track,
+                                    chunk.seq,
+                                    frames,
+                                )?;
+                            }
+                            has_unverified_open_chunk |= chunk.mark.is_none();
                         }
                     }
+                    let sha256 = chunk.mark.as_ref().and_then(|mark| match mark {
+                        broscribe_core::ledger::Mark::FullFile { sha256, .. } => {
+                            Some(sha256.clone())
+                        }
+                        broscribe_core::ledger::Mark::File { sha256, .. }
+                            if mark.is_full_content() =>
+                        {
+                            Some(sha256.clone())
+                        }
+                        _ => None,
+                    });
+                    current_chunks.push(schema::SavedPartialChunk {
+                        track: role,
+                        seq: chunk.seq,
+                        frames,
+                        sha256,
+                    });
+                    if let Some(&rate) = rates.get(&chunk.segment).filter(|&&r| r > 0) {
+                        chunk_durations.insert((role, chunk.seq), frames as f64 / f64::from(rate));
+                    }
                     chunk.after_gap |= std::mem::take(&mut gap);
+                } else if chunk.frames == Some(0)
+                    && let Some(mark) = &chunk.mark
+                {
+                    let sha256 = match mark {
+                        broscribe_core::ledger::Mark::FullFile { sha256, .. } => {
+                            Some(sha256.clone())
+                        }
+                        broscribe_core::ledger::Mark::File { sha256, .. }
+                            if mark.is_full_content() =>
+                        {
+                            Some(sha256.clone())
+                        }
+                        _ => None,
+                    };
+                    current_chunks.push(schema::SavedPartialChunk {
+                        track: role,
+                        seq: chunk.seq,
+                        frames: 0,
+                        sha256,
+                    });
+                    chunk_durations.insert((role, chunk.seq), 0.0);
                 }
                 verified.push(chunk);
             }
@@ -697,12 +1090,25 @@ fn run_recording(
     )?;
     if timeline.frames == 0 {
         if !kept.is_empty() {
+            if !provisional
+                && let Ok(q) = Queue::open(env.lib.root())
+                && let Ok(job) = q.get(lease.id())
+                && let Ok(stages) =
+                    broscribe_core::queue::existing_recovery_stages(&job, &lease.job_dir(), None)
+            {
+                for item in stages {
+                    if !kept.contains(&item) {
+                        kept.push(item);
+                    }
+                }
+            }
+            if !provisional {
+                let _ = lease.record_recovery(env.lib, &kept);
+            }
             let message = "The recording is still waiting to be saved. Restore the original audio files and try again.";
-            if let Err(error) = broscribe_core::activity::CleanupReceipt::RecordingRecovery.publish(
-                env.lib,
-                message.into(),
-                &kept,
-            ) {
+            if let Err(error) = broscribe_core::activity::CleanupReceipt::RecordingRecovery
+                .publish_for_job(env.lib, lease.id().as_str(), message.into(), &kept)
+            {
                 tracing::warn!(
                     code = error.code(),
                     "could not report unverified recording chunks"
@@ -723,10 +1129,37 @@ fn run_recording(
             }
             finish_record_journal(tx, input, manifest.started_at, None)
         })?;
-        publish_record_recovery(env.lib, &retained);
+        publish_record_recovery(env.lib, lease.id().as_str(), &retained);
         return Ok((id, None));
     }
     let duration = timeline.duration_s();
+    if !provisional
+        && let Some(prior) = existing
+            .as_ref()
+            .filter(|m| m.processing.status == ProcessingStatus::Done)
+        && !prior.processing.missing_audio_gaps.is_empty()
+    {
+        let next_gaps = partial_preview
+            .as_ref()
+            .map(|preview| preview.missing_chunks.as_slice())
+            .unwrap_or(&[]);
+        if !partial_upgrade_coverage_ok(
+            prior,
+            next_gaps,
+            duration,
+            actual_chunk_unverified,
+            has_unverified_open_chunk,
+            &current_chunks,
+            &chunk_durations,
+        ) {
+            if actual_chunk_unverified {
+                let _ = lease.record_recovery(env.lib, &kept);
+            } else {
+                clear_stale_unverified_chunk_recovery(env.lib, lease);
+            }
+            return Err(partial_rescue_regression());
+        }
+    }
     let mut changes = manifest.languages.clone();
     changes.sort_by_key(|l| l.at_ns);
     let languages = session_language_spans(
@@ -776,68 +1209,194 @@ fn run_recording(
             id
         }
     };
-    // Reserve the attempt's output before the encoder can create it.
+    // Reserve the attempt's output before the encoder can create it, keeping
+    // any killed private output intact until the new save is durably published
+    // from a complete source.
     let scratch = (!provisional)
-        .then(|| crate::import::StagedAudio::for_encoder(env.lib, lease, encoder))
+        .then(|| {
+            crate::import::StagedAudio::for_encoder_preserving_private(env.lib, lease, encoder)
+        })
         .transpose()?;
-    let pass = Pass {
-        input,
-        provisional,
-        manifest: &manifest,
-        timeline: &timeline,
-        analysis_timeline: &analysis_timeline,
-        languages: &languages,
-        duration,
-        calendar: calendar.as_deref(),
-        id: &id,
-        source_id: &source_id,
-        encoded: scratch.as_ref(),
-        evidence: &evidence,
-        retained: &std::cell::RefCell::new(kept),
-        known: &std::cell::RefCell::new(known),
-        saving,
-    };
-    // Encoded and verified once; a pass analysed again reuses it.
     let mut recording = None;
-    let mut passes = 0;
-    let published = loop {
-        passes += 1;
-        let outcome = publish_pass(
-            env,
-            models,
-            lease,
-            encoder,
-            calendar_authority,
-            &pass,
-            &mut recording,
-        );
-        let error = match outcome {
-            Ok(Some(id)) => break id,
-            Ok(None) if passes < ME_EVIDENCE_PASSES => {
-                tracing::info!("Me evidence changed during analysis; analysing again");
-                continue;
-            }
-            Ok(None) => me_evidence_changed("recording analysis"),
-            Err(error) => error,
+    let publish_res = {
+        let pass = Pass {
+            input,
+            provisional,
+            source_complete,
+            actual_chunk_unverified,
+            has_unverified_open_chunk,
+            current_chunks: &current_chunks,
+            chunk_durations: &chunk_durations,
+            partial_preview: partial_preview.as_ref(),
+            manifest: &manifest,
+            timeline: &timeline,
+            analysis_timeline: &analysis_timeline,
+            languages: &languages,
+            duration,
+            calendar: calendar.as_deref(),
+            id: &id,
+            source_id: &source_id,
+            encoded: scratch.as_ref(),
+            evidence: &evidence,
+            retained: &std::cell::RefCell::new(kept),
+            known: &std::cell::RefCell::new(known),
+            saving,
         };
-        return Err(error);
+        // Encoded and verified once; a pass analysed again reuses it.
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            let outcome = publish_pass(
+                env,
+                models,
+                lease,
+                encoder,
+                calendar_authority,
+                &pass,
+                &mut recording,
+            );
+            match outcome {
+                Ok(Some(id)) => break Ok((id, pass.retained.take())),
+                Ok(None) if passes < ME_EVIDENCE_PASSES => {
+                    tracing::info!("Me evidence changed during analysis; analysing again");
+                    continue;
+                }
+                Ok(None) => {
+                    break Err((
+                        me_evidence_changed("recording analysis"),
+                        pass.retained.take(),
+                    ));
+                }
+                Err(error) => break Err((error, pass.retained.take())),
+            }
+        }
     };
-    let retained = lease.commit(env.lib, JobState::Done, |tx, _| {
-        let mut retained = pass.retained.take();
+    let (published, pass_retained) = match publish_res {
+        Ok(ok) => ok,
+        Err((error, retained_in_pass)) => {
+            if matches!(
+                error.code(),
+                broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS
+                    | broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION
+            ) {
+                drop(scratch);
+                if actual_chunk_unverified {
+                    let _ = lease.record_recovery(env.lib, &retained_in_pass);
+                } else {
+                    clear_stale_unverified_chunk_recovery(env.lib, lease);
+                }
+            }
+            return Err(error);
+        }
+    };
+    // Drop this attempt's own sealed scratch now that the canonical recording
+    // is durably published, before inspecting or cleaning prior attempts'
+    // recovery stages.
+    drop(scratch);
+    // The canonical meeting and verified audio are now durably published.
+    // Clean proven killed private outputs and prior verified sealed stages
+    // ONLY when full positive source integrity was verified; never revert an
+    // already-published meeting to Failed on a non-lease cleanup error.
+    if !provisional && source_complete {
+        match lease.clear_killed_stages(env.lib) {
+            Ok(()) => {}
+            Err(Error::LeaseLost(msg)) => return Err(Error::LeaseLost(msg)),
+            Err(cleanup_err) => {
+                tracing::warn!(
+                    code = cleanup_err.code(),
+                    "could not clean killed stages after verified canonical save"
+                );
+            }
+        }
+        match lease.clear_verified_stages(env.lib) {
+            Ok(()) => {}
+            Err(Error::LeaseLost(msg)) => return Err(Error::LeaseLost(msg)),
+            Err(cleanup_err) => {
+                tracing::warn!(
+                    code = cleanup_err.code(),
+                    "could not clean prior verified stages after verified canonical save"
+                );
+            }
+        }
+    }
+    let retained = lease.commit(env.lib, JobState::Done, |tx, job_dir| {
+        let mut retained = pass_retained.clone();
         if !provisional {
-            retained.extend(finish_record_journal(
-                tx,
-                input,
-                manifest.started_at,
-                Some(&published.0),
-            )?);
+            let job = Queue::open(tx.root())?.get(lease.id())?;
+            if source_complete {
+                retained.retain(|item| {
+                    item.reason != cleanup::Left::UnverifiedStaging
+                        || !item.path.starts_with(job_dir)
+                });
+                for item in broscribe_core::queue::unverified_staging(&job, job_dir)? {
+                    if !retained.contains(&item) {
+                        retained.push(item);
+                    }
+                }
+            } else {
+                for item in broscribe_core::queue::existing_recovery_stages(&job, job_dir, None)? {
+                    if !retained.contains(&item) {
+                        retained.push(item);
+                    }
+                }
+            }
+            lease.record_recovery_state_in(tx, &retained, source_complete)?;
+            if let Some(rescue) = &input.partial_rescue {
+                // Confirmed partial rescue preserves the original journal on
+                // disk (manifest, WAL, checkpoints, and PCM chunks) so full
+                // recovery remains possible if the missing segment returns.
+                lease.set_partial_rescue_saved_token_in(tx, Some(rescue.preview_token.clone()))?;
+                let journal_item = cleanup::LeftItem {
+                    path: input.journal_dir.clone(),
+                    reason: cleanup::Left::UnverifiedChunk,
+                };
+                if !retained.contains(&journal_item) {
+                    retained.push(journal_item);
+                }
+            } else {
+                lease.set_partial_rescue_saved_token_in(tx, None)?;
+                retained.extend(finish_record_journal(
+                    tx,
+                    input,
+                    manifest.started_at,
+                    Some(&published.0),
+                )?);
+            }
+            lease.record_recovery_state_in(tx, &retained, source_complete)?;
         }
         Ok(retained)
     })?;
     if !provisional {
-        publish_record_recovery(env.lib, &retained);
+        publish_record_recovery(env.lib, lease.id().as_str(), &retained);
     }
     Ok(published)
+}
+
+fn load_record_manifest(
+    lib: &Library,
+    input: &RecordInput,
+) -> Result<(
+    journal::SessionManifest,
+    Option<journal::PartialRescuePreview>,
+)> {
+    if let Some(rescue) = &input.partial_rescue {
+        let root = lib
+            .root()
+            .canonicalize()
+            .map_err(|e| Error::io_at(lib.root(), e))?;
+        let recovered =
+            journal::recover_partial_in_memory(&input.journal_dir, &root, &rescue.preview_token)?;
+        if recovered.manifest.session_id != input.session_id {
+            return Err(Error::InvalidInput(
+                "recording session id differs from journal".into(),
+            ));
+        }
+        if recovered.preview.missing_chunks != rescue.missing_chunks {
+            return Err(broscribe_core::confirmation::changed());
+        }
+        return Ok((recovered.manifest, Some(recovered.preview)));
+    }
+    load_record_journal(lib, input).map(|manifest| (manifest, None))
 }
 
 fn load_record_journal(lib: &Library, input: &RecordInput) -> Result<journal::SessionManifest> {
@@ -920,7 +1479,7 @@ fn verify_final_save(
         activity::{
             FINAL_SAVE_KEPT_CAPTURE, FINAL_SAVE_MISSING_CAPTURE, FINAL_SAVE_UNKNOWN_CAPTURE,
         },
-        ledger::{Kind, Owner, Store},
+        ledger::{Owner, Store},
         paths::{MEETING_JSON, MEETING_MD},
         render::{MeetingMdIdentity, is_pending_meeting_md, read_meeting_md_identity},
     };
@@ -994,9 +1553,7 @@ fn verify_final_save(
             if !store.awaiting_repair(&store.file(&owner)) {
                 let _ = store.relocate_meeting(id, &dir);
             }
-            if store
-                .current_mark(&owner, &path, Kind::Recording)
-                .is_some_and(|mark| mark.is_file())
+            if store.recording_mark_matches(&owner, &path)
                 && cleanup::StoreRoot::open(tx.root()).is_ok_and(|root| {
                     root.is_some_and(|root| {
                         matches!(root.recording_matches(&path, recording), Ok(true))
@@ -1018,26 +1575,41 @@ fn verify_final_save(
     Err(audio_problem())
 }
 
-fn publish_record_recovery(lib: &Library, retained: &[cleanup::LeftItem]) {
-    if !retained.is_empty() {
-        let message = if retained
-            .iter()
-            .any(|item| item.reason == cleanup::Left::UnverifiedChunk)
+fn publish_record_recovery(lib: &Library, job_id: &str, retained: &[cleanup::LeftItem]) {
+    if retained.is_empty() {
+        if let Err(error) =
+            broscribe_core::activity::CleanupReceipt::RecordingRecovery.clear_for_job(lib, job_id)
         {
-            "Saved the recording without audio that could not be verified."
-        } else {
-            "Finished processing a recording."
-        };
-        if let Err(error) = broscribe_core::activity::CleanupReceipt::RecordingRecovery.publish(
-            lib,
-            message.into(),
-            retained,
-        ) {
             tracing::warn!(
                 code = error.code(),
-                "could not save the recording recovery Activity receipt"
+                "could not clear obsolete recording recovery Activity receipt"
             );
         }
+        return;
+    }
+    let message = if retained
+        .iter()
+        .any(|item| item.reason == cleanup::Left::UnverifiedChunk)
+    {
+        "Saved the recording without audio that could not be verified."
+    } else if retained
+        .iter()
+        .any(|item| item.reason == cleanup::Left::UnverifiedStaging)
+    {
+        "Saved the recording and kept a previous encoded copy in place."
+    } else {
+        "Finished processing a recording."
+    };
+    if let Err(error) = broscribe_core::activity::CleanupReceipt::RecordingRecovery.publish_for_job(
+        lib,
+        job_id,
+        message.into(),
+        retained,
+    ) {
+        tracing::warn!(
+            code = error.code(),
+            "could not save the recording recovery Activity receipt"
+        );
     }
 }
 
@@ -1059,6 +1631,12 @@ pub(crate) fn me_evidence_changed(what: &str) -> Error {
 struct Pass<'a> {
     input: &'a RecordInput,
     provisional: bool,
+    source_complete: bool,
+    actual_chunk_unverified: bool,
+    has_unverified_open_chunk: bool,
+    current_chunks: &'a [schema::SavedPartialChunk],
+    chunk_durations: &'a std::collections::BTreeMap<(TrackRole, u64), f64>,
+    partial_preview: Option<&'a journal::PartialRescuePreview>,
     manifest: &'a journal::SessionManifest,
     /// The device-rate timeline the encoder streams.
     timeline: &'a Timeline,
@@ -1164,6 +1742,8 @@ fn publish_pass(
     let Pass {
         input,
         provisional,
+        source_complete,
+        partial_preview,
         manifest,
         timeline,
         analysis_timeline,
@@ -1177,6 +1757,7 @@ fn publish_pass(
         retained: kept,
         known,
         saving,
+        ..
     } = *pass;
     let model = models.embedder.model_id().to_owned();
     // On retry the publication lookup below may have discovered a
@@ -1402,6 +1983,16 @@ fn publish_pass(
         ProcessingStatus::Done
     };
     meeting.processing.echo_report = Some(echo_report_json(&echo)?);
+    meeting.processing.missing_audio_gaps = partial_preview
+        .map(|preview| preview.missing_chunks.clone())
+        .unwrap_or_default();
+    meeting.processing.partial_rescue_token =
+        partial_preview.map(|preview| preview.preview_token.clone());
+    meeting.processing.partial_rescue_chunks = if partial_preview.is_some() {
+        pass.current_chunks.to_vec()
+    } else {
+        Vec::new()
+    };
     if !provisional {
         meeting.recording.clone_from(recording);
     }
@@ -1427,7 +2018,7 @@ fn publish_pass(
             &input.journal_dir,
             &input.session_id,
         )?;
-        let current_journal = load_record_journal(tx.library(), input)?;
+        let (current_journal, _) = load_record_manifest(tx.library(), input)?;
         // Reconcile under the lock: concurrent process-now inference must
         // neither regress a final transcript nor create another meeting.
         if current_journal.started_at != manifest.started_at {
@@ -1441,12 +2032,66 @@ fn publish_pass(
             source_id,
             manifest.started_at,
         )?;
-        if let Some(current) = &current
-            && (current.processing.status == ProcessingStatus::Done
-                || (provisional && current.duration_s > meeting.duration_s))
-        {
-            return Ok(Some((current.id.clone(), None)));
+        let mut upgrading_partial = false;
+        if let Some(current) = &current {
+            if provisional && current.duration_s > meeting.duration_s {
+                return Ok(Some((current.id.clone(), None)));
+            }
+            if current.processing.status == ProcessingStatus::Done {
+                if current.processing.missing_audio_gaps.is_empty() {
+                    return Ok(Some((current.id.clone(), None)));
+                }
+                if let Some(rescue) = &input.partial_rescue {
+                    if current.processing.partial_rescue_token.as_deref()
+                        == Some(rescue.preview_token.as_str())
+                        && current.processing.missing_audio_gaps == rescue.missing_chunks
+                    {
+                        return Ok(Some((current.id.clone(), None)));
+                    }
+                    if !partial_upgrade_coverage_ok(
+                        current,
+                        &rescue.missing_chunks,
+                        meeting.duration_s,
+                        pass.actual_chunk_unverified,
+                        pass.has_unverified_open_chunk,
+                        pass.current_chunks,
+                        pass.chunk_durations,
+                    ) {
+                        return Err(partial_rescue_regression());
+                    }
+                    upgrading_partial = true;
+                } else if !provisional {
+                    if !partial_upgrade_coverage_ok(
+                        current,
+                        &[],
+                        meeting.duration_s,
+                        pass.actual_chunk_unverified,
+                        pass.has_unverified_open_chunk,
+                        pass.current_chunks,
+                        pass.chunk_durations,
+                    ) {
+                        return Err(partial_rescue_regression());
+                    }
+                    upgrading_partial = true;
+                } else {
+                    return Ok(Some((current.id.clone(), None)));
+                }
+            }
         }
+        // Validate ALL saved user work (structural splits/merges, manual
+        // transcript text edits + resulting fingerprint uniqueness, manual
+        // per-line person attributions, confirmed speakers, rejections, user
+        // speaker groups, not_same, summaries/actions/templates, translations)
+        // BEFORE any reservation write, sample migration (`carry_review`),
+        // audio move, or publication side effect.
+        let upgrade_plan = if upgrading_partial {
+            Some(plan_partial_upgrade(
+                current.as_ref().expect("upgrading partial requires current"),
+                &meeting,
+            )?)
+        } else {
+            None
+        };
         let linked = current.as_ref().map(|meeting| &meeting.id);
         let target = linked.unwrap_or(&meeting.id);
         // Check the actual target before publishing. A concurrent preview
@@ -1462,7 +2107,114 @@ fn publish_pass(
         if read_record_reservation(tx.library(), lease, linked)?.as_ref() != Some(target) {
             lease.write_metadata(MEETING_ID_FILE, target.as_str().as_bytes())?;
         }
-        let carried = current.as_ref().map(|previous| carry_review(tx, previous, &mut meeting)).transpose()?;
+        let carried = if let Some(current) = &current {
+            let pairs = carry_review(
+                tx,
+                current,
+                &mut meeting,
+                upgrade_plan.as_ref().map(|p| &p.speaker_map),
+            )?;
+            if let Some(plan) = upgrade_plan {
+                apply_manual_transcript_edits(current, &mut meeting, &plan.edits);
+                // Remap forget fences, user groups, not_same, generated
+                // content (preserving marked actions & templates, marked
+                // stale), hotwords, and user-added participants cleanly.
+                meeting.speaker_forget_revisions = current
+                    .speaker_forget_revisions
+                    .iter()
+                    .filter_map(|(old_id, rev)| {
+                        plan.speaker_map
+                            .get(old_id)
+                            .map(|new_id| (*new_id, rev.clone()))
+                    })
+                    .collect();
+                meeting.speaker_groups = plan.user_groups;
+                meeting.not_same = plan.not_same;
+                meeting.enrichment = plan.enrichment;
+                meeting.previous_enrichment = plan.previous_enrichment;
+                meeting.template_results = plan.template_results;
+                meeting.previous_template_results = plan.previous_template_results;
+                meeting
+                    .published_generation_runs
+                    .clone_from(&current.published_generation_runs);
+                meeting.hotwords.clone_from(&current.hotwords);
+                for prior_p in current
+                    .participants
+                    .iter()
+                    .filter(|p| p.evidence.iter().any(|e| e == "user"))
+                {
+                    let existing_slot = meeting.participants.iter_mut().find(|p| {
+                        (prior_p.person_id.is_some() && p.person_id == prior_p.person_id)
+                            || (prior_p.email.is_some()
+                                && p.email.as_deref().map(fold)
+                                    == prior_p.email.as_deref().map(fold))
+                            || (prior_p.name.is_some()
+                                && p.name.as_deref().map(fold)
+                                    == prior_p.name.as_deref().map(fold))
+                    });
+                    if let Some(slot) = existing_slot {
+                        if !slot.evidence.iter().any(|e| e == "user") {
+                            slot.evidence.push("user".into());
+                        }
+                        if slot.person_id.is_none() {
+                            slot.person_id.clone_from(&prior_p.person_id);
+                        }
+                        if slot.name.is_none() {
+                            slot.name.clone_from(&prior_p.name);
+                        }
+                        if slot.email.is_none() {
+                            slot.email.clone_from(&prior_p.email);
+                        }
+                        slot.is_self |= prior_p.is_self;
+                    } else {
+                        meeting.participants.push(prior_p.clone());
+                    }
+                }
+                // Saved edits on the published partial meeting are authoritative
+                // over the frozen crashed journal (including deleted bookmarks,
+                // notes, tags, and user title). Only journal entries strictly
+                // beyond the previously saved duration can be newly added.
+                let new_notes: Vec<Note> = meeting
+                    .notes
+                    .iter()
+                    .filter(|note| note.at_s > current.duration_s + 1e-6)
+                    .cloned()
+                    .collect();
+                meeting.notes = current.notes.clone();
+                for note in new_notes {
+                    if !meeting.notes.contains(&note) {
+                        meeting.notes.push(note);
+                    }
+                }
+                let new_bookmarks: Vec<Bookmark> = meeting
+                    .bookmarks
+                    .iter()
+                    .filter(|bookmark| bookmark.at_s > current.duration_s + 1e-6)
+                    .cloned()
+                    .collect();
+                meeting.bookmarks = current.bookmarks.clone();
+                for bookmark in new_bookmarks {
+                    if !meeting.bookmarks.contains(&bookmark) {
+                        meeting.bookmarks.push(bookmark);
+                    }
+                }
+                meeting.title = current.title.clone();
+                meeting.title_source = current.title_source;
+                meeting.title_set_at = current.title_set_at;
+                meeting.tags = current.tags.clone();
+                meeting.tags_removed = current.tags_removed.clone();
+                meeting.created_at = current.created_at;
+                if let (Some(old_rec), Some(new_rec)) =
+                    (&current.recording, meeting.recording.as_mut())
+                    && old_rec.retention_override.is_some()
+                {
+                    new_rec.retention_override = old_rec.retention_override;
+                }
+            }
+            Some(pairs)
+        } else {
+            None
+        };
         // A merge can retire a profile before or during this pass. Keep
         // explicit attendance linked to the surviving profile when possible.
         for participant in &mut meeting.participants {
@@ -1546,41 +2298,51 @@ fn publish_pass(
                 participant.person_id = None;
             }
         }
-        // The user's latest title for the session, read under the lock that
-        // every title edit takes: the newest explicit edit wins.
-        let (title, kept_title) = broscribe_core::lifecycle::recording_title(
-            tx.library(),
-            &input.journal_dir,
-            &input.session_id,
-        );
-        pass.retained.borrow_mut().extend(kept_title);
-        if let Some(title) = title {
-            meeting.offer_user_title(&title.title, title.set_at);
-        }
-        // Tag edits reach the journal before the library: reconcile this
-        // job's tags with the journal as it is now, not as the job read it
-        // at start, so a tag removed while inference ran stays removed (in
-        // `tags_removed`, which later passes keep). Only tags of the
-        // session are touched; tags set on the meeting itself stay.
-        for tag in &manifest.meta.tags {
-            if !current_journal
-                .meta
-                .tags
-                .iter()
-                .any(|t| fold(t) == fold(tag))
-            {
-                meeting.remove_tag(tag);
+        if !upgrading_partial {
+            // The user's latest title for the session, read under the lock that
+            // every title edit takes: the newest explicit edit wins.
+            let (title, kept_title) = broscribe_core::lifecycle::recording_title(
+                tx.library(),
+                &input.journal_dir,
+                &input.session_id,
+            );
+            pass.retained.borrow_mut().extend(kept_title);
+            if let Some(title) = title {
+                meeting.offer_user_title(&title.title, title.set_at);
+            }
+            // Tag edits reach the journal before the library: reconcile this
+            // job's tags with the journal as it is now, not as the job read it
+            // at start, so a tag removed while inference ran stays removed (in
+            // `tags_removed`, which later passes keep). Only tags of the
+            // session are touched; tags set on the meeting itself stay.
+            for tag in &manifest.meta.tags {
+                if !current_journal
+                    .meta
+                    .tags
+                    .iter()
+                    .any(|t| fold(t) == fold(tag))
+                {
+                    meeting.remove_tag(tag);
+                }
+            }
+            for tag in &current_journal.meta.tags {
+                if !manifest.meta.tags.iter().any(|t| fold(t) == fold(tag)) {
+                    meeting.add_tag(tag);
+                }
             }
         }
-        for tag in &current_journal.meta.tags {
-            if !manifest.meta.tags.iter().any(|t| fold(t) == fold(tag)) {
-                meeting.add_tag(tag);
-            }
-        }
-        crate::live_identity::apply_session_decisions(
+        crate::live_identity::apply_session_or_existing_decisions(
             tx,
             &mut meeting,
             &input.session_id,
+            if upgrading_partial {
+                current
+                    .as_ref()
+                    .map(|c| c.live_attributions.as_slice())
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            },
             analysis_timeline,
         )?;
         // The meeting folder is created and the audio moved into it only
@@ -1694,7 +2456,21 @@ fn publish_pass(
             broscribe_core::ledger::Store::journal(journals, tx.root())
                 .adopt(&input.session_id, &meeting.id)?;
         }
+        let mut prior_partial_audio: Option<(std::path::PathBuf, schema::Recording)> = None;
         if !provisional {
+            prior_partial_audio = upgrading_partial
+                .then(|| {
+                    current
+                        .as_ref()
+                        .and_then(|c| c.recording.as_ref())
+                        .filter(|r| {
+                            r.handling != Handling::Reference
+                                && r.path.components().count() == 1
+                                && r.path.file_name().is_some()
+                        })
+                        .map(|r| (dir.join(&r.path), r.clone()))
+                })
+                .flatten();
             let recording = meeting.recording.as_mut().expect("final recording");
             let stage = encoded.expect("final encoding path");
             let mut retained = kept.borrow_mut();
@@ -1714,26 +2490,59 @@ fn publish_pass(
                     && file_sha256(&audio).is_ok_and(|(sha, bytes)| {
                         sha == recording.sha256 && bytes == recording.bytes
                     });
-                if same
-                    || prepared
-                        .as_mut()
-                        .expect("prepared final encoding")
-                        .publish(&audio)?
-                {
-                    if !same {
-                        ledger.record_mark(&owner, &audio, Kind::Recording, mark.clone())?;
-                    }
+                if same {
                     recording.path = name.into();
                     break;
                 }
-                retained.push(cleanup::LeftItem {
-                    path: audio,
-                    reason: cleanup::Left::Unlisted,
-                });
+                if let Some(published_id) = prepared
+                    .as_mut()
+                    .expect("prepared final encoding")
+                    .publish(&audio)?
+                {
+                    ledger.record_owned_mark(
+                        &owner,
+                        &audio,
+                        Kind::Recording,
+                        mark.clone(),
+                        published_id,
+                    )?;
+                    recording.path = name.into();
+                    break;
+                }
+                if prior_partial_audio
+                    .as_ref()
+                    .map(|(path, _)| path.as_path())
+                    != Some(audio.as_path())
+                {
+                    retained.push(cleanup::LeftItem {
+                        path: audio,
+                        reason: cleanup::Left::Unlisted,
+                    });
+                }
+            }
+            let delete_after = broscribe_core::retention::delete_after(&meeting, env.config);
+            if let Some(rec) = meeting.recording.as_mut() {
+                rec.delete_after = delete_after;
             }
             prepared.take();
             let job = Queue::open(tx.root())?.get(lease.id())?;
-            retained.extend(broscribe_core::queue::unverified_staging(&job, job_dir)?);
+            if source_complete {
+                for item in broscribe_core::queue::unverified_staging(&job, job_dir)? {
+                    if !retained.contains(&item) {
+                        retained.push(item);
+                    }
+                }
+            } else {
+                for item in broscribe_core::queue::existing_recovery_stages(
+                    &job,
+                    job_dir,
+                    encoded.map(|s| s.path.as_path()),
+                )? {
+                    if !retained.contains(&item) {
+                        retained.push(item);
+                    }
+                }
+            }
             for (name, bytes) in [
                 ("roster.json", &evidence.roster),
                 ("captions.jsonl", &evidence.captions),
@@ -1771,9 +2580,12 @@ fn publish_pass(
                     }
                 }
             }
+            if let Some(rescue) = &input.partial_rescue {
+                lease.set_partial_rescue_saved_token_in(tx, Some(rescue.preview_token.clone()))?;
+            }
+            lease.record_recovery_state_in(tx, &retained, source_complete)?;
             crate::batch::failpoint(crate::batch::FailPoint::RecordAfterRename)?;
-            ops::sync_live_promotions(tx, None, &meeting, &model)?;
-            lease.record_recovery_in(tx, &retained)?;
+            ops::sync_live_promotions(tx, current.as_ref(), &meeting, &model)?;
             saving();
         }
         let publication = if provisional {
@@ -1788,16 +2600,19 @@ fn publish_pass(
         if current.is_some() {
             tx.save_meeting(&meeting)?;
         } else {
-            tx.save_recovered_meeting(&meeting, dir)?;
+            tx.save_recovered_meeting(&meeting, dir.clone())?;
         }
-        // The meeting holds the decisions now; the sidecar goes with the
-        // final commit (a provisional pass leaves it for the final one).
+        // The meeting holds the decisions now; the sidecar goes with a full
+        // final commit (both provisional passes and partial rescues preserve
+        // it so a later full recovery can remap live decisions cleanly).
         if !provisional {
-            if let Some(kept_sidecar) = broscribe_core::live_identity::remove_consumed_sidecar(
-                tx.root(),
-                &input.session_id,
-                &meeting,
-            )? {
+            if input.partial_rescue.is_none()
+                && let Some(kept_sidecar) = broscribe_core::live_identity::remove_consumed_sidecar(
+                    tx.root(),
+                    &input.session_id,
+                    &meeting,
+                )?
+            {
                 let mut retained = kept.borrow_mut();
                 if !retained.contains(&kept_sidecar) {
                     retained.push(kept_sidecar);
@@ -1806,6 +2621,59 @@ fn publish_pass(
             crate::batch::failpoint(crate::batch::FailPoint::RecordBeforeIndex)?;
         }
         index.upsert_meeting(tx, &meeting)?;
+        if let Some((prior_path, prior_rec)) = prior_partial_audio
+            && let Some(rec) = &meeting.recording
+            && prior_path != dir.join(&rec.path)
+        {
+            let can_remove_prior_partial = if input.partial_rescue.is_none() {
+                source_complete
+                    && !pass.actual_chunk_unverified
+                    && !pass.has_unverified_open_chunk
+            } else {
+                !pass.actual_chunk_unverified
+                    && !pass.has_unverified_open_chunk
+                    && current.as_ref().is_some_and(|prior| {
+                        schema::partial_rescue_chunks_preserved(
+                            &prior.processing.partial_rescue_chunks,
+                            pass.current_chunks,
+                        )
+                    })
+            };
+            let removed = can_remove_prior_partial
+                && ledger
+                    .current_entry(&owner, &prior_path, broscribe_core::ledger::Kind::Recording)
+                    .filter(|entry| entry.mark.is_full_content())
+                    .and_then(|entry| {
+                        let expected_id = entry
+                            .file_id
+                            .as_deref()
+                            .and_then(cleanup::FileIdentity::from_journal)?;
+                        Some((entry.mark, expected_id))
+                    })
+                    .is_some_and(|(mark, expected_id)| {
+                        cleanup::StoreRoot::open(tx.root())
+                            .ok()
+                            .flatten()
+                            .is_some_and(|store| {
+                                matches!(store.recording_matches(&prior_path, &prior_rec), Ok(true))
+                                    && matches!(
+                                        store.remove_owned_file(&prior_path, &mark, expected_id),
+                                        Ok(true)
+                                    )
+                            })
+                    });
+            if !removed && cleanup::present_or_unknown(&prior_path) {
+                let mut retained = kept.borrow_mut();
+                let item = cleanup::LeftItem {
+                    path: prior_path,
+                    reason: cleanup::Left::UnverifiedStaging,
+                };
+                if !retained.contains(&item) {
+                    retained.push(item);
+                }
+                lease.record_recovery_state_in(tx, &retained, source_complete)?;
+            }
+        }
         Ok(Some((meeting.id, publication)))
     })
 }
@@ -1909,8 +2777,9 @@ fn encode_final(
     encoder: &dyn AudioEncoder,
 ) -> Result<schema::Recording> {
     // Written in a private folder; the stage is that very file, marked
-    // through its own handle ([`crate::import::StagedAudio::encode`]).
-    let mut report = stage.encode(lib, lease, |out| finalize::encode(timeline, out, encoder))?;
+    // through its own handle ([`crate::import::StagedAudio::encode_preserving_private`]).
+    let mut report = stage
+        .encode_preserving_private(lib, lease, |out| finalize::encode(timeline, out, encoder))?;
     report.path.clone_from(&stage.path);
     finalize::verify(decoders, &report)?;
     let (sha, bytes) = stage.sha256()?;
@@ -1923,6 +2792,488 @@ fn encode_final(
     ))
 }
 
+/// Maximum timing difference (seconds) when mapping a manually edited segment
+/// onto an identical original ASR segment during a partial-recording upgrade.
+const MANUAL_EDIT_TIME_TOLERANCE_S: f64 = 0.05;
+
+fn upgrade_edits_ambiguous() -> Error {
+    Error::Service {
+        code: broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS,
+        message: broscribe_core::activity::RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE.into(),
+    }
+}
+
+fn partial_rescue_regression() -> Error {
+    Error::Service {
+        code: broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION,
+        message: broscribe_core::activity::PARTIAL_RESCUE_REGRESSION_CAUSE.into(),
+    }
+}
+
+/// Checks whether a candidate upgrade (partial or full) over a saved partial
+/// meeting strictly preserves every previously verified chunk and does not
+/// replace missing or corrupted audio with silence.
+fn partial_upgrade_coverage_ok(
+    current: &Meeting,
+    next_gaps: &[schema::MissingAudioGap],
+    next_duration_s: f64,
+    actual_chunk_unverified: bool,
+    has_unverified_open_chunk: bool,
+    current_chunks: &[schema::SavedPartialChunk],
+    chunk_durations: &std::collections::BTreeMap<(TrackRole, u64), f64>,
+) -> bool {
+    if actual_chunk_unverified || has_unverified_open_chunk {
+        return false;
+    }
+    if !schema::partial_rescue_chunks_preserved(
+        &current.processing.partial_rescue_chunks,
+        current_chunks,
+    ) {
+        return false;
+    }
+    if next_gaps.is_empty() {
+        if next_duration_s + 0.05 < current.duration_s {
+            return false;
+        }
+        // Every previously disclosed gap with a checkpoint-proven minimum
+        // duration must now be present at least at that verified length.
+        for gap in &current.processing.missing_audio_gaps {
+            let Some(&dur) = chunk_durations.get(&(gap.track, gap.seq)) else {
+                return false;
+            };
+            if let Some(min_s) = gap.known_min_duration_s
+                && dur + 0.01 < min_s
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    schema::partial_rescue_is_strict_improvement(
+        &current.processing.missing_audio_gaps,
+        next_gaps,
+        current.duration_s,
+        next_duration_s,
+    )
+}
+
+/// Clears stale `Left::UnverifiedChunk` recovery items and obsolete
+/// `RecordingRecovery` receipts when an upgrade failed for an edit conflict or
+/// regression with verified audio, so the UI never displays a contradictory
+/// "audio could not be verified" diagnostic.
+fn clear_stale_unverified_chunk_recovery(lib: &Library, lease: &LeaseHandle) {
+    let Ok(queue) = Queue::open(lib.root()) else {
+        return;
+    };
+    let Ok(job) = queue.get(lease.id()) else {
+        return;
+    };
+    let filtered: Vec<cleanup::LeftItem> = job
+        .recording_recovery
+        .iter()
+        .filter(|item| item.reason != cleanup::Left::UnverifiedChunk)
+        .cloned()
+        .collect();
+    if filtered != job.recording_recovery
+        && let Err(err) = lease.record_recovery(lib, &filtered)
+    {
+        tracing::warn!(
+            code = err.code(),
+            "could not clear stale unverified-chunk recovery items"
+        );
+    }
+    let has_stages = broscribe_core::queue::existing_recovery_stages(&job, &lease.job_dir(), None)
+        .map(|stages| !stages.is_empty())
+        .unwrap_or(true);
+    if filtered.is_empty()
+        && !has_stages
+        && let Err(err) = broscribe_core::activity::CleanupReceipt::RecordingRecovery
+            .clear_for_job(lib, lease.id().as_str())
+    {
+        tracing::warn!(
+            code = err.code(),
+            "could not clear stale recording recovery Activity receipt"
+        );
+    }
+}
+
+#[derive(Default)]
+struct PlannedManualEdits {
+    text_edits: Vec<(usize, usize)>,
+    utterance_people: Vec<(usize, usize)>,
+}
+
+struct PlannedPartialUpgrade {
+    edits: PlannedManualEdits,
+    speaker_map: std::collections::BTreeMap<SpeakerId, SpeakerId>,
+    user_groups: Vec<schema::SpeakerGroup>,
+    not_same: Vec<[SpeakerId; 2]>,
+    enrichment: Option<schema::Enrichment>,
+    previous_enrichment: Option<schema::Enrichment>,
+    template_results: Vec<schema::TemplateResult>,
+    previous_template_results: std::collections::BTreeMap<String, schema::TemplateResult>,
+}
+
+/// Validates that ALL saved user work on a published partial meeting can be
+/// carried onto `new` without loss or heuristics; refuses conservatively with
+/// `recording_upgrade_edits_ambiguous` before any side effect on any doubt.
+fn plan_partial_upgrade(old: &Meeting, new: &Meeting) -> Result<PlannedPartialUpgrade> {
+    if old.processing.transcript_structure_edited || !old.translations.is_empty() {
+        return Err(upgrade_edits_ambiguous());
+    }
+    let edits = plan_manual_transcript_edits(old, new)?;
+    let speaker_map = compute_strict_speaker_map(old, new);
+    for sp in &old.speakers {
+        let protected = (sp.assignment == Assignment::Confirmed && sp.live_promotion.is_none())
+            || !sp.rejected_person_ids.is_empty()
+            || sp.live_speaker_override
+            || sp.review_dismissed_at.is_some()
+            || old.speaker_forget_revisions.contains_key(&sp.id)
+            || old
+                .speaker_groups
+                .iter()
+                .any(|g| g.origin == schema::GroupOrigin::User && g.contains(sp.id))
+            || old.not_same.iter().any(|pair| pair.contains(&sp.id));
+        if protected && !speaker_map.contains_key(&sp.id) {
+            return Err(upgrade_edits_ambiguous());
+        }
+    }
+    let mut user_groups = Vec::new();
+    for g in old
+        .speaker_groups
+        .iter()
+        .filter(|g| g.origin == schema::GroupOrigin::User)
+    {
+        let kept = *speaker_map
+            .get(&g.kept)
+            .ok_or_else(upgrade_edits_ambiguous)?;
+        let mut members = Vec::with_capacity(g.members.len());
+        for m in &g.members {
+            let mapped = *speaker_map.get(m).ok_or_else(upgrade_edits_ambiguous)?;
+            if mapped == kept {
+                return Err(upgrade_edits_ambiguous());
+            }
+            members.push(mapped);
+        }
+        members.sort();
+        members.dedup();
+        if members.len() != g.members.len() {
+            return Err(upgrade_edits_ambiguous());
+        }
+        user_groups.push(schema::SpeakerGroup {
+            id: schema::SpeakerGroup::id_for(kept),
+            kept,
+            members,
+            origin: g.origin,
+            at: g.at,
+        });
+    }
+    let mut not_same = Vec::with_capacity(old.not_same.len());
+    for &[a, b] in &old.not_same {
+        let na = *speaker_map.get(&a).ok_or_else(upgrade_edits_ambiguous)?;
+        let nb = *speaker_map.get(&b).ok_or_else(upgrade_edits_ambiguous)?;
+        if na == nb {
+            return Err(upgrade_edits_ambiguous());
+        }
+        not_same.push([na.min(nb), na.max(nb)]);
+    }
+    not_same.sort();
+    not_same.dedup();
+    if !user_groups.is_empty() || !not_same.is_empty() {
+        let mut trial = new.clone();
+        for old_sp in &old.speakers {
+            if let Some(&new_id) = speaker_map.get(&old_sp.id)
+                && let Some(sp) = trial.speaker_mut(new_id)
+            {
+                sp.rejected_person_ids = old_sp.rejected_person_ids.clone();
+                if old_sp.assignment == Assignment::Confirmed && old_sp.live_promotion.is_none() {
+                    sp.assignment = Assignment::Confirmed;
+                    sp.person_id = old_sp.person_id.clone();
+                }
+            }
+        }
+        trial.speaker_groups = user_groups.clone();
+        trial.not_same = not_same.clone();
+        if ops::check_overlay(&trial, None).is_err() {
+            return Err(upgrade_edits_ambiguous());
+        }
+    }
+    let map_fn = |s: SpeakerId| speaker_map.get(&s).copied();
+    let mut enrichment = old.enrichment.clone();
+    if let Some(e) = enrichment.as_mut() {
+        if !crate::enrich::remap_speakers(e, &map_fn).is_empty() {
+            return Err(upgrade_edits_ambiguous());
+        }
+        e.stale = true;
+    }
+    let mut previous_enrichment = old.previous_enrichment.clone();
+    if let Some(e) = previous_enrichment.as_mut() {
+        if !crate::enrich::remap_speakers(e, &map_fn).is_empty() {
+            return Err(upgrade_edits_ambiguous());
+        }
+        e.stale = true;
+    }
+    let mut template_results = old.template_results.clone();
+    for r in &mut template_results {
+        if !crate::enrich::remap_speakers(r, &map_fn).is_empty() {
+            return Err(upgrade_edits_ambiguous());
+        }
+        r.stale = true;
+    }
+    let mut previous_template_results = old.previous_template_results.clone();
+    for r in previous_template_results.values_mut() {
+        if !crate::enrich::remap_speakers(r, &map_fn).is_empty() {
+            return Err(upgrade_edits_ambiguous());
+        }
+        r.stale = true;
+    }
+    Ok(PlannedPartialUpgrade {
+        edits,
+        speaker_map,
+        user_groups,
+        not_same,
+        enrichment,
+        previous_enrichment,
+        template_results,
+        previous_template_results,
+    })
+}
+
+/// Strict 1-to-1 overlap mapping from `old.speakers` to `new.speakers` on the
+/// same track: rejects speakers split across multiple new speakers or merged
+/// from multiple old speakers.
+fn compute_strict_speaker_map(
+    old: &Meeting,
+    new: &Meeting,
+) -> std::collections::BTreeMap<SpeakerId, SpeakerId> {
+    let earlier = IntervalIndex::new(
+        old.segments
+            .iter()
+            .filter_map(|s| s.speaker.map(|id| (s.start, s.end, id)))
+            .collect(),
+    );
+    let mut overlaps: std::collections::BTreeMap<(SpeakerId, SpeakerId), f64> =
+        std::collections::BTreeMap::new();
+    for span in &new.segments {
+        let Some(new_id) = span.speaker else {
+            continue;
+        };
+        let Some(new_track) = new.speaker(new_id).map(|s| s.track.as_str()) else {
+            continue;
+        };
+        for &(start, end, old_id) in earlier.touching(span.start, span.end) {
+            if old.speaker(old_id).map(|s| s.track.as_str()) != Some(new_track) {
+                continue;
+            }
+            let ov = (end.min(span.end) - start.max(span.start)).max(0.0);
+            if ov > 0.0 {
+                *overlaps.entry((old_id, new_id)).or_default() += ov;
+            }
+        }
+    }
+    let mut prior_talk: std::collections::BTreeMap<SpeakerId, f64> =
+        std::collections::BTreeMap::new();
+    for s in &old.segments {
+        if let Some(id) = s.speaker {
+            *prior_talk.entry(id).or_default() += (s.end - s.start).max(0.0);
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    let mut claimed_new = std::collections::BTreeSet::new();
+    for old_sp in &old.speakers {
+        let talk = prior_talk.get(&old_sp.id).copied().unwrap_or(0.0);
+        if talk <= 0.0 {
+            continue;
+        }
+        let mut candidates: Vec<(SpeakerId, f64)> = overlaps
+            .iter()
+            .filter(|((o, _), _)| *o == old_sp.id)
+            .map(|((_, n), &ov)| (*n, ov))
+            .collect();
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let Some(&(best_new, best_ov)) = candidates.first() else {
+            continue;
+        };
+        let other_new_ov: f64 = candidates.iter().skip(1).map(|(_, ov)| *ov).sum();
+        if best_ov < talk * 0.8 || other_new_ov > 0.05 {
+            continue;
+        }
+        let other_old_on_new: f64 = overlaps
+            .iter()
+            .filter(|((o, n), _)| *n == best_new && *o != old_sp.id)
+            .map(|(_, &ov)| ov)
+            .sum();
+        let total_old_on_new = best_ov + other_old_on_new;
+        if other_old_on_new > 0.05
+            || other_old_on_new >= best_ov
+            || best_ov < total_old_on_new * 0.8
+            || !claimed_new.insert(best_new)
+        {
+            continue;
+        }
+        out.insert(old_sp.id, best_new);
+    }
+    out
+}
+
+/// Strictly validates that every manually edited segment (`original_text`
+/// present) and every manual per-line person attribution (`utterance_people`
+/// with `live_decision.is_none()`) in `old` maps 1-to-1 onto a unique segment
+/// in `new` with the same track, matching text, and start/end within 50 ms,
+/// and that no edited or attributed segment collides in resulting fingerprint
+/// with any other segment in `new` (including unedited segments).
+/// Never approximates, transfers an edit to another utterance, or blocks on
+/// automatic/live identification.
+fn plan_manual_transcript_edits(old: &Meeting, new: &Meeting) -> Result<PlannedManualEdits> {
+    // Match in both directions. An untouched line can be the true source
+    // of the only new candidate for a short, repeated utterance.
+    let same_words = |before: &schema::Segment, after: &schema::Segment| {
+        before.track == after.track
+            && before.original_text.as_deref().unwrap_or(&before.text) == after.text
+    };
+    let close = |a: &schema::Segment, b: &schema::Segment| {
+        (a.start - b.start).abs() <= MANUAL_EDIT_TIME_TOLERANCE_S
+            && (a.end - b.end).abs() <= MANUAL_EDIT_TIME_TOLERANCE_S
+    };
+    // Compare at journal precision so rounding cannot break a tie.
+    let overlap_ns = |a: &schema::Segment, b: &schema::Segment| {
+        ((a.end.min(b.end) - a.start.max(b.start)) * 1e9).round()
+    };
+    let destination = |before: &schema::Segment| {
+        let (idx, after) = new
+            .segments
+            .iter()
+            .enumerate()
+            .find(|(_, s)| close(before, s) && same_words(before, s))
+            .ok_or_else(upgrade_edits_ambiguous)?;
+        // A longer repetition may overlap more even with an endpoint outside 50 ms.
+        let shared = overlap_ns(before, after);
+        let competes = |a: &schema::Segment, b: &schema::Segment| {
+            same_words(a, b) && (close(a, b) || overlap_ns(a, b) >= shared)
+        };
+        if shared <= 0.0
+            || old
+                .segments
+                .iter()
+                .filter(|s| competes(s, after))
+                .nth(1)
+                .is_some()
+            || new
+                .segments
+                .iter()
+                .filter(|s| competes(before, s))
+                .nth(1)
+                .is_some()
+        {
+            return Err(upgrade_edits_ambiguous());
+        }
+        Ok(idx)
+    };
+    let mut text_edits = Vec::new();
+    for (idx, seg) in old.segments.iter().enumerate() {
+        if seg.original_text.is_some() {
+            text_edits.push((idx, destination(seg)?));
+        }
+    }
+    let mut claimed_attr = vec![false; new.segments.len()];
+    let mut utterance_people = Vec::new();
+    for (up_idx, up) in old.utterance_people.iter().enumerate() {
+        if up.live_decision.is_some() {
+            continue;
+        }
+        // The attribution identifies a saved line exactly, including any text edit.
+        let mut sources = old.segments.iter().filter(|seg| {
+            seg.track == up.track
+                && seg.start.to_bits() == up.start.to_bits()
+                && seg.end.to_bits() == up.end.to_bits()
+                && schema::sha256_hex(seg.text.as_bytes()) == up.text_sha256
+        });
+        let new_idx = destination(sources.next().ok_or_else(upgrade_edits_ambiguous)?)?;
+        if sources.next().is_some() || claimed_attr[new_idx] {
+            return Err(upgrade_edits_ambiguous());
+        }
+        claimed_attr[new_idx] = true;
+        utterance_people.push((up_idx, new_idx));
+    }
+    // Reject any collision in resulting fingerprints after applying text edits
+    // across ALL segments in `new` (including unedited segments), matching
+    // `ops::edit_transcript_text` so a line attribution can never spill onto
+    // another segment.
+    if !text_edits.is_empty() || !utterance_people.is_empty() {
+        let mut final_text_by_new: std::collections::HashMap<usize, &str> =
+            std::collections::HashMap::with_capacity(text_edits.len());
+        for &(old_idx, new_idx) in &text_edits {
+            final_text_by_new.insert(new_idx, old.segments[old_idx].text.as_str());
+        }
+        let mut resulting_counts: std::collections::HashMap<(String, u64, u64, String), usize> =
+            std::collections::HashMap::with_capacity(new.segments.len());
+        for (new_idx, seg) in new.segments.iter().enumerate() {
+            let text = final_text_by_new
+                .get(&new_idx)
+                .copied()
+                .unwrap_or(seg.text.as_str());
+            let key = (
+                seg.track.clone(),
+                seg.start.to_bits(),
+                seg.end.to_bits(),
+                schema::sha256_hex(text.as_bytes()),
+            );
+            *resulting_counts.entry(key).or_default() += 1;
+        }
+        for new_idx in text_edits
+            .iter()
+            .map(|&(_, idx)| idx)
+            .chain(utterance_people.iter().map(|&(_, idx)| idx))
+        {
+            let seg = &new.segments[new_idx];
+            let text = final_text_by_new
+                .get(&new_idx)
+                .copied()
+                .unwrap_or(seg.text.as_str());
+            let key = (
+                seg.track.clone(),
+                seg.start.to_bits(),
+                seg.end.to_bits(),
+                schema::sha256_hex(text.as_bytes()),
+            );
+            if resulting_counts.get(&key).copied().unwrap_or(0) != 1 {
+                return Err(upgrade_edits_ambiguous());
+            }
+        }
+    }
+    Ok(PlannedManualEdits {
+        text_edits,
+        utterance_people,
+    })
+}
+
+/// Applies validated 1-to-1 manual transcript edits and manual per-line person
+/// attributions from `old` onto `new`, preserving `original_text` and
+/// realigning word timings only for text-edited segments. Live-preview
+/// decisions are reconciled separately through `analysis_timeline` under the
+/// exact 2-sample contract rather than carried by a 50 ms heuristic.
+fn apply_manual_transcript_edits(old: &Meeting, new: &mut Meeting, plan: &PlannedManualEdits) {
+    for &(old_idx, new_idx) in &plan.text_edits {
+        let old_seg = &old.segments[old_idx];
+        let new_seg = &mut new.segments[new_idx];
+        new_seg.original_text = old_seg.original_text.clone();
+        new_seg.words =
+            ops::realign_words(&new_seg.words, new_seg.start, new_seg.end, &old_seg.text);
+        new_seg.text = old_seg.text.clone();
+    }
+    for &(up_idx, new_idx) in &plan.utterance_people {
+        let up = &old.utterance_people[up_idx];
+        let seg = &new.segments[new_idx];
+        let mut carried = up.clone();
+        carried.start = seg.start;
+        carried.end = seg.end;
+        carried.text_sha256 = ops::segment_fingerprint(seg).text_sha256;
+        if !new.utterance_people.contains(&carried) {
+            new.utterance_people.push(carried);
+        }
+    }
+}
+
 /// Carries the review of the meeting an earlier pass published into
 /// `meeting`, and moves the samples learned on that pass to the matching new
 /// speakers (unmatched or ambiguous ones fall back to range attribution).
@@ -1930,8 +3281,9 @@ fn carry_review(
     tx: &mut broscribe_core::WriteTx<'_>,
     earlier: &Meeting,
     meeting: &mut Meeting,
+    strict_map: Option<&std::collections::BTreeMap<SpeakerId, SpeakerId>>,
 ) -> Result<Vec<(SpeakerId, SpeakerId)>> {
-    let carried = preserve_review(earlier, meeting);
+    let carried = preserve_review_with_map(earlier, meeting, strict_map);
     meeting.id.clone_from(&earlier.id);
     meeting
         .speaker_namespace
@@ -1995,63 +3347,94 @@ fn carry_caption_challenges(
 /// Carries the user's review from the meeting an earlier pass published,
 /// and the participants its captions linked (so a rename or forget since
 /// that pass is honoured). Returns the (earlier, new) speaker pairs it matched.
+#[cfg(test)]
 pub(crate) fn preserve_review(old: &Meeting, new: &mut Meeting) -> Vec<(SpeakerId, SpeakerId)> {
+    preserve_review_with_map(old, new, None)
+}
+
+fn copy_speaker_review(prior: &schema::Speaker, speaker: &mut schema::Speaker) {
+    speaker.rejected_person_ids = prior.rejected_person_ids.clone();
+    speaker.live_speaker_override = prior.live_speaker_override;
+    speaker.review_dismissed_at = prior.review_dismissed_at;
+    if prior.assignment == Assignment::Confirmed {
+        speaker.assignment = prior.assignment;
+        speaker.person_id = prior.person_id.clone();
+        speaker.score = prior.score;
+        speaker.suggestion = None;
+        speaker.live_promotion = prior.live_promotion.clone();
+    }
+}
+
+fn preserve_review_with_map(
+    old: &Meeting,
+    new: &mut Meeting,
+    strict_map: Option<&std::collections::BTreeMap<SpeakerId, SpeakerId>>,
+) -> Vec<(SpeakerId, SpeakerId)> {
     let mut carried = Vec::new();
     // A calendar title is recomputed from the currently authorized snapshot.
     // Only independent metadata can survive a revoked provisional prior.
     if old.title_source != Some(schema::TitleSource::Calendar) {
         new.keep_stronger_title(old);
     }
-    // Each new speaker's overlap with each earlier speaker, found through an
-    // ordered index of the earlier segments instead of a scan per span.
-    let earlier = IntervalIndex::new(
-        old.segments
+    if let Some(strict_map) = strict_map {
+        let reverse: std::collections::BTreeMap<SpeakerId, SpeakerId> = strict_map
             .iter()
-            .filter_map(|s| s.speaker.map(|id| (s.start, s.end, id)))
-            .collect(),
-    );
-    let mut overlaps: std::collections::BTreeMap<(SpeakerId, SpeakerId), f64> =
-        std::collections::BTreeMap::new();
-    for span in &new.segments {
-        let Some(id) = span.speaker else {
-            continue;
-        };
-        for &(start, end, prior) in earlier.touching(span.start, span.end) {
-            *overlaps.entry((id, prior)).or_default() +=
-                (end.min(span.end) - start.max(span.start)).max(0.0);
-        }
-    }
-    let mut prior_talk: std::collections::BTreeMap<SpeakerId, f64> =
-        std::collections::BTreeMap::new();
-    for s in &old.segments {
-        if let Some(id) = s.speaker {
-            *prior_talk.entry(id).or_default() += s.end - s.start;
-        }
-    }
-    for speaker in &mut new.speakers {
-        let best = old
-            .speakers
-            .iter()
-            .filter(|s| s.track == speaker.track)
-            .map(|prior| {
-                let overlap = overlaps
-                    .get(&(speaker.id, prior.id))
-                    .copied()
-                    .unwrap_or(0.0);
-                (prior, overlap)
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((prior, overlap)) = best {
-            let prior_talk = prior_talk.get(&prior.id).copied().unwrap_or(0.0);
-            if overlap > 0.0 && overlap >= prior_talk * 0.8 {
+            .map(|(&old_id, &new_id)| (new_id, old_id))
+            .collect();
+        for speaker in &mut new.speakers {
+            if let Some(&old_id) = reverse.get(&speaker.id)
+                && let Some(prior) = old.speaker(old_id)
+                && prior.track == speaker.track
+            {
                 carried.push((prior.id, speaker.id));
-                speaker.rejected_person_ids = prior.rejected_person_ids.clone();
-                speaker.live_speaker_override = prior.live_speaker_override;
-                if prior.assignment == Assignment::Confirmed {
-                    speaker.assignment = prior.assignment;
-                    speaker.person_id = prior.person_id.clone();
-                    speaker.score = prior.score;
-                    speaker.suggestion = None;
+                copy_speaker_review(prior, speaker);
+            }
+        }
+    } else {
+        // Each new speaker's overlap with each earlier speaker, found through an
+        // ordered index of the earlier segments instead of a scan per span.
+        let earlier = IntervalIndex::new(
+            old.segments
+                .iter()
+                .filter_map(|s| s.speaker.map(|id| (s.start, s.end, id)))
+                .collect(),
+        );
+        let mut overlaps: std::collections::BTreeMap<(SpeakerId, SpeakerId), f64> =
+            std::collections::BTreeMap::new();
+        for span in &new.segments {
+            let Some(id) = span.speaker else {
+                continue;
+            };
+            for &(start, end, prior) in earlier.touching(span.start, span.end) {
+                *overlaps.entry((id, prior)).or_default() +=
+                    (end.min(span.end) - start.max(span.start)).max(0.0);
+            }
+        }
+        let mut prior_talk: std::collections::BTreeMap<SpeakerId, f64> =
+            std::collections::BTreeMap::new();
+        for s in &old.segments {
+            if let Some(id) = s.speaker {
+                *prior_talk.entry(id).or_default() += s.end - s.start;
+            }
+        }
+        for speaker in &mut new.speakers {
+            let best = old
+                .speakers
+                .iter()
+                .filter(|s| s.track == speaker.track)
+                .map(|prior| {
+                    let overlap = overlaps
+                        .get(&(speaker.id, prior.id))
+                        .copied()
+                        .unwrap_or(0.0);
+                    (prior, overlap)
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((prior, overlap)) = best {
+                let prior_talk = prior_talk.get(&prior.id).copied().unwrap_or(0.0);
+                if overlap > 0.0 && overlap >= prior_talk * 0.8 {
+                    carried.push((prior.id, speaker.id));
+                    copy_speaker_review(prior, speaker);
                 }
             }
         }
@@ -3390,6 +4773,7 @@ mod tests {
                     session_id: session.into(),
                     journal_dir: w.dir().to_owned(),
                     cutoff: None,
+                    partial_rescue: None,
                 };
                 w.finish(2_000_000_000, "user").unwrap();
                 let lease = claim(&fixture, &input, false);
@@ -4132,7 +5516,7 @@ mod tests {
             })
             .unwrap();
         let failed: Result<()> = fixture.lib.write(|tx| {
-            carry_review(tx, &earlier, &mut final_meeting)?;
+            carry_review(tx, &earlier, &mut final_meeting, None)?;
             Err(Error::Internal(
                 "synthetic failure before meeting publication".into(),
             ))
@@ -4149,7 +5533,7 @@ mod tests {
         fixture
             .lib
             .write(|tx| {
-                carry_review(tx, &published, &mut retry)?;
+                carry_review(tx, &published, &mut retry, None)?;
                 tx.save_meeting(&retry)
             })
             .unwrap();
@@ -4874,6 +6258,7 @@ mod tests {
                 ]),
                 recording_s: 2.0,
             }),
+            partial_rescue: None,
         }
     }
 
@@ -6969,6 +8354,7 @@ mod tests {
                 ]),
                 recording_s: 8.0,
             }),
+            partial_rescue: None,
         };
         let encoder = FakeEncoder::default();
         let lease = claim(fixture, &input, true);
@@ -8653,6 +10039,7 @@ mod tests {
             session_id: "synthetic-session".into(),
             journal_dir: dir.to_owned(),
             cutoff: None,
+            partial_rescue: None,
         }
     }
 
@@ -10007,5 +11394,2233 @@ mod tests {
                 .parse::<chrono::DateTime<chrono::Utc>>()
                 .unwrap()
         );
+    }
+
+    fn distinct_track_tone(track_idx: usize, rate: usize, frames: usize) -> Vec<f32> {
+        const HZ: [[usize; 3]; 2] = [[300, 400, 500], [900, 1000, 1100]];
+        let edge = (frames / 6).max(1);
+        (0..frames)
+            .map(|i| {
+                let f = HZ[track_idx][if i < edge {
+                    0
+                } else if i < frames - edge {
+                    1
+                } else {
+                    2
+                }];
+                0.25 * (std::f64::consts::TAU * f as f64 * i as f64 / rate as f64).sin() as f32
+            })
+            .collect()
+    }
+
+    fn dft_amplitude(samples: &[f32], rate: usize, hz: usize) -> f64 {
+        let (x, y) = samples
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(x, y), (i, v)| {
+                let angle = std::f64::consts::TAU * hz as f64 * i as f64 / rate as f64;
+                (
+                    x + f64::from(*v) * angle.cos(),
+                    y + f64::from(*v) * angle.sin(),
+                )
+            });
+        2.0 * x.hypot(y) / samples.len() as f64
+    }
+
+    fn verify_two_separate_tracks(chain: &DecoderChain, path: &std::path::Path, frames: usize) {
+        const RATE: usize = 16_000;
+        const HZ: [[usize; 3]; 2] = [[300, 400, 500], [900, 1000, 1100]];
+        for t in 0..2 {
+            let mut sink = broscribe_platform::fakes::CollectSink::default();
+            let info = chain.decode_track(path, t, &mut sink).unwrap();
+            assert_eq!(info.audio_tracks, 2);
+            assert_eq!(sink.sample_rate, Some(RATE as u32));
+            assert_eq!(sink.lost, 0);
+            assert!(sink.samples.len().abs_diff(frames) <= 1600);
+            for (window, start) in [1600, 23_040, 46_400].into_iter().enumerate() {
+                let slice = &sink.samples[start..start + 3200];
+                let own = dft_amplitude(slice, RATE, HZ[t][window]);
+                let opposite = dft_amplitude(slice, RATE, HZ[1 - t][window]);
+                assert!(
+                    own > 0.15 && opposite < 0.015,
+                    "track {t} window {window}: own={own:.4} opposite={opposite:.5}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn record_two_tracks_start_stop_single_save_and_separate_audio() {
+        const RATE: usize = 16_000;
+        const FRAMES: usize = 51_200;
+        let mut fx = Fixture::new();
+        let ffmpeg = broscribe_platform::ffmpeg_encoder::FfmpegEncoder::locate();
+        let use_ffmpeg = ffmpeg.is_available();
+        if use_ffmpeg {
+            fx.chain = DecoderChain::new(vec![
+                Box::new(broscribe_platform::symphonia_decoder::SymphoniaDecoder::new()),
+                Box::new(broscribe_platform::ffmpeg_decoder::FfmpegDecoder::locate()),
+            ]);
+        } else {
+            fx.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+        }
+
+        let mut w = writer(&fx);
+        for track in CaptureTrack::ALL {
+            w.append(track, 0, &distinct_track_tone(track.index(), RATE, FRAMES))
+                .unwrap();
+        }
+        let dir = w.dir().to_owned();
+        w.finish(3_200_000_000, "user").unwrap();
+        let input = final_input(&dir);
+        let lease = claim(&fx, &input, false);
+        let fake_enc = FakeEncoder::default();
+        let encoder: &dyn AudioEncoder = if use_ffmpeg { &ffmpeg } else { &fake_enc };
+        let id = run(
+            &fx.env(),
+            &mut models(),
+            &lease,
+            &input,
+            false,
+            encoder,
+            &NoQuery,
+        )
+        .unwrap();
+        lease.release(&fx.lib).unwrap();
+
+        assert_eq!(
+            fx.lib.list_meeting_ids().unwrap(),
+            std::slice::from_ref(&id)
+        );
+        assert_eq!(meeting_folders(fx.lib.root()).len(), 1);
+        assert!(
+            !dir.exists(),
+            "journal must retire after confirmed final save"
+        );
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(meeting.processing.status, ProcessingStatus::Done);
+        let audio = fx
+            .lib
+            .meeting_dir(&id)
+            .unwrap()
+            .join(meeting.recording.unwrap().path);
+        verify_two_separate_tracks(&fx.chain, &audio, FRAMES);
+        assert!(Index::health(fx.lib.root()).unwrap().is_current());
+    }
+
+    #[test]
+    fn record_killed_private_encoder_output_cleans_on_retry_and_preserves_replacement() {
+        const RATE: usize = 16_000;
+        const FRAMES: usize = 51_200;
+        let mut fx = Fixture::new();
+        let ffmpeg = broscribe_platform::ffmpeg_encoder::FfmpegEncoder::locate();
+        let use_ffmpeg = ffmpeg.is_available();
+        if use_ffmpeg {
+            fx.chain = DecoderChain::new(vec![
+                Box::new(broscribe_platform::symphonia_decoder::SymphoniaDecoder::new()),
+                Box::new(broscribe_platform::ffmpeg_decoder::FfmpegDecoder::locate()),
+            ]);
+        } else {
+            fx.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+        }
+
+        let mut w = writer(&fx);
+        for track in CaptureTrack::ALL {
+            w.append(track, 0, &distinct_track_tone(track.index(), RATE, FRAMES))
+                .unwrap();
+        }
+        let dir = w.dir().to_owned();
+        w.finish(3_200_000_000, "user").unwrap();
+        let input = final_input(&dir);
+
+        // Attempt 1 writes full two-track audio inside the private encoder folder and
+        // fails before `adopt()` runs (simulating a worker crash right after encode).
+        struct FailAfterEncode<'a>(&'a dyn AudioEncoder);
+        impl AudioEncoder for FailAfterEncode<'_> {
+            fn name(&self) -> &str {
+                "fail-after-encode"
+            }
+            fn extension(&self) -> &str {
+                self.0.extension()
+            }
+            fn encode(
+                &self,
+                out: &std::path::Path,
+                settings: &broscribe_platform::EncodeSettings,
+                tracks: &mut [broscribe_platform::EncoderTrack<'_>],
+            ) -> broscribe_platform::Result<Vec<broscribe_platform::EncodedTrack>> {
+                self.0.encode(out, settings, tracks)?;
+                assert!(out.is_file());
+                Err(Error::Internal("simulated crash before adopt".into()))
+            }
+        }
+        let fake_enc = FakeEncoder::default();
+        let real_enc: &dyn AudioEncoder = if use_ffmpeg { &ffmpeg } else { &fake_enc };
+        let lease1 = claim(&fx, &input, false);
+        let job_id = lease1.id().clone();
+        let err = run(
+            &fx.env(),
+            &mut models(),
+            &lease1,
+            &input,
+            false,
+            &FailAfterEncode(real_enc),
+            &NoQuery,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("simulated crash before adopt"),
+            "{err}"
+        );
+
+        let job_dir = lease1.job_dir();
+        let private_dirs: Vec<_> = std::fs::read_dir(&job_dir)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(cleanup::JobArtifact::PRIVATE_OUTPUT_PREFIX))
+                    .then_some(p)
+            })
+            .collect();
+        assert_eq!(private_dirs.len(), 1, "private output folder left by crash");
+
+        // Also plant:
+        // (a) a reserved private folder whose child file WAS recorded with prior identity,
+        //     then atomically replaced by another regular file of the SAME NAME and nlink=1
+        //     with IDENTICAL bytes inside the ORIGINAL private folder -> MUST NOT BE REMOVED!
+        let swapped_child_dir = job_dir.join(".broscribe-out-audio.swapped.m4a");
+        lease1.reserve_stage(&fx.lib, &swapped_child_dir).unwrap();
+        std::fs::create_dir(&swapped_child_dir).unwrap();
+        let swapped_dir_id = cleanup::FileIdentity::from_dir(&swapped_child_dir).unwrap();
+        lease1
+            .created_stage(&fx.lib, &swapped_child_dir, swapped_dir_id)
+            .unwrap();
+        let swapped_child = swapped_child_dir.join("audio.swapped.m4a");
+        std::fs::write(&swapped_child, b"same-bytes-replacement").unwrap();
+        {
+            let mut f = std::fs::File::open(&swapped_child).unwrap();
+            let fid = cleanup::FileIdentity::from_file(&f).unwrap();
+            let mark = broscribe_core::ledger::full_handle_mark(&swapped_child, &mut f).unwrap();
+            lease1
+                .stage_recorder()
+                .record_private_output(&fx.lib, &swapped_child_dir, &swapped_child, fid, mark)
+                .unwrap();
+        }
+        let swap_file = job_dir.join(".swap-child-file");
+        std::fs::write(&swap_file, b"same-bytes-replacement").unwrap();
+        std::fs::rename(&swap_file, &swapped_child).unwrap();
+
+        // (b) a reserved private folder containing an UNPROVEN file (no prior child
+        //     identity persisted) -> MUST NOT BE REMOVED!
+        let unproven_dir = job_dir.join(".broscribe-out-audio.unproven.m4a");
+        lease1.reserve_stage(&fx.lib, &unproven_dir).unwrap();
+        std::fs::create_dir(&unproven_dir).unwrap();
+        let unproven_id = cleanup::FileIdentity::from_dir(&unproven_dir).unwrap();
+        lease1
+            .created_stage(&fx.lib, &unproven_dir, unproven_id)
+            .unwrap();
+        std::fs::write(unproven_dir.join("audio.unproven.m4a"), b"unproven-keep").unwrap();
+
+        // (c) a reserved private folder replaced by a foreign directory -> MUST NOT BE REMOVED!
+        let replaced_dir = job_dir.join(".broscribe-out-audio.foreign.m4a");
+        lease1.reserve_stage(&fx.lib, &replaced_dir).unwrap();
+        std::fs::create_dir(&replaced_dir).unwrap();
+        let orig_id = cleanup::FileIdentity::from_dir(&replaced_dir).unwrap();
+        lease1
+            .created_stage(&fx.lib, &replaced_dir, orig_id)
+            .unwrap();
+        let swap = job_dir.join(".swap-foreign");
+        std::fs::create_dir(&swap).unwrap();
+        std::fs::write(swap.join("audio.foreign.m4a"), b"foreign-keep").unwrap();
+        std::fs::remove_dir(&replaced_dir).unwrap();
+        std::fs::rename(&swap, &replaced_dir).unwrap();
+        lease1.fail(&fx.lib, err.to_string()).unwrap();
+        lease1.release(&fx.lib).unwrap();
+
+        // Attempt 2 cleans the proven killed private output automatically, publishes once,
+        // and leaves ALL three replaced/unproven private folders untouched AND reported.
+        let q = Queue::open(fx.lib.root()).unwrap();
+        let lease2 = q.claim(&fx.lib, &job_id, &fx.probe).unwrap().unwrap();
+        let saved = run(
+            &fx.env(),
+            &mut models(),
+            &lease2,
+            &input,
+            false,
+            real_enc,
+            &NoQuery,
+        )
+        .unwrap();
+        lease2.release(&fx.lib).unwrap();
+
+        assert!(
+            !private_dirs[0].exists(),
+            "proven killed private encoder output must be cleaned on retry"
+        );
+        assert_eq!(
+            std::fs::read(&swapped_child).unwrap(),
+            b"same-bytes-replacement",
+            "same-name regular replacement inside original private folder must stay intact"
+        );
+        assert_eq!(
+            std::fs::read(unproven_dir.join("audio.unproven.m4a")).unwrap(),
+            b"unproven-keep",
+            "unproven file without prior identity must stay intact"
+        );
+        assert_eq!(
+            std::fs::read(replaced_dir.join("audio.foreign.m4a")).unwrap(),
+            b"foreign-keep",
+            "replaced private folder must stay intact"
+        );
+        let activity =
+            broscribe_core::activity::snapshot(&fx.lib, &fx.probe, schema::now()).unwrap();
+        let recovery_text = &activity.cleanup_details["recording-recovery"].text;
+        for kept in [&swapped_child_dir, &unproven_dir, &replaced_dir] {
+            assert!(
+                recovery_text.contains(&kept.display().to_string()),
+                "Activity must report retained unverified staging {}: {recovery_text}",
+                kept.display()
+            );
+        }
+
+        let meeting = fx.lib.load_meeting(&saved).unwrap();
+        let audio = fx
+            .lib
+            .meeting_dir(&saved)
+            .unwrap()
+            .join(meeting.recording.unwrap().path);
+        verify_two_separate_tracks(&fx.chain, &audio, FRAMES);
+
+        // Immediate retention removes the published recording without leaving our proven
+        // killed private AAC behind, while keeping and explicitly reporting all three
+        // unverified/replaced private folders in `left_in_place` (no false silent success).
+        let mut cfg = fx.config.clone();
+        cfg.retention = broscribe_core::config::Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        let report = crate::retention::apply(
+            &fx.lib,
+            &cfg,
+            &fx.probe,
+            &crate::retention::RetentionOptions {
+                journal_root: Some(journal_root(&fx)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.deleted.len(), 1, "{report:?}");
+        assert!(!audio.exists());
+        assert!(!private_dirs[0].exists());
+        assert_eq!(
+            report.deleted[0].left_in_place.len(),
+            3,
+            "retention must report all three retained unverified private folders: {:?}",
+            report.deleted[0].left_in_place
+        );
+        assert!(
+            report.deleted[0]
+                .left_in_place
+                .iter()
+                .all(|item| item.reason == cleanup::Left::UnverifiedStaging)
+        );
+        assert_eq!(
+            std::fs::read(&swapped_child).unwrap(),
+            b"same-bytes-replacement"
+        );
+        assert_eq!(
+            std::fs::read(unproven_dir.join("audio.unproven.m4a")).unwrap(),
+            b"unproven-keep"
+        );
+        assert_eq!(
+            std::fs::read(replaced_dir.join("audio.foreign.m4a")).unwrap(),
+            b"foreign-keep"
+        );
+    }
+
+    #[test]
+    fn record_restored_open_system_chunk_recovers_full_audio_without_silent_tail() {
+        const RATE: usize = 16_000;
+        const FRAMES: usize = 51_200;
+        let mut fx = Fixture::new();
+        fx.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+        let jroot = journal_root(&fx);
+        let canonical_lib = fx.lib.root().canonicalize().unwrap();
+        let mut w = JournalWriter::create(
+            &jroot,
+            "synthetic-session",
+            SessionMeta {
+                library_root: Some(canonical_lib.clone()),
+                setup: Some("headphones".into()),
+                language: Some("en".into()),
+                ..Default::default()
+            },
+            2.0,
+            std::process::id(),
+        )
+        .unwrap();
+        broscribe_core::ledger::Store::journal(&jroot, fx.lib.root())
+            .record(
+                &broscribe_core::ledger::Owner::Session("synthetic-session".into()),
+                w.dir(),
+                broscribe_core::ledger::Kind::Journal,
+            )
+            .unwrap();
+        w.defer_close_writes(std::time::Duration::from_secs(60));
+        for track in CaptureTrack::ALL {
+            let samples = distinct_track_tone(track.index(), RATE, FRAMES);
+            w.begin_segment(track, 0, None, RATE as u32, 0).unwrap();
+            w.append(track, 0, &samples[..1600]).unwrap();
+            w.append(track, 100_000_000, &samples[1600..]).unwrap();
+        }
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+
+        let sys_tail = journal::chunk_path(&dir, CaptureTrack::System, 1);
+        let away = fx._tmp.path().join("temporarily-away");
+        std::fs::rename(&sys_tail, &away).unwrap();
+
+        // First recovery while system tail is unavailable must refuse cleanly and keep WAL.
+        let first = journal::recover_orphans(&jroot, &canonical_lib).unwrap();
+        assert!(first.recovered.is_empty());
+        assert_eq!(first.failed.len(), 1);
+        assert!(!first.failed[0].corrupt());
+        assert!(dir.join(journal::WAL_FILE).is_file());
+
+        // Restore original open chunk before save -> full tail is recovered & published.
+        std::fs::rename(&away, &sys_tail).unwrap();
+        let after = journal::recover(&dir).unwrap();
+        assert_eq!(after.mic.chunks.len(), 2);
+        assert_eq!(after.system.chunks.len(), 2);
+
+        let input = final_input(&dir);
+        let lease = claim(&fx, &input, false);
+        let saved = run(
+            &fx.env(),
+            &mut models(),
+            &lease,
+            &input,
+            false,
+            &FakeEncoder::default(),
+            &NoQuery,
+        )
+        .unwrap();
+        lease.release(&fx.lib).unwrap();
+        let audio = fx
+            .lib
+            .meeting_dir(&saved)
+            .unwrap()
+            .join(fx.lib.load_meeting(&saved).unwrap().recording.unwrap().path);
+        verify_two_separate_tracks(&fx.chain, &audio, FRAMES);
+    }
+
+    #[test]
+    fn record_equal_level_duplicated_track_is_refused_and_preserves_journal() {
+        const RATE: usize = 16_000;
+        const FRAMES: usize = 51_200;
+        struct DuplicateMicEncoder;
+        impl AudioEncoder for DuplicateMicEncoder {
+            fn name(&self) -> &str {
+                "duplicate-mic"
+            }
+            fn extension(&self) -> &str {
+                "json"
+            }
+            fn encode(
+                &self,
+                out: &std::path::Path,
+                settings: &broscribe_platform::EncodeSettings,
+                tracks: &mut [broscribe_platform::EncoderTrack<'_>],
+            ) -> broscribe_platform::Result<Vec<broscribe_platform::EncodedTrack>> {
+                // Encode directly into duplicated tracks before publishing so
+                // `adopt` accepts the encoder's own output and `finalize::verify`
+                // is what rejects the equal-level track duplication.
+                let mut encoded = Vec::with_capacity(tracks.len());
+                let mut first_samples: Option<Vec<f32>> = None;
+                let mut json_tracks = Vec::with_capacity(tracks.len());
+                for track in tracks.iter_mut() {
+                    let mut samples = Vec::new();
+                    let mut buf = [0.0f32; 4096];
+                    loop {
+                        let n = track.source.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        samples.extend_from_slice(&buf[..n]);
+                    }
+                    encoded.push(broscribe_platform::EncodedTrack {
+                        title: track.title.to_string(),
+                        frames: samples.len() as u64,
+                    });
+                    let stored = match &first_samples {
+                        Some(mic) => mic.clone(),
+                        None => {
+                            first_samples = Some(samples.clone());
+                            samples
+                        }
+                    };
+                    json_tracks.push(serde_json::json!({
+                        "title": track.title,
+                        "samples": stored,
+                    }));
+                }
+                let doc = serde_json::json!({
+                    "sample_rate": settings.sample_rate,
+                    "tracks": json_tracks,
+                });
+                std::fs::write(out, doc.to_string()).map_err(|e| Error::io_at(out, e))?;
+                let mut file = std::fs::File::open(out).map_err(|e| Error::io_at(out, e))?;
+                broscribe_core::fsutil::note_published_output(out, &mut file)?;
+                Ok(encoded)
+            }
+        }
+
+        let mut fx = Fixture::new();
+        fx.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+        let mut w = writer(&fx);
+        for track in CaptureTrack::ALL {
+            w.append(track, 0, &distinct_track_tone(track.index(), RATE, FRAMES))
+                .unwrap();
+        }
+        let dir = w.dir().to_owned();
+        w.finish(3_200_000_000, "user").unwrap();
+        let input = final_input(&dir);
+        let lease = claim(&fx, &input, false);
+        let err = run(
+            &fx.env(),
+            &mut models(),
+            &lease,
+            &input,
+            false,
+            &DuplicateMicEncoder,
+            &NoQuery,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "decode", "{err}");
+        assert!(fx.lib.list_meeting_ids().unwrap().is_empty());
+        assert!(
+            dir.exists(),
+            "original journal must stay when verification fails"
+        );
+    }
+
+    #[test]
+    fn record_keeps_last_intact_private_copy_on_missing_or_altered_chunk_and_refuses_replaced_adoption()
+     {
+        const RATE: usize = 16_000;
+        const FRAMES: usize = 51_200;
+
+        struct FailAfterEncode<'a>(&'a dyn AudioEncoder);
+        impl AudioEncoder for FailAfterEncode<'_> {
+            fn name(&self) -> &str {
+                self.0.name()
+            }
+            fn extension(&self) -> &str {
+                self.0.extension()
+            }
+            fn encode(
+                &self,
+                out: &std::path::Path,
+                settings: &broscribe_platform::EncodeSettings,
+                tracks: &mut [broscribe_platform::EncoderTrack<'_>],
+            ) -> broscribe_platform::Result<Vec<broscribe_platform::EncodedTrack>> {
+                self.0.encode(out, settings, tracks)?;
+                Err(Error::Internal("simulated crash before adopt".into()))
+            }
+        }
+
+        struct ReplaceAfterEncode<'a>(&'a dyn AudioEncoder);
+        impl AudioEncoder for ReplaceAfterEncode<'_> {
+            fn name(&self) -> &str {
+                self.0.name()
+            }
+            fn extension(&self) -> &str {
+                self.0.extension()
+            }
+            fn encode(
+                &self,
+                out: &std::path::Path,
+                settings: &broscribe_platform::EncodeSettings,
+                tracks: &mut [broscribe_platform::EncoderTrack<'_>],
+            ) -> broscribe_platform::Result<Vec<broscribe_platform::EncodedTrack>> {
+                let ok = self.0.encode(out, settings, tracks)?;
+                let other = out.with_extension("synthetic-copy");
+                std::fs::copy(out, &other).unwrap();
+                std::fs::rename(other, out).unwrap();
+                Ok(ok)
+            }
+        }
+
+        let ff = broscribe_platform::ffmpeg_encoder::FfmpegEncoder::locate();
+        let fake = FakeEncoder::default();
+        let use_ffmpeg = ff.is_available();
+        let real_enc: &dyn AudioEncoder = if use_ffmpeg { &ff } else { &fake };
+
+        let make_fx = || {
+            let mut fx = Fixture::new();
+            if use_ffmpeg {
+                fx.chain = DecoderChain::new(vec![
+                    Box::new(broscribe_platform::symphonia_decoder::SymphoniaDecoder::new()),
+                    Box::new(broscribe_platform::ffmpeg_decoder::FfmpegDecoder::locate()),
+                ]);
+            } else {
+                fx.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+            }
+            let mut w = writer(&fx);
+            for track in CaptureTrack::ALL {
+                w.append(track, 0, &distinct_track_tone(track.index(), RATE, FRAMES))
+                    .unwrap();
+            }
+            let dir = w.dir().to_owned();
+            w.finish(3_200_000_000, "user").unwrap();
+            (fx, dir)
+        };
+
+        // 1. Missing source chunk after post-encode crash: retry MUST preserve the
+        //    intact private copy, warn in Activity, keep it even on terminal failure,
+        //    and explicit `discard_session` removes the proven intact private copy.
+        {
+            let (fx, dir) = make_fx();
+            let input = final_input(&dir);
+            let lease1 = claim(&fx, &input, false);
+            let job_id = lease1.id().clone();
+            let err = run(
+                &fx.env(),
+                &mut models(),
+                &lease1,
+                &input,
+                false,
+                &FailAfterEncode(real_enc),
+                &NoQuery,
+            )
+            .unwrap_err();
+            let priv_dir = std::fs::read_dir(lease1.job_dir())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| {
+                    p.is_dir()
+                        && p.file_name().is_some_and(|n| {
+                            n.to_string_lossy()
+                                .starts_with(cleanup::JobArtifact::PRIVATE_OUTPUT_PREFIX)
+                        })
+                })
+                .expect("private dir left by crash");
+            let priv_file = std::fs::read_dir(&priv_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let expected_bytes = std::fs::read(&priv_file).unwrap();
+            lease1.fail(&fx.lib, err.to_string()).unwrap();
+            lease1.release(&fx.lib).unwrap();
+
+            // Move system chunk away before retry -> retry fails AND keeps intact AAC.
+            let sys_chunk = journal::chunk_path(&dir, CaptureTrack::System, 0);
+            std::fs::rename(&sys_chunk, fx.lib.root().join("offline-piece")).unwrap();
+            let q = Queue::open(fx.lib.root()).unwrap();
+            let lease2 = q.claim(&fx.lib, &job_id, &fx.probe).unwrap().unwrap();
+            let retry_err = run(
+                &fx.env(),
+                &mut models(),
+                &lease2,
+                &input,
+                false,
+                real_enc,
+                &NoQuery,
+            )
+            .unwrap_err();
+            assert_eq!(retry_err.code(), "io");
+            assert_eq!(
+                std::fs::read(&priv_file).unwrap(),
+                expected_bytes,
+                "intact private AAC must survive failed retry when source chunk is missing"
+            );
+            let activity =
+                broscribe_core::activity::snapshot(&fx.lib, &fx.probe, schema::now()).unwrap();
+            assert!(
+                activity
+                    .cleanup_details
+                    .get("recording-recovery")
+                    .is_some_and(|d| d.text.contains(&priv_dir.display().to_string())),
+                "Activity must warn about preserved private copy"
+            );
+            lease2.fail(&fx.lib, retry_err.to_string()).unwrap();
+            lease2.release(&fx.lib).unwrap();
+
+            // Terminal failure cleanup (`clean_job_dir`) must NOT delete it merely
+            // because we have ownership proof.
+            let job = q.get(&job_id).unwrap();
+            let clean =
+                broscribe_core::queue::clean_job_dir(&job, &q.job_dir(&job_id), true).unwrap();
+            assert!(!clean.removed_dir);
+            assert_eq!(std::fs::read(&priv_file).unwrap(), expected_bytes);
+
+            // Explicit user-authorized discard cleans the proven intact private AAC.
+            broscribe_core::lifecycle::write_discard_intent(&journal_root(&fx), &input.session_id)
+                .unwrap();
+            let discard = broscribe_core::lifecycle::discard_session(
+                &fx.lib,
+                &fx.probe,
+                &broscribe_core::lifecycle::DeleteOptions {
+                    journal_root: journal_root(&fx),
+                    cache_dir: None,
+                },
+                &input.session_id,
+                broscribe_core::lifecycle::CaptureOwnership::NoneRunning,
+            )
+            .unwrap();
+            assert!(discard.complete, "{discard:?}");
+            assert!(!priv_file.exists() && !priv_dir.exists());
+        }
+
+        // 2. Altered source chunk (`UnverifiedChunk`) after post-encode crash:
+        //    even if the remaining chunks publish a partial meeting, the intact
+        //    private copy from before corruption MUST stay preserved and reported.
+        {
+            let (fx, dir) = make_fx();
+            let input = final_input(&dir);
+            let lease1 = claim(&fx, &input, false);
+            let job_id = lease1.id().clone();
+            let err = run(
+                &fx.env(),
+                &mut models(),
+                &lease1,
+                &input,
+                false,
+                &FailAfterEncode(real_enc),
+                &NoQuery,
+            )
+            .unwrap_err();
+            let priv_dir = std::fs::read_dir(lease1.job_dir())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| {
+                    p.is_dir()
+                        && p.file_name().is_some_and(|n| {
+                            n.to_string_lossy()
+                                .starts_with(cleanup::JobArtifact::PRIVATE_OUTPUT_PREFIX)
+                        })
+                })
+                .expect("private dir left by crash");
+            let priv_file = std::fs::read_dir(&priv_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let expected_bytes = std::fs::read(&priv_file).unwrap();
+            lease1.fail(&fx.lib, err.to_string()).unwrap();
+            lease1.release(&fx.lib).unwrap();
+
+            // Corrupt one sealed system chunk in place so it is skipped as `UnverifiedChunk`.
+            let sys_chunk = journal::chunk_path(&dir, CaptureTrack::System, 0);
+            let mut bytes = std::fs::read(&sys_chunk).unwrap();
+            bytes[0] ^= 0xff;
+            std::fs::write(&sys_chunk, &bytes).unwrap();
+
+            let q = Queue::open(fx.lib.root()).unwrap();
+            let lease2 = q.claim(&fx.lib, &job_id, &fx.probe).unwrap().unwrap();
+            let _saved = run(
+                &fx.env(),
+                &mut models(),
+                &lease2,
+                &input,
+                false,
+                real_enc,
+                &NoQuery,
+            )
+            .unwrap();
+            lease2.release(&fx.lib).unwrap();
+            assert_eq!(
+                std::fs::read(&priv_file).unwrap(),
+                expected_bytes,
+                "intact private AAC must stay preserved when source had an altered chunk"
+            );
+            let activity =
+                broscribe_core::activity::snapshot(&fx.lib, &fx.probe, schema::now()).unwrap();
+            assert!(
+                activity
+                    .cleanup_details
+                    .get("recording-recovery")
+                    .is_some_and(|d| d.text.contains(&priv_dir.display().to_string())),
+                "Activity must warn about preserved private copy after altered chunk"
+            );
+        }
+
+        // 3. Normal adoption must confront publication proof (FileIdentity +
+        //    Mark::FullFile) and refuse + preserve a same-bytes replacement.
+        {
+            let (fx, dir) = make_fx();
+            let input = final_input(&dir);
+            let lease = claim(&fx, &input, false);
+            let res = run(
+                &fx.env(),
+                &mut models(),
+                &lease,
+                &input,
+                false,
+                &ReplaceAfterEncode(real_enc),
+                &NoQuery,
+            );
+            assert!(res.is_err(), "replaced output must not be adopted");
+            let surviving = std::fs::read_dir(lease.job_dir())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.path().is_dir()
+                        && e.file_name()
+                            .to_string_lossy()
+                            .starts_with(cleanup::JobArtifact::PRIVATE_OUTPUT_PREFIX)
+                        && std::fs::read_dir(e.path()).unwrap().next().is_some()
+                })
+                .count();
+            assert_eq!(surviving, 1, "replaced file must remain intact in place");
+        }
+    }
+
+    #[test]
+    fn record_double_interruption_orphan_temp_sweep_and_idempotent_save() {
+        const RATE: usize = 16_000;
+        const FRAMES: usize = 51_200;
+        let mut fx = Fixture::new();
+        fx.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+        let mut w = writer(&fx);
+        for track in CaptureTrack::ALL {
+            w.append(track, 0, &distinct_track_tone(track.index(), RATE, FRAMES))
+                .unwrap();
+        }
+        let dir = w.dir().to_owned();
+        w.finish(3_200_000_000, "user").unwrap();
+        let input = final_input(&dir);
+        let encoder = FakeEncoder::default();
+
+        // Interruption 1: crash BEFORE publishing meeting.json (audio moved to unpublished folder).
+        let lease1 = claim(&fx, &input, false);
+        let job_id = lease1.id().clone();
+        let job_dir = lease1.job_dir();
+        crate::batch::FAIL_AT.set(Some(crate::batch::FailPoint::RecordAfterRename));
+        let err1 = run(
+            &fx.env(),
+            &mut models(),
+            &lease1,
+            &input,
+            false,
+            &encoder,
+            &NoQuery,
+        )
+        .unwrap_err();
+        assert!(err1.to_string().contains("RecordAfterRename"), "{err1}");
+        assert!(fx.lib.list_meeting_dirs().unwrap().is_empty());
+        assert!(dir.exists());
+        let chosen = std::fs::read_to_string(job_dir.join(MEETING_ID_FILE)).unwrap();
+        let unpublished = fx.lib.list_meeting_folders().unwrap();
+        assert_eq!(unpublished.len(), 1);
+        lease1.fail(&fx.lib, err1.to_string()).unwrap();
+        lease1.release(&fx.lib).unwrap();
+
+        // Plant aged dead-PID atomic temps in the unpublished meeting folder, journal
+        // session folder and job folder, plus fresh temps that must stay.
+        let age_old = |path: &std::path::Path| {
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        let mut orphans = Vec::new();
+        let mut fresh_temps = Vec::new();
+        for target_dir in [&unpublished[0], &dir, &job_dir] {
+            let orphan = target_dir.join(".session.json.tmp-999-0000abcd");
+            let fresh = target_dir.join(".session.json.tmp-998-0000abcd");
+            std::fs::write(&orphan, b"{").unwrap();
+            std::fs::write(&fresh, b"{").unwrap();
+            age_old(&orphan);
+            orphans.push(orphan);
+            fresh_temps.push(fresh);
+        }
+        let diag = broscribe_core::lifecycle::diagnose(&fx.lib, fx._tmp.path(), &fx.probe).unwrap();
+        assert_eq!(diag.orphan_temp_files, orphans.len());
+        assert_eq!(
+            broscribe_core::lifecycle::sweep_orphan_temps(&fx.lib, fx._tmp.path(), &fx.probe)
+                .unwrap(),
+            orphans.len()
+        );
+        for p in &orphans {
+            assert!(
+                !p.exists(),
+                "aged dead-writer temp should be swept: {}",
+                p.display()
+            );
+        }
+        for p in &fresh_temps {
+            assert!(p.exists(), "recent temp must remain: {}", p.display());
+        }
+        // Remove the fresh temp from the journal folder before final save so journal
+        // cleanup has zero unlisted entries.
+        std::fs::remove_file(&fresh_temps[1]).unwrap();
+        assert!(dir.join(journal::MANIFEST_FILE).is_file());
+
+        // Interruption 2: retry publishes meeting.json/md, then crashes BEFORE indexing.
+        let q = Queue::open(fx.lib.root()).unwrap();
+        let lease2 = q.claim(&fx.lib, &job_id, &fx.probe).unwrap().unwrap();
+        crate::batch::FAIL_AT.set(Some(crate::batch::FailPoint::RecordBeforeIndex));
+        let err2 = run(
+            &fx.env(),
+            &mut models(),
+            &lease2,
+            &input,
+            false,
+            &encoder,
+            &NoQuery,
+        )
+        .unwrap_err();
+        assert!(err2.to_string().contains("RecordBeforeIndex"), "{err2}");
+        lease2.fail(&fx.lib, err2.to_string()).unwrap();
+        lease2.release(&fx.lib).unwrap();
+        assert_eq!(fx.lib.list_meeting_ids().unwrap().len(), 1);
+        assert!(
+            dir.exists(),
+            "journal stays until index & verification complete"
+        );
+
+        // Attempt 3: idempotent finish -> one meeting, same ID, healthy index, retired journal.
+        let lease3 = q.claim(&fx.lib, &job_id, &fx.probe).unwrap().unwrap();
+        let saved = run(
+            &fx.env(),
+            &mut models(),
+            &lease3,
+            &input,
+            false,
+            &encoder,
+            &NoQuery,
+        )
+        .unwrap();
+        lease3.release(&fx.lib).unwrap();
+        assert_eq!(saved.as_str(), chosen.trim());
+        assert_eq!(
+            fx.lib.list_meeting_ids().unwrap(),
+            std::slice::from_ref(&saved)
+        );
+        assert_eq!(meeting_folders(fx.lib.root()).len(), 1);
+        assert!(
+            !dir.exists(),
+            "journal cleanly removed after swept orphan temp"
+        );
+        assert!(Index::health(fx.lib.root()).unwrap().is_current());
+        let audio = fx
+            .lib
+            .meeting_dir(&saved)
+            .unwrap()
+            .join(fx.lib.load_meeting(&saved).unwrap().recording.unwrap().path);
+        verify_two_separate_tracks(&fx.chain, &audio, FRAMES);
+    }
+
+    #[test]
+    fn record_post_save_and_post_discard_retention_multi_library_and_index_rebuild() {
+        const RATE: usize = 16_000;
+        const FRAMES: usize = 32_000;
+        let mut fx = Fixture::new();
+        fx.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+        let encoder = FakeEncoder::default();
+
+        // Sibling Library B must remain completely isolated across every operation on Library A.
+        let lib_b = Library::open(fx._tmp.path().join("lib-b")).unwrap();
+        let mut b_meeting = Meeting::new(
+            lib_b.new_meeting_id().unwrap(),
+            Source::Recording,
+            schema::now(),
+        );
+        b_meeting.title = Some("Library B Sentinel".into());
+        b_meeting.processing.status = ProcessingStatus::Done;
+        lib_b
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&b_meeting)?;
+                std::fs::write(dir.join("audio.m4a"), b"library-b-audio")
+                    .map_err(|e| Error::io_at(&dir, e))?;
+                tx.save_meeting(&b_meeting)?;
+                Index::open(tx.root())?.upsert_meeting(tx, &b_meeting)?;
+                Ok(())
+            })
+            .unwrap();
+        let b_audio = lib_b.meeting_dir(&b_meeting.id).unwrap().join("audio.m4a");
+
+        // Helper to record and finalize a named session into Library A.
+        let save_session = |fx: &Fixture, sid: &str, note_text: &str| -> MeetingId {
+            let jroot = journal_root(fx);
+            let mut w = JournalWriter::create(
+                &jroot,
+                sid,
+                SessionMeta {
+                    library_root: Some(fx.lib.root().canonicalize().unwrap()),
+                    setup: Some("headphones".into()),
+                    language: Some("en".into()),
+                    ..Default::default()
+                },
+                2.0,
+                std::process::id(),
+            )
+            .unwrap();
+            broscribe_core::ledger::Store::journal(&jroot, fx.lib.root())
+                .record(
+                    &broscribe_core::ledger::Owner::Session(sid.into()),
+                    w.dir(),
+                    broscribe_core::ledger::Kind::Journal,
+                )
+                .unwrap();
+            for track in CaptureTrack::ALL {
+                w.begin_segment(track, 0, None, RATE as u32, 0).unwrap();
+                w.append(track, 0, &distinct_track_tone(track.index(), RATE, FRAMES))
+                    .unwrap();
+            }
+            w.bookmark(500_000_000, Some("Synthetic mark".to_owned()))
+                .unwrap();
+            w.note(1_000_000_000, note_text).unwrap();
+            let dir = w.dir().to_owned();
+            w.finish(2_000_000_000, "user").unwrap();
+            let input = RecordInput {
+                session_id: sid.into(),
+                journal_dir: dir,
+                cutoff: None,
+                partial_rescue: None,
+            };
+            let lease = claim(fx, &input, false);
+            let id = run(
+                &fx.env(),
+                &mut models(),
+                &lease,
+                &input,
+                false,
+                &encoder,
+                &NoQuery,
+            )
+            .unwrap();
+            lease.release(&fx.lib).unwrap();
+            id
+        };
+
+        // 1. Save m1 (KeepForever -> Keep override -> DeleteImmediately) and m2 (DeleteAfterDays).
+        let m1 = save_session(&fx, "sess-m1", "Alpha milestone decision");
+        let m2 = save_session(&fx, "sess-m2", "Beta schedule review");
+        fx.lib
+            .write(|tx| {
+                let mut m = tx.library().load_meeting(&m1)?;
+                m.add_tag("reliability");
+                tx.save_meeting(&m)?;
+                Index::open(tx.root())?.upsert_meeting(tx, &m)?;
+                Ok(())
+            })
+            .unwrap();
+        let m1_audio = fx
+            .lib
+            .meeting_dir(&m1)
+            .unwrap()
+            .join(fx.lib.load_meeting(&m1).unwrap().recording.unwrap().path);
+        let m2_audio = fx
+            .lib
+            .meeting_dir(&m2)
+            .unwrap()
+            .join(fx.lib.load_meeting(&m2).unwrap().recording.unwrap().path);
+
+        // KeepForever preserves audio.
+        let mut cfg = fx.config.clone();
+        cfg.retention = broscribe_core::config::Retention::KeepForever;
+        let r_keep = crate::retention::apply(
+            &fx.lib,
+            &cfg,
+            &fx.probe,
+            &crate::retention::RetentionOptions {
+                journal_root: Some(journal_root(&fx)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r_keep.deleted.is_empty());
+        assert!(m1_audio.is_file() && m2_audio.is_file());
+
+        // Per-meeting Keep override protects m1 under DeleteImmediately.
+        fx.lib
+            .write(|tx| {
+                let mut m = tx.library().load_meeting(&m1)?;
+                m.recording.as_mut().unwrap().retention_override =
+                    Some(broscribe_core::schema::RetentionOverride::Keep);
+                tx.save_meeting(&m)?;
+                Index::open(tx.root())?.upsert_meeting(tx, &m)?;
+                Ok(())
+            })
+            .unwrap();
+        cfg.retention = broscribe_core::config::Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        let r_override = crate::retention::apply(
+            &fx.lib,
+            &cfg,
+            &fx.probe,
+            &crate::retention::RetentionOptions {
+                meetings: Some(vec![m1.clone()]),
+                journal_root: Some(journal_root(&fx)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r_override.deleted.is_empty());
+        assert!(
+            m1_audio.is_file(),
+            "per-meeting Keep override must protect audio"
+        );
+
+        // Clearing override lets DeleteImmediately delete m1's audio while preserving metadata/notes.
+        fx.lib
+            .write(|tx| {
+                let mut m = tx.library().load_meeting(&m1)?;
+                m.recording.as_mut().unwrap().retention_override = None;
+                tx.save_meeting(&m)?;
+                Index::open(tx.root())?.upsert_meeting(tx, &m)?;
+                Ok(())
+            })
+            .unwrap();
+        let r_imm = crate::retention::apply(
+            &fx.lib,
+            &cfg,
+            &fx.probe,
+            &crate::retention::RetentionOptions {
+                meetings: Some(vec![m1.clone()]),
+                journal_root: Some(journal_root(&fx)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_imm.deleted.len(), 1);
+        assert!(!m1_audio.exists());
+        assert_eq!(
+            fx.lib.load_meeting(&m1).unwrap().recording.unwrap().state,
+            broscribe_core::schema::RecordingState::Deleted
+        );
+
+        // DeleteAfterDays(7): kept at +3 days, deleted at +8 days.
+        cfg.retention = broscribe_core::config::Retention::DeleteAfterDays { days: 7 };
+        let r_early = crate::retention::apply(
+            &fx.lib,
+            &cfg,
+            &fx.probe,
+            &crate::retention::RetentionOptions {
+                meetings: Some(vec![m2.clone()]),
+                journal_root: Some(journal_root(&fx)),
+                now: Some(schema::now() + chrono::TimeDelta::days(3)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r_early.deleted.is_empty() && m2_audio.is_file());
+        let r_due = crate::retention::apply(
+            &fx.lib,
+            &cfg,
+            &fx.probe,
+            &crate::retention::RetentionOptions {
+                meetings: Some(vec![m2.clone()]),
+                journal_root: Some(journal_root(&fx)),
+                now: Some(schema::now() + chrono::TimeDelta::days(8)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_due.deleted.len(), 1);
+        assert!(!m2_audio.exists());
+
+        // 2. Session s3 discarded with two interruptions -> idempotent completion + post-discard retention.
+        let jroot = journal_root(&fx);
+        let mut w3 = JournalWriter::create(
+            &jroot,
+            "sess-discard",
+            SessionMeta {
+                library_root: Some(fx.lib.root().canonicalize().unwrap()),
+                ..Default::default()
+            },
+            2.0,
+            std::process::id(),
+        )
+        .unwrap();
+        broscribe_core::ledger::Store::journal(&jroot, fx.lib.root())
+            .record(
+                &broscribe_core::ledger::Owner::Session("sess-discard".into()),
+                w3.dir(),
+                broscribe_core::ledger::Kind::Journal,
+            )
+            .unwrap();
+        w3.begin_segment(CaptureTrack::Mic, 0, None, RATE as u32, 0)
+            .unwrap();
+        w3.append(CaptureTrack::Mic, 0, &[0.2; 4000]).unwrap();
+        let s3_dir = w3.dir().to_owned();
+        w3.finish(250_000_000, "user").unwrap();
+        broscribe_core::lifecycle::write_discard_intent(&jroot, "sess-discard").unwrap();
+        let del_opts = broscribe_core::lifecycle::DeleteOptions {
+            journal_root: jroot.clone(),
+            cache_dir: None,
+        };
+        // Interruption 1: live capture holds journal -> discard stays incomplete with intent intact.
+        let partial = broscribe_core::lifecycle::discard_session(
+            &fx.lib,
+            &fx.probe,
+            &del_opts,
+            "sess-discard",
+            broscribe_core::lifecycle::CaptureOwnership::Agent { live: true },
+        )
+        .unwrap();
+        assert!(!partial.complete);
+        assert!(broscribe_core::lifecycle::has_discard_intent(
+            &jroot,
+            "sess-discard"
+        ));
+        // Complete discard once capture ends, then repeat idempotently.
+        let done = broscribe_core::lifecycle::discard_session(
+            &fx.lib,
+            &fx.probe,
+            &del_opts,
+            "sess-discard",
+            broscribe_core::lifecycle::CaptureOwnership::NoneRunning,
+        )
+        .unwrap();
+        assert!(done.complete, "{done:?}");
+        assert!(!s3_dir.exists());
+        assert!(!broscribe_core::lifecycle::has_discard_intent(
+            &jroot,
+            "sess-discard"
+        ));
+        let repeat = broscribe_core::lifecycle::discard_session(
+            &fx.lib,
+            &fx.probe,
+            &del_opts,
+            "sess-discard",
+            broscribe_core::lifecycle::CaptureOwnership::NoneRunning,
+        )
+        .unwrap();
+        assert!(repeat.complete);
+        let post_discard = crate::retention::apply(
+            &fx.lib,
+            &cfg,
+            &fx.probe,
+            &crate::retention::RetentionOptions {
+                journal_root: Some(jroot),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(post_discard.deleted.is_empty() && post_discard.pending.is_empty());
+
+        // 3. Delete Library A's .index/ completely and rebuild -> meetings, notes, tags & search return.
+        let index_dir = fx.lib.root().join(broscribe_core::paths::INDEX_DIR);
+        std::fs::remove_dir_all(&index_dir).unwrap();
+        assert!(!Index::path(fx.lib.root()).exists());
+        let rebuilt = fx.lib.write(|tx| Index::rebuild(tx)).unwrap();
+        assert_eq!(rebuilt.meetings, 2);
+        assert!(rebuilt.utterances > 0);
+        assert!(Index::health(fx.lib.root()).unwrap().is_current());
+        let idx = Index::open_readonly(fx.lib.root()).unwrap();
+        let mut ids = idx.meeting_ids().unwrap();
+        ids.sort();
+        let mut expected = vec![m1.clone(), m2.clone()];
+        expected.sort();
+        assert_eq!(ids, expected);
+        let loaded_m1 = fx.lib.load_meeting(&m1).unwrap();
+        assert_eq!(loaded_m1.tags, vec!["reliability"]);
+        assert_eq!(loaded_m1.bookmarks.len(), 1);
+        assert_eq!(loaded_m1.notes.len(), 1);
+        assert_eq!(loaded_m1.notes[0].text, "Alpha milestone decision");
+
+        // 4. Library B stayed completely untouched.
+        assert_eq!(
+            lib_b.list_meeting_ids().unwrap(),
+            std::slice::from_ref(&b_meeting.id)
+        );
+        assert_eq!(std::fs::read(&b_audio).unwrap(), b"library-b-audio");
+        assert!(Index::health(lib_b.root()).unwrap().is_current());
+    }
+
+    #[test]
+    fn confirmed_partial_rescue_preserves_originals_and_upgrades_in_place_on_return() {
+        let mut fx = Fixture::new();
+        fx.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+        let lib_root = fx.lib.root().canonicalize().unwrap();
+        let jroot = journal_root(&fx);
+        let sid = "s-partial-e2e";
+        let mut w = JournalWriter::create(
+            &jroot,
+            sid,
+            SessionMeta {
+                library_root: Some(lib_root.clone()),
+                ..SessionMeta::default()
+            },
+            2.0,
+            std::process::id(),
+        )
+        .unwrap();
+        for track in CaptureTrack::ALL {
+            w.begin_segment(track, 0, None, 16_000, 0).unwrap();
+            w.append(track, 0, &vec![0.15; 32_000]).unwrap();
+        }
+        w.append(CaptureTrack::Mic, 2_000_000_000, &vec![0.2; 19_200])
+            .unwrap();
+        w.append(CaptureTrack::System, 2_000_000_000, &vec![0.25; 19_200])
+            .unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+
+        let sys_open = journal::chunk_path(&dir, CaptureTrack::System, 1);
+        let sys_backup = fx._tmp.path().join("sys-open-e2e.bak");
+        std::fs::rename(&sys_open, &sys_backup).unwrap();
+
+        let preview = journal::inspect_partial_rescue(&dir, &lib_root).unwrap();
+        let partial_input = RecordInput {
+            session_id: sid.into(),
+            journal_dir: dir.clone(),
+            cutoff: None,
+            partial_rescue: Some(broscribe_ipc::PartialRescueInput {
+                preview_token: preview.preview_token.clone(),
+                missing_chunks: preview.missing_chunks.clone(),
+            }),
+        };
+
+        // Worker refuses if source changed after confirmation.
+        let mut stale_input = partial_input.clone();
+        stale_input.partial_rescue.as_mut().unwrap().preview_token = "wrong-token".into();
+        let stale_lease = claim(&fx, &stale_input, false);
+        assert_eq!(
+            run(
+                &fx.env(),
+                &mut models(),
+                &stale_lease,
+                &stale_input,
+                false,
+                &FakeEncoder::default(),
+                &NoQuery,
+            )
+            .unwrap_err()
+            .code(),
+            broscribe_core::confirmation::CHANGED_CODE
+        );
+        stale_lease.fail_terminal(&fx.lib, "stale").unwrap();
+        stale_lease.release(&fx.lib).unwrap();
+
+        // Confirmed partial rescue publishes one two-track meeting with disclosed gap,
+        // without leaking preview_token into meeting.md, and leaves journal originals untouched.
+        let q = Queue::open(fx.lib.root()).unwrap();
+        let job_id = fx
+            .lib
+            .write(|tx| {
+                q.restart_finished(
+                    tx,
+                    broscribe_core::queue::RECORD_FINAL_KIND,
+                    sid,
+                    serde_json::to_value(&partial_input).unwrap(),
+                )
+            })
+            .unwrap();
+        let lease = q.claim(&fx.lib, &job_id, &fx.probe).unwrap().unwrap();
+        let id = run(
+            &fx.env(),
+            &mut models(),
+            &lease,
+            &partial_input,
+            false,
+            &FakeEncoder::default(),
+            &NoQuery,
+        )
+        .unwrap();
+        lease.release(&fx.lib).unwrap();
+
+        let partial = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(partial.processing.missing_audio_gaps.len(), 1);
+        assert_eq!(partial.tracks.len(), 2);
+        let md = std::fs::read_to_string(
+            fx.lib
+                .meeting_dir(&id)
+                .unwrap()
+                .join(broscribe_core::paths::MEETING_MD),
+        )
+        .unwrap();
+        assert!(md.contains("## Missing audio"));
+        assert!(!md.contains(&preview.preview_token));
+        assert!(dir.join(journal::MANIFEST_FILE).is_file());
+
+        // Queue prune and DeleteImmediately retention must preserve originals and partial meeting.
+        let pruned = fx
+            .lib
+            .write(|tx| {
+                q.prune(
+                    tx,
+                    &fx.probe,
+                    &broscribe_core::queue::PruneCriteria {
+                        done: true,
+                        failed: true,
+                        min_age: std::time::Duration::ZERO,
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert!(pruned.removed.is_empty());
+        let mut cfg = fx.config.clone();
+        cfg.retention = broscribe_core::config::Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        let retained = crate::retention::apply(
+            &fx.lib,
+            &cfg,
+            &fx.probe,
+            &crate::retention::RetentionOptions {
+                journal_root: Some(jroot.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(retained.deleted.is_empty());
+        assert!(dir.join(journal::MANIFEST_FILE).is_file());
+
+        // User edits title & saved notes on the partial meeting.
+        fx.lib
+            .write(|tx| {
+                let mut m = tx.library().load_meeting(&id)?;
+                m.title = Some("Edited Partial Title".into());
+                m.title_source = Some(schema::TitleSource::User);
+                m.notes_body = Some("User notes must survive full upgrade.".into());
+                tx.save_meeting(&m)?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Missing chunk returns: normal recovery + full final job upgrades the same meeting in place.
+        std::fs::rename(&sys_backup, &sys_open).unwrap();
+        let rec = journal::recover_orphans(&jroot, &lib_root).unwrap();
+        assert_eq!(rec.recovered.len(), 1);
+        let full_input = RecordInput {
+            session_id: sid.into(),
+            journal_dir: dir.clone(),
+            cutoff: None,
+            partial_rescue: None,
+        };
+        let full_job = fx
+            .lib
+            .write(|tx| {
+                q.restart_finished(
+                    tx,
+                    broscribe_core::queue::RECORD_FINAL_KIND,
+                    sid,
+                    serde_json::to_value(&full_input).unwrap(),
+                )
+            })
+            .unwrap();
+        let full_lease = q.claim(&fx.lib, &full_job, &fx.probe).unwrap().unwrap();
+        let upgraded_id = run(
+            &fx.env(),
+            &mut models(),
+            &full_lease,
+            &full_input,
+            false,
+            &FakeEncoder::default(),
+            &NoQuery,
+        )
+        .unwrap();
+        full_lease.release(&fx.lib).unwrap();
+
+        assert_eq!(upgraded_id, id);
+        assert_eq!(fx.lib.list_meeting_ids().unwrap().len(), 1);
+        let upgraded = fx.lib.load_meeting(&id).unwrap();
+        assert!(upgraded.processing.missing_audio_gaps.is_empty());
+        assert_eq!(upgraded.title.as_deref(), Some("Edited Partial Title"));
+        assert_eq!(
+            upgraded.notes_body.as_deref(),
+            Some("User notes must survive full upgrade.")
+        );
+        let md_after = std::fs::read_to_string(
+            fx.lib
+                .meeting_dir(&id)
+                .unwrap()
+                .join(broscribe_core::paths::MEETING_MD),
+        )
+        .unwrap();
+        assert!(!md_after.contains("## Missing audio"));
+    }
+
+    #[test]
+    fn progressive_partial_rescue_upgrades_2_to_1_preserves_edits_and_refuses_regression() {
+        let mut fx = Fixture::new();
+        fx.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+        let lib_root = fx.lib.root().canonicalize().unwrap();
+        let jroot = journal_root(&fx);
+        let sid = "s-partial-progressive";
+        let mut w = JournalWriter::create(
+            &jroot,
+            sid,
+            SessionMeta {
+                library_root: Some(lib_root.clone()),
+                ..SessionMeta::default()
+            },
+            2.0,
+            std::process::id(),
+        )
+        .unwrap();
+        w.begin_segment(CaptureTrack::Mic, 0, None, 16_000, 0)
+            .unwrap();
+        w.append(CaptureTrack::Mic, 0, &vec![0.15; 32_000]).unwrap();
+        // Leave trailing silence in system chunk 0 so the first system
+        // utterance finishes cleanly before the 2.0s gap boundary.
+        let mut sys_chunk0 = vec![0.15; 19_200];
+        sys_chunk0.extend(std::iter::repeat_n(0.0, 12_800));
+        w.begin_segment(CaptureTrack::System, 0, None, 16_000, 0)
+            .unwrap();
+        w.append(CaptureTrack::System, 0, &sys_chunk0).unwrap();
+        w.bookmark(55_000_000, Some("Initial mark".into())).unwrap();
+        w.note(60_000_000, "Initial note").unwrap();
+        w.append(CaptureTrack::Mic, 2_000_000_000, &vec![0.2; 19_200])
+            .unwrap();
+        w.append(CaptureTrack::System, 2_000_000_000, &vec![0.25; 19_200])
+            .unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+
+        let mic_open = journal::chunk_path(&dir, CaptureTrack::Mic, 1);
+        let sys_open = journal::chunk_path(&dir, CaptureTrack::System, 1);
+        let mic_bak = fx._tmp.path().join("mic-open-prog.bak");
+        let sys_bak = fx._tmp.path().join("sys-open-prog.bak");
+        std::fs::rename(&mic_open, &mic_bak).unwrap();
+        std::fs::rename(&sys_open, &sys_bak).unwrap();
+
+        // 1. Save 2-gap partial rescue (2.0s).
+        let p2 = journal::inspect_partial_rescue(&dir, &lib_root).unwrap();
+        assert_eq!(p2.missing_chunks.len(), 2);
+        let in2 = RecordInput {
+            session_id: sid.into(),
+            journal_dir: dir.clone(),
+            cutoff: None,
+            partial_rescue: Some(broscribe_ipc::PartialRescueInput {
+                preview_token: p2.preview_token.clone(),
+                missing_chunks: p2.missing_chunks.clone(),
+            }),
+        };
+        let lease2 = claim(&fx, &in2, false);
+        let id = run(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &lease2,
+            &in2,
+            false,
+            &FakeEncoder::default(),
+            &NoQuery,
+        )
+        .unwrap();
+        lease2.release(&fx.lib).unwrap();
+
+        // User edits title, notes_body, deletes the bookmark, and corrects a system segment.
+        let before = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(before.processing.missing_audio_gaps.len(), 2);
+        assert_eq!(before.bookmarks.len(), 1);
+        let sys_seg = before
+            .segments
+            .iter()
+            .find(|s| s.track == "system" && !s.text.trim().is_empty())
+            .expect("system segment");
+        let orig_sys_text = sys_seg.text.clone();
+        const EDITED_LINE: &str = "Confirmed timeline for phase two.";
+        fx.lib
+            .write(|tx| {
+                let mut index = Index::open(tx.root())?;
+                let mut m = tx.library().load_meeting(&id)?;
+                m.title = Some("Progressive Partial Title".into());
+                m.title_source = Some(schema::TitleSource::User);
+                m.notes_body = Some("Saved partial notes.".into());
+                tx.save_meeting(&m)?;
+                index.upsert_meeting(tx, &m)?;
+                ops::edit_bookmark(tx, &mut index, &id, &before.bookmarks[0], true, None)?;
+                ops::edit_transcript_text(
+                    tx,
+                    &mut index,
+                    &id,
+                    &[ops::SegmentTextEdit {
+                        fingerprint: ops::segment_fingerprint(sys_seg),
+                        text: EDITED_LINE.into(),
+                    }],
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // 2. Restore mic tail (2 gaps -> 1 gap): progressive partial upgrade in place on same ID.
+        std::fs::rename(&mic_bak, &mic_open).unwrap();
+        let p1 = journal::inspect_partial_rescue(&dir, &lib_root).unwrap();
+        assert_eq!(p1.missing_chunks.len(), 1);
+        assert_ne!(p1.preview_token, p2.preview_token);
+        let in1 = RecordInput {
+            session_id: sid.into(),
+            journal_dir: dir.clone(),
+            cutoff: None,
+            partial_rescue: Some(broscribe_ipc::PartialRescueInput {
+                preview_token: p1.preview_token.clone(),
+                missing_chunks: p1.missing_chunks.clone(),
+            }),
+        };
+        let q = Queue::open(fx.lib.root()).unwrap();
+        let j1 = fx
+            .lib
+            .write(|tx| {
+                q.restart_finished(
+                    tx,
+                    broscribe_core::queue::RECORD_FINAL_KIND,
+                    sid,
+                    serde_json::to_value(&in1).unwrap(),
+                )
+            })
+            .unwrap();
+        let lease1 = q.claim(&fx.lib, &j1, &fx.probe).unwrap().unwrap();
+        let id1 = run(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &lease1,
+            &in1,
+            false,
+            &FakeEncoder::default(),
+            &NoQuery,
+        )
+        .unwrap();
+        lease1.release(&fx.lib).unwrap();
+        assert_eq!(id1, id);
+        assert_eq!(fx.lib.list_meeting_ids().unwrap().len(), 1);
+
+        let mid = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(mid.processing.missing_audio_gaps.len(), 1);
+        assert_eq!(
+            mid.processing.partial_rescue_token.as_deref(),
+            Some(p1.preview_token.as_str())
+        );
+        assert!((mid.duration_s - 3.2).abs() < 0.05);
+        assert_eq!(mid.title.as_deref(), Some("Progressive Partial Title"));
+        assert_eq!(mid.notes_body.as_deref(), Some("Saved partial notes."));
+        assert!(
+            mid.bookmarks.is_empty(),
+            "deleted bookmark must stay deleted after partial upgrade"
+        );
+        let carried = mid
+            .segments
+            .iter()
+            .find(|s| s.track == "system" && s.text == EDITED_LINE)
+            .expect("unambiguous system text edit must carry across 2->1 upgrade");
+        assert_eq!(
+            carried.original_text.as_deref(),
+            Some(orig_sys_text.as_str())
+        );
+
+        // 3. Regression (mic goes missing again -> 2 gaps) is refused without mutating meeting.
+        let mdir = fx.lib.meeting_dir(&id).unwrap();
+        let snap_json = std::fs::read(mdir.join(broscribe_core::paths::MEETING_JSON)).unwrap();
+        let snap_md = std::fs::read(mdir.join(broscribe_core::paths::MEETING_MD)).unwrap();
+        let snap_audio = std::fs::read(mdir.join(&mid.recording.as_ref().unwrap().path)).unwrap();
+        std::fs::rename(&mic_open, &mic_bak).unwrap();
+        let p_reg = journal::inspect_partial_rescue(&dir, &lib_root).unwrap();
+        let in_reg = RecordInput {
+            session_id: sid.into(),
+            journal_dir: dir.clone(),
+            cutoff: None,
+            partial_rescue: Some(broscribe_ipc::PartialRescueInput {
+                preview_token: p_reg.preview_token,
+                missing_chunks: p_reg.missing_chunks,
+            }),
+        };
+        let j_reg = fx
+            .lib
+            .write(|tx| {
+                q.restart_finished(
+                    tx,
+                    broscribe_core::queue::RECORD_FINAL_KIND,
+                    sid,
+                    serde_json::to_value(&in_reg).unwrap(),
+                )
+            })
+            .unwrap();
+        let lease_reg = q.claim(&fx.lib, &j_reg, &fx.probe).unwrap().unwrap();
+        let reg_err = run(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &lease_reg,
+            &in_reg,
+            false,
+            &FakeEncoder::default(),
+            &NoQuery,
+        )
+        .unwrap_err();
+        assert_eq!(
+            reg_err.code(),
+            broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION
+        );
+        lease_reg
+            .fail_terminal(&fx.lib, reg_err.to_string())
+            .unwrap();
+        lease_reg.release(&fx.lib).unwrap();
+        assert_eq!(
+            std::fs::read(mdir.join(broscribe_core::paths::MEETING_JSON)).unwrap(),
+            snap_json
+        );
+        assert_eq!(
+            std::fs::read(mdir.join(broscribe_core::paths::MEETING_MD)).unwrap(),
+            snap_md
+        );
+        assert_eq!(
+            std::fs::read(mdir.join(&mid.recording.as_ref().unwrap().path)).unwrap(),
+            snap_audio
+        );
+
+        // 4. Restoring both tails keeps the completed system utterance intact
+        // across full upgrade (including original_text so Restore original still
+        // works afterwards) while preserving all saved edits.
+        std::fs::rename(&mic_bak, &mic_open).unwrap();
+        std::fs::rename(&sys_bak, &sys_open).unwrap();
+        assert_eq!(
+            journal::recover_orphans(&jroot, &lib_root)
+                .unwrap()
+                .recovered
+                .len(),
+            1
+        );
+        let in_full = RecordInput {
+            session_id: sid.into(),
+            journal_dir: dir.clone(),
+            cutoff: None,
+            partial_rescue: None,
+        };
+        let j_full = fx
+            .lib
+            .write(|tx| {
+                q.restart_finished(
+                    tx,
+                    broscribe_core::queue::RECORD_FINAL_KIND,
+                    sid,
+                    serde_json::to_value(&in_full).unwrap(),
+                )
+            })
+            .unwrap();
+        let lease_full = q.claim(&fx.lib, &j_full, &fx.probe).unwrap().unwrap();
+        let full_id = run(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &lease_full,
+            &in_full,
+            false,
+            &FakeEncoder::default(),
+            &NoQuery,
+        )
+        .unwrap();
+        lease_full.release(&fx.lib).unwrap();
+        assert_eq!(full_id, id);
+        let full = fx.lib.load_meeting(&id).unwrap();
+        assert!(full.processing.missing_audio_gaps.is_empty());
+        assert!(full.processing.partial_rescue_token.is_none());
+        assert!(full.bookmarks.is_empty());
+        assert_eq!(full.title.as_deref(), Some("Progressive Partial Title"));
+        assert_eq!(full.notes_body.as_deref(), Some("Saved partial notes."));
+        let full_edited = full
+            .segments
+            .iter()
+            .find(|s| s.track == "system" && s.text == EDITED_LINE)
+            .expect("unambiguous system edit must survive full upgrade too");
+        assert_eq!(
+            full_edited.original_text.as_deref(),
+            Some(orig_sys_text.as_str())
+        );
+        // Restore original still works after full upgrade.
+        let edited_fp = ops::segment_fingerprint(full_edited);
+        fx.lib
+            .write(|tx| {
+                let mut index = Index::open(tx.root())?;
+                ops::restore_transcript_text(tx, &mut index, &id, &[edited_fp], None, None)?;
+                Ok(())
+            })
+            .unwrap();
+        let restored = fx.lib.load_meeting(&id).unwrap();
+        assert!(restored.segments.iter().all(|s| s.original_text.is_none()));
+        assert!(
+            restored
+                .segments
+                .iter()
+                .any(|s| s.track == "system" && s.text == orig_sys_text)
+        );
+    }
+
+    #[test]
+    fn manual_utterance_people_validation_enforces_1_to_1_without_blocking_live_or_auto() {
+        use broscribe_core::PersonId;
+        use broscribe_core::schema::{Assignment, Segment, Speaker, UtterancePerson, Word};
+
+        let p1 = PersonId::parse("p-000001").unwrap();
+        let p2 = PersonId::parse("p-000002").unwrap();
+        let started = schema::now();
+        let mk_seg =
+            |id, track: &str, start, end, text: &str, original_text: Option<&str>| Segment {
+                id,
+                track: track.into(),
+                speaker: Some(SpeakerId::new(1).unwrap()),
+                start,
+                end,
+                text: text.into(),
+                original_text: original_text.map(str::to_owned),
+                words: vec![Word {
+                    text: text.into(),
+                    start,
+                    end,
+                }],
+                speech_overlap: Vec::new(),
+            };
+        let mk_up = |seg: &Segment, person: &PersonId, live: Option<u64>| {
+            let fp = ops::segment_fingerprint(seg);
+            UtterancePerson {
+                track: fp.track,
+                start: fp.start,
+                end: fp.end,
+                text_sha256: fp.text_sha256,
+                person_id: person.clone(),
+                at: started,
+                live_decision: live,
+            }
+        };
+        let mk_meeting = |segs: Vec<Segment>, ups: Vec<UtterancePerson>| {
+            let mut m = Meeting::new(
+                MeetingId::parse("m-000001").unwrap(),
+                Source::Recording,
+                started,
+            );
+            m.segments = segs;
+            m.utterance_people = ups;
+            m
+        };
+
+        // 1. Stable manual attribution without original_text carries without realigning words.
+        let old_seg = mk_seg(0, "system", 0.0, 1.92, "alpha beta", None);
+        let old = mk_meeting(vec![old_seg.clone()], vec![mk_up(&old_seg, &p1, None)]);
+        let mut new_stable = mk_meeting(
+            vec![mk_seg(0, "system", 0.0, 1.94, "alpha beta", None)],
+            vec![],
+        );
+        let orig_words = new_stable.segments[0].words.clone();
+        let plan = plan_manual_transcript_edits(&old, &new_stable).unwrap();
+        assert!(plan.text_edits.is_empty());
+        assert_eq!(plan.utterance_people, vec![(0, 0)]);
+        apply_manual_transcript_edits(&old, &mut new_stable, &plan);
+        assert_eq!(new_stable.segments[0].words, orig_words);
+        assert!(new_stable.segments[0].original_text.is_none());
+        assert_eq!(new_stable.utterance_people.len(), 1);
+        assert_eq!(new_stable.utterance_people[0].person_id, p1);
+        assert_eq!(new_stable.utterance_people[0].end, 1.94);
+
+        // 2. Split or >50ms end drift on manual attribution without original_text is refused.
+        let split_new = mk_meeting(
+            vec![
+                mk_seg(0, "system", 0.0, 0.91, "alpha beta", None),
+                mk_seg(1, "system", 2.15, 3.16, "alpha beta", None),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            plan_manual_transcript_edits(&old, &split_new)
+                .err()
+                .unwrap()
+                .code(),
+            broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS
+        );
+        let drifted_new = mk_meeting(
+            vec![mk_seg(0, "system", 0.0, 3.072, "alpha beta", None)],
+            vec![],
+        );
+        assert_eq!(
+            plan_manual_transcript_edits(&old, &drifted_new)
+                .err()
+                .unwrap()
+                .code(),
+            broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS
+        );
+
+        // 3. Combined manual text edit + manual person attribution carries both 1-to-1.
+        let combo_seg = mk_seg(0, "system", 0.0, 1.92, "edited line", Some("alpha beta"));
+        let combo_old = mk_meeting(vec![combo_seg.clone()], vec![mk_up(&combo_seg, &p1, None)]);
+        let mut combo_new = mk_meeting(
+            vec![mk_seg(0, "system", 0.0, 1.92, "alpha beta", None)],
+            vec![],
+        );
+        let combo_plan = plan_manual_transcript_edits(&combo_old, &combo_new).unwrap();
+        apply_manual_transcript_edits(&combo_old, &mut combo_new, &combo_plan);
+        assert_eq!(combo_new.segments[0].text, "edited line");
+        assert_eq!(
+            combo_new.segments[0].original_text.as_deref(),
+            Some("alpha beta")
+        );
+        assert_eq!(combo_new.utterance_people.len(), 1);
+        assert_eq!(
+            combo_new.utterance_people[0].text_sha256,
+            ops::segment_fingerprint(&combo_new.segments[0]).text_sha256
+        );
+
+        // 4. Two manual attributions collapsing onto one segment collide and are refused.
+        let s_a = mk_seg(0, "system", 0.0, 1.0, "alpha", None);
+        let s_b = mk_seg(1, "system", 0.04, 1.04, "alpha", None);
+        let collide_old = mk_meeting(
+            vec![s_a.clone(), s_b.clone()],
+            vec![mk_up(&s_a, &p1, None), mk_up(&s_b, &p2, None)],
+        );
+        let collide_new = mk_meeting(vec![mk_seg(0, "system", 0.02, 1.02, "alpha", None)], vec![]);
+        assert_eq!(
+            plan_manual_transcript_edits(&collide_old, &collide_new)
+                .err()
+                .unwrap()
+                .code(),
+            broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS
+        );
+
+        // 5. Live-decision entries and automatic speaker assignments never block segmentation changes.
+        let mut auto_old = mk_meeting(vec![old_seg.clone()], vec![mk_up(&old_seg, &p1, Some(1))]);
+        let mut sp = Speaker::new(SpeakerId::new(1).unwrap(), "system");
+        sp.assignment = Assignment::Auto;
+        sp.person_id = Some(p1);
+        auto_old.speakers.push(sp);
+        let auto_plan = plan_manual_transcript_edits(&auto_old, &split_new).unwrap();
+        assert!(auto_plan.text_edits.is_empty());
+        assert!(auto_plan.utterance_people.is_empty());
+    }
+
+    #[test]
+    fn round4_partial_upgrade_plan_guards_fingerprint_collisions_splits_groups_and_generated_content()
+     {
+        use broscribe_core::schema::{
+            Action, ActionStatus, Enrichment, GroupOrigin, Segment, Speaker, SpeakerGroup,
+            StatusSource, TranscriptTranslation, UtterancePerson,
+        };
+        let p1 = broscribe_core::PersonId::parse("p-a1a1a1").unwrap();
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let s3 = SpeakerId::new(3).unwrap();
+        let mk_seg = |id, sp, start, end, text: &str, orig: Option<&str>| Segment {
+            id,
+            track: "system".into(),
+            speaker: sp,
+            start,
+            end,
+            text: text.into(),
+            original_text: orig.map(str::to_owned),
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        };
+        let mk_sp = |id| Speaker::new(id, "system");
+        let base = |segs: Vec<Segment>, sps: Vec<Speaker>| {
+            let mut m = Meeting::new(
+                MeetingId::parse("m-a00001").unwrap(),
+                Source::Recording,
+                schema::now(),
+            );
+            m.segments = segs;
+            m.speakers = sps;
+            m
+        };
+
+        // 1. Resulting fingerprint collision: "four" edited to "for" collides with unedited "for".
+        let edited_seg = mk_seg(0, Some(s1), 0.0, 1.0, "for", Some("four"));
+        let mut old_col = base(vec![edited_seg.clone()], vec![mk_sp(s1)]);
+        let fp = ops::segment_fingerprint(&edited_seg);
+        old_col.utterance_people.push(UtterancePerson {
+            track: fp.track,
+            start: fp.start,
+            end: fp.end,
+            text_sha256: fp.text_sha256,
+            person_id: p1.clone(),
+            at: schema::now(),
+            live_decision: None,
+        });
+        let new_col = base(
+            vec![
+                mk_seg(0, Some(s1), 0.0, 1.0, "four", None),
+                mk_seg(1, Some(s1), 0.0, 1.0, "for", None),
+            ],
+            vec![mk_sp(s1)],
+        );
+        assert_eq!(
+            plan_partial_upgrade(&old_col, &new_col)
+                .err()
+                .unwrap()
+                .code(),
+            broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS
+        );
+
+        // 2. Structural split/merge flag or saved translations refuse conservatively.
+        let mut old_struct = base(
+            vec![mk_seg(0, Some(s1), 0.0, 2.0, "hello", None)],
+            vec![mk_sp(s1)],
+        );
+        let new_same = old_struct.clone();
+        old_struct.processing.transcript_structure_edited = true;
+        assert_eq!(
+            plan_partial_upgrade(&old_struct, &new_same)
+                .err()
+                .unwrap()
+                .code(),
+            broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS
+        );
+        old_struct.processing.transcript_structure_edited = false;
+        old_struct.translations.insert(
+            "pt".into(),
+            TranscriptTranslation {
+                target_lang: "pt".into(),
+                provider: "fake".into(),
+                destination: None,
+                model: None,
+                translated_at: schema::now(),
+                source_fingerprint: "fp".into(),
+                segments: Vec::new(),
+            },
+        );
+        assert_eq!(
+            plan_partial_upgrade(&old_struct, &new_same)
+                .err()
+                .unwrap()
+                .code(),
+            broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS
+        );
+
+        // 3. Confirmed speaker + User group + enrichment with Done action:
+        //    clean 1:1 renumbering carries & marks stale; speaker split refuses.
+        let mut sp1 = mk_sp(s1);
+        sp1.assignment = Assignment::Confirmed;
+        sp1.person_id = Some(p1.clone());
+        let sp2 = mk_sp(s2);
+        let mut old_rich = base(
+            vec![
+                mk_seg(0, Some(s1), 0.0, 2.0, "a", None),
+                mk_seg(1, Some(s2), 2.5, 4.5, "b", None),
+            ],
+            vec![sp1, sp2],
+        );
+        old_rich
+            .speaker_groups
+            .push(SpeakerGroup::new(s1, [s2], GroupOrigin::User));
+        old_rich.enrichment = Some(Enrichment {
+            provider: "fake".into(),
+            model: None,
+            requested_model: None,
+            model_reported: false,
+            created_at: schema::now(),
+            stale: false,
+            revision: "rev1".into(),
+            attribution_revision: String::new(),
+            line_people: Default::default(),
+            summary: "{{S1}} agreed.".into(),
+            topics: Vec::new(),
+            keywords: Vec::new(),
+            tags: Vec::new(),
+            decisions: Vec::new(),
+            actions: vec![Action {
+                id: "act1".into(),
+                text: "Ship fix".into(),
+                owner_speaker: Some(s1),
+                owner_name: None,
+                original_owner: None,
+                due_user_set: false,
+                due: None,
+                at_s: 0.5,
+                status: ActionStatus::Done,
+                status_source: StatusSource::User,
+                status_updated_at: Some(schema::now()),
+                stale: false,
+            }],
+            instructions: None,
+            template_id: None,
+            template_name: None,
+        });
+        // Renumbered 1:1 (s1 -> s2, s2 -> s3): succeeds, remaps refs, marks stale, preserves Done.
+        let new_renum = base(
+            vec![
+                mk_seg(0, Some(s2), 0.0, 2.0, "a", None),
+                mk_seg(1, Some(s3), 2.5, 4.5, "b", None),
+            ],
+            vec![mk_sp(s2), mk_sp(s3)],
+        );
+        let planned = plan_partial_upgrade(&old_rich, &new_renum).unwrap();
+        assert_eq!(planned.speaker_map.get(&s1), Some(&s2));
+        assert_eq!(planned.user_groups.len(), 1);
+        assert_eq!(planned.user_groups[0].kept, s2);
+        assert_eq!(planned.user_groups[0].members, vec![s3]);
+        let enr = planned.enrichment.as_ref().unwrap();
+        assert!(enr.stale);
+        assert_eq!(enr.summary, "{{S2}} agreed.");
+        assert_eq!(enr.actions[0].owner_speaker, Some(s2));
+        assert_eq!(enr.actions[0].status, ActionStatus::Done);
+
+        // Split s1 across s1 + s3: refused before any write.
+        let new_split = base(
+            vec![
+                mk_seg(0, Some(s1), 0.0, 1.0, "a", None),
+                mk_seg(1, Some(s3), 1.0, 2.0, "a2", None),
+                mk_seg(2, Some(s2), 2.5, 4.5, "b", None),
+            ],
+            vec![mk_sp(s1), mk_sp(s2), mk_sp(s3)],
+        );
+        assert_eq!(
+            plan_partial_upgrade(&old_rich, &new_split)
+                .err()
+                .unwrap()
+                .code(),
+            broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS
+        );
+
+        // 4. Per-chunk coverage rejects post-checkpoint tail alteration + appended sample
+        //    and refuses chunks lacking full-content proof.
+        let saved_chunk = schema::SavedPartialChunk {
+            track: TrackRole::Mic,
+            seq: 0,
+            frames: 22_400,
+            sha256: Some("aaa".into()),
+        };
+        assert!(schema::partial_rescue_chunks_preserved(
+            std::slice::from_ref(&saved_chunk),
+            std::slice::from_ref(&saved_chunk),
+        ));
+        assert!(!schema::partial_rescue_chunks_preserved(
+            std::slice::from_ref(&saved_chunk),
+            &[schema::SavedPartialChunk {
+                track: TrackRole::Mic,
+                seq: 0,
+                frames: 22_401,
+                sha256: Some("bbb".into()),
+            }],
+        ));
+        assert!(!schema::partial_rescue_chunks_preserved(
+            &[schema::SavedPartialChunk {
+                track: TrackRole::Mic,
+                seq: 0,
+                frames: 22_400,
+                sha256: None,
+            }],
+            std::slice::from_ref(&saved_chunk),
+        ));
+    }
+
+    #[test]
+    fn round4_clear_verified_stages_cleans_full_file_and_keeps_modified_or_sampled_large_stage() {
+        use std::fs;
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let fx = Fixture::new();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job_id = fx
+            .lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    "s-round4-stages",
+                    serde_json::json!({"session_id": "s-round4-stages"}),
+                )
+            })
+            .unwrap();
+        let lease = queue.claim(&fx.lib, &job_id, &fx.probe).unwrap().unwrap();
+        let dir = lease.job_dir();
+        let clean = dir.join("audio.m4a");
+        let modified_large = dir.join("audio.2.m4a");
+        let sampled_large = dir.join("audio.3.m4a");
+
+        // 1. Proven FullFile stage -> removed & dropped from recording_recovery.
+        lease.reserve_stage(&fx.lib, &clean).unwrap();
+        fs::write(&clean, b"clean-stage").unwrap();
+        let mut f = fs::File::open(&clean).unwrap();
+        lease
+            .created_stage(
+                &fx.lib,
+                &clean,
+                cleanup::FileIdentity::from_file(&f).unwrap(),
+            )
+            .unwrap();
+        let full_clean = broscribe_core::ledger::full_handle_mark(&clean, &mut f).unwrap();
+        lease.finish_stage(&fx.lib, &clean, full_clean).unwrap();
+
+        // 2. Large (>2 MiB) FullFile stage edited in middle -> preserved!
+        let large_bytes = vec![0x41u8; 3 << 20];
+        lease.reserve_stage(&fx.lib, &modified_large).unwrap();
+        fs::write(&modified_large, &large_bytes).unwrap();
+        let mut f = fs::File::open(&modified_large).unwrap();
+        lease
+            .created_stage(
+                &fx.lib,
+                &modified_large,
+                cleanup::FileIdentity::from_file(&f).unwrap(),
+            )
+            .unwrap();
+        let full_large = broscribe_core::ledger::full_handle_mark(&modified_large, &mut f).unwrap();
+        lease
+            .finish_stage(&fx.lib, &modified_large, full_large)
+            .unwrap();
+        drop(f);
+        let mut edit = fs::OpenOptions::new()
+            .write(true)
+            .open(&modified_large)
+            .unwrap();
+        edit.seek(SeekFrom::Start(3 << 19)).unwrap();
+        edit.write_all(b"X").unwrap();
+        drop(edit);
+
+        // 3. Legacy sampled Mark::File (>2 MiB) -> preserved (insufficient proof)!
+        lease.reserve_stage(&fx.lib, &sampled_large).unwrap();
+        fs::write(&sampled_large, &large_bytes).unwrap();
+        let mut f = fs::File::open(&sampled_large).unwrap();
+        lease
+            .created_stage(
+                &fx.lib,
+                &sampled_large,
+                cleanup::FileIdentity::from_file(&f).unwrap(),
+            )
+            .unwrap();
+        let sampled = broscribe_core::ledger::handle_mark(&sampled_large, &mut f).unwrap();
+        assert!(!sampled.is_full_content());
+        lease
+            .finish_stage(&fx.lib, &sampled_large, sampled)
+            .unwrap();
+        drop(f);
+
+        lease
+            .record_recovery(
+                &fx.lib,
+                &[
+                    cleanup::LeftItem {
+                        path: clean.clone(),
+                        reason: cleanup::Left::UnverifiedStaging,
+                    },
+                    cleanup::LeftItem {
+                        path: modified_large.clone(),
+                        reason: cleanup::Left::UnverifiedStaging,
+                    },
+                    cleanup::LeftItem {
+                        path: sampled_large.clone(),
+                        reason: cleanup::Left::UnverifiedStaging,
+                    },
+                ],
+            )
+            .unwrap();
+
+        lease.clear_verified_stages(&fx.lib).unwrap();
+        let after = queue.get(&job_id).unwrap();
+        assert!(!clean.exists(), "proven FullFile stage must be cleaned");
+        assert!(
+            modified_large.is_file(),
+            "middle-edited >2 MiB stage must stay"
+        );
+        assert!(
+            sampled_large.is_file(),
+            "legacy sampled >2 MiB stage must stay"
+        );
+        assert!(
+            !after
+                .recording_recovery
+                .iter()
+                .any(|item| item.path == clean),
+            "cleaned stage must leave recording_recovery"
+        );
+        assert_eq!(after.recording_recovery.len(), 2);
     }
 }

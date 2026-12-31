@@ -572,6 +572,15 @@ mod tests {
             let calls = [
                 Call::DictationStart(Default::default()),
                 Call::DictationStartTemporary(Default::default()),
+                Call::DictationStartGuarded {
+                    params: Default::default(),
+                    temporary: true,
+                },
+                Call::DictationTargetDecision {
+                    dictation_id: id.clone(),
+                    attempt: 1,
+                    allowed: true,
+                },
                 Call::DictationFinish {
                     dictation_id: id.clone(),
                 },

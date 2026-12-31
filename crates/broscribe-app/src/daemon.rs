@@ -517,6 +517,7 @@ impl Origin {
             | Call::RecordTitleRefresh { session_id, .. }
             | Call::RecordDiscard { session_id, .. }
             | Call::RecordRetry { session_id, .. }
+            | Call::RecordResolveJournalPreview { session_id, .. }
             | Call::RecordResolveJournal { session_id, .. }
             | Call::RecordParticipant { session_id, .. }
             | Call::RecordLive { session_id, .. }

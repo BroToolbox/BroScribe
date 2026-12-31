@@ -642,16 +642,23 @@ impl DictationView {
     fn delivery_note(
         &self,
         index: usize,
-        outcome: &DictationDeliveryRecord,
+        entry: &DictationEntry,
         muted: gpui::Hsla,
         cx: &Context<Self>,
     ) -> Option<gpui::Div> {
         let locale = i18n::locale(cx);
-        let key = match outcome {
+        let key = match &entry.outcome {
             DictationDeliveryRecord::Copied { reason } => {
                 copy_key(reason.as_deref().unwrap_or_default())
             }
             DictationDeliveryRecord::SavedOnly { reason } => match reason.as_deref() {
+                Some(broscribe_core::dictation::DICTATION_TARGET_BLOCKED) => {
+                    if entry.target_app.as_deref() == Some(TEST_TARGET) {
+                        Key::DictationNoEditor
+                    } else {
+                        Key::DictationTargetBlocked
+                    }
+                }
                 Some("secure_field") => Key::DictationProtected,
                 Some("delivery_failed") => Key::DictationDeliveryFailed,
                 Some("shortcut_interrupted") => Key::DictationShortcutSaved,
@@ -710,9 +717,7 @@ impl DictationView {
             .map(|(_, o)| *o);
         let time = crate::ui::format::local_time_in(locale, &entry.created_at);
         let app: SharedString = match (entry.target_app.as_deref(), &entry.outcome) {
-            (Some(TEST_TARGET), DictationDeliveryRecord::SavedOnly { reason })
-                if matches!(reason.as_deref(), None | Some("reviewed")) =>
-            {
+            (Some(TEST_TARGET), DictationDeliveryRecord::SavedOnly { .. }) => {
                 i18n::t_in(locale, Key::DictationRecentThisTest).into()
             }
             (Some(INTERNAL_TARGET | "broscribe-app.exe"), _) => crate::menu::TITLE.into(),
@@ -950,7 +955,8 @@ impl DictationView {
                         .whitespace_normal()
                         .text_role(TextRole::Body),
                     )
-                    .children(self.delivery_note(index, &entry.outcome, muted, cx))
+                    .children(self.delivery_note(index, entry, muted, cx))
+                    .children(self.recovery_note(index, entry, cx))
                     .children(original),
             )
             .child(

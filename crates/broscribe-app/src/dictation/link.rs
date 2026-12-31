@@ -39,6 +39,7 @@ pub enum LinkCommand {
     Finish,
     Cancel,
     Translate(Option<String>),
+    TargetDecision { attempt: u64, allowed: bool },
 }
 
 /// One dictation's channels. Dropping `commands` cancels the dictation.
@@ -47,35 +48,36 @@ pub struct LinkSession {
     pub commands: LinkCommands,
 }
 
-/// A pending temporary start cannot read the command queue until the agent
-/// replies. Interrupt that wait too, so the agent sees the connection close.
+/// A temporary start or a grant may already be inside the transport when
+/// the user cancels. Interrupt that call as well as notifying the queue.
 pub struct LinkCommands {
     tx: mpsc::UnboundedSender<LinkCommand>,
-    temporary_start: Option<CancelToken>,
+    cancel: CancelToken,
 }
 
 impl LinkCommands {
-    fn channel(temporary: bool) -> (Self, mpsc::UnboundedReceiver<LinkCommand>) {
+    fn channel() -> (Self, mpsc::UnboundedReceiver<LinkCommand>) {
         let (tx, rx) = mpsc::unbounded();
         (
             Self {
                 tx,
-                temporary_start: temporary.then(CancelToken::new),
+                cancel: CancelToken::new(),
             },
             rx,
         )
     }
 
     pub fn send(&self, command: LinkCommand) {
+        if command == LinkCommand::Cancel {
+            self.cancel.cancel();
+        }
         let _ = self.tx.unbounded_send(command);
     }
 }
 
 impl Drop for LinkCommands {
     fn drop(&mut self) {
-        if let Some(cancel) = &self.temporary_start {
-            cancel.cancel();
-        }
+        self.cancel.cancel();
     }
 }
 
@@ -181,7 +183,9 @@ fn drain_terminal(
 /// raced it (it is normally already buffered).
 const DRAIN_WAIT: Duration = Duration::from_millis(200);
 
-fn drain_pre_start(
+/// Collect pending commands in order, unless cancellation or abandonment
+/// has already won. Recheck at the handoff even for buffered decisions.
+fn buffer_until_cancel(
     commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
     pending: &mut VecDeque<LinkCommand>,
 ) -> bool {
@@ -195,22 +199,49 @@ fn drain_pre_start(
     }
 }
 
+/// The worker is waiting for the UI, so wake this connection thread on a
+/// command instead of sleeping in a socket read. Bound the wait in case
+/// the agent preempts the session before the UI can answer.
+fn wait_for_command(
+    commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
+    pending: &mut VecDeque<LinkCommand>,
+) {
+    use futures::StreamExt as _;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct WakeLink(std::thread::Thread);
+    impl Wake for WakeLink {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(std::sync::Arc::new(WakeLink(std::thread::current())));
+    match commands.poll_next_unpin(&mut Context::from_waker(&waker)) {
+        Poll::Ready(Some(command)) => pending.push_back(command),
+        Poll::Ready(None) => pending.push_back(LinkCommand::Cancel),
+        Poll::Pending => std::thread::park_timeout(Duration::from_millis(100)),
+    }
+}
+
 fn run(
     endpoint: &Endpoint,
     params: DictationStart,
-    temporary_start: Option<&CancelToken>,
+    temporary: bool,
+    cancel: &CancelToken,
     events: &mpsc::UnboundedSender<LinkEvent>,
     commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
 ) -> Result<(), IpcError> {
     let mut pending = VecDeque::new();
-    if drain_pre_start(commands, &mut pending) {
+    if buffer_until_cancel(commands, &mut pending) {
         return Ok(());
     }
     let mut client = connect(endpoint)?;
     drive_with_pending(
         &mut client,
         params,
-        temporary_start,
+        temporary,
+        cancel,
         events,
         commands,
         pending,
@@ -224,30 +255,37 @@ fn drive(
     events: &mpsc::UnboundedSender<LinkEvent>,
     commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
 ) -> Result<(), IpcError> {
-    drive_with_pending(connection, params, None, events, commands, VecDeque::new())
+    drive_with_pending(
+        connection,
+        params,
+        false,
+        &CancelToken::new(),
+        events,
+        commands,
+        VecDeque::new(),
+    )
 }
 
 fn drive_with_pending(
     connection: &mut impl Connection,
     params: DictationStart,
-    temporary_start: Option<&CancelToken>,
+    temporary: bool,
+    cancel: &CancelToken,
     events: &mpsc::UnboundedSender<LinkEvent>,
     commands: &mut mpsc::UnboundedReceiver<LinkCommand>,
     mut pending: VecDeque<LinkCommand>,
 ) -> Result<(), IpcError> {
-    if drain_pre_start(commands, &mut pending) {
+    if buffer_until_cancel(commands, &mut pending) {
         return Ok(());
     }
-    // Old agents must refuse temporary capture before opening the microphone.
-    let temporary = temporary_start.is_some();
-    let start = if temporary {
-        Call::DictationStartTemporary(params)
-    } else {
-        Call::DictationStart(params)
-    };
-    let started: DictationStarted = connection.call(start, temporary_start).and_then(|value| {
-        serde_json::from_value(value).map_err(|e| IpcError::new(IpcError::PROTOCOL, e.to_string()))
-    })?;
+    // An older agent could ignore an added parameter. Never downgrade.
+    let start = Call::DictationStartGuarded { params, temporary };
+    let started: DictationStarted = connection
+        .call(start, temporary.then_some(cancel))
+        .and_then(|value| {
+            serde_json::from_value(value)
+                .map_err(|e| IpcError::new(IpcError::PROTOCOL, e.to_string()))
+        })?;
     let id = started.dictation_id;
     let _ = events.unbounded_send(LinkEvent::Started(id.clone()));
     // A regular dictation may still have reached Recent before Cancel.
@@ -264,6 +302,18 @@ fn drive_with_pending(
                     Err(_) => break,
                 }
             };
+            // A positive answer may have waited in either queue while the
+            // user pressed Escape or dropped the session. Do not forward
+            // that answer ahead of an already known cancellation.
+            let command = if matches!(command, LinkCommand::TargetDecision { allowed: true, .. })
+                && (events.is_closed()
+                    || pending.contains(&LinkCommand::Cancel)
+                    || buffer_until_cancel(commands, &mut pending))
+            {
+                LinkCommand::Cancel
+            } else {
+                command
+            };
             let call = match &command {
                 LinkCommand::Finish => Call::DictationFinish {
                     dictation_id: id.clone(),
@@ -271,12 +321,28 @@ fn drive_with_pending(
                 LinkCommand::Cancel => Call::DictationCancel {
                     dictation_id: id.clone(),
                 },
+                LinkCommand::TargetDecision { attempt, allowed } => Call::DictationTargetDecision {
+                    dictation_id: id.clone(),
+                    attempt: *attempt,
+                    allowed: *allowed,
+                },
                 LinkCommand::Translate(translate_to) => Call::DictationSetTranslate {
                     dictation_id: id.clone(),
                     translate_to: translate_to.clone(),
                 },
             };
-            match (command, connection.call(call, None)) {
+            let grant = matches!(command, LinkCommand::TargetDecision { allowed: true, .. });
+            match (command, connection.call(call, grant.then_some(cancel))) {
+                // A transport failure may leave a partial line. Drop the
+                // private connection without appending another command.
+                (LinkCommand::TargetDecision { .. }, Err(error))
+                    if error.code == AGENT_UNREACHABLE =>
+                {
+                    return Err(error);
+                }
+                // A late answer may race recovery or meeting preemption.
+                // Drain the owner's terminal event in either case.
+                (LinkCommand::TargetDecision { .. }, _) => {}
                 (LinkCommand::Translate(target), Ok(_)) => {
                     let _ = events.unbounded_send(LinkEvent::TranslateAccepted(target));
                 }
@@ -306,9 +372,13 @@ fn drive_with_pending(
         match connection.next(Instant::now() + Duration::from_millis(100))? {
             Next::Event(event) => {
                 let last = is_terminal(&event);
+                let check = matches!(event, DictationEvent::CheckTarget { .. });
                 let _ = events.unbounded_send(LinkEvent::Dictation(event));
                 if last {
                     return Ok(());
+                }
+                if check && !cancelled {
+                    wait_for_command(commands, &mut pending);
                 }
             }
             Next::Idle => {}
@@ -319,14 +389,15 @@ fn drive_with_pending(
 impl DictationLink for SocketLink {
     fn start(&self, params: DictationStart, temporary: bool) -> LinkSession {
         let (events, events_rx) = mpsc::unbounded();
-        let (commands_tx, mut commands) = LinkCommands::channel(temporary);
-        let temporary_start = commands_tx.temporary_start.clone();
+        let (commands_tx, mut commands) = LinkCommands::channel();
+        let cancel = commands_tx.cancel.clone();
         let endpoint = self.endpoint.clone();
         std::thread::spawn(move || {
             let result = run(
                 &endpoint,
                 params,
-                temporary_start.as_ref(),
+                temporary,
+                &cancel,
                 &events,
                 &mut commands,
             );
@@ -385,7 +456,7 @@ impl DictationLink for FakeLink {
             .store(temporary, std::sync::atomic::Ordering::Relaxed);
         self.starts.lock().unwrap().push(params);
         let (events, events_rx) = mpsc::unbounded();
-        let (commands, commands_rx) = LinkCommands::channel(temporary);
+        let (commands, commands_rx) = LinkCommands::channel();
         self.sessions.lock().unwrap().push((events, commands_rx));
         LinkSession {
             events: events_rx,
@@ -411,16 +482,26 @@ mod tests {
         replies: VecDeque<Result<Value, IpcError>>,
         events: VecDeque<DictationEvent>,
         calls: Vec<&'static str>,
-        /// Optional hook run right after `dictation.start` replies.
+        /// Optional hook run right after `dictation.start_guarded` replies.
         on_start: Option<Box<dyn FnOnce()>>,
     }
 
     impl Connection for Script {
-        fn call(&mut self, call: Call, _: Option<&CancelToken>) -> Result<Value, IpcError> {
+        fn call(&mut self, call: Call, cancel: Option<&CancelToken>) -> Result<Value, IpcError> {
+            assert_eq!(
+                cancel.is_some(),
+                matches!(
+                    call,
+                    Call::DictationStartGuarded {
+                        temporary: true,
+                        ..
+                    } | Call::DictationTargetDecision { allowed: true, .. }
+                )
+            );
             let method = call.method();
             self.calls.push(method);
             let reply = self.replies.pop_front().expect("a scripted reply");
-            if method == "dictation.start"
+            if method == "dictation.start_guarded"
                 && reply.is_ok()
                 && let Some(on_start) = self.on_start.take()
             {
@@ -453,18 +534,22 @@ mod tests {
             ..Script::default()
         };
         let (events, _received) = mpsc::unbounded();
-        let (_commands, mut queue) = mpsc::unbounded();
+        let (commands, mut queue) = LinkCommands::channel();
+        let cancel = commands.cancel.clone();
         let error = drive_with_pending(
             &mut script,
             DictationStart::default(),
-            Some(&CancelToken::new()),
+            true,
+            &cancel,
             &events,
             &mut queue,
             VecDeque::new(),
         )
         .unwrap_err();
         assert_eq!(error.code, IpcError::INVALID_REQUEST);
-        assert_eq!(script.calls, ["dictation.start_temporary"]);
+        assert_eq!(script.calls, ["dictation.start_guarded"]);
+        drop(commands);
+        assert!(cancel.is_cancelled());
     }
 
     #[test]
@@ -485,7 +570,10 @@ mod tests {
         commands.unbounded_send(LinkCommand::Finish).unwrap();
         drive(&mut script, DictationStart::default(), &events, &mut queue)
             .expect("the buffered end settles the dictation");
-        assert_eq!(script.calls, ["dictation.start", "dictation.finish"]);
+        assert_eq!(
+            script.calls,
+            ["dictation.start_guarded", "dictation.finish"]
+        );
         let received = drain(&mut received);
         assert!(matches!(received[0], LinkEvent::Started(_)));
         assert!(matches!(
@@ -531,6 +619,47 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_or_abandoning_a_buffered_grant_forwards_only_cancel_and_the_terminal_event() {
+        for cancel in [true, false] {
+            let id = DictationId::generate();
+            let (events, mut received) = mpsc::unbounded();
+            let (commands, mut queue) = mpsc::unbounded();
+            let mut script = Script {
+                replies: VecDeque::from([started(&id), Ok(serde_json::json!({}))]),
+                events: VecDeque::from([DictationEvent::Cancelled { dictation_id: id }]),
+                on_start: Some(Box::new(move || {
+                    if cancel {
+                        commands.unbounded_send(LinkCommand::Cancel).unwrap();
+                    }
+                })),
+                ..Script::default()
+            };
+            let pending = VecDeque::from([LinkCommand::TargetDecision {
+                attempt: 2,
+                allowed: true,
+            }]);
+            drive_with_pending(
+                &mut script,
+                DictationStart::default(),
+                false,
+                &CancelToken::new(),
+                &events,
+                &mut queue,
+                pending,
+            )
+            .unwrap();
+            assert_eq!(
+                script.calls,
+                ["dictation.start_guarded", "dictation.cancel"]
+            );
+            assert!(matches!(
+                drain(&mut received).last(),
+                Some(LinkEvent::Dictation(DictationEvent::Cancelled { .. }))
+            ));
+        }
+    }
+
+    #[test]
     fn translation_answers_reach_the_app_and_letting_go_cancels() {
         let id = DictationId::generate();
         let (events, mut received) = mpsc::unbounded();
@@ -560,7 +689,7 @@ mod tests {
         assert_eq!(
             script.calls,
             [
-                "dictation.start",
+                "dictation.start_guarded",
                 "dictation.translate",
                 "dictation.translate",
                 "dictation.cancel"

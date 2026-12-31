@@ -223,7 +223,8 @@ fn push_entry_tag(buf: &mut Vec<u8>, entry: &fs::DirEntry) {
 /// Reads no ledger, meeting or audio file contents. Returns `None` when a
 /// directory cannot be read so transient errors are not cached as empty.
 fn inventory_stamp(lib: &Library) -> Result<Option<String>> {
-    let mut buf = Vec::new();
+    // Recheck cached empty inventories from before capture identity was required.
+    let mut buf = b"capture-identity-v1\0".to_vec();
     let store = Store::library(lib.root());
 
     match fs::read_dir(&store.dir) {

@@ -82,7 +82,24 @@ pub fn complete_or_note<T>(
     check: impl Fn(&Value) -> Verdict<T>,
 ) -> Result<ChainOutput<T>> {
     complete_chain(
-        providers, prompt, schema, timeout, None, scope, failed, check,
+        providers, prompt, schema, timeout, None, 2, scope, failed, check,
+    )
+}
+
+/// Like [`complete_or_note`], capped at a single attempt per provider (used for
+/// bounded single local retries after truncation so transient follow-up errors
+/// never trigger extra uploads).
+pub fn complete_once_or_note<T>(
+    providers: &[&dyn LlmProvider],
+    prompt: &str,
+    schema: &Value,
+    timeout: Duration,
+    scope: &RequestScope<'_>,
+    failed: &mut Vec<Attempt>,
+    check: impl Fn(&Value) -> Verdict<T>,
+) -> Result<ChainOutput<T>> {
+    complete_chain(
+        providers, prompt, schema, timeout, None, 1, scope, failed, check,
     )
 }
 
@@ -102,6 +119,7 @@ pub fn complete_with_fallback_until<T>(
         schema,
         timeout,
         Some(deadline),
+        2,
         scope,
         &mut Vec::new(),
         check,
@@ -115,6 +133,7 @@ fn complete_chain<T>(
     schema: &Value,
     timeout: Duration,
     deadline: Option<Instant>,
+    max_tries: usize,
     scope: &RequestScope<'_>,
     failed: &mut Vec<Attempt>,
     check: impl Fn(&Value) -> Verdict<T>,
@@ -124,10 +143,11 @@ fn complete_chain<T>(
             "no LLM provider is enabled for this profile".into(),
         ));
     }
+    let transcript = matches!(scope, RequestScope::Transcript { .. });
     let mut attempts = Vec::new();
     for provider in providers {
         let mut flawed = None;
-        for _ in 0..2 {
+        for _ in 0..max_tries {
             scope.check_cancelled()?;
             let budget = remaining_budget(timeout, deadline)?;
             let reply = provider.complete_scoped(prompt, schema, budget, scope);
@@ -138,6 +158,8 @@ fn complete_chain<T>(
                     if matches!(
                         e.code(),
                         "interrupted"
+                            | broscribe_core::dictation::DICTATION_TARGET_BLOCKED
+                            | super::json::DICTATION_REPLY_BLOCKED
                             | "lease_lost"
                             | "consent_required"
                             | broscribe_core::confirmation::CHANGED_CODE
@@ -148,7 +170,10 @@ fn complete_chain<T>(
                     return Err(e);
                 }
                 Err(e) => {
-                    let permanent = is_permanent_provider_error(&e);
+                    if transcript {
+                        flawed = None;
+                    }
+                    let permanent = is_permanent_provider_error(&e, scope);
                     (e.to_string(), permanent)
                 }
                 Ok(reply) => match check(&reply.value) {
@@ -172,7 +197,12 @@ fn complete_chain<T>(
                         flawed = Some((value, issues, reply.reported_model, word_list));
                         (outcome, false)
                     }
-                    Verdict::Reject(why) => (format!("rejected: {why}"), false),
+                    Verdict::Reject(why) => {
+                        if transcript {
+                            flawed = None;
+                        }
+                        (format!("rejected: {why}"), false)
+                    }
                 },
             };
             attempts.push(Attempt {
@@ -221,8 +251,11 @@ fn remaining_budget(timeout: Duration, deadline: Option<Instant>) -> Result<Dura
 /// same provider (permanent 4xx client/auth errors, oversize replies, invalid
 /// requests), so the chain falls back to the next provider without re-uploading
 /// the prompt. Transient errors (timeouts, connection errors, 408, 429, 5xx,
-/// malformed/schema replies) are retried once.
-fn is_permanent_provider_error(e: &Error) -> bool {
+/// malformed/schema replies) are retried once. Truncated replies are permanent
+/// only in [`RequestScope::Transcript`] where adaptive map/reduce manages
+/// local retries and bounded shrinking; translation preserves its two-try
+/// contract per request (design §8.4a) and dictation stays untouched.
+fn is_permanent_provider_error(e: &Error, scope: &RequestScope<'_>) -> bool {
     match e {
         Error::InvalidInput(_)
         | Error::NotFound(_)
@@ -231,7 +264,13 @@ fn is_permanent_provider_error(e: &Error) -> bool {
         | Error::NotConfigured(_) => true,
         Error::Service { code, .. } => matches!(*code, "invalid_request" | "invalid_input"),
         Error::Inference(msg) => {
-            if is_oversize_reply_error(msg) {
+            let transcript = matches!(scope, RequestScope::Transcript { .. });
+            if is_oversize_reply_error(msg)
+                || super::budget::is_context_limit_message(msg)
+                || (transcript && super::budget::is_truncated_reply_message(msg))
+                || (transcript && msg.contains(super::process::PROMPT_NOT_READ))
+                || msg.contains(super::budget::ABNORMAL_FINISH_MARKER)
+            {
                 return true;
             }
             if let Some(status) = parse_http_status(msg) {
@@ -243,10 +282,10 @@ fn is_permanent_provider_error(e: &Error) -> bool {
     }
 }
 
-fn is_oversize_reply_error(msg: &str) -> bool {
+pub fn is_oversize_reply_error(msg: &str) -> bool {
     msg.contains(super::http::REPLY_TOO_LARGE)
-        || (msg.contains(super::agent_cli::REPLY_FILE_TOO_LARGE) && msg.ends_with(" MiB"))
-        || (msg.contains(super::process::STDOUT_TOO_LARGE) && msg.ends_with(" MiB"))
+        || (msg.contains(super::agent_cli::REPLY_FILE_TOO_LARGE) && msg.contains(" MiB"))
+        || (msg.contains(super::process::STDOUT_TOO_LARGE) && msg.contains(" MiB"))
 }
 
 fn parse_http_status(msg: &str) -> Option<u16> {
@@ -376,6 +415,32 @@ mod tests {
         assert_eq!(a.calls(), 2);
         assert_eq!((out.value, out.provider.as_str()), (11, "b"));
         assert_eq!(out.attempts.len(), 3);
+    }
+
+    #[test]
+    fn dictation_refusal_stops_before_retry_or_fallback() {
+        use super::super::json::{DictationReply, parse_dictation_envelope};
+        let provider = FakeLlm::new("primary");
+        let fallback = FakeLlm::new("fallback");
+        let refusal =
+            parse_dictation_envelope(r#"{"refusal":"declined"}"#, DictationReply::Candidate)
+                .unwrap_err();
+        provider.push_error(refusal);
+        fallback.push_reply(json!({"n": 10}));
+        let error = complete_with_fallback(
+            &[&provider, &fallback],
+            "synthetic",
+            &schema(),
+            Duration::from_secs(1),
+            &RequestScope::Dictation {
+                cancelled: None,
+                source: crate::outbound::DictationSource::Live(&|| true),
+            },
+            check,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "dictation_reply_blocked");
+        assert_eq!((provider.calls(), fallback.calls()), (1, 0));
     }
 
     #[test]
@@ -567,6 +632,7 @@ mod tests {
             Error::Inference("codex failed (exit status: 1; 0 bytes on stderr)".into()),
             Error::Schema("openai-http: the reply is not JSON".into()),
             Error::Schema("codex: the reply is not JSON".into()),
+            crate::llm::budget::truncated_reply_error("openai-http"),
         ];
         for err in transient_errors {
             let label = err.to_string();

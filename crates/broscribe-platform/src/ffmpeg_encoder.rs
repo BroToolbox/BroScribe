@@ -218,6 +218,11 @@ impl AudioEncoder for FfmpegEncoder {
         let muxed = work.path().join("audio.m4a");
         self.mux(ffmpeg, &parts, &titles, &muxed)?;
         enable_all_tracks(&muxed)?;
+        // Drop per-track scratch files before publishing the muxed output so a
+        // crash during publication leaves no redundant track-N.m4a copies.
+        for part in &parts {
+            let _ = std::fs::remove_file(part);
+        }
         // Publish only the complete file; never replace a concurrent output.
         let mut file = File::open(&muxed).map_err(|e| Error::io_at(&muxed, e))?;
         let published = tempfile::TempPath::try_from_path(&muxed)

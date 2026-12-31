@@ -309,7 +309,7 @@ pub(super) fn probe_with_approval(
         timeout: PROBE_TIMEOUT,
     };
     let out = match approval {
-        Some(approval) => super::process::run_authorized(&spec, execution, approval),
+        Some(approval) => super::process::run_authorized(&spec, execution, approval, |_| Ok(())),
         None => run(&spec, execution),
     }
     .map_err(|e| e.to_string())?;

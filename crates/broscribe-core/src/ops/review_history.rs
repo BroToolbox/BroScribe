@@ -537,6 +537,8 @@ struct MeetingChange {
     separated: Option<Change<Vec<[SpeakerId; 2]>>>,
     participants: Option<Change<Vec<Participant>>>,
     segments: BTreeMap<u32, Change<Option<Segment>>>,
+    // Only the first structural edit of a partial recording can lift the recovery guard.
+    original_structure: Option<String>,
     // (visible neighbour, cleared segment) before Restore split a named line.
     restore_attachments: BTreeSet<(u32, u32)>,
     lines: Option<Change<Vec<UtterancePerson>>>,
@@ -548,6 +550,15 @@ struct MeetingChange {
     renewal_speech: BTreeMap<SpeakerId, schema::RemovedSpeech>,
     live: Option<Change<Vec<LiveAttribution>>>,
     generated: Option<Change<LineMaps>>,
+}
+
+fn transcript_structure(meeting: &Meeting) -> Result<String> {
+    let turns: Vec<_> = meeting
+        .segments
+        .iter()
+        .map(|s| (s.id, &s.track, s.start, s.end, s.speaker))
+        .collect();
+    super::identity_review::review_revision(&turns)
 }
 
 impl MeetingChange {
@@ -673,6 +684,7 @@ impl MeetingChange {
             separated: Change::between(before.separated, after.separated),
             participants: Change::between(before.participants, after.participants),
             segments,
+            original_structure: None,
             restore_attachments: BTreeSet::new(),
             lines: Change::between(before.lines, after.lines),
             unchanged_lines: Vec::new(),
@@ -932,6 +944,11 @@ impl MeetingChange {
             })
         {
             return Err(changed());
+        }
+        if let Some(original) = &self.original_structure {
+            // Another window may have split a different line since this edit.
+            meeting.processing.transcript_structure_edited =
+                redo || transcript_structure(meeting)? != *original;
         }
         let allow_reidentify = speech_before.is_some() || !self.segments.is_empty();
         // A split or merge can move speech without changing the corrections.
@@ -2112,6 +2129,11 @@ impl ReviewCapture {
             if let Some(mut change) =
                 MeetingChange::between(MeetingState::of(before), MeetingState::of(&after))
             {
+                if !before.processing.transcript_structure_edited
+                    && after.processing.transcript_structure_edited
+                {
+                    change.original_structure = Some(transcript_structure(before)?);
+                }
                 // Restore can give a previously cleared sentence its own unnamed
                 // line. Only allow Undo to remove that line with its original support.
                 if before.import_kind.is_meeting() && !change.segments.is_empty() {

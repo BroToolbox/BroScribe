@@ -1,6 +1,6 @@
 //! whisper.cpp (through `whisper-rs`) implementation of [`Asr`] (plan §5,
-//! §12.12): language per call, hotwords as Whisper's initial prompt (at most
-//! [`MAX_PROMPT_TOKENS`] tokens counted with the model's own tokenizer) and
+//! §12.12): language per call, hotwords as Whisper's initial prompt (up to
+//! 223 tokens in a 448-token context, counted by the model's tokenizer) and
 //! token-level timestamps converted to [`AsrToken`]s.
 
 use std::path::Path;
@@ -12,11 +12,11 @@ use whisper_rs::{
     WhisperState, WhisperTokenId,
 };
 
-use crate::adapters::{Asr, AsrLanguage, AsrOutput, AsrToken};
+use crate::adapters::{Asr, AsrLanguage, AsrOutput, AsrToken, HotwordCounts};
 
 /// Registry `runtime` of whisper.cpp models.
 pub const RUNTIME: &str = "whisper";
-/// Whisper conditions on at most half its 448-token text context.
+/// Application cap. A 448-token text context leaves room for 223 prompt tokens.
 pub const MAX_PROMPT_TOKENS: usize = 224;
 /// whisper.cpp's command-line default.
 pub const DEFAULT_BEAM_SIZE: i64 = 5;
@@ -30,11 +30,7 @@ const SAMPLES_PER_CENTISECOND: i64 = 160;
 pub struct WhisperAsr {
     ctx: WhisperContext,
     state: Mutex<WhisperState>,
-    /// The tokenized hotword prompt; empty for none.
-    prompt: Vec<WhisperTokenId>,
-    /// Last hotwords slice passed to [`Asr::set_hotwords`], to skip redundant
-    /// retokenization when callers pass the same list repeatedly.
-    last_hotwords: Vec<String>,
+    prompt: HotwordPrompt,
     threads: i32,
     beam_size: i32,
 }
@@ -58,28 +54,20 @@ impl WhisperAsr {
         Ok(Self {
             ctx,
             state: Mutex::new(state),
-            prompt: Vec::new(),
-            last_hotwords: Vec::new(),
+            prompt: HotwordPrompt::default(),
             threads: threads.max(1),
             beam_size: beam_size.max(1),
         })
     }
+}
 
-    /// Number of Whisper tokens in `text`.
-    fn count_tokens(&self, text: &str) -> Result<usize> {
-        // Every byte-level BPE token covers at least one byte, so `len + 1`
-        // slots always suffice (whisper.cpp fails when there are too few).
-        self.ctx
-            .tokenize(text, text.len() + 1)
-            .map(|t| t.len())
-            .map_err(|e| failed("could not tokenize the hotword prompt", e))
-    }
-
-    fn prompt_limit(&self) -> usize {
-        usize::try_from(self.ctx.n_text_ctx() / 2)
-            .unwrap_or(0)
-            .min(MAX_PROMPT_TOKENS)
-    }
+fn prompt_limit(text_ctx: i32) -> usize {
+    // whisper.cpp puts whisper_token_prev in the history half of the context
+    // and drops the oldest prompt tokens if the rest does not fit.
+    usize::try_from(text_ctx / 2)
+        .unwrap_or(0)
+        .saturating_sub(1)
+        .min(MAX_PROMPT_TOKENS)
 }
 
 impl Asr for WhisperAsr {
@@ -97,8 +85,10 @@ impl Asr for WhisperAsr {
         samples_16k: &[f32],
         language: Option<&str>,
     ) -> Result<(AsrOutput, AsrLanguage)> {
-        if samples_16k.is_empty() {
-            return Ok((AsrOutput::default(), AsrLanguage::Unreported));
+        // whisper.cpp reflects samples 1 through 200 (half its 400-point
+        // FFT) before checking the number of mel frames.
+        if samples_16k.len() <= 200 {
+            return Ok((AsrOutput::default(), AsrLanguage::Skipped));
         }
         let language = language
             .and_then(language_or_detect)
@@ -124,8 +114,8 @@ impl Asr for WhisperAsr {
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
-        if !self.prompt.is_empty() {
-            params.set_tokens(&self.prompt);
+        if !self.prompt.tokens.is_empty() {
+            params.set_tokens(&self.prompt.tokens);
         }
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -153,6 +143,10 @@ impl Asr for WhisperAsr {
         // A forced language also sets the state's language ID. Read the
         // prediction only for auto mode, while we still own this decode.
         let language = match (self.ctx.is_multilingual(), language) {
+            // With zero offset and duration, whisper.cpp returns before
+            // decoding below 10 mel frames and exits the seek loop at 10.
+            // Automatic language detection can already have run by then.
+            _ if state.n_len() <= 10 => AsrLanguage::Skipped,
             // English-only models never insert a language token, even
             // when the requested code passes the vocabulary size check.
             (false, _) => AsrLanguage::Unreported,
@@ -178,27 +172,63 @@ impl Asr for WhisperAsr {
         true
     }
 
+    fn hotword_counts(&self) -> Option<HotwordCounts> {
+        Some(self.prompt.counts())
+    }
+
     fn set_hotwords(&mut self, terms: &[String]) -> Result<()> {
-        if terms == self.last_hotwords.as_slice() {
+        let limit = prompt_limit(self.ctx.n_text_ctx());
+        self.prompt.replace(terms, limit, |text| {
+            // Every byte-level BPE token covers at least one byte.
+            self.ctx
+                .tokenize(text, text.len() + 1)
+                .map_err(|e| failed("could not tokenize the hotword prompt", e))
+        })
+    }
+}
+
+/// Keep the counts tied to the exact prompt passed to FullParams. Commit
+/// both halves together, even across a tokenizer failure or a reset.
+#[derive(Default)]
+struct HotwordPrompt {
+    terms: Vec<String>,
+    applied_terms: usize,
+    tokens: Vec<WhisperTokenId>,
+}
+
+impl HotwordPrompt {
+    fn counts(&self) -> HotwordCounts {
+        HotwordCounts {
+            received_terms: self.terms.len(),
+            applied_terms: self.applied_terms,
+            prompt_tokens: self.tokens.len(),
+        }
+    }
+
+    fn replace(
+        &mut self,
+        terms: &[String],
+        limit: usize,
+        tokenize: impl Fn(&str) -> Result<Vec<WhisperTokenId>>,
+    ) -> Result<()> {
+        if terms == self.terms {
             return Ok(());
         }
-        let limit = self.prompt_limit();
-        let prompt = fit_prompt(terms, limit, |text| self.count_tokens(text))?;
-        self.prompt = if prompt.is_empty() {
+        let (text, applied) = fit_prompt(terms, limit, |text| Ok(tokenize(text)?.len()))?;
+        let tokens = if text.is_empty() {
             Vec::new()
         } else {
-            self.ctx
-                .tokenize(&prompt, prompt.len() + 1)
-                .map_err(|e| failed("could not tokenize the hotword prompt", e))?
+            tokenize(&text)?
         };
-        if self.prompt.len() > limit {
+        if tokens.len() > limit {
             return Err(Error::Internal(format!(
                 "hotword prompt has {} tokens, more than {limit}",
-                self.prompt.len()
+                tokens.len()
             )));
         }
-        self.last_hotwords.clear();
-        self.last_hotwords.extend_from_slice(terms);
+        self.applied_terms = if tokens.is_empty() { 0 } else { applied };
+        self.tokens = tokens;
+        self.terms = terms.to_vec();
         Ok(())
     }
 }
@@ -273,7 +303,7 @@ pub(crate) fn fit_prompt(
     terms: &[String],
     max_tokens: usize,
     mut count: impl FnMut(&str) -> Result<usize>,
-) -> Result<String> {
+) -> Result<(String, usize)> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut clean: Vec<&str> = Vec::with_capacity(terms.len());
     for term in terms {
@@ -286,7 +316,7 @@ pub(crate) fn fit_prompt(
         }
     }
     if clean.is_empty() {
-        return Ok(String::new());
+        return Ok((String::new(), 0));
     }
     // Binary search for the longest contiguous prefix that fits `max_tokens`
     // in O(log N) tokenizer calls instead of O(N), then scan remaining shorter
@@ -304,9 +334,10 @@ pub(crate) fn fit_prompt(
             hi = mid - 1;
         }
     }
+    let mut applied = lo;
     let mut prompt = clean[..lo].join(PROMPT_SEPARATOR);
     if lo >= clean.len() || best_tokens >= max_tokens {
-        return Ok(prompt);
+        return Ok((prompt, applied));
     }
     // `clean[lo]` itself did not fit right after `clean[..lo]`; try later,
     // potentially shorter terms in order while headroom remains.
@@ -317,14 +348,16 @@ pub(crate) fn fit_prompt(
         }
         prompt.push_str(term);
         let tokens = count(&prompt)?;
-        if tokens == max_tokens {
-            break;
-        }
         if tokens > max_tokens {
             prompt.truncate(len);
+        } else {
+            applied += 1;
+            if tokens == max_tokens {
+                break;
+            }
         }
     }
-    Ok(prompt)
+    Ok((prompt, applied))
 }
 
 /// Whisper token times are centiseconds from the start of the input.
@@ -388,6 +421,8 @@ impl TokenAssembler {
         let end = self.pending_t1.clamp(start, self.duration_cs.max(start));
         self.last_start_cs = start;
         self.tokens.push(AsrToken {
+            inferred_start: start != self.pending_t0,
+            inferred_end: end != self.pending_t1,
             text,
             start_s: centis_to_s(start),
             duration_s: (end > start).then(|| centis_to_s(end - start)),
@@ -414,29 +449,73 @@ mod tests {
     }
 
     #[test]
+    fn prompt_control_clears_terms_and_decoder_tokens_after_biasing() {
+        let mut prompt = HotwordPrompt::default();
+        for (terms, expected) in [
+            (vec![], (0, 0, 0)),
+            (words(&["ship", "today"]), (2, 1, 4)),
+            (vec![], (0, 0, 0)),
+            (words(&["oversized"]), (1, 0, 0)),
+            (words(&["a, b", "A, B"]), (2, 1, 4)),
+        ] {
+            prompt
+                .replace(&terms, 4, |text| Ok(vec![1; text.len()]))
+                .unwrap();
+            let counts = prompt.counts();
+            assert_eq!(
+                (
+                    counts.received_terms,
+                    counts.applied_terms,
+                    counts.prompt_tokens
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_reserves_the_history_marker_before_applying_the_cap() {
+        assert_eq!(prompt_limit(0), 0);
+        assert_eq!(prompt_limit(127), 62);
+        assert_eq!(prompt_limit(448), 223);
+        assert_eq!(prompt_limit(450), 224);
+        assert_eq!(prompt_limit(1024), 224);
+    }
+
+    #[test]
     fn prompt_keeps_terms_in_order_within_the_limit() {
         let terms = words(&["Ana Lima", "Bruno", "  ", "ana lima", "Kubernetes"]);
         // "Ana Lima, Bruno, Kubernetes" = 4 words + 2 commas.
         assert_eq!(
             fit_prompt(&terms, 6, fake_count).unwrap(),
-            "Ana Lima, Bruno, Kubernetes"
+            ("Ana Lima, Bruno, Kubernetes".into(), 3)
         );
         assert_eq!(
             fit_prompt(&terms, 4, fake_count).unwrap(),
-            "Ana Lima, Bruno"
+            ("Ana Lima, Bruno".into(), 2)
         );
-        assert_eq!(fit_prompt(&terms, 1, fake_count).unwrap(), "Bruno");
-        assert_eq!(fit_prompt(&terms, 0, fake_count).unwrap(), "");
-        assert_eq!(fit_prompt(&[], 224, fake_count).unwrap(), "");
+        assert_eq!(
+            fit_prompt(&terms, 1, fake_count).unwrap(),
+            ("Bruno".into(), 1)
+        );
+        assert_eq!(fit_prompt(&terms, 0, fake_count).unwrap(), ("".into(), 0));
+        assert_eq!(
+            fit_prompt(&[], prompt_limit(448), fake_count).unwrap(),
+            (String::new(), 0)
+        );
     }
 
     #[test]
     fn prompt_skips_a_term_that_does_not_fit_and_tries_later_ones() {
         let terms = words(&["Ana", "a very long product name here", "Bia", "nul\0term"]);
-        assert_eq!(fit_prompt(&terms, 3, fake_count).unwrap(), "Ana, Bia");
+        assert_eq!(
+            fit_prompt(&terms, 3, fake_count).unwrap(),
+            ("Ana, Bia".into(), 2)
+        );
         // Never more than the limit, however many terms there are.
         let many: Vec<String> = (0..1_000).map(|i| format!("Term{i}")).collect();
-        let prompt = fit_prompt(&many, MAX_PROMPT_TOKENS, fake_count).unwrap();
+        let (prompt, applied) = fit_prompt(&many, MAX_PROMPT_TOKENS, fake_count).unwrap();
+        assert_eq!(applied, 112);
         assert!(fake_count(&prompt).unwrap() <= MAX_PROMPT_TOKENS);
         assert!(prompt.starts_with("Term0, Term1,"));
     }
@@ -516,6 +595,14 @@ mod tests {
         let out = asm.finish();
         let starts: Vec<f32> = out.iter().map(|t| t.start_s).collect();
         assert_eq!(starts, [0.5, 0.5, 0.5, 0.9, 1.0]);
+        assert_eq!(
+            out.iter().map(|t| t.inferred_start).collect::<Vec<_>>(),
+            [false, true, true, false, true]
+        );
+        assert_eq!(
+            out.iter().map(|t| t.inferred_end).collect::<Vec<_>>(),
+            [false, true, true, true, true]
+        );
         assert_eq!(out[3].duration_s, Some(0.1));
         assert_eq!(out[4].duration_s, None);
     }
@@ -640,14 +727,17 @@ mod tests {
 
             let many: Vec<String> = (0..500).map(|i| format!("Term{i}")).collect();
             asr.set_hotwords(&many).unwrap();
-            assert!(!asr.prompt.is_empty());
-            assert!(asr.prompt.len() <= MAX_PROMPT_TOKENS);
+            let counts = asr.hotword_counts().unwrap();
+            assert_eq!(counts.received_terms, many.len());
+            assert!((1..many.len()).contains(&counts.applied_terms));
+            assert!(!asr.prompt.tokens.is_empty());
+            assert!(asr.prompt.tokens.len() <= 223);
             check(
                 &asr.transcribe_with(&audio, Some("en-US")).unwrap(),
                 duration,
             );
             asr.set_hotwords(&[]).unwrap();
-            assert!(asr.prompt.is_empty());
+            assert_eq!(asr.hotword_counts(), Some(HotwordCounts::default()));
             assert!(asr.transcribe(&[]).unwrap().tokens.is_empty());
         }
 

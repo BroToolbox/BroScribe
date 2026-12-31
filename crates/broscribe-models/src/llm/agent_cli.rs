@@ -3,18 +3,22 @@
 //! 0600 file, never in argv.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use broscribe_core::config::{ProviderConfig, validate_model_name};
 use broscribe_core::{Error, Result};
 use serde_json::Value;
 
+use super::budget::{DEFAULT_CONSERVATIVE_CONTEXT_TOKENS, schema_overhead_tokens};
 use super::detect::{Detection, SearchPaths, agent_child_path, detect};
 use super::json::{
-    parse_dictation_envelope, parse_dictation_text, parse_json_text, unwrap_dictation_envelope,
-    unwrap_envelope,
+    DictationReply, check_dictation_failure, parse_dictation_json, parse_json_text,
+    unwrap_dictation_envelope, unwrap_envelope,
 };
-use super::process::{MAX_STDOUT, PromptApproval, RunSpec, Sandbox, child_env, run_authorized};
+use super::process::{
+    DispatchBudget, MAX_STDOUT, PromptApproval, RunSpec, Sandbox, child_env, run_authorized,
+};
 use super::registry::{
     OutputSource, PromptTransport, ProviderEntry, ProviderRuntime, ReportedModel, StderrHeader,
 };
@@ -38,6 +42,8 @@ pub struct AgentCliProvider {
     /// Contains every call's process tree.
     execution: ExecutionContext,
     outbound: Option<OutboundProvider>,
+    /// Optional per-run adaptive dispatch context cap (0 = unset -> conservative default).
+    dispatch_limit: AtomicUsize,
 }
 
 impl AgentCliProvider {
@@ -136,6 +142,7 @@ impl AgentCliProvider {
             model,
             execution: execution.clone(),
             outbound: None,
+            dispatch_limit: AtomicUsize::new(0),
         })
     }
 
@@ -242,6 +249,95 @@ impl AgentCliProvider {
             )));
         }
         let env = child_env(std::env::vars_os(), &self.child_path);
+        let budget = matches!(scope, Some(RequestScope::Transcript { .. })).then(|| {
+            let cap = self.context_capacity();
+            let known = cap.effective_tokens();
+            let base = known.unwrap_or(DEFAULT_CONSERVATIVE_CONTEXT_TOKENS);
+            let override_limit = self.dispatch_limit.load(Ordering::Relaxed);
+            let limit_tokens = if override_limit > 0 {
+                override_limit.min(base)
+            } else {
+                base
+            };
+            DispatchBudget {
+                provider_id: id,
+                limit_tokens,
+                known_tokens: known,
+                max_output_tokens: cap.max_output_tokens,
+                prompt,
+                schema_tokens: schema_overhead_tokens(schema),
+            }
+        });
+        let output = |stdout: &[u8]| match self.entry.output {
+            OutputSource::Stdout => Ok(String::from_utf8_lossy(stdout).into_owned()),
+            OutputSource::File => read_capped(&files.output),
+        };
+        let dictation = matches!(scope, Some(RequestScope::Dictation { .. }));
+        let dictation_output =
+            |envelope, reply| unwrap_dictation_envelope(envelope, &self.entry.output_keys, reply);
+        // A CLI can report an abnormal terminal status, a duplicate-key JSON
+        // error, or an oversize reply file even if it exits early or stops
+        // reading the prompt. Raw-output CLIs (empty `output_keys`) inspect
+        // whole JSON objects only so plain logs or prose are never mistaken
+        // for protocol signals. Never accept a success from either path.
+        let inspect_terminal_text = |text: &str, allow_embedded: bool| -> Result<()> {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(());
+            }
+            let parsed = if allow_embedded {
+                parse_json_text(trimmed)
+            } else {
+                super::json::parse_unique_json(trimmed).filter(Value::is_object)
+            };
+            if let Some(envelope) = parsed {
+                if let Err(err) = check_cli_envelope_terminal(id, &envelope)
+                    && err
+                        .to_string()
+                        .contains(super::budget::ABNORMAL_FINISH_MARKER)
+                {
+                    return Err(err);
+                }
+            } else if serde_json::from_str::<Value>(trimmed)
+                .is_ok_and(|v| allow_embedded || v.is_object())
+            {
+                return Err(Error::Inference(format!(
+                    "{id}: {}",
+                    super::budget::ABNORMAL_FINISH_MARKER
+                )));
+            }
+            Ok(())
+        };
+        let check_failure = |stdout: &[u8]| {
+            if dictation && let Ok(text) = output(stdout) {
+                check_dictation_failure(
+                    parse_dictation_json(&text)
+                        .and_then(|body| dictation_output(body, DictationReply::TransportError)),
+                )?;
+            }
+            if !matches!(scope, Some(RequestScope::Transcript { .. })) {
+                return Ok(());
+            }
+            if self.entry.output == OutputSource::File
+                && std::fs::metadata(&files.output).is_ok_and(|meta| meta.len() > MAX_STDOUT as u64)
+            {
+                return Err(Error::Inference(format!(
+                    "{REPLY_FILE_TOO_LARGE}{} MiB",
+                    MAX_STDOUT >> 20
+                )));
+            }
+            let has_keys = !self.entry.output_keys.is_empty();
+            match output(stdout) {
+                Ok(text) => inspect_terminal_text(&text, has_keys)?,
+                Err(err) if err.to_string().contains(REPLY_FILE_TOO_LARGE) => return Err(err),
+                Err(_) => {}
+            }
+            if self.entry.output == OutputSource::File {
+                let stdout_text = String::from_utf8_lossy(stdout);
+                inspect_terminal_text(&stdout_text, false)?;
+            }
+            Ok(())
+        };
         let out = run_authorized(
             &RunSpec {
                 program: &self.binary,
@@ -259,35 +355,76 @@ impl AgentCliProvider {
                 scope,
                 prompt_file: (self.entry.prompt_transport == PromptTransport::File)
                     .then_some(&files.prompt),
+                budget,
             },
+            check_failure,
         )?;
         // stderr may echo the prompt: report only its size.
         if !out.status.success() {
+            check_failure(&out.stdout)?;
             return Err(Error::Inference(format!(
                 "{id} failed ({}; {} bytes on stderr)",
                 out.status, out.stderr_bytes
             )));
         }
-        let text = match self.entry.output {
-            OutputSource::Stdout => String::from_utf8_lossy(&out.stdout).into_owned(),
-            OutputSource::File => read_capped(&files.output)?,
+        let transcript = matches!(scope, Some(RequestScope::Transcript { .. }));
+        let text = match output(&out.stdout) {
+            Ok(text) => text,
+            Err(err) => {
+                if transcript {
+                    check_failure(&out.stdout)?;
+                }
+                return Err(err);
+            }
         };
-        sandbox.close()?;
-        let dictation = matches!(scope, Some(RequestScope::Dictation { .. }));
-        let parse = if dictation {
-            parse_dictation_text
+        let cleanup = sandbox.close();
+        let envelope = if dictation {
+            parse_dictation_json(&text)?
         } else {
-            parse_json_text
+            if !transcript && let Err(error) = cleanup {
+                return Err(error);
+            }
+            match parse_json_text(&text) {
+                Some(v) => v,
+                None => {
+                    if transcript {
+                        if cleanup.is_err() {
+                            inspect_terminal_text(&text, !self.entry.output_keys.is_empty())?;
+                        }
+                        if self.entry.output == OutputSource::File {
+                            let stdout_text = String::from_utf8_lossy(&out.stdout);
+                            inspect_terminal_text(&stdout_text, false)?;
+                        }
+                        cleanup?;
+                    }
+                    return Err(Error::Schema(format!("{id}: the reply is not JSON")));
+                }
+            }
         };
-        let envelope = if dictation && !self.entry.output_keys.is_empty() {
-            parse_dictation_envelope(&text)
-        } else {
-            parse(&text)
+        if !dictation && (!self.entry.output_keys.is_empty() || transcript) {
+            check_cli_envelope_terminal(id, &envelope)?;
         }
-        .ok_or_else(|| Error::Schema(format!("{id}: the reply is not JSON")))?;
-        if let Some(key) = &self.entry.error_flag_key
-            && envelope.get(key) == Some(&Value::Bool(true))
-        {
+        if transcript && self.entry.output == OutputSource::File {
+            let stdout_text = String::from_utf8_lossy(&out.stdout);
+            inspect_terminal_text(&stdout_text, false)?;
+        }
+        let reported_error = self
+            .entry
+            .error_flag_key
+            .as_ref()
+            .is_some_and(|key| envelope.get(key) == Some(&Value::Bool(true)));
+        if reported_error || cleanup.is_err() {
+            if dictation {
+                // A failed cleanup cannot turn a refusal into a retry or
+                // leave an otherwise valid answer eligible for delivery.
+                let reply = if reported_error {
+                    DictationReply::TransportError
+                } else {
+                    DictationReply::Candidate
+                };
+                check_dictation_failure(dictation_output(envelope, reply))?;
+            }
+            cleanup?;
             return Err(Error::Inference(format!("{id} reported an error")));
         }
         let reported_model = match &self.entry.reported_model {
@@ -301,17 +438,31 @@ impl AgentCliProvider {
             }
         };
         let mut reply = if dictation {
-            unwrap_dictation_envelope(envelope, &self.entry.output_keys)
+            dictation_output(envelope, DictationReply::Candidate)?
         } else {
             unwrap_envelope(envelope, &self.entry.output_keys, parse_json_text)
-        }
-        .map_err(|e| Error::Schema(format!("{id}: {e}")))?;
+                .map_err(|e| Error::Schema(format!("{id}: {e}")))?
+        };
         check_reply(&mut reply, schema).map_err(|e| Error::Schema(format!("{id}: {e}")))?;
         Ok(Completion {
             value: reply,
             reported_model,
         })
     }
+}
+
+/// Evaluates terminal/refusal/filter statuses on a non-dictation CLI JSON
+/// envelope before generic `is_error` or non-zero exit fallbacks.
+fn check_cli_envelope_terminal(id: &str, envelope: &Value) -> Result<()> {
+    let explicit_refusal = super::budget::value_has_explicit_refusal(envelope)
+        || super::budget::value_content_filtered(envelope)
+        || super::budget::value_has_content_filter_error(envelope);
+    super::budget::check_terminal_statuses(
+        id,
+        envelope.get("finish_reason"),
+        &[envelope.get("stop_reason").and_then(Value::as_str)],
+        explicit_refusal,
+    )
 }
 
 /// A reported name, kept only when it is a valid model name.
@@ -423,6 +574,17 @@ impl LlmProvider for AgentCliProvider {
 
     fn word_list(&self) -> bool {
         (self.outbound.as_ref()).is_some_and(OutboundProvider::word_list)
+    }
+
+    fn word_list_tokens(&self, library: &broscribe_core::Library) -> usize {
+        self.outbound
+            .as_ref()
+            .map_or(0, |outbound| outbound.word_list_tokens(library))
+    }
+
+    fn set_dispatch_context_limit(&self, limit_tokens: Option<usize>) {
+        self.dispatch_limit
+            .store(limit_tokens.unwrap_or(0), Ordering::Relaxed);
     }
 
     fn complete_json(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion> {
@@ -794,67 +956,273 @@ args = [
 "#;
         const STDIN_HELP: &str = "  -p, --print\n  --json-schema <s>\n  --tools <t>\n  --model <m>";
 
-        #[test]
-        fn dictation_rejects_duplicate_text_in_object_and_string_envelopes() {
-            let schema = json!({
+        fn dictation_provider(
+            dir: &Path,
+            search: &SearchPaths,
+            execution: &ExecutionContext,
+        ) -> Box<dyn LlmProvider> {
+            std::fs::write(dir.join(crate::registry::USER_REGISTRY_FILE), STDIN_ENTRY).unwrap();
+            let registry = ProviderRegistry::load(dir).unwrap();
+            let entry = registry.require("fake-cli").unwrap();
+            let (config, ()) = broscribe_core::config::Config::update(dir, |config| {
+                config.providers.insert(entry.id.clone(), consented());
+                Ok(())
+            })
+            .unwrap();
+            crate::llm::open_provider(
+                entry,
+                &config,
+                search,
+                None,
+                None,
+                execution,
+                dir,
+                crate::outbound::Selection::LlmProfile,
+            )
+            .unwrap()
+        }
+
+        fn dictation_schema() -> Value {
+            json!({
                 "type": "object",
                 "properties": {"text": {"type": "string"}},
                 "required": ["text"],
                 "additionalProperties": false,
-            });
-            for (reply, valid) in [
+            })
+        }
+
+        #[test]
+        fn dictation_rejects_duplicate_text_and_incomplete_cli_replies() {
+            let schema = dictation_schema();
+            let blocked = "dictation_reply_blocked";
+            let cases = [
                 (
                     r#"{"structured_output":{"text":"first","text":"second"}}"#,
-                    false,
+                    0,
+                    Some(blocked),
                 ),
                 (
                     r#"{"structured_output":"{\"text\":\"first\",\"text\":\"second\"}","result":{"text":"fallback"}}"#,
-                    false,
+                    0,
+                    Some(blocked),
                 ),
-                (r#"{"structured_output":{"text":"synthetic"}}"#, true),
-                (r#"{"structured_output":"{\"text\":\"synthetic\"}"}"#, true),
-            ] {
+                (r#"{"structured_output":{"text":"synthetic"}}"#, 0, None),
+                (
+                    r#"{"structured_output":"{\"text\":\"synthetic\"}"}"#,
+                    0,
+                    None,
+                ),
+                (
+                    r#"{"stop_reason":"end_turn","refusal":null,"result":{"text":"synthetic"}}"#,
+                    0,
+                    None,
+                ),
+                (
+                    r#"{"stop_reason":"max_tokens","structured_output":{"text":"partial"}}"#,
+                    0,
+                    Some(blocked),
+                ),
+                (
+                    r#"{"finish_reason":"content_filter","result":"{\"text\":\"partial\"}"}"#,
+                    0,
+                    Some(blocked),
+                ),
+                (
+                    r#"{"refusal":"private","result":{"text":"partial"}}"#,
+                    0,
+                    Some(blocked),
+                ),
+                (
+                    r#"{"is_error":true,"result":"{\"refusal\":\"private\"}"}"#,
+                    0,
+                    Some(blocked),
+                ),
+                (
+                    r#"{"result":"{\"text\":\"one\",\"text\":\"two\"}"}"#,
+                    1,
+                    Some(blocked),
+                ),
+                ("", 1, Some("inference")),
+                ("private", 1, Some("inference")),
+            ];
+            for (i, (reply, exit, expected)) in cases.into_iter().enumerate() {
                 let tmp = tempfile::tempdir().unwrap();
-                let body = format!("printf '%s\\n' '{reply}'");
+                let body = format!("printf '%s\\n' '{reply}'\nexit {exit}");
                 let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, &body);
-                std::fs::write(
-                    tmp.path().join(crate::registry::USER_REGISTRY_FILE),
-                    STDIN_ENTRY,
-                )
-                .unwrap();
-                let registry = ProviderRegistry::load(tmp.path()).unwrap();
-                let entry = registry.require("fake-cli").unwrap();
-                let (config, ()) = broscribe_core::config::Config::update(tmp.path(), |config| {
-                    config.providers.insert(entry.id.clone(), consented());
-                    Ok(())
-                })
-                .unwrap();
-                let provider = crate::llm::open_provider(
-                    entry,
-                    &config,
-                    &search,
-                    None,
-                    None,
-                    &ctx(),
-                    tmp.path(),
-                    crate::outbound::Selection::LlmProfile,
-                )
-                .unwrap();
+                let provider = dictation_provider(tmp.path(), &search, &ctx());
+                if i == 0 {
+                    let blocked = provider
+                        .complete_scoped(
+                            "Synthetic prompt.",
+                            &schema,
+                            Duration::from_secs(5),
+                            &RequestScope::Dictation {
+                                cancelled: None,
+                                source: crate::outbound::DictationSource::Live(&|| false),
+                            },
+                        )
+                        .unwrap_err();
+                    assert_eq!(blocked.code(), "dictation_target_blocked");
+                    assert!(!tmp.path().join("log/argv").exists());
+                    assert!(!tmp.path().join("log/stdin").exists());
+                }
                 let result = provider.complete_scoped(
                     "Synthetic prompt.",
                     &schema,
                     Duration::from_secs(5),
                     &RequestScope::Dictation {
                         cancelled: None,
-                        retry: None,
+                        source: crate::outbound::DictationSource::Live(&|| true),
                     },
                 );
-                if valid {
-                    assert_eq!(result.unwrap().value, json!({"text": "synthetic"}));
+                if let Some(code) = expected {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code(), code);
+                    assert!(!error.to_string().contains("private"));
                 } else {
-                    assert!(matches!(result, Err(Error::Schema(_))), "{result:?}");
+                    assert_eq!(result.unwrap().value, json!({"text": "synthetic"}));
                 }
             }
+        }
+
+        // Only byte counts cross the test boundary, including on failure.
+        fn short_reader(
+            dir: &Path,
+            body: &str,
+            execution: &ExecutionContext,
+        ) -> Box<dyn LlmProvider> {
+            write_script(
+                &dir.join("fakecli"),
+                format!(
+                    "#!/bin/sh\ncase \"$1\" in --version) echo 'fakecli 9.9.9'; exit 0;; --help) echo '{STDIN_HELP}'; exit 0;; esac\n{body}\n"
+                ),
+            );
+            let search = SearchPaths::new(vec![dir.into(), "/usr/bin".into(), "/bin".into()]);
+            dictation_provider(dir, &search, execution)
+        }
+
+        #[test]
+        fn dictation_stdin_preserves_refusal_and_rejects_success_on_a_short_write() {
+            use crate::llm::chain::{Verdict, complete_with_fallback};
+            use crate::llm::fake::FakeLlm;
+            use std::sync::atomic::AtomicBool;
+
+            let prompt = "x".repeat(4 << 20);
+            for (reply, finish, refusal) in [
+                (
+                    r#"{"is_error":true,"structured_output":{"refusal":"declined"}}"#,
+                    "exit 1",
+                    true,
+                ),
+                (
+                    r#"{"error":{"inner_error":{"truncated":true}}}"#,
+                    "exec 0<&-; exec sleep 30",
+                    true,
+                ),
+                (r#"{"result":{"text":"synthetic"}}"#, "exit 0", false),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let body = format!(
+                    "head -c 1 | wc -c >> \"$0.count\"\nprintf '%s\\n' '{reply}'\n{finish}"
+                );
+                let provider = short_reader(dir.path(), &body, &ctx());
+                let flag = AtomicBool::new(false);
+                let scope = RequestScope::Dictation {
+                    cancelled: Some(&flag),
+                    source: crate::outbound::DictationSource::Live(&|| true),
+                };
+                let schema = dictation_schema();
+                let timeout = Duration::from_secs(5);
+                if refusal {
+                    let fallback = FakeLlm::new("fallback");
+                    let result = complete_with_fallback(
+                        &[provider.as_ref(), &fallback],
+                        &prompt,
+                        &schema,
+                        timeout,
+                        &scope,
+                        |_| Verdict::Accept(()),
+                    );
+                    assert_eq!(result.unwrap_err().code(), "dictation_reply_blocked");
+                    assert_eq!(fallback.calls(), 0);
+                } else {
+                    let error = provider
+                        .complete_scoped(&prompt, &schema, timeout, &scope)
+                        .unwrap_err();
+                    assert_eq!(error.code(), "inference");
+                    assert!(error.to_string().contains("prompt"));
+                }
+                let counts = std::fs::read_to_string(dir.path().join("fakecli.count")).unwrap();
+                assert_eq!(counts.trim(), "1", "the CLI should read a single byte once");
+            }
+        }
+
+        #[test]
+        fn dictation_stdin_cancellation_at_attach_releases_zero_bytes_and_reaps() {
+            use broscribe_platform::{
+                ProcessTreeControl, ProcessTreeHandle, fakes::FakeTrustStore,
+            };
+            use std::process::{Child, Command};
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+            use std::time::Instant;
+
+            #[derive(Default)]
+            struct CancelAtAttach {
+                cancelled: AtomicBool,
+                cleaned: Arc<AtomicBool>,
+            }
+            struct CountInput(Arc<AtomicBool>);
+            impl ProcessTreeControl for CancelAtAttach {
+                fn prepare(&self, _: &mut Command) -> Result<()> {
+                    Ok(())
+                }
+                fn attach(&self, child: &Child) -> Result<Box<dyn ProcessTreeHandle>> {
+                    if child.stdin.is_some() {
+                        self.cancelled.store(true, Ordering::Release);
+                    }
+                    self.cleaned.store(false, Ordering::Release);
+                    Ok(Box::new(CountInput(self.cleaned.clone())))
+                }
+            }
+            impl ProcessTreeHandle for CountInput {
+                fn leader_exited(&mut self, child: &mut Child) -> Result<bool> {
+                    // Give wc a bounded chance to record EOF before cleanup.
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline {
+                        if child.try_wait().unwrap().is_some() {
+                            return Ok(true);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(false)
+                }
+                fn kill_tree(&mut self, child: &mut Child) -> Result<()> {
+                    self.0.store(true, Ordering::Release);
+                    let _ = child.kill();
+                    Ok(())
+                }
+            }
+            let tree = Arc::new(CancelAtAttach::default());
+            let execution =
+                ExecutionContext::new(tree.clone(), Arc::new(FakeTrustStore::default()));
+            let dir = tempfile::tempdir().unwrap();
+            let provider = short_reader(dir.path(), r#"exec wc -c > "$0.count""#, &execution);
+            let result = provider.complete_scoped(
+                "synthetic",
+                &dictation_schema(),
+                Duration::from_secs(5),
+                &RequestScope::Dictation {
+                    cancelled: Some(&tree.cancelled),
+                    source: crate::outbound::DictationSource::Live(&|| true),
+                },
+            );
+            assert_eq!(result.unwrap_err().code(), "interrupted");
+            assert!(tree.cleaned.load(Ordering::Acquire));
+            let count = std::fs::read_to_string(dir.path().join("fakecli.count")).unwrap();
+            assert_eq!(count.trim(), "0");
         }
 
         #[test]
@@ -1078,6 +1446,23 @@ printf '{"summary":"ok"}' > "$of"
                 assert!(provider.word_list(), "{transport}");
                 let argv = std::fs::read_to_string(log.join("argv")).unwrap();
                 assert!(!argv.contains("Juniper"), "{argv}");
+
+                // Growing vocabulary beyond the active transcript budget blocks
+                // dispatch BEFORE spawning the CLI process.
+                broscribe_core::config::Config::update(tmp.path(), |c| {
+                    c.hotwords.push("🚀".repeat(2_800));
+                    Ok(())
+                })
+                .unwrap();
+                let _ = std::fs::remove_file(log.join("stdin"));
+                let err = provider
+                    .complete_scoped(SECRET, &schema(), Duration::from_secs(20), &scope)
+                    .unwrap_err();
+                assert_eq!(crate::llm::parse_context_limit_error(&err), Some(None));
+                assert!(
+                    !log.join("stdin").exists(),
+                    "{transport}: oversized vocabulary must not spawn CLI"
+                );
             }
         }
 
@@ -1342,6 +1727,92 @@ dd if=/dev/zero of="$of" bs=1 count=1 seek=33554432 2>/dev/null
                 .unwrap();
             assert_eq!(out.value, json!({"summary": "ok"}));
             assert_eq!(out.reported_model, None);
+        }
+
+        #[test]
+        fn envelope_terminal_status_rejects_truncated_and_filtered_while_keeping_valid_controls() {
+            let run_with_envelope = |payload: Value| -> Result<Completion> {
+                let tmp = tempfile::tempdir().unwrap();
+                let resp = tmp.path().join("response.json");
+                std::fs::write(&resp, payload.to_string()).unwrap();
+                let body = format!("cat '{}'", resp.display());
+                let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, &body);
+                let p =
+                    AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &ctx())
+                        .unwrap();
+                p.complete_json("synthetic prompt", &schema(), Duration::from_secs(20))
+            };
+
+            // Rejected abnormal / truncated envelope terminal statuses.
+            for (payload, expect_truncated) in [
+                (
+                    json!({"is_error": false, "result": r#"{"summary":"Incomplete."}"#, "finish_reason": "content_filter"}),
+                    false,
+                ),
+                (
+                    json!({"is_error": false, "result": r#"{"summary":"Incomplete."}"#, "finish_reason": "length"}),
+                    true,
+                ),
+                (
+                    json!({"is_error": false, "result": r#"{"summary":"Incomplete."}"#, "stop_reason": "max_tokens"}),
+                    true,
+                ),
+                (
+                    json!({"is_error": false, "structured_output": {"summary": "Incomplete."}, "finish_reason": "content_filter"}),
+                    false,
+                ),
+                (
+                    json!({"is_error": false, "structured_output": {"summary": "Incomplete."}, "finish_reason": "length"}),
+                    true,
+                ),
+                (
+                    json!({"is_error": false, "structured_output": {"summary": "Incomplete."}, "finish_reason": "stop", "stop_reason": "refusal"}),
+                    false,
+                ),
+                (
+                    json!({"is_error": false, "structured_output": {"summary": "Incomplete."}, "stop_reason": "pause_turn"}),
+                    false,
+                ),
+                (
+                    json!({"is_error": false, "result": r#"{"summary":"Incomplete."}"#, "stop_reason": "incomplete"}),
+                    false,
+                ),
+                (
+                    json!({"is_error": false, "result": r#"{"summary":"Incomplete."}"#, "finish_reason": "content_filter", "stop_reason": "end_turn"}),
+                    false,
+                ),
+            ] {
+                let err = run_with_envelope(payload).unwrap_err();
+                assert_eq!(err.code(), "inference", "{err}");
+                if expect_truncated {
+                    assert!(
+                        crate::llm::is_truncated_reply_error(&err),
+                        "expected truncated marker, got {err}"
+                    );
+                } else {
+                    assert!(
+                        err.to_string()
+                            .contains(crate::llm::budget::ABNORMAL_FINISH_MARKER),
+                        "expected abnormal finish marker, got {err}"
+                    );
+                }
+            }
+
+            // Accepted valid controls: absent metadata, stop, end_turn, null,
+            // tool_use, stop_sequence, numeric stop token, structured_output.
+            for payload in [
+                json!({"is_error": false, "result": r#"{"summary":"ok"}"#}),
+                json!({"is_error": false, "result": r#"{"summary":"ok"}"#, "finish_reason": "stop"}),
+                json!({"is_error": false, "result": r#"{"summary":"ok"}"#, "stop_reason": "end_turn"}),
+                json!({"is_error": false, "result": r#"{"summary":"ok"}"#, "stop_reason": null}),
+                json!({"is_error": false, "structured_output": {"summary": "ok"}, "stop_reason": "end_turn"}),
+                json!({"is_error": false, "structured_output": {"summary": "ok"}, "stop_reason": "tool_use"}),
+                json!({"is_error": false, "structured_output": {"summary": "ok"}, "stop_reason": "stop_sequence"}),
+                json!({"is_error": false, "result": r#"{"summary":"ok"}"#, "stop_reason": 128009}),
+            ] {
+                let out = run_with_envelope(payload).unwrap();
+                assert_eq!(out.value, json!({"summary": "ok"}));
+            }
         }
     }
 }

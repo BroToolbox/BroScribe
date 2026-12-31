@@ -1296,8 +1296,7 @@ fn run_import(
     meeting.processing = Processing {
         status: ProcessingStatus::Analyzed,
         duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-        error: None,
-        echo_report: None,
+        ..Processing::default()
     };
     let mut saved_recording = recording(path, sha, bytes, handling, &ext);
     if copied_from_managed_storage {
@@ -1344,7 +1343,7 @@ fn run_import(
             j.dest = Some(dest.clone());
             j.write(env.lib.root(), &job_dir)?;
             let prepared = prepared_move.as_mut().expect("prepared move audio");
-            if !prepared.publish(&dest)? {
+            if prepared.publish(&dest)?.is_none() {
                 return Err(Error::AlreadyExists(dest.display().to_string()));
             }
         }
@@ -1545,14 +1544,53 @@ impl StagedAudio {
         lease: &LeaseHandle,
         encoder: &dyn broscribe_platform::AudioEncoder,
     ) -> Result<Self> {
-        lease.clear_killed_stages(lib)?;
+        Self::for_encoder_with(lib, lease, encoder, true)
+    }
+
+    pub(crate) fn for_encoder_preserving_private(
+        lib: &Library,
+        lease: &LeaseHandle,
+        encoder: &dyn broscribe_platform::AudioEncoder,
+    ) -> Result<Self> {
+        Self::for_encoder_with(lib, lease, encoder, false)
+    }
+
+    fn for_encoder_with(
+        lib: &Library,
+        lease: &LeaseHandle,
+        encoder: &dyn broscribe_platform::AudioEncoder,
+        clear_private: bool,
+    ) -> Result<Self> {
+        if clear_private {
+            lease.clear_killed_stages(lib)?;
+        } else {
+            lease.clear_killed_non_private_stages(lib)?;
+        }
         let extension = encoder.extension();
+        let existing_owned = Queue::open(lib.root())
+            .and_then(|q| q.get(lease.id()))
+            .map(|job| job.owned_files)
+            .unwrap_or_default();
         for slot in 1.. {
             let ext = if slot == 1 {
                 extension.to_owned()
             } else {
                 format!("{slot}.{extension}")
             };
+            let candidate = staged_audio_path(lease, &ext);
+            let private_name = format!(
+                "{}{}",
+                cleanup::JobArtifact::PRIVATE_OUTPUT_PREFIX,
+                candidate
+                    .file_name()
+                    .expect("stage file name")
+                    .to_string_lossy()
+            );
+            if existing_owned.contains_key(&private_name)
+                || cleanup::present(&candidate.with_file_name(&private_name))?
+            {
+                continue;
+            }
             let reserved = Self::reserve(lib, lease, &ext);
             if !matches!(reserved, Err(Error::AlreadyExists(_))) {
                 return reserved;
@@ -1602,7 +1640,7 @@ impl StagedAudio {
     pub(crate) fn seal(&self, lib: &Library, lease: &LeaseHandle, mut file: File) -> Result<()> {
         let identity =
             cleanup::FileIdentity::from_file(&file).map_err(|e| Error::io_at(&self.path, e))?;
-        let mark = ledger::handle_mark(&self.path, &mut file)?;
+        let mark = ledger::full_handle_mark(&self.path, &mut file)?;
         file.rewind().map_err(|e| Error::io_at(&self.path, e))?;
         let digest = hash_audio(&mut file, &self.path)?;
         let sealed = self.sealed.get_or_init(|| Sealed {
@@ -1626,10 +1664,34 @@ impl StagedAudio {
         lease: &LeaseHandle,
         encode: impl FnOnce(&Path) -> Result<R>,
     ) -> Result<R> {
+        self.encode_with(lib, lease, false, encode)
+    }
+
+    /// Like [`Self::encode`], but preserves the proven private output if
+    /// staging hits `AlreadyExists` (for recordings whose private output may
+    /// still be the only intact encoded copy until full publication succeeds).
+    pub(crate) fn encode_preserving_private<R>(
+        &self,
+        lib: &Library,
+        lease: &LeaseHandle,
+        encode: impl FnOnce(&Path) -> Result<R>,
+    ) -> Result<R> {
+        self.encode_with(lib, lease, true, encode)
+    }
+
+    fn encode_with<R>(
+        &self,
+        lib: &Library,
+        lease: &LeaseHandle,
+        preserve_private_on_collision: bool,
+        encode: impl FnOnce(&Path) -> Result<R>,
+    ) -> Result<R> {
         let name = self.path.file_name().expect("stage name");
-        let private = self
-            .path
-            .with_file_name(format!(".broscribe-out-{}", name.to_string_lossy()));
+        let private = self.path.with_file_name(format!(
+            "{}{}",
+            cleanup::JobArtifact::PRIVATE_OUTPUT_PREFIX,
+            name.to_string_lossy()
+        ));
         lease.reserve_stage(lib, &private)?;
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut folder = fs::DirBuilder::new();
@@ -1641,20 +1703,118 @@ impl StagedAudio {
         folder
             .create(&private)
             .map_err(|e| Error::io_at(&private, e))?;
+        let private_expected_id = match cleanup::FileIdentity::from_dir(&private)
+            .map_err(|e| Error::io_at(&private, e))
+            .and_then(|identity| {
+                lease
+                    .created_stage(lib, &private, identity)
+                    .map(|()| identity)
+            }) {
+            Ok(identity) => identity,
+            Err(error) => {
+                let _ = fs::remove_dir(&private);
+                let _ = lease.drop_stage(lib, &private);
+                return Err(error);
+            }
+        };
         let out = private.join(name);
-        let result = encode(&out).and_then(|value| self.adopt(lib, lease, &out).map(|()| value));
-        // The folder goes only once empty: `remove_dir` never takes a child.
-        if fs::remove_dir(&private).is_ok() {
+        let recorder = lease.stage_recorder();
+        let lib_for_obs = lib.clone();
+        let private_for_obs = private.clone();
+        let expected_out = out.clone();
+        let observed: std::sync::Arc<std::sync::Mutex<Option<(cleanup::FileIdentity, Mark)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed_for_obs = std::sync::Arc::clone(&observed);
+        let _observe =
+            broscribe_core::fsutil::observe_published_output(move |published, identity, mark| {
+                if published == expected_out {
+                    recorder.record_private_output(
+                        &lib_for_obs,
+                        &private_for_obs,
+                        published,
+                        identity,
+                        mark.clone(),
+                    )?;
+                    if let Ok(mut slot) = observed_for_obs.lock() {
+                        *slot = Some((identity, mark));
+                    }
+                }
+                Ok(())
+            });
+        let result = encode(&out).and_then(|value| {
+            let proof = observed.lock().ok().and_then(|mut slot| slot.take());
+            self.adopt(
+                lib,
+                lease,
+                &out,
+                private_expected_id,
+                proof,
+                preserve_private_on_collision,
+            )
+            .map(|()| value)
+        });
+        drop(_observe);
+        // The folder goes only once empty and still our original folder:
+        // `remove_dir` never takes a child.
+        if fs::symlink_metadata(&private)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+            && cleanup::FileIdentity::from_dir(&private).ok() == Some(private_expected_id)
+            && fs::remove_dir(&private).is_ok()
+        {
             let _ = lease.drop_stage(lib, &private);
         }
         result
     }
 
-    /// Makes the encoder's output at `out` this stage, through one handle.
-    /// The output's own name goes afterwards (by that identity and mark),
-    /// whether or not it became the stage.
-    fn adopt(&self, lib: &Library, lease: &LeaseHandle, out: &Path) -> Result<()> {
+    /// Makes the encoder's output at `out` this stage, through one handle,
+    /// requiring a prior observed publication proof (`FileIdentity` +
+    /// `Mark::FullFile`) before staging or unlinking. Any missing proof or
+    /// divergence preserves `out` in place and returns an error. On import
+    /// (`!preserve_private_on_collision`), if staging fails specifically with
+    /// `AlreadyExists` (a pre-existing/restored file occupies `self.path`), the
+    /// verified encoder output is still removed by identity and full-file mark
+    /// without ever masking `AlreadyExists`; on recording (`preserve_private_on_collision`)
+    /// or any other staging error, `out` stays untouched.
+    fn adopt(
+        &self,
+        lib: &Library,
+        lease: &LeaseHandle,
+        out: &Path,
+        private_expected_id: cleanup::FileIdentity,
+        observed_proof: Option<(cleanup::FileIdentity, Mark)>,
+        preserve_private_on_collision: bool,
+    ) -> Result<()> {
+        let Some((expected_id, expected_mark)) = observed_proof else {
+            return Err(Error::InvalidInput(format!(
+                "{} has no encoder publication proof; it stays in place",
+                out.display()
+            )));
+        };
+        let private = out.parent().expect("private output folder");
+        let private_meta = fs::symlink_metadata(private).map_err(|e| Error::io_at(private, e))?;
+        if !private_meta.file_type().is_dir() {
+            return Err(Error::InvalidInput(format!(
+                "{} is not a folder",
+                private.display()
+            )));
+        }
+        let private_id =
+            cleanup::FileIdentity::from_dir(private).map_err(|e| Error::io_at(private, e))?;
+        if private_id != private_expected_id {
+            return Err(Error::InvalidInput(format!(
+                "{} changed during encoding; it stays in place",
+                private.display()
+            )));
+        }
         let io = |e| Error::io_at(out, e);
+        let meta = fs::symlink_metadata(out).map_err(io)?;
+        if !meta.file_type().is_file() {
+            return Err(Error::InvalidInput(format!(
+                "{} is not a file",
+                out.display()
+            )));
+        }
         let mut opened = File::open(out).map_err(io)?;
         if !opened.metadata().map_err(io)?.is_file() {
             return Err(Error::InvalidInput(format!(
@@ -1663,11 +1823,43 @@ impl StagedAudio {
             )));
         }
         let identity = cleanup::FileIdentity::from_file(&opened).map_err(io)?;
-        let mark = ledger::handle_mark(out, &mut opened)?;
+        if !expected_mark.is_full_file() || !identity.matches_persisted(expected_id, private_id) {
+            return Err(Error::InvalidInput(format!(
+                "{} changed after publication; it stays in place",
+                out.display()
+            )));
+        }
+        let actual_mark = ledger::full_handle_mark(out, &mut opened)?;
+        if actual_mark != expected_mark {
+            return Err(Error::InvalidInput(format!(
+                "{} changed after publication; it stays in place",
+                out.display()
+            )));
+        }
+        let mark = expected_mark;
         let staged = self.stage_from(lib, lease, out, opened, identity);
-        let private = out.parent().expect("private output folder");
-        if let Some(store) = cleanup::StoreRoot::open(private)? {
-            store.remove_owned_file(out, &mark, identity)?;
+        match &staged {
+            Ok(()) => {
+                if fs::symlink_metadata(private)
+                    .map(|m| m.file_type().is_dir())
+                    .unwrap_or(false)
+                    && cleanup::FileIdentity::from_dir(private).ok() == Some(private_expected_id)
+                    && let Some(store) = cleanup::StoreRoot::open(private)?
+                {
+                    store.remove_owned_file(out, &mark, identity)?;
+                }
+            }
+            Err(Error::AlreadyExists(_)) if !preserve_private_on_collision => {
+                if fs::symlink_metadata(private)
+                    .map(|m| m.file_type().is_dir())
+                    .unwrap_or(false)
+                    && cleanup::FileIdentity::from_dir(private).ok() == Some(private_expected_id)
+                    && let Ok(Some(store)) = cleanup::StoreRoot::open(private)
+                {
+                    let _ = store.remove_owned_file(out, &mark, identity);
+                }
+            }
+            Err(_) => {}
         }
         staged
     }
@@ -1761,7 +1953,7 @@ impl StagedAudio {
     /// Publishes verified bytes from the sealed handle. `false` when `dst` is taken.
     #[cfg(test)]
     pub(crate) fn publish(&self, dst: &Path) -> Result<bool> {
-        self.prepare()?.publish(dst)
+        Ok(self.prepare()?.publish(dst)?.is_some())
     }
 
     /// Publishes a previously prepared copy as `audio.<ext>` in `dir`, then removes the stage.
@@ -1772,7 +1964,7 @@ impl StagedAudio {
         ext: &str,
     ) -> Result<()> {
         let dst = dir.join(format!("audio.{ext}"));
-        if !prepared.publish(&dst)? {
+        if prepared.publish(&dst)?.is_none() {
             return Err(Error::AlreadyExists(dst.display().to_string()));
         }
         self.remove();
@@ -1849,16 +2041,17 @@ pub(crate) struct PreparedAudio {
 }
 
 impl PreparedAudio {
-    /// Re-checks source identity and scratch identity+mark, then publishes at `dst`.
-    pub(crate) fn publish(&mut self, dst: &Path) -> Result<bool> {
+    /// Re-checks source identity and scratch identity+mark, then publishes at `dst`,
+    /// returning the published file's OS identity when placed (or `None` if `dst` is taken).
+    pub(crate) fn publish(&mut self, dst: &Path) -> Result<Option<cleanup::FileIdentity>> {
         open_named_audio(&self.source_path, self.source_identity)?;
         if cleanup::present(dst)? {
-            return Ok(false);
+            return Ok(None);
         }
         let dir = dst.parent().expect("audio destination directory");
         let store = cleanup::StoreRoot::open(dir)?
             .ok_or_else(|| Error::NotFound(dir.display().to_string()))?;
-        Ok(self.file.publish(&store, dst)?.is_some())
+        self.file.publish(&store, dst)
     }
 }
 
@@ -1883,7 +2076,11 @@ fn prepare_audio(
             .map_err(io)?;
         file.rewind().map_err(io)?;
         let (got, n) = hash_audio(file, source_path)?;
-        let mark = ledger::handle_mark(source_path, file)?;
+        let mark = if expected_mark.is_full_file() {
+            ledger::full_handle_mark(source_path, file)?
+        } else {
+            ledger::handle_mark(source_path, file)?
+        };
         if got != sha || n != bytes || &mark != expected_mark {
             return Err(Error::InvalidInput(format!(
                 "the audio for {} changed before it was saved",
@@ -4489,7 +4686,7 @@ mod tests {
         lease.reserve_stage(&fx.lib, &partial).unwrap();
         fs::write(&partial, b"synthetic partial copy").unwrap();
         let job = Queue::open(fx.lib.root()).unwrap().get(lease.id()).unwrap();
-        let mark = broscribe_core::ledger::file_mark(&staged.path).unwrap();
+        let mark = broscribe_core::ledger::full_file_mark(&staged.path).unwrap();
         assert_eq!(
             job.owned_files
                 .get(staged.path.file_name().unwrap().to_str().unwrap()),
@@ -4561,7 +4758,9 @@ mod tests {
         let stage = StagedAudio::reserve(&fx.lib, &lease, "m4a").unwrap();
         stage
             .encode(&fx.lib, &lease, |out| {
-                fs::write(out, vec![0; 3 << 20]).map_err(|e| Error::io_at(out, e))
+                fs::write(out, vec![0; 3 << 20]).map_err(|e| Error::io_at(out, e))?;
+                let mut f = File::open(out).map_err(|e| Error::io_at(out, e))?;
+                broscribe_core::fsutil::note_published_output(out, &mut f)
             })
             .unwrap();
         let mut edited = fs::OpenOptions::new()
@@ -4570,7 +4769,10 @@ mod tests {
             .unwrap();
         edited.seek(SeekFrom::Start(3 << 19)).unwrap();
         edited.write_all(b"edited").unwrap();
-        assert_eq!(ledger::file_mark(&stage.path).ok().as_ref(), stage.mark());
+        assert_ne!(
+            ledger::full_file_mark(&stage.path).ok().as_ref(),
+            stage.mark()
+        );
         let dest = fx.input.join("final.m4a");
         assert!(stage.publish(&dest).is_err());
         assert!(!dest.exists());
@@ -4618,6 +4820,8 @@ mod tests {
                 assert_ne!(folder, lease.job_dir());
                 private = Some(folder);
                 fs::write(out, b"synthetic encoded audio").unwrap();
+                let mut f = File::open(out).unwrap();
+                broscribe_core::fsutil::note_published_output(out, &mut f).unwrap();
                 Ok(())
             })
             .unwrap();
@@ -4628,7 +4832,7 @@ mod tests {
         let name = stage.path.file_name().unwrap().to_str().unwrap();
         assert_eq!(
             job.owned_files.get(name),
-            Some(&ledger::bytes_mark(b"synthetic encoded audio"))
+            Some(&ledger::full_bytes_mark(b"synthetic encoded audio"))
         );
         let opened = File::open(&stage.path).unwrap();
         assert_eq!(
@@ -4653,6 +4857,8 @@ mod tests {
             .encode(&fx.lib, &lease, |out| {
                 private = Some(out.parent().unwrap().to_owned());
                 fs::write(out, b"synthetic encoded audio").unwrap();
+                let mut f = File::open(out).unwrap();
+                broscribe_core::fsutil::note_published_output(out, &mut f).unwrap();
                 fs::write(&restored, b"synthetic restored file").unwrap();
                 Ok(())
             })
@@ -4666,6 +4872,95 @@ mod tests {
         let cleaned = broscribe_core::queue::clean_job_dir(&job, &lease.job_dir(), true).unwrap();
         assert_eq!(cleaned.left, vec![restored.clone()]);
         assert!(restored.is_file());
+    }
+
+    #[test]
+    fn r63_already_exists_cleans_proven_output_but_preserves_modified_or_swapped_private_output() {
+        // Case 1: encoder emits publication proof and destination already exists ->
+        // verified output and private folder are removed; restored file and error stay.
+        let fx = Fixture::new();
+        let file = fx.wav("proven-restored.wav", &[(Some(0), 3.0)]);
+        let (_stale, lease) = overlapping_leases(&fx, &file);
+        let stage = StagedAudio::reserve(&fx.lib, &lease, "m4a").unwrap();
+        let restored = stage.path.clone();
+        let mut private = None;
+        let error = stage
+            .encode(&fx.lib, &lease, |out| {
+                private = Some(out.parent().unwrap().to_owned());
+                fs::write(out, b"synthetic proven audio").unwrap();
+                let mut f = File::open(out).unwrap();
+                broscribe_core::fsutil::note_published_output(out, &mut f).unwrap();
+                fs::write(&restored, b"synthetic restored file").unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::AlreadyExists(_)), "{error}");
+        assert!(stage.mark().is_none());
+        drop(stage);
+        assert_eq!(fs::read(&restored).unwrap(), b"synthetic restored file");
+        assert!(!private.unwrap().exists());
+
+        // Case 2: encoder output changes after publication proof while destination also
+        // exists -> proof divergence refuses adoption and preserves both files untouched.
+        let fx2 = Fixture::new();
+        let file2 = fx2.wav("diverged-restored.wav", &[(Some(0), 3.0)]);
+        let (_stale2, lease2) = overlapping_leases(&fx2, &file2);
+        let stage2 = StagedAudio::reserve(&fx2.lib, &lease2, "m4a").unwrap();
+        let restored2 = stage2.path.clone();
+        let mut private_out = None;
+        let error2 = stage2
+            .encode(&fx2.lib, &lease2, |out| {
+                private_out = Some(out.to_owned());
+                fs::write(out, b"synthetic proven audio").unwrap();
+                let mut f = File::open(out).unwrap();
+                broscribe_core::fsutil::note_published_output(out, &mut f).unwrap();
+                fs::write(out, b"synthetic altered replacement").unwrap();
+                fs::write(&restored2, b"synthetic restored file 2").unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(error2, Error::InvalidInput(_)), "{error2}");
+        drop(stage2);
+        let private_out = private_out.unwrap();
+        assert_eq!(
+            fs::read(&private_out).unwrap(),
+            b"synthetic altered replacement"
+        );
+        assert_eq!(fs::read(&restored2).unwrap(), b"synthetic restored file 2");
+
+        // Case 3: private folder swapped with a symlink to an outside directory during
+        // encode -> refuses adoption and never unlinks target or removes symlink.
+        #[cfg(unix)]
+        {
+            let fx3 = Fixture::new();
+            let file3 = fx3.wav("linked-private.wav", &[(Some(0), 3.0)]);
+            let (_stale3, lease3) = overlapping_leases(&fx3, &file3);
+            let stage3 = StagedAudio::reserve(&fx3.lib, &lease3, "m4a").unwrap();
+            let restored3 = stage3.path.clone();
+            let outside = fx3.input.join("outside-private");
+            fs::create_dir_all(&outside).unwrap();
+            let mut outside_file = None;
+            let error3 = stage3
+                .encode(&fx3.lib, &lease3, |out| {
+                    let private_dir = out.parent().unwrap().to_owned();
+                    let name = out.file_name().unwrap().to_owned();
+                    let target = outside.join(&name);
+                    fs::write(&target, b"synthetic outside audio").unwrap();
+                    outside_file = Some(target);
+                    fs::remove_dir(&private_dir).unwrap();
+                    std::os::unix::fs::symlink(&outside, &private_dir).unwrap();
+                    fs::write(&restored3, b"synthetic restored file 3").unwrap();
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(matches!(error3, Error::InvalidInput(_)), "{error3}");
+            drop(stage3);
+            assert_eq!(
+                fs::read(outside_file.unwrap()).unwrap(),
+                b"synthetic outside audio"
+            );
+            assert_eq!(fs::read(&restored3).unwrap(), b"synthetic restored file 3");
+        }
     }
 
     /// Fable r39 (b)+(c): a copy killed part-way (agent shutdown) is

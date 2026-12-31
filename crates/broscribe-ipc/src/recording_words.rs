@@ -9,6 +9,9 @@ pub const MIN_HEADROOM_SECONDS: u64 = 15 * 60;
 
 pub const JOURNAL_LIBRARY_UNKNOWN: &str = "journal_library_unknown";
 pub const JOURNAL_LIBRARY_MISMATCH: &str = "journal_library_mismatch";
+pub const JOURNAL_OPEN_CHUNK_MISSING: &str = "journal_open_chunk_missing";
+pub const RECORDING_UPGRADE_EDITS_AMBIGUOUS: &str = "recording_upgrade_edits_ambiguous";
+pub const PARTIAL_RESCUE_REGRESSION: &str = "partial_rescue_regression";
 
 pub const RECORDING_FOLDER_CONFLICT: &str = "A meeting folder already uses this recording's ID. Move the conflicting folder out of the library, then try saving again.";
 pub const RECORDING_REFERENCE_UNMATCHED: &str =
@@ -43,6 +46,11 @@ pub fn journal_library_issue(code: &str) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// Guidance when a created open recording chunk is missing on disk.
+pub fn journal_open_chunk_missing_guidance() -> &'static str {
+    "Part of this recording is missing on disk. Try again after restoring it, save the remaining audio (keeping the originals), or discard the recording."
 }
 
 pub fn meeting_title(title: Option<&str>) -> &str {

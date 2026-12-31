@@ -259,6 +259,7 @@ fn try_it_tests_in_the_app_without_pasting_and_lists_the_result(cx: &mut TestApp
     let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
     let vcx = mount(&state, cx);
     click_id(vcx, "dictation-try");
+    assert!(!fakes.link.starts.lock().unwrap()[0].verify_target);
     assert_eq!(
         fakes.link.starts.lock().unwrap()[0].target_app.as_deref(),
         Some(crate::dictation::TEST_TARGET)
@@ -330,6 +331,7 @@ fn temporary_text_stays_out_of_recent_and_requires_explicit_copy(cx: &mut TestAp
             .load(std::sync::atomic::Ordering::Relaxed)
     );
     assert!(fakes.link.starts.lock().unwrap()[0].target_app.is_none());
+    assert!(!fakes.link.starts.lock().unwrap()[0].verify_target);
     let id = DictationId::generate();
     send(&fakes, LinkEvent::Started(id.clone()), vcx);
     click_id(vcx, "dictation-temporary-start");
@@ -348,6 +350,60 @@ fn temporary_text_stays_out_of_recent_and_requires_explicit_copy(cx: &mut TestAp
     click_id(vcx, "dictation-temporary-discard");
     assert!(!has(vcx, "dictation-temporary-text"));
     assert!(has(vcx, "dictation-temporary-start"));
+}
+
+#[gpui::test]
+fn temporary_translation_without_an_editor_stays_local_and_is_not_a_password_warning(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), |config| {
+        quiet(config);
+        config.dictation.translate =
+            broscribe_core::dictation_config::DictationTranslateMode::Language("fr".into());
+    });
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let vcx = mount(&state, cx);
+    click_id(vcx, "dictation-temporary-start");
+    let start = fakes.link.starts.lock().unwrap()[0].clone();
+    assert_eq!(start.translate_to.as_deref(), Some("fr"));
+    assert!(!start.verify_target && start.target_app.is_none());
+    let id = DictationId::generate();
+    send(&fakes, LinkEvent::Started(id.clone()), vcx);
+    click_id(vcx, "dictation-temporary-start");
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::TemporaryResult {
+            dictation_id: id,
+            result: Box::new(broscribe_ipc::dictation::DictationText {
+                asr_model: None,
+                text: "Synthetic words.".into(),
+                original_text: Some("Synthetic words.".into()),
+                source_language: Some("en".into()),
+                target_language: None,
+                ai_rewritten: false,
+            }),
+            rewrite_review: None,
+            incomplete_reason: Some(broscribe_core::dictation::DICTATION_TARGET_BLOCKED.into()),
+        }),
+        vcx,
+    );
+    assert_eq!(
+        fakes
+            .controller
+            .read_with(vcx, |ctl, _| ctl.session().unwrap().phase),
+        Phase::Done(crate::dictation::Done::Temporary)
+    );
+    assert!(text(vcx, "dictation-temporary-status").contains("no destination field"));
+    assert_eq!(text(vcx, "dictation-temporary-text"), "Synthetic words.");
+    assert!(fakes.output.take_deliveries().is_empty());
+    assert!(vcx.update(|_, cx| cx.read_from_clipboard().is_none()));
+    assert!(
+        DictationStore::new(&data_dir(&state, vcx))
+            .list()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[gpui::test]
@@ -408,6 +464,16 @@ fn retry_fixture(
         .completed_steps
         .push(crate::views::setup::ASSISTANT_DONE.into());
     quiet(&mut config);
+    config.providers.insert(
+        "openai-http".into(),
+        broscribe_core::config::ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+            model: Some("synthetic".into()),
+            ..Default::default()
+        },
+    );
     config.save(&paths.data_dir).unwrap();
     let store = DictationStore::new(&paths.data_dir);
     save_recent(&paths.data_dir, "Older note.", None, None);
@@ -423,10 +489,17 @@ fn retry_fixture(
     let entry = store
         .append(entry, None, chrono::Local::now().fixed_offset())
         .unwrap();
-    let reader = DictationStore::new(&paths.data_dir);
+    let data = paths.data_dir.clone();
+    let reader = DictationStore::new(&data);
     let id = entry.id.clone();
     let library = broscribe_core::Library::open(dir.join("lib")).unwrap();
     let init = app_init_fake(paths, config, library, move |req, _| {
+        let plan = broscribe_pipeline::dictation::retry_plan(&data, &id)
+            .map_err(|e| crate::jobs::CliError::answered(e.code(), e.to_string()))?;
+        if req.words() == ["dictate", "recents", "retry", id.as_str(), "--plan"] {
+            assert!(req.stdin.is_none());
+            return Ok(serde_json::to_value(plan).unwrap());
+        }
         assert_eq!(
             req.words(),
             [
@@ -434,14 +507,15 @@ fn retry_fixture(
                 "recents",
                 "retry",
                 id.as_str(),
-                "--expect-revision"
+                "--expect-revision",
+                "--plan-stdin",
             ]
         );
         let input = reader.retry_input(&id).unwrap();
-        assert_eq!(
-            req.stdin.unwrap(),
-            reader.retry_revision(&input).unwrap().as_bytes()
-        );
+        assert_eq!(plan.revision, reader.retry_revision(&input).unwrap());
+        let mut line = serde_json::to_vec(&plan).unwrap();
+        line.push(b'\n');
+        assert_eq!(req.stdin.unwrap(), line);
         let text = if input.stage == Some(DictationStage::AwaitingRewrite) {
             "Une note concise."
         } else {
@@ -453,6 +527,49 @@ fn retry_fixture(
     attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
     state.update(cx, |s, cx| s.navigate(Route::Dictation, cx));
     (state, store, entry)
+}
+
+fn retry_preview(vcx: &mut VisualTestContext) {
+    click_id(vcx, "dictation-retry-0");
+    assert!(text(vcx, "dictation-retry-recipients-0").contains("127.0.0.1:9"));
+    assert!(!has(vcx, "dictation-retry-after-0"));
+    click_id(vcx, "dictation-retry-confirm-0");
+}
+
+#[gpui::test]
+fn retry_reports_a_step_completed_elsewhere_before_planning(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, store, mut input) = retry_fixture(dir.path(), cx);
+    let vcx = mount(&state, cx);
+    for after in ["Translated.", "Rewritten."] {
+        let preview = store.preview_retry(&input, after).unwrap();
+        input = store.apply_retry(&input.id, &preview).unwrap();
+    }
+    assert!(!input.can_retry_text());
+    click_id(vcx, "dictation-retry-0");
+    assert!(text(vcx, "dictation-retry-issue").contains("changed"));
+    assert_eq!(text(vcx, "dictation-recent-text-0"), "Rewritten.");
+    assert!(!has(vcx, "dictation-retry-confirm-0"));
+}
+
+#[gpui::test]
+fn retry_can_be_cancelled_before_sending_or_when_the_row_is_removed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, store, input) = retry_fixture(dir.path(), cx);
+    let vcx = mount(&state, cx);
+    click_id(vcx, "dictation-retry-0");
+    assert!(text(vcx, "dictation-retry-step-0").contains("fr-CA"));
+    assert!(has(vcx, "dictation-retry-confirm-0"));
+    click_id(vcx, "dictation-retry-cancel-0");
+    assert_eq!(store.get(&input.id).unwrap().as_ref(), Some(&input));
+    assert!(!has(vcx, "dictation-retry-confirm-0"));
+    retry_preview(vcx);
+    assert!(has(vcx, "dictation-retry-apply-0"));
+    click_id(vcx, "dictation-recent-remove-0");
+    assert!(!has(vcx, "dictation-retry-apply-0"));
+    assert_eq!(text(vcx, "dictation-recent-text-0"), "Older note.");
+    assert!(store.get(&input.id).unwrap().is_none());
+    assert!(vcx.update(|_, cx| cx.read_from_clipboard().is_none()));
 }
 
 #[gpui::test]
@@ -514,7 +631,10 @@ fn held_rewrite_can_be_compared_and_saved_without_sending_or_pasting(cx: &mut Te
     click_id(vcx, "dictation-retry-0");
     assert_eq!(text(vcx, "dictation-recent-text-0"), "Only 15.");
     assert_eq!(text(vcx, "dictation-retry-after-0"), "Only 50.");
+    assert!(!has(vcx, "dictation-retry-confirm-0"));
+    click_id(vcx, "dictation-retry-cancel-0");
     assert_eq!(store.get(&entry.id).unwrap().as_ref(), Some(&entry));
+    click_id(vcx, "dictation-retry-0");
     click_id(vcx, "dictation-retry-apply-0");
     assert_eq!(text(vcx, "dictation-recent-text-0"), "Only 50.");
     click_id(vcx, "dictation-recent-toggle-original-0");
@@ -530,7 +650,7 @@ fn recent_retries_review_each_step_before_replacing_saved_text(cx: &mut TestAppC
     let (state, store, input) = retry_fixture(dir.path(), cx);
     let vcx = mount(&state, cx);
     assert!(!has(vcx, "dictation-retry-1"));
-    click_id(vcx, "dictation-retry-0");
+    retry_preview(vcx);
     assert_eq!(text(vcx, "dictation-recent-text-0"), input.text);
     assert_eq!(text(vcx, "dictation-retry-after-0"), "Une courte note.");
     assert_eq!(store.get(&input.id).unwrap().as_ref(), Some(&input));
@@ -539,12 +659,12 @@ fn recent_retries_review_each_step_before_replacing_saved_text(cx: &mut TestAppC
     assert!(!has(vcx, "dictation-retry-after-0"));
     assert!(text(vcx, "dictation-retry-0").contains("fr-CA"));
     assert_eq!(store.get(&input.id).unwrap().as_ref(), Some(&input));
-    click_id(vcx, "dictation-retry-0");
+    retry_preview(vcx);
     click_id(vcx, "dictation-retry-apply-0");
     assert_eq!(text(vcx, "dictation-recent-text-0"), "Une courte note.");
     assert_eq!(text(vcx, "dictation-retry-0"), "Retry rewrite");
     assert!(!has(vcx, "dictation-retry-apply-0"));
-    click_id(vcx, "dictation-retry-0");
+    retry_preview(vcx);
     assert_eq!(text(vcx, "dictation-retry-after-0"), "Une note concise.");
     click_id(vcx, "dictation-retry-apply-0");
     assert_eq!(text(vcx, "dictation-recent-text-0"), "Une note concise.");
@@ -562,7 +682,7 @@ fn leaving_dictation_drops_the_review_but_keeps_the_saved_input(cx: &mut TestApp
     vcx.update(|_, cx| crate::i18n::apply_locale(Locale::FrFr, cx));
     vcx.simulate_resize(size(px(880.), px(900.)));
     vcx.run_until_parked();
-    click_id(vcx, "dictation-retry-0");
+    retry_preview(vcx);
     let page = vcx.debug_bounds("dictation-page").unwrap();
     for id in ["dictation-retry-apply-0", "dictation-retry-cancel-0"] {
         let bounds = bounds_of(vcx, id).unwrap_or_else(|| panic!("{id} not painted"));
@@ -582,7 +702,7 @@ fn a_review_cannot_recreate_a_removed_dictation(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, store, input) = retry_fixture(dir.path(), cx);
     let vcx = mount(&state, cx);
-    click_id(vcx, "dictation-retry-0");
+    retry_preview(vcx);
     assert!(store.remove(&input.id).unwrap());
     // Leave after confirming but before the background save can report failure.
     let position = bounds_of(vcx, "dictation-retry-apply-0").unwrap().center();
@@ -608,6 +728,47 @@ fn a_review_cannot_recreate_a_removed_dictation(cx: &mut TestAppContext) {
     assert!(text(vcx, "dictation-retry-issue").contains("changed"));
     click_id(vcx, "dictation-retry-dismiss");
     assert!(!has(vcx, "dictation-retry-issue"));
+}
+
+#[gpui::test]
+fn retry_requires_a_known_complete_step_and_never_invents_a_missing_original(
+    cx: &mut TestAppContext,
+) {
+    use broscribe_core::dictation::DictationStage;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    let store = DictationStore::new(&data);
+    for stage in [
+        None,
+        Some(DictationStage::Preview),
+        Some(DictationStage::Finished),
+        Some(DictationStage::AwaitingRewrite),
+    ] {
+        let mut entry = crate::test_support::recent_entry("Sample", None, None);
+        if matches!(stage, Some(DictationStage::AwaitingRewrite)) {
+            entry.target_language = Some("fr".into());
+        }
+        entry.stage = stage;
+        entry.outcome = DictationDeliveryRecord::SavedOnly {
+            reason: Some("Interrupted".into()),
+        };
+        store
+            .append(entry, None, broscribe_core::schema::now())
+            .unwrap();
+    }
+    attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let vcx = mount(&state, cx);
+    vcx.simulate_resize(size(px(1280.), px(1400.)));
+    vcx.run_until_parked();
+    assert!(has(vcx, "dictation-retry-0"));
+    assert!(text(vcx, "dictation-recovery-note-0").contains("original"));
+    assert!(has(vcx, "dictation-recovery-note-2"));
+    assert!(has(vcx, "dictation-recovery-note-3"));
+    assert!(!has(vcx, "dictation-recent-copy-original-0"));
+    for row in 1..4 {
+        assert!(!has(vcx, &format!("dictation-retry-{row}")));
+    }
 }
 
 #[gpui::test]
@@ -893,6 +1054,7 @@ fn popup_says_each_state_and_keeps_the_notch_black_in_both_themes(cx: &mut TestA
     fakes.controller.update(cx, |ctl, cx| ctl.try_it(cx));
     cx.run_until_parked();
     let (_, vcx) = popup(&fakes, false, cx);
+    assert!(!has(vcx, "dictation-popup-translate"));
     assert_eq!(text(vcx, "dictation-popup-bar"), "Getting the mic ready…");
     let id = DictationId::generate();
     send(&fakes, LinkEvent::Started(id.clone()), vcx);
@@ -964,7 +1126,7 @@ fn the_translate_chip_searches_languages_and_escape_closes_the_list_first(cx: &m
     let state = dictation_state(cx, dir.path(), quiet);
     let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
     cx.update(crate::ui::theme::init);
-    fakes.controller.update(cx, |ctl, cx| ctl.try_it(cx));
+    assert!(fakes.monitor.emit(broscribe_platform::HotkeyAction::Toggle));
     cx.run_until_parked();
     let (_, vcx) = popup(&fakes, true, cx);
     send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);

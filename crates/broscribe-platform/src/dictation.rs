@@ -352,7 +352,33 @@ impl DeliveryOptions {
     }
 }
 
+impl TargetApp {
+    /// An automatic provider request requires the same evidence as paste,
+    /// even when the user selected copy only. Never inspect the field value.
+    pub fn can_verify_for_dictation(&self) -> bool {
+        !self.secure_input
+            && self.pid != 0
+            && self.pid != std::process::id()
+            && self.window_id.unwrap_or(0) != 0
+            && self.control.is_some()
+    }
+}
+
 pub trait DictationOutput: Send + Sync {
+    /// One fresh observation per outbound handoff. Only a pinned, non-secure
+    /// editor can authorize it. A missing observation never means "safe".
+    fn verify_dictation_target(&self, pinned: &TargetApp) -> bool {
+        pinned.can_verify_for_dictation()
+            && self.is_secure_input().is_ok_and(|secure| !secure)
+            && DeliveryOptions {
+                paste: true,
+                expected_target: Some(pinned.clone()),
+                ..Default::default()
+            }
+            .check_focus(self.capture_target().ok().as_ref(), None)
+            .is_ok()
+    }
+
     fn capture_target(&self) -> Result<TargetApp>;
     /// The shortcut time lets a platform discard a superseded grab.
     fn capture_target_at(&self, _triggered: std::time::Instant) -> Result<TargetApp> {

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use broscribe_core::config::Config;
@@ -25,7 +25,7 @@ const ENERGY_FRAME: usize = TARGET_RATE as usize / 50;
 const SPEECH_FLOOR: f32 = 0.003;
 
 pub fn run(data_dir: &Path) -> Result<()> {
-    let (send, receive) = mpsc::sync_channel(2);
+    let (send, mut receive) = mpsc::sync_channel(2);
     let stopped = Arc::new(AtomicBool::new(false));
     let active_cancels: Arc<Mutex<VecDeque<Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(VecDeque::new()));
@@ -39,7 +39,6 @@ pub fn run(data_dir: &Path) -> Result<()> {
             &reader_cancels,
         )
     });
-    let mut stdout = std::io::stdout().lock();
     let mut worker = Worker {
         data_dir,
         asr: None,
@@ -50,12 +49,19 @@ pub fn run(data_dir: &Path) -> Result<()> {
         secret_store: None,
     };
     while let Ok((request, cancelled)) = receive.recv() {
-        if stopped.load(Ordering::Acquire) || matches!(request, WorkerRequest::Shutdown) {
+        if stopped.load(Ordering::Acquire)
+            || matches!(
+                request,
+                WorkerRequest::Shutdown | WorkerRequest::TargetDecision { .. }
+            )
+        {
             break;
         }
         let fence = request.fence().cloned();
-        let outcome = worker.handle(request, &cancelled, &mut |reply| {
-            write_reply(&mut stdout, &reply)
+        let answers = &mut receive;
+        let outcome = worker.handle(request, &cancelled, &mut move |reply| {
+            write_reply(&mut std::io::stdout().lock(), &reply)?;
+            wait_for_target(answers, &reply)
         });
         {
             let mut flags = active_cancels.lock().unwrap_or_else(|e| e.into_inner());
@@ -74,9 +80,31 @@ pub fn run(data_dir: &Path) -> Result<()> {
                 }
             }
         };
-        write_reply(&mut stdout, &reply)?;
+        write_reply(&mut std::io::stdout().lock(), &reply)?;
     }
     Ok(())
+}
+
+fn wait_for_target(
+    answers: &mpsc::Receiver<(WorkerRequest, Arc<AtomicBool>)>,
+    reply: &WorkerReply,
+) -> Result<()> {
+    let WorkerReply::CheckTarget { fence, attempt } = reply else {
+        return Ok(());
+    };
+    // Inference is serialized. Consume exactly the next answer on our
+    // private pipe. A stale answer cannot authorize a different request.
+    match answers.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok((
+            WorkerRequest::TargetDecision {
+                fence: current,
+                attempt: n,
+                allowed: true,
+            },
+            _,
+        )) if current == *fence && n == *attempt => Ok(()),
+        _ => Err(target_blocked()),
+    }
 }
 
 fn write_reply(out: &mut impl Write, reply: &WorkerReply) -> Result<()> {
@@ -110,6 +138,14 @@ fn read_commands(
         }
         match serde_json::from_slice::<WorkerRequest>(&line) {
             Ok(WorkerRequest::Cancel) => cancel_all(),
+            Ok(answer @ WorkerRequest::TargetDecision { .. }) => {
+                if send
+                    .try_send((answer, Arc::new(AtomicBool::new(false))))
+                    .is_err()
+                {
+                    break;
+                }
+            }
             Ok(WorkerRequest::Shutdown) | Err(_) => break,
             Ok(request) => {
                 let flag = Arc::new(AtomicBool::new(false));
@@ -149,7 +185,7 @@ impl Worker<'_> {
         &mut self,
         request: WorkerRequest,
         cancelled: &AtomicBool,
-        progress: &mut impl FnMut(WorkerReply) -> Result<()>,
+        progress: &mut (impl FnMut(WorkerReply) -> Result<()> + Send),
     ) -> Result<WorkerReply> {
         check_cancelled(cancelled)?;
         let (config, fresh_err) = match (&request, Config::load_effective(self.data_dir)) {
@@ -188,12 +224,20 @@ impl Worker<'_> {
                 ai_rewrite,
                 translate_to,
                 report_transform_inputs,
+                verify_target,
             } => (
                 fence,
                 wav,
-                Some((ai_rewrite, translate_to, report_transform_inputs)),
+                Some((
+                    ai_rewrite,
+                    translate_to,
+                    report_transform_inputs,
+                    verify_target,
+                )),
             ),
-            WorkerRequest::Cancel | WorkerRequest::Shutdown => {
+            WorkerRequest::Cancel
+            | WorkerRequest::Shutdown
+            | WorkerRequest::TargetDecision { .. } => {
                 unreachable!("handled by the command reader")
             }
         };
@@ -215,7 +259,7 @@ impl Worker<'_> {
                 },
             });
         }
-        let Some((rewrite, target, report_transform_inputs)) = transforms else {
+        let Some((rewrite, target, report_transform_inputs, verify_target)) = transforms else {
             return Ok(WorkerReply::Partial { fence, text: raw });
         };
         let cleaned = if !rewrite && target.is_none() {
@@ -238,9 +282,11 @@ impl Worker<'_> {
             ai_rewritten: false,
         };
         if !result.text.is_empty() && (target.is_some() || rewrite) {
-            let mut report = |input: &DictationText| {
+            let progress = Mutex::new(progress);
+            let send = |reply| progress.lock().unwrap_or_else(|e| e.into_inner())(reply);
+            let report = |input: &DictationText| {
                 if report_transform_inputs {
-                    progress(WorkerReply::TransformInput {
+                    send(WorkerReply::TransformInput {
                         fence: fence.clone(),
                         result: DictationText {
                             // Until the last transform finishes, distinguish a
@@ -251,7 +297,7 @@ impl Worker<'_> {
                     })?;
                 } else if input.target_language.is_none() {
                     // Legacy agents understand only the first progress reply.
-                    progress(WorkerReply::Recognized {
+                    send(WorkerReply::Recognized {
                         fence: fence.clone(),
                         text: input.text.clone(),
                         source_language: input.source_language.clone(),
@@ -264,6 +310,23 @@ impl Worker<'_> {
             if let Some(error) = fresh_err {
                 return Err(error);
             }
+            if !verify_target {
+                return Err(target_blocked());
+            }
+            let attempt = AtomicU64::new(0);
+            let verify = || {
+                send(WorkerReply::CheckTarget {
+                    fence: fence.clone(),
+                    attempt: attempt.fetch_add(1, Ordering::Relaxed) + 1,
+                })
+                .is_ok()
+            };
+            // Reject a lost target before opening secrets or probing an
+            // executable. This does not authorize any later text handoff.
+            if !verify() {
+                return Err(target_blocked());
+            }
+            check_cancelled(cancelled)?;
             let secret_store = self
                 .secret_store
                 .get_or_insert_with(|| NativePlatform::secret_store(self.data_dir));
@@ -290,9 +353,9 @@ impl Worker<'_> {
                     &providers,
                     &mut result,
                     target,
-                    rewrite.then_some(custom),
-                    cleanup_language.as_deref(),
+                    rewrite.then_some((custom, cleanup_language.as_deref())),
                     cancelled,
+                    &verify,
                     report,
                 )
             })();
@@ -318,6 +381,13 @@ fn apply_hotwords(asr: &mut dyn Asr, hotwords: &[String]) -> Result<()> {
         asr.set_hotwords(hotwords)?;
     }
     Ok(())
+}
+
+fn target_blocked() -> Error {
+    Error::Service {
+        code: broscribe_core::dictation::DICTATION_TARGET_BLOCKED,
+        message: "The original editor could not be verified.".into(),
+    }
 }
 
 fn check_cancelled(flag: &AtomicBool) -> Result<()> {
@@ -375,7 +445,7 @@ fn recognize(
     check_cancelled(cancelled)?;
     let cleanup_language = match consensus {
         Some(AsrLanguage::Accepted(code) | AsrLanguage::Detected(code)) => Some(code),
-        Some(AsrLanguage::Unreported) | None => None,
+        Some(AsrLanguage::Skipped | AsrLanguage::Unreported) | None => None,
     };
     Ok((text.join(" "), cleanup_language))
 }
@@ -388,19 +458,26 @@ fn apply_transforms(
     providers: &[&dyn LlmProvider],
     result: &mut DictationText,
     target: Option<String>,
-    rewrite: Option<&str>,
-    recognized_language: Option<&str>,
+    rewrite: Option<(&str, Option<&str>)>,
     cancelled: &AtomicBool,
+    verify_target: &(dyn Fn() -> bool + Sync),
     mut report: impl FnMut(&DictationText) -> Result<()>,
 ) -> Result<Option<RewriteReview>> {
     if let Some(tag) = target {
-        result.text = transform(providers, TRANSLATE, Some(&tag), &result.text, cancelled)?;
+        result.text = transform(
+            providers,
+            TRANSLATE,
+            Some(&tag),
+            &result.text,
+            cancelled,
+            verify_target,
+        )?;
         result.target_language = Some(tag);
         if rewrite.is_some() {
             report(result)?;
         }
     }
-    if let Some(custom) = rewrite {
+    if let Some((custom, recognized_language)) = rewrite {
         let custom = (!custom.is_empty()).then_some(custom);
         check_cancelled(cancelled)?;
         let suggestion = transform(
@@ -412,6 +489,7 @@ fn apply_transforms(
                 .or(result.source_language.as_deref()),
             &result.text,
             cancelled,
+            verify_target,
         )?;
         // This is a valid response, not a transport/JSON failure. A
         // warning must never trigger retries or provider fallback.
@@ -572,6 +650,147 @@ mod tests {
     }
 
     #[test]
+    fn only_a_matching_positive_answer_on_the_worker_pipe_allows_one_send() {
+        use broscribe_core::dictation::DictationId;
+        use broscribe_ipc::dictation::WorkerFence;
+        let id = DictationId::generate();
+        let check = WorkerReply::CheckTarget {
+            fence: WorkerFence {
+                dictation_id: id.clone(),
+                seq: 5,
+            },
+            attempt: 2,
+        };
+        for (dictation_id, seq, attempt, allowed, accept) in [
+            (id.clone(), 5, 2, true, true),
+            (DictationId::generate(), 5, 2, true, false),
+            (id.clone(), 4, 2, true, false),
+            (id.clone(), 5, 1, true, false),
+            (id.clone(), 5, 2, false, false),
+        ] {
+            let (send, receive) = mpsc::sync_channel(2);
+            let mut answer = serde_json::to_vec(&WorkerRequest::TargetDecision {
+                fence: WorkerFence { dictation_id, seq },
+                attempt,
+                allowed,
+            })
+            .unwrap();
+            answer.push(b'\n');
+            read_commands(
+                answer.as_slice(),
+                send,
+                &AtomicBool::new(false),
+                &Mutex::new(VecDeque::new()),
+            );
+            assert_eq!(wait_for_target(&receive, &check).is_ok(), accept);
+            assert!(wait_for_target(&receive, &check).is_err());
+        }
+    }
+
+    #[test]
+    fn protected_changed_or_unknown_editor_blocks_every_provider_before_the_first_send() {
+        use broscribe_platform::{
+            DictationOutput, FocusedControl, TargetApp, fakes::FakeDictationOutput,
+        };
+        let pinned = TargetApp {
+            pid: std::process::id().wrapping_add(1),
+            bundle_id: None,
+            window_id: Some(10),
+            control: Some(FocusedControl::new(1_u32)),
+            app_name: "Synthetic".into(),
+            secure_input: false,
+        };
+        let output = FakeDictationOutput::new(pinned.clone());
+        assert!(output.verify_dictation_target(&pinned));
+        for change in 0..7 {
+            let mut initial = pinned.clone();
+            let mut current = pinned.clone();
+            match change {
+                0 => initial.secure_input = true,
+                1 => current.secure_input = true,
+                2 => current.window_id = Some(11),
+                3 => current.control = Some(FocusedControl::new(2_u32)),
+                4 => current.control = None,
+                5 => initial.window_id = None,
+                _ => output.capture_fails.store(true, Ordering::Relaxed),
+            }
+            *output.target.lock().unwrap() = current;
+            let primary = FakeLlm::new("primary");
+            let fallback = FakeLlm::new("fallback");
+            let error = transform(
+                &[&primary, &fallback],
+                TRANSLATE,
+                Some("fr"),
+                "Sample",
+                &AtomicBool::new(false),
+                &|| output.verify_dictation_target(&initial),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.code(),
+                broscribe_core::dictation::DICTATION_TARGET_BLOCKED
+            );
+            assert_eq!((primary.calls(), fallback.calls()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn checks_again_before_retry_fallback_and_rewrite() {
+        for allowed_calls in 1..=2 {
+            let primary = FakeLlm::new("primary");
+            let fallback = FakeLlm::new("fallback");
+            primary.push_reply(json!({"invalid": true}));
+            primary.push_reply(json!({"invalid": true}));
+            let err = transform(
+                &[&primary, &fallback],
+                TRANSLATE,
+                Some("fr"),
+                "Sample",
+                &AtomicBool::new(false),
+                &|| primary.calls() < allowed_calls,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code(),
+                broscribe_core::dictation::DICTATION_TARGET_BLOCKED
+            );
+            assert_eq!((primary.calls(), fallback.calls()), (allowed_calls, 0));
+        }
+        let provider = FakeLlm::new("primary");
+        provider.push_reply(json!({"text":"Sample"}));
+        let mut result = DictationText {
+            asr_model: None,
+            text: "Sample".into(),
+            original_text: None,
+            source_language: None,
+            target_language: None,
+            ai_rewritten: false,
+        };
+        let reported = AtomicBool::new(false);
+        let err = apply_transforms(
+            &[&provider],
+            &mut result,
+            Some("fr".into()),
+            Some(("Rewrite.", None)),
+            &AtomicBool::new(false),
+            &|| !reported.load(Ordering::Relaxed),
+            |input| {
+                assert_eq!(input.target_language.as_deref(), Some("fr"));
+                reported.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code(),
+            broscribe_core::dictation::DICTATION_TARGET_BLOCKED
+        );
+        assert_eq!(provider.calls(), 1);
+        assert!(reported.load(Ordering::Relaxed));
+        assert!(!result.ai_rewritten);
+    }
+
+    #[test]
     fn valid_but_suspicious_rewrites_stop_after_one_reply_and_keep_the_step_input() {
         use broscribe_core::dictation::RewriteWarning;
         for (suggestion, warning) in [
@@ -593,9 +812,9 @@ mod tests {
                 &[&provider],
                 &mut result,
                 Some("pt-BR".into()),
-                Some("Use short sentences."),
-                Some("en"),
+                Some(("Use short sentences.", Some("en"))),
                 &AtomicBool::new(false),
+                &|| true,
                 |_| Ok(()),
             )
             .unwrap();
@@ -639,9 +858,9 @@ mod tests {
             &[&provider],
             &mut result,
             Some("fr".into()),
-            Some("Rewrite."),
-            Some("en"),
+            Some(("Rewrite.", Some("en"))),
             &AtomicBool::new(false),
+            &|| true,
             |translated| {
                 assert_eq!(provider.calls(), 1);
                 inputs.push(translated.clone());
@@ -675,7 +894,7 @@ mod tests {
         );
         assert!(asr.calls.lock().unwrap().is_empty());
         assert_eq!(
-            transform(&[&llm], "Rewrite.", None, "Something", &cancel)
+            transform(&[&llm], "Rewrite.", None, "Something", &cancel, &|| true)
                 .unwrap_err()
                 .code(),
             "interrupted"
@@ -721,6 +940,94 @@ mod tests {
             wav.extend_from_slice(&sample.to_le_bytes());
         }
         std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn worker_reports_recoverable_input_but_never_connects_on_absent_or_denied_target() {
+        use broscribe_core::dictation::DictationId;
+        use broscribe_ipc::dictation::WorkerFence;
+        use broscribe_platform::fakes::{FakeProcessTreeControl, FakeSecretStore, FakeTrustStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("chunk.wav");
+        write_speech_wav(&wav);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai-http".into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+                model: Some("synthetic".into()),
+                ..Default::default()
+            },
+        );
+        config.save(dir.path()).unwrap();
+        let mut worker = Worker {
+            data_dir: dir.path(),
+            asr: Some(Box::new(TestAsr::default())),
+            loaded_model: None,
+            local_config: None,
+            decoders: NativePlatform::decoder_chain(),
+            exec_ctx: Some(ExecutionContext::new(
+                Arc::new(FakeProcessTreeControl::default()),
+                Arc::new(FakeTrustStore::default()),
+            )),
+            secret_store: Some(Box::new(FakeSecretStore::default())),
+        };
+        // No pin, denial before opening providers, then denial at handoff.
+        for deny_at in 0..=2 {
+            let verify_target = deny_at != 0;
+            let fence = WorkerFence {
+                dictation_id: DictationId::generate(),
+                seq: 1,
+            };
+            let mut wire = serde_json::to_value(WorkerRequest::Finish {
+                fence: fence.clone(),
+                wav: wav.clone(),
+                verify_target,
+                ai_rewrite: true,
+                translate_to: Some("fr".into()),
+                report_transform_inputs: true,
+            })
+            .unwrap();
+            assert_eq!(wire["type"], "finish_guarded");
+            if !verify_target {
+                wire["type"] = json!("finish");
+                wire.as_object_mut().unwrap().remove("verify_target");
+            }
+            let mut progress = Vec::new();
+            let err = worker
+                .handle(
+                    serde_json::from_value(wire).unwrap(),
+                    &AtomicBool::new(false),
+                    &mut |reply| {
+                        let denied = matches!(reply, WorkerReply::CheckTarget { attempt, .. } if attempt == deny_at);
+                        progress.push(reply);
+                        if denied { Err(target_blocked()) } else { Ok(()) }
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                broscribe_core::dictation::DICTATION_TARGET_BLOCKED
+            );
+            assert!(
+                matches!(&progress[0], WorkerReply::TransformInput { result, .. } if !result.text.is_empty())
+            );
+            assert_eq!(progress.len(), 1 + deny_at as usize);
+            for (index, reply) in progress.iter().enumerate().skip(1) {
+                assert!(
+                    matches!(reply, WorkerReply::CheckTarget { fence: current, attempt } if current == &fence && *attempt == index as u64)
+                );
+            }
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
     }
 
     #[test]
@@ -799,6 +1106,7 @@ mod tests {
                     ai_rewrite: false,
                     translate_to: None,
                     report_transform_inputs: false,
+                    verify_target: false,
                 },
                 &cancel,
                 &mut |_| Ok(()),
@@ -824,6 +1132,7 @@ mod tests {
                 ai_rewrite: true,
                 translate_to: None,
                 report_transform_inputs,
+                verify_target: true,
             };
             let wire = serde_json::to_value(request).unwrap();
             assert_eq!(

@@ -354,6 +354,15 @@ impl ModelProvider for SherpaProvider {
         })
     }
 
+    fn load_speakers(&self, profile: &Profile) -> Result<crate::adapters::SpeakerModels> {
+        Ok(crate::adapters::SpeakerModels {
+            diarizer: Box::new(
+                self.load_diarizer(&profile.diarization, &profile.speaker_embedding)?,
+            ),
+            embedder: self.load_embedder(&profile.speaker_embedding)?,
+        })
+    }
+
     fn load_ephemeral(&self, profile: &Profile) -> Result<crate::EphemeralModels> {
         Ok(crate::EphemeralModels {
             vad: self.load_vad(&profile.vad)?,
@@ -794,6 +803,8 @@ pub(crate) fn tokens_from(
         .zip(starts)
         .enumerate()
         .map(|(i, (text, &start_s))| AsrToken {
+            inferred_start: false,
+            inferred_end: false,
             text: text.clone(),
             start_s,
             duration_s: durations

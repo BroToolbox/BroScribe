@@ -437,6 +437,13 @@ pub struct Job {
     /// killed before it was marked is this version's own.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stage_ids: BTreeMap<String, crate::cleanup::FileIdentity>,
+    /// Prior identity and content mark of the encoder output file published
+    /// inside a reserved private output folder (`.broscribe-out-audio.<tok>.<ext>`),
+    /// recorded at output publication time before `adopt()` runs. A later retry
+    /// removes that child file ONLY when BOTH the private folder's identity AND
+    /// this prior file identity and content mark match.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub private_outputs: BTreeMap<String, PrivateStageOutput>,
     /// Lease token of the attempt that last started a Move in this job
     /// folder ([`LeaseHandle::begin_move`]); its journal carries the same
     /// stamp, so recovery acts only on the job's own Move.
@@ -445,6 +452,18 @@ pub struct Job {
     /// Files omitted or kept by the recording pass that saved the meeting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recording_recovery: Vec<crate::cleanup::LeftItem>,
+    /// Positive proof that the saved recording pass verified full integrity
+    /// and byte coverage of every non-empty source chunk (never set on partial
+    /// rescue or unmarked/altered chunks). Checked before releasing prior
+    /// intact stages on crash recovery (`existing == Done`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recording_source_verified: bool,
+    /// Local confirmation token of the most recently saved partial rescue for
+    /// this recording session (kept strictly in the local queue record, never
+    /// written into exported documents or `meeting.md`). Cleared once full
+    /// recovery saves the complete recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_rescue_saved_token: Option<String>,
     /// Failure attempt dismissed from Activity (matches [`Self::failure_attempt`]).
     /// Cleared whenever the job is restarted or claimed again, so a later failure
     /// on the same job ID surfaces again.
@@ -996,6 +1015,69 @@ enum PruneDecision {
     Remove,
 }
 
+/// Prior identity and content mark of a real encoder output file published
+/// inside a reserved private output folder, persisted before `encode()` returns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateStageOutput {
+    pub file_name: String,
+    pub identity: crate::cleanup::FileIdentity,
+    pub mark: crate::ledger::Mark,
+}
+
+/// Lightweight handle bound to one active lease attempt for recording the real
+/// identity and content mark of an encoder output file right when it is
+/// published inside its private folder.
+#[derive(Clone)]
+pub struct StageRecorder {
+    queue: Queue,
+    job_id: JobId,
+    token: String,
+}
+
+impl StageRecorder {
+    pub fn record_private_output(
+        &self,
+        lib: &Library,
+        private_dir: &Path,
+        out_path: &Path,
+        identity: crate::cleanup::FileIdentity,
+        mark: crate::ledger::Mark,
+    ) -> Result<()> {
+        if !mark.is_full_file() {
+            return Err(Error::InvalidInput(format!(
+                "private output proof must use a full-file mark for {}",
+                out_path.display()
+            )));
+        }
+        let dir_name = direct_child_name(&self.queue.job_dir(&self.job_id), private_dir)?;
+        let file_name = direct_child_name(private_dir, out_path)?;
+        lib.write(|_| {
+            let _q = self.queue.lock(QueueLock::DEFAULT_WAIT)?;
+            let mut job = self.queue.get(&self.job_id)?;
+            if job.lease.as_ref().map(|l| l.token.as_str()) != Some(self.token.as_str()) {
+                return Err(Error::LeaseLost(format!("job {}", self.job_id)));
+            }
+            if job.owned_files.get(&dir_name) != Some(&crate::ledger::Mark::UnfinishedStage)
+                || !job.stage_ids.contains_key(&dir_name)
+            {
+                return Err(Error::InvalidInput(format!(
+                    "no private output reservation for {}",
+                    private_dir.display()
+                )));
+            }
+            job.private_outputs.insert(
+                dir_name,
+                PrivateStageOutput {
+                    file_name,
+                    identity,
+                    mark,
+                },
+            );
+            self.queue.write_job(&job)
+        })
+    }
+}
+
 /// The queue folder of one library.
 #[derive(Clone, Debug)]
 pub struct Queue {
@@ -1065,6 +1147,88 @@ impl Queue {
             #[cfg(test)]
             lease_clock: None,
         })
+    }
+
+    /// Removes `journal_dir` recovery entries and clears
+    /// `partial_rescue_saved_token` on a recording finalization job once
+    /// journal-only discard has removed that capture journal. Settle a
+    /// failed upgrade of the adopted partial, preserving verification errors.
+    /// Returns `true` when the job is absent or has no remaining
+    /// `recording_recovery` items.
+    pub(crate) fn clear_discarded_journal_recovery(
+        &self,
+        tx: &mut WriteTx<'_>,
+        id: &JobId,
+        journal_dir: &Path,
+        partial: Option<&MeetingId>,
+        probe: &dyn ProcessProbe,
+    ) -> Result<bool> {
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let mut job = match self.get(id) {
+            Ok(job) => job,
+            Err(Error::NotFound(_)) => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        let references_journal = job
+            .input
+            .get("journal_dir")
+            .and_then(|v| v.as_str())
+            .is_some_and(|p| Path::new(p) == journal_dir)
+            || job
+                .recording_recovery
+                .iter()
+                .any(|item| item.path == journal_dir || item.path.starts_with(journal_dir));
+        if !references_journal {
+            return Ok(job.recording_recovery.is_empty());
+        }
+        let before_len = job.recording_recovery.len();
+        let before_token = job.partial_rescue_saved_token.is_some();
+        let error = job.error.as_deref();
+        let refused = crate::activity::is_partial_upgrade_refusal(error);
+        let settle_upgrade = partial.is_some()
+            && job.kind == RECORD_FINAL_KIND
+            && job.state == JobState::Failed
+            && !job.claimable_state()
+            && tx
+                .library()
+                .matches_recording_job_journal(&job, &job.key, journal_dir)
+            && (refused
+                || (self.recorded_meeting_id(id)?.as_ref() == partial
+                    && error.is_some_and(|e| !e.is_empty() && e != "recording_save_unverified")
+                    && crate::activity::final_save_recovery(error).is_none()));
+        job.recording_recovery
+            .retain(|item| item.path != journal_dir && !item.path.starts_with(journal_dir));
+        job.partial_rescue_saved_token = None;
+        if settle_upgrade {
+            // A worker can die after persisting its final failure but before release.
+            if !self
+                .holder_now(&job, probe)
+                .clear_after_takeover(&mut job.lease)
+            {
+                return Err(Error::LibraryBusy(
+                    "Wait for the recording job to finish.".into(),
+                ));
+            }
+            job.state = JobState::Done;
+            job.error = None;
+            job.progress = Some(1.0);
+        }
+        if job.recording_recovery.len() != before_len || before_token || settle_upgrade {
+            job.updated_at = now();
+            if let Err(error) = self.write_job(&job) {
+                // A known refusal can be reconciled from the saved meeting.
+                // Keep the intent for all other unsettled upgrade failures.
+                if settle_upgrade && !refused {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    code = error.code(),
+                    "could not clear discarded journal references"
+                );
+                return Ok(false);
+            }
+        }
+        Ok(job.recording_recovery.is_empty())
     }
 
     /// The queue folder of `lib_root` when it exists, creating nothing:
@@ -1585,6 +1749,7 @@ impl Queue {
         job.keeps = None;
         job.not_before = None;
         job.started_at = None;
+        job.recording_source_verified = false;
         job.dismissed_attempt = None;
         if !job_holds_legacy_files(job, &self.job_dir(&job.id))? {
             job.owned_staging = true;
@@ -1647,8 +1812,11 @@ impl Queue {
             owned_files: BTreeMap::new(),
             pending_metadata: BTreeMap::new(),
             stage_ids: BTreeMap::new(),
+            private_outputs: BTreeMap::new(),
             move_attempt: None,
             recording_recovery: Vec::new(),
+            recording_source_verified: false,
+            partial_rescue_saved_token: None,
             dismissed_attempt: None,
         };
         self.write_job(&job)?;
@@ -3013,20 +3181,24 @@ impl Queue {
         };
         for entry in entries {
             let entry = entry.map_err(|e| Error::io_at(&self.dir, e))?;
-            if let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| JobId::parse(n).ok())
+            if entry
+                .file_type()
+                .map_err(|e| Error::io_at(&entry.path(), e))?
+                .is_dir()
+                && let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| JobId::parse(n).ok())
             {
                 dirs.push(self.job_dir(&id));
             }
         }
-        Ok(dirs)
+        crate::cleanup::StoreRoot::contained_dirs(&self.root, dirs)
     }
 
     /// Removes the temporary files interrupted atomic writes left in
     /// [`Self::temp_dirs`] ([`fsutil::sweep_orphan_temps`]), under the
-    /// queue lock. Returns how many were removed.
+    /// queue lock, never crossing symlinks. Returns how many were removed.
     pub fn sweep_orphan_temps(
         &self,
         _tx: &mut WriteTx<'_>,
@@ -3034,9 +3206,12 @@ impl Queue {
         min_age: Duration,
     ) -> Result<usize> {
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let Some(store) = crate::cleanup::StoreRoot::open(&self.root)? else {
+            return Ok(0);
+        };
         let mut removed = 0;
         for dir in self.temp_dirs()? {
-            removed += fsutil::sweep_orphan_temps(&dir, probe, min_age)?;
+            removed += store.sweep_orphan_temps_in(&dir, false, probe, min_age)?;
         }
         Ok(removed)
     }
@@ -3361,6 +3536,14 @@ impl Queue {
         if job.state == JobState::Failed && dir_holds_files(&self.job_dir(&job.id)) {
             return PruneDecision::Keep(PruneKeep::HoldsFiles);
         }
+        if !job.recording_recovery.is_empty()
+            || job.partial_rescue_saved_token.is_some()
+            || job.error.as_deref().is_some_and(|error| {
+                error.starts_with(crate::activity::RECORDING_UPGRADE_EDITS_AMBIGUOUS_CAUSE)
+            })
+        {
+            return PruneDecision::Keep(PruneKeep::HoldsFiles);
+        }
         PruneDecision::Remove
     }
 
@@ -3625,6 +3808,16 @@ pub(crate) enum JobChild<'a> {
     Kept(crate::cleanup::Left),
 }
 
+/// Whether `path` is explicitly protected by `job.recording_recovery` as a
+/// retained recovery staging copy (never removed by normal queue cleanup,
+/// pruning, or `Scope::Recording` retention).
+pub fn job_protected_recovery_path(job: &Job, path: &Path) -> bool {
+    job.recording_recovery.iter().any(|item| {
+        item.reason == crate::cleanup::Left::UnverifiedStaging
+            && (item.path == path || path.starts_with(&item.path))
+    })
+}
+
 /// Classifies a direct child of a job folder for cleanup and removal plans.
 pub(crate) fn inspect_job_child<'a>(job: Option<&'a Job>, path: &Path) -> Result<JobChild<'a>> {
     use crate::cleanup::{Left, regular_file};
@@ -3648,6 +3841,9 @@ pub(crate) fn inspect_job_child<'a>(job: Option<&'a Job>, path: &Path) -> Result
                     Some(mark) => JobChild::Metadata(mark),
                     None => JobChild::Kept(Left::Changed),
                 });
+            }
+            if job.is_some_and(|j| job_protected_recovery_path(j, path)) {
+                return Ok(JobChild::Kept(Left::UnverifiedStaging));
             }
             let Some(expected) = job
                 .zip(name)
@@ -3806,6 +4002,254 @@ fn direct_child_name(dir: &Path, path: &Path) -> Result<String> {
             path.display()
         ))),
     }
+}
+
+/// Removes a private encoder output folder (`.broscribe-out-audio.<token>.<ext>`)
+/// left behind by a killed attempt, ONLY while:
+/// 1. the folder itself still carries the exact persisted [`crate::cleanup::FileIdentity`]
+///    created by that attempt (never a symlink or replacement directory), AND
+/// 2. any child file inside it matches the **prior** persisted [`PrivateStageOutput`]
+///    (exact `file_name`, persisted `FileIdentity`, and full-file content
+///    [`crate::ledger::Mark::FullFile`]) recorded when the encoder published it
+///    before crashing.
+///
+/// If no prior full-file proof was persisted (including sampled `Mark::File`
+/// records), or if a child was replaced (even by a same-name regular file with
+/// `nlink == 1` and identical bytes) or modified anywhere in place, or if any
+/// unexpected child (including unproven encoder scratch) exists, nothing
+/// unproven is removed and the reservation stays listed as `UnverifiedStaging`.
+fn clear_killed_private_output(
+    path: &Path,
+    identity: crate::cleanup::FileIdentity,
+    dir_id: Option<crate::cleanup::FileIdentity>,
+    expected_out: &str,
+    prior_output: Option<&PrivateStageOutput>,
+) -> Result<bool> {
+    let Some(dir_id) = dir_id else {
+        return Ok(false);
+    };
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(_) => return Ok(false),
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(false);
+    }
+    let Some(private_store) = (match crate::cleanup::StoreRoot::open(path) {
+        Ok(store) => store,
+        Err(_) => return Ok(false),
+    }) else {
+        return Ok(true);
+    };
+    let Ok(private_id) = private_store.identity() else {
+        return Ok(false);
+    };
+    if !private_id.matches_persisted(identity, dir_id) {
+        return Ok(false);
+    }
+    let entries = match crate::cleanup::entries(path) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(false),
+    };
+    let mut kept_any = false;
+    for entry in entries {
+        let child_path = entry.path();
+        let Ok(child_name) = entry.file_name().into_string() else {
+            kept_any = true;
+            continue;
+        };
+        let Some(proof) =
+            prior_output.filter(|p| p.file_name == expected_out && p.file_name == child_name)
+        else {
+            kept_any = true;
+            continue;
+        };
+        if !remove_proven_private_file(&private_store, &child_path, private_id, proof)? {
+            kept_any = true;
+        }
+    }
+    if kept_any {
+        return Ok(false);
+    }
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
+        Err(_) => Ok(false),
+    }
+}
+
+fn remove_proven_private_file(
+    store: &crate::cleanup::StoreRoot,
+    path: &Path,
+    parent_id: crate::cleanup::FileIdentity,
+    proof: &PrivateStageOutput,
+) -> Result<bool> {
+    if !proof.mark.is_full_file() {
+        return Ok(false);
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(_) => return Ok(false),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(_) => return Ok(false),
+    };
+    let Ok(current_id) = crate::cleanup::FileIdentity::from_file(&file) else {
+        return Ok(false);
+    };
+    if !current_id.matches_persisted(proof.identity, parent_id) {
+        return Ok(false);
+    }
+    drop(file);
+    Ok(store
+        .remove_owned_file(path, &proof.mark, proof.identity)
+        .unwrap_or(false))
+}
+
+/// Returns the single proven private encoder output child `(child_path, mark)`
+/// inside `dir` when `dir` is a `.broscribe-out-*` folder listed on `job` with
+/// matching directory identity, prior full-file `PrivateStageOutput` proof,
+/// matching file identity and full-file content, and no unexpected entries.
+/// Used only by explicit user-authorized removals (`discard_session` /
+/// `delete_meeting`), never on terminal failure cleanup.
+pub(crate) fn proven_private_output_child<'a>(
+    job: &'a Job,
+    dir: &Path,
+) -> Result<Option<(PathBuf, &'a crate::ledger::Mark)>> {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    let Some(expected_out) = crate::cleanup::JobArtifact::private_output_target(name) else {
+        return Ok(None);
+    };
+    if job.owned_files.get(name) != Some(&crate::ledger::Mark::UnfinishedStage) {
+        return Ok(None);
+    }
+    let Some(&expected_dir_id) = job.stage_ids.get(name) else {
+        return Ok(None);
+    };
+    let Some(proof) = job
+        .private_outputs
+        .get(name)
+        .filter(|p| p.file_name == expected_out && p.mark.is_full_file())
+    else {
+        return Ok(None);
+    };
+    let Some(job_dir) = dir.parent() else {
+        return Ok(None);
+    };
+    let Ok(job_dir_id) = crate::cleanup::FileIdentity::from_dir(job_dir) else {
+        return Ok(None);
+    };
+    if !matches!(fs::symlink_metadata(dir), Ok(meta) if meta.file_type().is_dir()) {
+        return Ok(None);
+    }
+    let Ok(Some(private_store)) = crate::cleanup::StoreRoot::open(dir) else {
+        return Ok(None);
+    };
+    let Ok(private_id) = private_store.identity() else {
+        return Ok(None);
+    };
+    if !private_id.matches_persisted(expected_dir_id, job_dir_id) {
+        return Ok(None);
+    }
+    let Ok(entries) = crate::cleanup::entries(dir) else {
+        return Ok(None);
+    };
+    if entries.len() != 1 {
+        return Ok(None);
+    }
+    let child_path = entries[0].path();
+    let Ok(child_name) = entries[0].file_name().into_string() else {
+        return Ok(None);
+    };
+    if child_name != proof.file_name {
+        return Ok(None);
+    }
+    let Ok(Some((child_id, _))) = private_store.regular_file_info(&child_path) else {
+        return Ok(None);
+    };
+    if !child_id.matches_persisted(proof.identity, private_id) {
+        return Ok(None);
+    }
+    Ok(Some((child_path, &proof.mark)))
+}
+
+/// Returns the recorded mark of a protected sealed `JobArtifact::Audio` stage
+/// inside a job folder only when the regular file still matches its persisted
+/// stage identity (for explicit `discard_session` / `delete_meeting` plans;
+/// `removal.marked_file_in` verifies the content mark under `StoreRoot`).
+pub(crate) fn proven_protected_stage_mark<'a>(
+    job: &'a Job,
+    path: &Path,
+) -> Result<Option<&'a crate::ledger::Mark>> {
+    if !staged_audio_name(path) || !crate::cleanup::regular_file(path)? {
+        return Ok(None);
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    let Some(mark) = job.owned_files.get(name).filter(|m| m.is_full_content()) else {
+        return Ok(None);
+    };
+    let Some(&expected_id) = job.stage_ids.get(name) else {
+        return Ok(None);
+    };
+    let same_file = path
+        .parent()
+        .and_then(|dir| crate::cleanup::FileIdentity::from_dir(dir).ok())
+        .zip(
+            fs::File::open(path)
+                .and_then(|file| crate::cleanup::FileIdentity::from_file(&file))
+                .ok(),
+        )
+        .is_some_and(|(dir_id, current)| current.matches_persisted(expected_id, dir_id));
+    if !same_file {
+        return Ok(None);
+    }
+    Ok(Some(mark))
+}
+
+/// Lists prior encoded staging copies (both `.broscribe-out-*` private folders
+/// and sealed `audio.*.m4a` stages, excluding `exclude_current` when set) so a
+/// recording attempt that cannot prove full source integrity can preserve them
+/// in `job.recording_recovery` before publication or error exit.
+pub fn existing_recovery_stages(
+    job: &Job,
+    dir: &Path,
+    exclude_current: Option<&Path>,
+) -> Result<Vec<crate::cleanup::LeftItem>> {
+    let mut kept = Vec::new();
+    for path in staged_copies(dir)? {
+        if exclude_current.is_some_and(|current| current == path) {
+            continue;
+        }
+        let is_private_dir = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(crate::cleanup::JobArtifact::private_output_target)
+            .is_some();
+        if is_private_dir {
+            if let JobChild::Kept(reason) = inspect_job_child(Some(job), &path)? {
+                kept.push(crate::cleanup::LeftItem { path, reason });
+            }
+        } else if staged_audio_name(&path)
+            && matches!(fs::symlink_metadata(&path), Ok(m) if m.file_type().is_file())
+        {
+            kept.push(crate::cleanup::LeftItem {
+                path,
+                reason: crate::cleanup::Left::UnverifiedStaging,
+            });
+        }
+    }
+    Ok(kept)
 }
 
 fn only_copy_error(id: &JobId, dir: &Path) -> Error {
@@ -5140,6 +5584,17 @@ impl LeaseHandle {
         })
     }
 
+    /// Returns a lightweight recorder bound to this attempt's lease so
+    /// encoder output publication can persist the real child file's identity
+    /// and content mark before `encode()` returns.
+    pub fn stage_recorder(&self) -> StageRecorder {
+        StageRecorder {
+            queue: self.queue.clone(),
+            job_id: self.job.id.clone(),
+            token: self.token.clone(),
+        }
+    }
+
     /// Forgets this attempt's reservation once nothing is at the name (a
     /// private output folder removed empty).
     pub fn drop_stage(&self, lib: &Library, path: &Path) -> Result<()> {
@@ -5150,23 +5605,42 @@ impl LeaseHandle {
             {
                 job.owned_files.remove(&name);
                 job.stage_ids.remove(&name);
+                job.private_outputs.remove(&name);
             }
             Ok(())
         })
     }
 
     /// Removes each stage an earlier attempt created but never marked (a
-    /// copy killed part-way) while its name still holds the very file that
-    /// attempt created. A stage without a recorded identity, or whose name
-    /// now holds another file, stays listed as unverified staging.
+    /// copy or private encoder output killed part-way) while its name still
+    /// holds the exact file (and for a private output folder, exact directory
+    /// AND prior persisted child file identity and full-file content mark)
+    /// that attempt created. Any unproven entry, replacement, unreadable
+    /// private folder or extra file stays listed as unverified staging.
     pub fn clear_killed_stages(&self, lib: &Library) -> Result<()> {
+        self.clear_killed_stages_inner(lib, true)
+    }
+
+    /// Like [`Self::clear_killed_stages`], but preserves any killed private
+    /// encoder output folders (`.broscribe-out-*`) so the caller never deletes
+    /// the last intact encoded copy before confirming source completeness or
+    /// publishing an equivalent verified replacement.
+    pub fn clear_killed_non_private_stages(&self, lib: &Library) -> Result<()> {
+        self.clear_killed_stages_inner(lib, false)
+    }
+
+    fn clear_killed_stages_inner(&self, lib: &Library, include_private: bool) -> Result<()> {
         use crate::ledger::Mark;
         let dir = self.job_dir();
         self.update_job(lib, |job| {
             let killed: Vec<_> = job
                 .stage_ids
                 .iter()
-                .filter(|(name, _)| job.owned_files.get(*name) == Some(&Mark::UnfinishedStage))
+                .filter(|(name, _)| {
+                    job.owned_files.get(*name) == Some(&Mark::UnfinishedStage)
+                        && (include_private
+                            || crate::cleanup::JobArtifact::private_output_target(name).is_none())
+                })
                 .map(|(name, id)| (name.clone(), *id))
                 .collect();
             if killed.is_empty() {
@@ -5176,23 +5650,85 @@ impl LeaseHandle {
             let dir_id = store.as_ref().and_then(|store| store.identity().ok());
             for (name, identity) in killed {
                 let path = dir.join(&name);
-                let gone = match fs::File::open(&path) {
-                    Err(e) if e.kind() == ErrorKind::NotFound => true,
-                    Err(_) => false,
-                    Ok(mut file) => {
-                        dir_id.is_some_and(|dir_id| {
-                            crate::cleanup::FileIdentity::from_file(&file)
-                                .is_ok_and(|current| current.matches_persisted(identity, dir_id))
-                        }) && store.as_ref().is_some_and(|store| {
-                            crate::ledger::handle_mark(&path, &mut file)
-                                .and_then(|m| store.remove_owned_file(&path, &m, identity))
-                                .unwrap_or(false)
-                        })
+                let gone = if let Some(expected_out) =
+                    crate::cleanup::JobArtifact::private_output_target(&name)
+                {
+                    clear_killed_private_output(
+                        &path,
+                        identity,
+                        dir_id,
+                        expected_out,
+                        job.private_outputs.get(&name),
+                    )?
+                } else {
+                    match fs::File::open(&path) {
+                        Err(e) if e.kind() == ErrorKind::NotFound => true,
+                        Err(_) => false,
+                        Ok(mut file) => {
+                            dir_id.is_some_and(|dir_id| {
+                                crate::cleanup::FileIdentity::from_file(&file).is_ok_and(
+                                    |current| current.matches_persisted(identity, dir_id),
+                                )
+                            }) && store.as_ref().is_some_and(|store| {
+                                crate::ledger::handle_mark(&path, &mut file)
+                                    .and_then(|m| store.remove_owned_file(&path, &m, identity))
+                                    .unwrap_or(false)
+                            })
+                        }
                     }
                 };
                 if gone {
                     job.owned_files.remove(&name);
                     job.stage_ids.remove(&name);
+                    job.private_outputs.remove(&name);
+                    job.recording_recovery.retain(|item| item.path != path);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Removes sealed staging copies (`audio.*.m4a`) from prior attempts once
+    /// a canonical publication from a positively verified complete source has
+    /// succeeded. Requires both full-content mark (`Mark::is_full_content`)
+    /// and persisted file identity (`stage_ids`); legacy sampled >2 MiB marks,
+    /// modified files, and unproven replacements stay in place and remain
+    /// reported in `job.recording_recovery`.
+    pub fn clear_verified_stages(&self, lib: &Library) -> Result<()> {
+        let dir = self.job_dir();
+        self.update_job(lib, |job| {
+            let sealed: Vec<_> = job
+                .stage_ids
+                .iter()
+                .filter_map(|(name, &id)| {
+                    let path = dir.join(name);
+                    if !staged_audio_name(&path) {
+                        return None;
+                    }
+                    let mark = job.owned_files.get(name)?;
+                    mark.is_full_content()
+                        .then(|| (name.clone(), id, mark.clone()))
+                })
+                .collect();
+            if sealed.is_empty() {
+                return Ok(());
+            }
+            let store = crate::cleanup::StoreRoot::open(&dir)?;
+            for (name, identity, mark) in sealed {
+                let path = dir.join(&name);
+                let gone = if !crate::cleanup::present(&path)? {
+                    true
+                } else {
+                    store.as_ref().is_some_and(|store| {
+                        store
+                            .remove_owned_file(&path, &mark, identity)
+                            .unwrap_or(false)
+                    })
+                };
+                if gone {
+                    job.owned_files.remove(&name);
+                    job.stage_ids.remove(&name);
+                    job.recording_recovery.retain(|item| item.path != path);
                 }
             }
             Ok(())
@@ -5226,8 +5762,7 @@ impl LeaseHandle {
                 if crate::cleanup::present(path)? {
                     return Err(Error::AlreadyExists(path.display().to_string()));
                 }
-            } else if !matches!(mark, Mark::File { .. })
-                || job.owned_files.get(&name) != Some(&Mark::UnfinishedStage)
+            } else if !mark.is_file() || job.owned_files.get(&name) != Some(&Mark::UnfinishedStage)
             {
                 return Err(Error::InvalidInput(format!(
                     "no stage reservation for {}",
@@ -5377,6 +5912,72 @@ impl LeaseHandle {
             self.queue.write_job(&job)?;
         }
         Ok(())
+    }
+
+    /// Persists both `recording_recovery` and `recording_source_verified`
+    /// atomically inside a held library write transaction.
+    pub fn record_recovery_state_in(
+        &self,
+        _tx: &WriteTx<'_>,
+        retained: &[crate::cleanup::LeftItem],
+        source_verified: bool,
+    ) -> Result<()> {
+        let _q = self.queue.lock(QueueLock::DEFAULT_WAIT)?;
+        let mut job = self.held_job()?;
+        if job.recording_recovery != retained || job.recording_source_verified != source_verified {
+            job.recording_recovery = retained.to_vec();
+            job.recording_source_verified = source_verified;
+            self.queue.write_job(&job)?;
+        }
+        Ok(())
+    }
+
+    /// Persists `partial_rescue_saved_token` on this job inside a held library
+    /// write transaction (local idempotency token, cleared once full recovery
+    /// upgrades the meeting in place).
+    pub fn set_partial_rescue_saved_token_in(
+        &self,
+        _tx: &WriteTx<'_>,
+        token: Option<String>,
+    ) -> Result<()> {
+        let _q = self.queue.lock(QueueLock::DEFAULT_WAIT)?;
+        let mut job = self.held_job()?;
+        if job.partial_rescue_saved_token != token {
+            job.partial_rescue_saved_token = token;
+            self.queue.write_job(&job)?;
+        }
+        Ok(())
+    }
+
+    /// Persists `retained` recovery items on this job under the library and
+    /// queue locks while this handle still holds its lease (for error paths
+    /// that did not reach a `Done` commit).
+    pub fn record_recovery(
+        &self,
+        lib: &Library,
+        retained: &[crate::cleanup::LeftItem],
+    ) -> Result<()> {
+        self.update_job(lib, |job| {
+            if job.recording_recovery != retained {
+                job.recording_recovery = retained.to_vec();
+            }
+            Ok(())
+        })
+    }
+
+    /// Syncs `job.recording_recovery` after a `Done` commit when post-save
+    /// cleanup removes stale stages, without requiring the pre-commit state.
+    pub fn sync_recovery_after_done(
+        &self,
+        lib: &Library,
+        retained: &[crate::cleanup::LeftItem],
+    ) -> Result<()> {
+        self.update_job(lib, |job| {
+            if job.recording_recovery != retained {
+                job.recording_recovery = retained.to_vec();
+            }
+            Ok(())
+        })
     }
 
     /// Inside a library write the caller holds: re-reads the job under the
@@ -7683,8 +8284,11 @@ mod tests {
             owned_files: BTreeMap::new(),
             pending_metadata: BTreeMap::new(),
             stage_ids: BTreeMap::new(),
+            private_outputs: BTreeMap::new(),
             move_attempt: None,
             recording_recovery: Vec::new(),
+            recording_source_verified: false,
+            partial_rescue_saved_token: None,
             dismissed_attempt: None,
         };
         assert_eq!(job.owner(&session), mine);
@@ -8761,5 +9365,403 @@ mod tests {
                 .write_metadata(JobArtifact::MEETING_ID_FILE, b"m-222222")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn clear_killed_stages_removes_owned_private_output_and_preserves_replacements() {
+        let (_tmp, lib, q) = setup();
+        let probe1 = Probe::new(100, &[]);
+        let id = lib
+            .write(|tx| q.enqueue(tx, RECORD_FINAL_KIND, "sess-priv", serde_json::json!({})))
+            .unwrap();
+        let mut lease1 = q.claim(&lib, &id, &probe1).unwrap().unwrap();
+        lease1.stop_heartbeat();
+        let recorder = lease1.stage_recorder();
+
+        let record_private_file = |dir: &Path, file_path: &Path| {
+            let mut f = fs::File::open(file_path).unwrap();
+            let fid = crate::cleanup::FileIdentity::from_file(&f).unwrap();
+            let mark = crate::ledger::full_handle_mark(file_path, &mut f).unwrap();
+            recorder
+                .record_private_output(&lib, dir, file_path, fid, mark)
+                .unwrap();
+        };
+
+        // 1. Owned private output folder with prior persisted child identity & mark -> cleaned.
+        let owned_name = ".broscribe-out-audio.tok1.m4a";
+        let owned_dir = lease1.job_dir().join(owned_name);
+        lease1.reserve_stage(&lib, &owned_dir).unwrap();
+        fs::create_dir(&owned_dir).unwrap();
+        let owned_id = crate::cleanup::FileIdentity::from_dir(&owned_dir).unwrap();
+        lease1.created_stage(&lib, &owned_dir, owned_id).unwrap();
+        let owned_out = owned_dir.join("audio.tok1.m4a");
+        fs::write(&owned_out, b"synthetic-aac").unwrap();
+        record_private_file(&owned_dir, &owned_out);
+
+        // 2. Same-name regular replacement (nlink == 1, IDENTICAL bytes!) inside the ORIGINAL
+        //    private folder -> prior FileIdentity mismatches -> MUST STAY PRESERVED.
+        let swapped_child_name = ".broscribe-out-audio.tok2.m4a";
+        let swapped_child_dir = lease1.job_dir().join(swapped_child_name);
+        lease1.reserve_stage(&lib, &swapped_child_dir).unwrap();
+        fs::create_dir(&swapped_child_dir).unwrap();
+        let swapped_dir_id = crate::cleanup::FileIdentity::from_dir(&swapped_child_dir).unwrap();
+        lease1
+            .created_stage(&lib, &swapped_child_dir, swapped_dir_id)
+            .unwrap();
+        let orig_child = swapped_child_dir.join("audio.tok2.m4a");
+        fs::write(&orig_child, b"identical-bytes").unwrap();
+        record_private_file(&swapped_child_dir, &orig_child);
+        let replacement_tmp = lease1.job_dir().join(".replacement-file");
+        fs::write(&replacement_tmp, b"identical-bytes").unwrap();
+        fs::rename(&replacement_tmp, &orig_child).unwrap();
+
+        // 3. In-place byte modification of the same inode -> prior Mark mismatches -> PRESERVED.
+        let mutated_name = ".broscribe-out-audio.tok3.m4a";
+        let mutated_dir = lease1.job_dir().join(mutated_name);
+        lease1.reserve_stage(&lib, &mutated_dir).unwrap();
+        fs::create_dir(&mutated_dir).unwrap();
+        let mutated_dir_id = crate::cleanup::FileIdentity::from_dir(&mutated_dir).unwrap();
+        lease1
+            .created_stage(&lib, &mutated_dir, mutated_dir_id)
+            .unwrap();
+        let mutated_child = mutated_dir.join("audio.tok3.m4a");
+        fs::write(&mutated_child, b"original-bytes").unwrap();
+        record_private_file(&mutated_dir, &mutated_child);
+        fs::write(&mutated_child, b"mutated-in-place").unwrap();
+
+        // 4. Unproven child files (NO prior PrivateStageOutput proof) inside the ORIGINAL
+        //    private folder — including matching filename AND `.broscribe-encode-*` scratch
+        //    (`audio.m4a`, `track-0.m4a`) -> MUST NEVER BE REMOVED.
+        let unproven_name = ".broscribe-out-audio.tok4.m4a";
+        let unproven_dir = lease1.job_dir().join(unproven_name);
+        lease1.reserve_stage(&lib, &unproven_dir).unwrap();
+        fs::create_dir(&unproven_dir).unwrap();
+        let unproven_dir_id = crate::cleanup::FileIdentity::from_dir(&unproven_dir).unwrap();
+        lease1
+            .created_stage(&lib, &unproven_dir, unproven_dir_id)
+            .unwrap();
+        fs::write(unproven_dir.join("audio.tok4.m4a"), b"unproven-output").unwrap();
+        let scratch = unproven_dir.join(format!(
+            ".broscribe-encode-{}",
+            crate::schema::sha256_hex(b"audio.tok4.m4a")
+        ));
+        fs::create_dir(&scratch).unwrap();
+        fs::write(scratch.join("audio.m4a"), b"unproven-mux").unwrap();
+        fs::write(scratch.join("track-0.m4a"), b"unproven-part").unwrap();
+
+        // 5. Replaced private output folder (different directory FileIdentity) -> PRESERVED.
+        let replaced_name = ".broscribe-out-audio.tok5.m4a";
+        let replaced_dir = lease1.job_dir().join(replaced_name);
+        lease1.reserve_stage(&lib, &replaced_dir).unwrap();
+        fs::create_dir(&replaced_dir).unwrap();
+        let orig_replaced_id = crate::cleanup::FileIdentity::from_dir(&replaced_dir).unwrap();
+        lease1
+            .created_stage(&lib, &replaced_dir, orig_replaced_id)
+            .unwrap();
+        let sibling = lease1.job_dir().join(".replacement-dir");
+        fs::create_dir(&sibling).unwrap();
+        fs::write(sibling.join("audio.tok5.m4a"), b"foreign-keep").unwrap();
+        fs::remove_dir(&replaced_dir).unwrap();
+        fs::rename(&sibling, &replaced_dir).unwrap();
+
+        // 6. Proven child plus an extra unrelated neighbor -> proven child goes, neighbor & folder stay.
+        let extra_name = ".broscribe-out-audio.tok6.m4a";
+        let extra_dir = lease1.job_dir().join(extra_name);
+        lease1.reserve_stage(&lib, &extra_dir).unwrap();
+        fs::create_dir(&extra_dir).unwrap();
+        let extra_id = crate::cleanup::FileIdentity::from_dir(&extra_dir).unwrap();
+        lease1.created_stage(&lib, &extra_dir, extra_id).unwrap();
+        let extra_out = extra_dir.join("audio.tok6.m4a");
+        fs::write(&extra_out, b"killed-aac").unwrap();
+        record_private_file(&extra_dir, &extra_out);
+        fs::write(extra_dir.join("keep.txt"), b"unrelated").unwrap();
+
+        drop(lease1);
+
+        let probe2 = Probe::new(200, &[]);
+        let mut lease2 = q.claim(&lib, &id, &probe2).unwrap().unwrap();
+        lease2.stop_heartbeat();
+        lease2.clear_killed_stages(&lib).unwrap();
+
+        assert!(
+            !owned_dir.exists(),
+            "proven killed private output must be removed"
+        );
+        assert_eq!(
+            fs::read(&orig_child).unwrap(),
+            b"identical-bytes",
+            "same-name regular replacement inside original private folder must NEVER be removed"
+        );
+        assert_eq!(
+            fs::read(&mutated_child).unwrap(),
+            b"mutated-in-place",
+            "in-place modified file must NEVER be removed"
+        );
+        assert_eq!(
+            fs::read(unproven_dir.join("audio.tok4.m4a")).unwrap(),
+            b"unproven-output",
+            "unproven output without prior file identity must NEVER be removed"
+        );
+        assert_eq!(
+            fs::read(scratch.join("audio.m4a")).unwrap(),
+            b"unproven-mux"
+        );
+        assert_eq!(
+            fs::read(scratch.join("track-0.m4a")).unwrap(),
+            b"unproven-part"
+        );
+        assert_eq!(
+            fs::read(replaced_dir.join("audio.tok5.m4a")).unwrap(),
+            b"foreign-keep",
+            "replaced private folder must NEVER be removed"
+        );
+        assert!(
+            !extra_out.exists(),
+            "proven child inside original private folder is cleared"
+        );
+        assert_eq!(
+            fs::read(extra_dir.join("keep.txt")).unwrap(),
+            b"unrelated",
+            "unrelated neighbor inside private folder must stay"
+        );
+
+        let job = q.get(&id).unwrap();
+        assert!(!job.owned_files.contains_key(owned_name));
+        assert!(!job.stage_ids.contains_key(owned_name));
+        assert!(!job.private_outputs.contains_key(owned_name));
+        for kept in [
+            swapped_child_name,
+            mutated_name,
+            unproven_name,
+            replaced_name,
+            extra_name,
+        ] {
+            assert!(
+                job.owned_files.contains_key(kept),
+                "uncleaned stage {kept} must stay listed as UnfinishedStage"
+            );
+        }
+        let unverified = unverified_staging(&job, &lease2.job_dir()).unwrap();
+        assert_eq!(unverified.len(), 5, "{unverified:?}");
+    }
+
+    #[test]
+    fn clear_killed_stages_uses_full_file_mark_for_large_private_outputs() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+
+        const LARGE_LEN: usize = 2 * 1024 * 1024 + 131_072;
+
+        let (_tmp, lib, q) = setup();
+        let probe1 = Probe::new(100, &[]);
+        let id = lib
+            .write(|tx| {
+                q.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    "sess-large-priv",
+                    serde_json::json!({}),
+                )
+            })
+            .unwrap();
+        let mut lease1 = q.claim(&lib, &id, &probe1).unwrap().unwrap();
+        lease1.stop_heartbeat();
+        let recorder = lease1.stage_recorder();
+
+        let make_stage = |dir_name: &str, out_name: &str, payload: &[u8]| -> (PathBuf, PathBuf) {
+            let dir = lease1.job_dir().join(dir_name);
+            lease1.reserve_stage(&lib, &dir).unwrap();
+            fs::create_dir(&dir).unwrap();
+            let dir_id = crate::cleanup::FileIdentity::from_dir(&dir).unwrap();
+            lease1.created_stage(&lib, &dir, dir_id).unwrap();
+            let out = dir.join(out_name);
+            fs::write(&out, payload).unwrap();
+            (dir, out)
+        };
+
+        let payload = vec![0x33u8; LARGE_LEN];
+
+        // 1. Legitimate unchanged >2 MiB output with Mark::FullFile -> cleanly removed.
+        let clean_name = ".broscribe-out-audio.large-clean.m4a";
+        let (clean_dir, clean_out) = make_stage(clean_name, "audio.large-clean.m4a", &payload);
+        {
+            let mut f = fs::File::open(&clean_out).unwrap();
+            let fid = crate::cleanup::FileIdentity::from_file(&f).unwrap();
+            // Sampled Mark::File must be refused by record_private_output.
+            let sampled = crate::ledger::handle_mark(&clean_out, &mut f).unwrap();
+            assert!(!sampled.is_full_file());
+            assert!(matches!(
+                recorder.record_private_output(&lib, &clean_dir, &clean_out, fid, sampled),
+                Err(Error::InvalidInput(_))
+            ));
+            let full = crate::ledger::full_handle_mark(&clean_out, &mut f).unwrap();
+            assert!(full.is_full_file());
+            recorder
+                .record_private_output(&lib, &clean_dir, &clean_out, fid, full)
+                .unwrap();
+        }
+
+        // 2. >2 MiB output modified 64 KiB in the middle in place (same inode, same length,
+        //    identical first & last MiB) -> full-file mark detects change and preserves file.
+        let mid_name = ".broscribe-out-audio.large-mid.m4a";
+        let (mid_dir, mid_out) = make_stage(mid_name, "audio.large-mid.m4a", &payload);
+        {
+            let mut f = fs::File::open(&mid_out).unwrap();
+            let fid = crate::cleanup::FileIdentity::from_file(&f).unwrap();
+            let full = crate::ledger::full_handle_mark(&mid_out, &mut f).unwrap();
+            recorder
+                .record_private_output(&lib, &mid_dir, &mid_out, fid, full)
+                .unwrap();
+        }
+        let mut mid_edit = fs::OpenOptions::new().write(true).open(&mid_out).unwrap();
+        mid_edit
+            .seek(SeekFrom::Start((LARGE_LEN / 2) as u64))
+            .unwrap();
+        mid_edit.write_all(&[0x5a; 65536]).unwrap();
+        drop(mid_edit);
+        let expected_mid = fs::read(&mid_out).unwrap();
+
+        // 3. Insufficient sampled Mark::File proof persisted in job.json (e.g. older build)
+        //    must NEVER authorize removing the file even when unchanged.
+        let sampled_name = ".broscribe-out-audio.large-sampled.m4a";
+        let (sampled_dir, sampled_out) =
+            make_stage(sampled_name, "audio.large-sampled.m4a", &payload);
+        {
+            let mut f = fs::File::open(&sampled_out).unwrap();
+            let fid = crate::cleanup::FileIdentity::from_file(&f).unwrap();
+            let sampled = crate::ledger::handle_mark(&sampled_out, &mut f).unwrap();
+            assert!(!sampled.is_full_file());
+            let mut job = q.get(&id).unwrap();
+            job.private_outputs.insert(
+                sampled_name.to_owned(),
+                PrivateStageOutput {
+                    file_name: "audio.large-sampled.m4a".to_owned(),
+                    identity: fid,
+                    mark: sampled,
+                },
+            );
+            q.write_job(&job).unwrap();
+        }
+        let _ = sampled_dir;
+
+        drop(lease1);
+
+        let probe2 = Probe::new(200, &[]);
+        let mut lease2 = q.claim(&lib, &id, &probe2).unwrap().unwrap();
+        lease2.stop_heartbeat();
+        lease2.clear_killed_stages(&lib).unwrap();
+
+        assert!(
+            !clean_dir.exists(),
+            "unchanged >2 MiB private output with Mark::FullFile must be removed"
+        );
+        assert_eq!(
+            fs::read(&mid_out).unwrap(),
+            expected_mid,
+            ">2 MiB private output modified in the middle must NEVER be removed"
+        );
+        assert_eq!(
+            fs::read(&sampled_out).unwrap(),
+            payload,
+            "private output backed only by sampled Mark::File must NEVER be removed"
+        );
+
+        let job = q.get(&id).unwrap();
+        assert!(!job.owned_files.contains_key(clean_name));
+        assert!(!job.private_outputs.contains_key(clean_name));
+        assert!(job.owned_files.contains_key(mid_name));
+        assert!(job.owned_files.contains_key(sampled_name));
+        let unverified = unverified_staging(&job, &lease2.job_dir()).unwrap();
+        assert_eq!(unverified.len(), 2, "{unverified:?}");
+    }
+
+    #[test]
+    fn clear_killed_stages_preserves_unreadable_private_folder_and_non_private_mode_keeps_private_outputs()
+     {
+        let (_tmp, lib, q) = setup();
+        let probe1 = Probe::new(100, &[]);
+        let id = lib
+            .write(|tx| {
+                q.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    "sess-priv-modes",
+                    serde_json::json!({}),
+                )
+            })
+            .unwrap();
+        let mut lease1 = q.claim(&lib, &id, &probe1).unwrap().unwrap();
+        lease1.stop_heartbeat();
+        let recorder = lease1.stage_recorder();
+
+        // 1. Killed non-private copy stage -> cleared even in non-private mode.
+        let copy_path = lease1.job_dir().join("audio.copy.m4a");
+        lease1.reserve_stage(&lib, &copy_path).unwrap();
+        fs::write(&copy_path, b"killed-copy").unwrap();
+        let copy_id =
+            crate::cleanup::FileIdentity::from_file(&fs::File::open(&copy_path).unwrap()).unwrap();
+        lease1.created_stage(&lib, &copy_path, copy_id).unwrap();
+
+        // 2. Proven private encoder output -> preserved in non-private mode,
+        //    then cleaned when full `clear_killed_stages` runs.
+        let priv_name = ".broscribe-out-audio.priv.m4a";
+        let priv_dir = lease1.job_dir().join(priv_name);
+        lease1.reserve_stage(&lib, &priv_dir).unwrap();
+        fs::create_dir(&priv_dir).unwrap();
+        let priv_id = crate::cleanup::FileIdentity::from_dir(&priv_dir).unwrap();
+        lease1.created_stage(&lib, &priv_dir, priv_id).unwrap();
+        let priv_out = priv_dir.join("audio.priv.m4a");
+        fs::write(&priv_out, b"intact-last-copy").unwrap();
+        {
+            let mut f = fs::File::open(&priv_out).unwrap();
+            let fid = crate::cleanup::FileIdentity::from_file(&f).unwrap();
+            let mark = crate::ledger::full_handle_mark(&priv_out, &mut f).unwrap();
+            recorder
+                .record_private_output(&lib, &priv_dir, &priv_out, fid, mark)
+                .unwrap();
+        }
+
+        // 3. Unreadable private folder (unix chmod 000) -> must NOT fail cleanup;
+        //    stays listed as `UnverifiedStaging` so a valid save can still proceed.
+        #[cfg(unix)]
+        let unreadable_dir = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let name = ".broscribe-out-audio.locked.m4a";
+            let dir = lease1.job_dir().join(name);
+            lease1.reserve_stage(&lib, &dir).unwrap();
+            fs::create_dir(&dir).unwrap();
+            let dir_id = crate::cleanup::FileIdentity::from_dir(&dir).unwrap();
+            lease1.created_stage(&lib, &dir, dir_id).unwrap();
+            fs::write(dir.join("audio.locked.m4a"), b"locked-aac").unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+            dir
+        };
+
+        drop(lease1);
+
+        let probe2 = Probe::new(200, &[]);
+        let mut lease2 = q.claim(&lib, &id, &probe2).unwrap().unwrap();
+        lease2.stop_heartbeat();
+
+        // Non-private mode removes the killed copy stage but keeps the intact private AAC.
+        lease2.clear_killed_non_private_stages(&lib).unwrap();
+        assert!(!copy_path.exists());
+        assert_eq!(fs::read(&priv_out).unwrap(), b"intact-last-copy");
+
+        // Full cleanup removes the proven private AAC AND does not error on the unreadable folder.
+        lease2.clear_killed_stages(&lib).unwrap();
+        assert!(!priv_dir.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let job = q.get(&id).unwrap();
+            let unverified = unverified_staging(&job, &lease2.job_dir()).unwrap();
+            assert!(
+                unverified.iter().any(|item| item.path == unreadable_dir),
+                "unreadable private folder must remain listed as UnverifiedStaging: {unverified:?}"
+            );
+            // Restore permissions so tempdir cleanup succeeds.
+            fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 }

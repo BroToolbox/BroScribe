@@ -103,6 +103,8 @@ impl Asr for FakeAsr {
             .iter()
             .enumerate()
             .map(|(i, w)| AsrToken {
+                inferred_start: false,
+                inferred_end: false,
                 text: format!("\u{2581}{w}"),
                 start_s: i as f32 * slot,
                 duration_s: Some(slot * 0.8),

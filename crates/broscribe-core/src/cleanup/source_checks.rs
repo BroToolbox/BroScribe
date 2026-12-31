@@ -143,6 +143,26 @@ pub const RECORDING_LOCATIONS: &[ListedLocation] = &[
             ("broscribe-capture/src/journal.rs", "fn open_chunk("),
             ("broscribe-capture/src/journal.rs", "fn close("),
             ("broscribe-capture/src/journal.rs", "fn recover_manifest("),
+            (
+                "broscribe-capture/src/journal.rs",
+                "pub fn verify_restored_same_inode_chunk(",
+            ),
+            (
+                "broscribe-capture/src/journal.rs",
+                "pub fn verify_restored_original_open_chunk(",
+            ),
+            (
+                "broscribe-capture/src/journal.rs",
+                "pub fn verify_checkpoint_covered_copy(",
+            ),
+            (
+                "broscribe-capture/src/journal.rs",
+                "pub fn has_missing_created_open_chunk(",
+            ),
+            (
+                "broscribe-capture/src/journal.rs",
+                "fn build_partial_rescue(",
+            ),
             ("broscribe-capture/src/journal.rs", "pub fn read_chunk("),
             (
                 "broscribe-capture/src/journal.rs",
@@ -151,7 +171,15 @@ pub const RECORDING_LOCATIONS: &[ListedLocation] = &[
             // Final processing checks the marked path before planning its timelines.
             (
                 "broscribe-pipeline/src/record.rs",
+                "if let Some(prior_chunk) = saved_chunk.filter(|_| chunk.recovered) {",
+            ),
+            (
+                "broscribe-pipeline/src/record.rs",
                 "if let Some(mark) = &chunk.mark {",
+            ),
+            (
+                "broscribe-pipeline/src/record.rs",
+                "if chunk.frames == Some(0) && chunk.recovered && chunk.mark.is_none() {",
             ),
             ("broscribe-capture/src/journal.rs", "pub fn remove("),
             (

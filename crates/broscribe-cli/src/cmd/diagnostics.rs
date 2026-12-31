@@ -1988,6 +1988,7 @@ mod tests {
                         recovered: false,
                         owned: true,
                         file_id: None,
+                        original_file_id: None,
                         mark: None,
                     }],
                     dropped_frames: 42,

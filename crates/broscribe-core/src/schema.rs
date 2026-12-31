@@ -1220,7 +1220,7 @@ pub struct Track {
     pub role: TrackRole,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackRole {
     Mixed,
@@ -1703,6 +1703,92 @@ pub struct ModelsUsed {
     pub speaker_embedding: Option<String>,
 }
 
+/// One missing open capture chunk disclosed when a recording is saved via
+/// confirmed partial rescue. Never invents total unknown duration: `at_s` is
+/// the chunk's recorded start offset on the session timeline, and
+/// `known_min_duration_s` is present only when a verified `.open-checkpoint`
+/// proves at least that much audio was written before the file went missing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MissingAudioGap {
+    pub track: TrackRole,
+    pub seq: u64,
+    pub at_s: f64,
+    pub at_end: bool,
+    #[serde(default)]
+    pub known_min_duration_s: Option<f64>,
+}
+
+/// One verified capture chunk included when a recording was saved via
+/// confirmed partial rescue (`meeting.json` only; never exported to
+/// `meeting.md`). Cleared automatically when full recovery upgrades the
+/// meeting in place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedPartialChunk {
+    pub track: TrackRole,
+    pub seq: u64,
+    pub frames: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// Whether every chunk covered by an earlier partial rescue (`saved`) is still
+/// present in `current` with the exact saved frame count and identical
+/// verified full-content digest (never allowing a verified chunk to shrink,
+/// grow with tampered post-checkpoint bytes, change, disappear, or lack
+/// full-content proof even if another track keeps global duration unchanged).
+pub fn partial_rescue_chunks_preserved(
+    saved: &[SavedPartialChunk],
+    current: &[SavedPartialChunk],
+) -> bool {
+    !saved.is_empty()
+        && saved.iter().all(|prior| {
+            prior.sha256.as_ref().is_some_and(|expected_sha| {
+                current.iter().any(|now| {
+                    now.track == prior.track
+                        && now.seq == prior.seq
+                        && now.frames == prior.frames
+                        && now.sha256.as_deref() == Some(expected_sha.as_str())
+                })
+            })
+        })
+}
+
+/// Whether `next_gaps` / `next_duration_s` strictly improves upon an already
+/// saved partial meeting (`current_gaps` / `current_duration_s`).
+///
+/// Full recovery (`next_gaps.is_empty()`) is always a strict improvement over
+/// any partial meeting (`!current_gaps.is_empty()`). A newer partial rescue is
+/// a strict improvement only when its missing `(track, seq)` set is a strict
+/// subset of the saved meeting's missing set and recoverable duration does not
+/// regress.
+pub fn partial_rescue_is_strict_improvement(
+    current_gaps: &[MissingAudioGap],
+    next_gaps: &[MissingAudioGap],
+    current_duration_s: f64,
+    next_duration_s: f64,
+) -> bool {
+    if current_gaps.is_empty() {
+        return false;
+    }
+    if next_gaps.is_empty() {
+        return true;
+    }
+    let key = |gap: &MissingAudioGap| {
+        let track = match gap.track {
+            TrackRole::Mixed => 0u8,
+            TrackRole::Mic => 1u8,
+            TrackRole::System => 2u8,
+            TrackRole::Participant => 3u8,
+        };
+        (track, gap.seq)
+    };
+    let current_set: std::collections::BTreeSet<(u8, u64)> = current_gaps.iter().map(key).collect();
+    let next_set: std::collections::BTreeSet<(u8, u64)> = next_gaps.iter().map(key).collect();
+    next_set.len() < current_set.len()
+        && next_set.is_subset(&current_set)
+        && next_duration_s + 0.05 >= current_duration_s
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Processing {
     #[serde(default)]
@@ -1714,6 +1800,27 @@ pub struct Processing {
     /// Serialized DSP EchoReport; absent for single-track imports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub echo_report: Option<serde_json::Value>,
+    /// Missing open recording chunks skipped under explicit user confirmation;
+    /// cleared automatically if the missing files return and full recovery
+    /// upgrades the meeting in place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_audio_gaps: Vec<MissingAudioGap>,
+    /// Local confirmation token of the partial rescue that published this
+    /// meeting (`meeting.json` only; never exported to `meeting.md`); cleared
+    /// automatically when full recovery upgrades the meeting in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_rescue_token: Option<String>,
+    /// Verified per-chunk coverage included when this partial meeting was
+    /// saved (`meeting.json` only; never exported to `meeting.md`); cleared
+    /// automatically when full recovery upgrades the meeting in place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_rescue_chunks: Vec<SavedPartialChunk>,
+    /// Set when the user structurally split or merged transcript lines on a
+    /// partial rescue meeting (`meeting.json` only; never exported to
+    /// `meeting.md`), so later recovery refuses conservatively instead of
+    /// overwriting manual segmentation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transcript_structure_edited: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

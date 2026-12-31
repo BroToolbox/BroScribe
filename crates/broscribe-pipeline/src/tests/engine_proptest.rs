@@ -940,6 +940,7 @@ impl EngineHarness {
             session_id: session_id.to_owned(),
             journal_dir: journal_dir.to_owned(),
             cutoff: None,
+            partial_rescue: None,
         };
         let queue = Queue::open(self.lib.root()).unwrap();
         let job_id = self
@@ -2124,6 +2125,7 @@ impl EngineHarness {
                 session_id: sid.clone(),
                 journal_dir: orphan.dir.clone(),
                 cutoff: None,
+                partial_rescue: None,
             };
             let job_id = JobId::for_key(RECORD_FINAL_KIND, &sid);
             let _ = self.lib.write(|tx| {

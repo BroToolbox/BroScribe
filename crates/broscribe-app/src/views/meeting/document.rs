@@ -306,7 +306,11 @@ impl Notes {
                     {
                         return;
                     }
-                    if result.incomplete || result.text.trim().is_empty() || view.data.is_none() {
+                    if result.incomplete
+                        || result.target_blocked
+                        || result.text.trim().is_empty()
+                        || view.data.is_none()
+                    {
                         view.edit_status.insert(
                             EditTarget::Notes,
                             Notice::Attention(Key::MeetingNotesInterrupted),
@@ -911,6 +915,7 @@ mod tests {
         assert!(!fakes.monitor.emit(broscribe_platform::HotkeyAction::Cancel));
         let start = fakes.link.starts.lock().unwrap()[0].clone();
         assert_eq!(start.mode, DictationMode::Literal);
+        assert!(!start.verify_target);
         assert!(!start.emit_partials);
         assert!(start.target_app.is_none() && start.translate_to.is_none() && !start.ai_rewrite);
         assert!(
@@ -971,6 +976,25 @@ mod tests {
                 assert_eq!(view.notes.input.read(cx).value().as_str(), expected)
             });
         }
+        // A blocked transformation is never a completed literal note.
+        let result = TemporaryText {
+            owner: view.entity_id(),
+            id: DictationId::generate(),
+            text: "After.".into(),
+            original: None,
+            incomplete: false,
+            target_blocked: false,
+        };
+        fakes.controller.update(v, |_, cx| {
+            cx.emit(TemporaryText {
+                target_blocked: true,
+                ..result.clone()
+            });
+        });
+        v.run_until_parked();
+        view.read_with(v, |view, cx| {
+            assert_eq!(view.notes.input.read(cx).value().as_str(), "Typed.");
+        });
         // A result cannot replace the marked word or disappear during composition.
         use gpui::EntityInputHandler as _;
         let input = view.read_with(v, |view, _| view.notes.input.clone());
@@ -978,15 +1002,7 @@ mod tests {
             input.set_selected_range(0..0, cx);
             input.replace_and_mark_text_in_range(None, "e", None, window, cx);
         });
-        fakes.controller.update(v, |_, cx| {
-            cx.emit(TemporaryText {
-                owner: view.entity_id(),
-                id: DictationId::generate(),
-                text: "After.".into(),
-                original: None,
-                incomplete: false,
-            })
-        });
+        fakes.controller.update(v, |_, cx| cx.emit(result));
         v.run_until_parked();
         input.update_in(v, |input, window, cx| {
             assert!(input.is_composing());

@@ -4114,8 +4114,18 @@ fn unpublished_record(f: &Fixture, s: &str) -> (PathBuf, PathBuf, PathBuf) {
         store
             .record(&Owner::Meeting(reserved.clone()), &output, Kind::Folder)
             .unwrap();
+        let file_id =
+            broscribe_core::cleanup::FileIdentity::from_file(&std::fs::File::open(&audio).unwrap())
+                .unwrap();
+        let mark = broscribe_core::ledger::full_file_mark(&audio).unwrap();
         store
-            .record(&Owner::Meeting(reserved), &audio, Kind::Recording)
+            .record_owned_mark(
+                &Owner::Meeting(reserved),
+                &audio,
+                Kind::Recording,
+                mark,
+                file_id,
+            )
             .unwrap();
     }
     life::write_discard_intent(&journals, s).unwrap();
@@ -9418,6 +9428,8 @@ fn turning_search_on_does_not_share_the_word_list_with_summaries() {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
             let (mut len, mut line) = (0, String::new());
             while line != "\r\n" {
                 line.clear();
@@ -9425,6 +9437,12 @@ fn turning_search_on_does_not_share_the_word_list_with_summaries() {
                 if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     len = v.trim().parse().unwrap();
                 }
+            }
+            if first.starts_with("GET ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
             }
             let mut body = vec![0u8; len];
             reader.read_exact(&mut body).unwrap();
@@ -10522,31 +10540,40 @@ fn answer_request(
 ) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
 
-    let (mut stream, _) = listener.accept().unwrap();
-    let mut reader = BufReader::new(&stream);
-    let mut request = String::new();
-    let mut len = 0usize;
+    let skip_get_probes = body.contains("\"choices\"");
     loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            len = v.trim().parse().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut request = String::new();
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+            request.push_str(&line);
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
         }
-        request.push_str(&line);
-        if line == "\r\n" || line.is_empty() {
-            break;
+        if skip_get_probes && request.starts_with("GET ") {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            continue;
         }
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload).unwrap();
+        request.push_str(&String::from_utf8(payload).unwrap());
+        on_request(&request);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+        return request;
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).unwrap();
-    request.push_str(&String::from_utf8(payload).unwrap());
-    on_request(&request);
-    let reply = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(reply.as_bytes()).unwrap();
-    request
 }
 
 fn enable_http(f: &Fixture, id: &str, port: u16) {
@@ -10792,6 +10819,61 @@ fn dictation_review_uses_the_saved_suggestion_without_a_provider() {
 }
 
 #[test]
+fn dictation_review_and_provider_retry_cannot_replace_each_other() {
+    use broscribe_core::dictation::*;
+    let f = Fixture::new();
+    let store = DictationStore::new(&f.data_dir());
+    let mut pending = pending_rewrite(&f);
+    pending.id = DictationId::generate();
+    pending.text = "Only 15.".into();
+    pending.original_text = Some("Um, only 15.".into());
+    pending.target_language = None;
+    let now = broscribe_core::schema::now();
+    let pending = store.append(pending, None, now).unwrap();
+    let id = pending.id.as_str();
+    let (port, observed) = observe_requests();
+    enable_http(&f, "openai-http", port);
+    let args = ["dictate", "recents", "retry", id, "--plan"];
+    let mut plan = f.json(&args);
+    let reject = |args: &[&str], stdin: &str| {
+        let (status, out, _) = f.run_stdin(&[&["--json"][..], args].concat(), stdin);
+        assert_ne!(status, 0);
+        assert!(out.contains("preview_changed"), "{out}");
+    };
+
+    // The same ID and stage now have a saved suggestion. Neither an old
+    // plan nor a plan with a substituted revision can authorize a send.
+    let mut held = pending.clone();
+    held.rewrite_review = Some(RewriteReview {
+        warning: RewriteWarning::Numbers,
+        suggestion: "Only 50.".into(),
+    });
+    store.remove(&held.id).unwrap();
+    let held = store.append(held, None, now).unwrap();
+    assert_eq!(json_fail(&f, &args).1["error"]["code"], "invalid_input");
+    let send = ["dictate", "recents", "retry", id, "--plan-stdin"];
+    reject(&send, &plan.to_string());
+    let revision = store.retry_revision(&held).unwrap();
+    plan["revision"] = Value::String(revision.clone());
+    reject(&send, &plan.to_string());
+
+    // A revision-only local preview cannot become a provider retry or
+    // overwrite the interrupted input when the suggestion disappears.
+    let local = ["dictate", "recents", "retry", id, "--expect-revision"];
+    let preview = f.json_stdin(&local, &revision);
+    assert_eq!(preview["after"], "Only 50.");
+    store.remove(&held.id).unwrap();
+    store.append(pending.clone(), None, now).unwrap();
+    reject(&local, &revision);
+    reject(
+        &["dictate", "recents", "apply-retry", id, "--yes"],
+        &preview.to_string(),
+    );
+    assert_eq!(store.get(&held.id).unwrap(), Some(pending));
+    assert_eq!(observed(), 0);
+}
+
+#[test]
 fn dictation_retry_rewrites_only_the_translation_and_waits_for_confirmation() {
     use broscribe_core::dictation::DictationStore;
     let f = Fixture::new();
@@ -10801,6 +10883,23 @@ fn dictation_retry_rewrites_only_the_translation_and_waits_for_confirmation() {
     let (_, unapproved) = json_fail(&f, &["dictate", "recents", "retry", id]);
     assert_eq!(unapproved["error"]["code"], "consent_required");
     let content = serde_json::json!({"text":"Bonjour à tous."}).to_string();
+    // Even valid-looking text from a refused rewrite must leave the completed
+    // translation and its original intact for a later, user-initiated retry.
+    let (port, server) = serve_once(
+        serde_json::json!({"choices":[{"message":{"content":content,"refusal":"declined"}}]})
+            .to_string(),
+    );
+    enable_http(&f, "openai-http", port);
+    let (code, out, err) = f.run(&["--json", "dictate", "recents", "retry", id]);
+    assert_ne!(code, 0);
+    assert!(server.join().unwrap().contains("Bonjour."));
+    let reply: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(reply["error"]["code"], "inference");
+    for private in ["Bonjour", "Hello.", "declined"] {
+        assert!(!out.contains(private) && !err.contains(private));
+    }
+    assert_eq!(store.get(&input.id).unwrap().as_ref(), Some(&input));
+
     let (port, server) = serve_once(
         serde_json::json!({
             "choices":[{"message":{"content":content}}]
@@ -10848,6 +10947,18 @@ fn dictation_retry_rewrites_only_the_translation_and_waits_for_confirmation() {
 #[cfg(unix)]
 #[test]
 fn dictation_retry_eof_stops_the_provider_and_removes_its_private_prompt() {
+    check_retry_cancellation(false, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn dictation_retry_with_reviewed_recipients_cleans_up_on_eof_and_ctrl_c() {
+    check_retry_cancellation(true, false);
+    check_retry_cancellation(true, true);
+}
+
+#[cfg(unix)]
+fn check_retry_cancellation(with_plan: bool, interrupt: bool) {
     use broscribe_core::dictation::DictationStore;
     use std::io::Write as _;
     use std::process::{Command, Stdio};
@@ -10869,27 +10980,30 @@ case "$1" in
 esac
 "#,
     );
+    let spec = if with_plan {
+        let plan = f.json(&["dictate", "recents", "retry", input.id.as_str(), "--plan"]);
+        format!("{plan}\n")
+    } else {
+        store.retry_revision(&input).unwrap()
+    };
     let mut child = Command::new(env!("CARGO_BIN_EXE_broscribe"))
         .env("BROSCRIBE_DATA_DIR", f.data_dir())
         .env("PATH", dir)
         .env("TMPDIR", dir)
         .arg("--library")
         .arg(f.lib())
-        .args([
-            "--json",
-            "dictate",
-            "recents",
-            "retry",
-            input.id.as_str(),
-            "--expect-revision",
-        ])
+        .args(["--json", "dictate", "recents", "retry", input.id.as_str()])
+        .args((!interrupt).then_some("--expect-revision"))
+        .args(with_plan.then_some("--plan-stdin"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let mut pipe = child.stdin.take().unwrap();
-    pipe.write_all(store.retry_revision(&input).unwrap().as_bytes())
-        .unwrap();
+    pipe.write_all(spec.as_bytes()).unwrap();
+    // Ordinary terminal input ends after the plan. Desktop stdin stays
+    // open while the provider runs and closes only on cancellation.
+    let pipe = (!interrupt).then_some(pipe);
     let ready = dir.join("grok.ready");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !ready.metadata().is_ok_and(|m| m.len() > 0)
@@ -10898,6 +11012,15 @@ esac
     {
         std::thread::sleep(Duration::from_millis(10));
     }
+    if interrupt && child.try_wait().unwrap().is_none() {
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     drop(pipe);
     let output = child.wait_with_output().unwrap();
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -10905,6 +11028,57 @@ esac
     let prompt = std::fs::read_to_string(ready).unwrap();
     assert!(!prompt.trim().is_empty() && !Path::new(prompt.trim()).exists());
     assert_eq!(store.get(&input.id).unwrap().as_ref(), Some(&input));
+}
+
+#[test]
+fn dictation_retry_plan_fences_the_step_and_recipients_before_sending() {
+    use broscribe_core::dictation::DictationStore;
+    let f = Fixture::new();
+    let input = pending_rewrite(&f);
+    let id = input.id.as_str();
+    let (port, observed) = observe_requests();
+    enable_http(&f, "openai-http", port);
+    let args = ["dictate", "recents", "retry", id, "--plan"];
+    let send = ["--json", "dictate", "recents", "retry", id, "--plan-stdin"];
+    let plan = f.json(&args);
+    assert_eq!(
+        plan["revision"],
+        DictationStore::new(&f.data_dir())
+            .retry_revision(&input)
+            .unwrap()
+    );
+    assert!(
+        plan["providers"][0]
+            .as_str()
+            .unwrap()
+            .contains(&port.to_string())
+    );
+    assert!(!plan.to_string().contains("private-path"));
+    assert!(!plan.to_string().contains("Bonjour."));
+    Config::update(&f.data_dir(), |config| {
+        config.providers.get_mut("openai-http").unwrap().model = Some("changed".into());
+        Ok(())
+    })
+    .unwrap();
+    let refused = |plan: &Value| {
+        let (status, out, _) = f.run_stdin(&send, &plan.to_string());
+        assert_ne!(status, 0);
+        assert!(out.contains("preview_changed"), "{out}");
+    };
+    refused(&plan);
+    let plan = f.json(&args);
+    Config::update(&f.data_dir(), |config| {
+        config.dictation.ai_prompt = Some("Synthetic revised instructions.".into());
+        Ok(())
+    })
+    .unwrap();
+    refused(&plan);
+    let plan = f.json(&args);
+    let store = DictationStore::new(&f.data_dir());
+    let proposal = store.preview_retry(&input, "Salut.").unwrap();
+    store.apply_retry(&input.id, &proposal).unwrap();
+    assert_ne!(f.run_stdin(&send, &plan.to_string()).0, 0);
+    assert_eq!(observed(), 0);
 }
 
 #[test]
@@ -16310,8 +16484,9 @@ fn f33_queued_default_template_falls_back_when_deleted_and_terminally_fails_when
                 break;
             }
             let mut stream = stream.unwrap();
-            hits_bg.fetch_add(1, Ordering::SeqCst);
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
             let mut len = 0usize;
             loop {
                 let mut line = String::new();
@@ -16323,6 +16498,13 @@ fn f33_queued_default_template_falls_back_when_deleted_and_terminally_fails_when
                     break;
                 }
             }
+            if first.starts_with("GET ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            hits_bg.fetch_add(1, Ordering::SeqCst);
             let mut payload = vec![0u8; len];
             reader.read_exact(&mut payload).unwrap();
             payloads_bg

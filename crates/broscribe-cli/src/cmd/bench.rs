@@ -22,7 +22,10 @@ pub(crate) enum BenchCmd {
         #[command(subcommand)]
         action: ExcerptCmd,
     },
-    /// Compare candidates (active, default, or model IDs joined by '+').
+    /// Compare active, default or '+'-joined model IDs. Append
+    /// @<preserve|en|auto>:<empty|approved> to control recognition, for
+    /// example whisper-large-v3-turbo@en:empty. Approved terms come from
+    /// the set's vocabulary array. No suffix keeps saved settings.
     Run(RunArgs),
     /// Internal child process: emit exactly one worker JSON report.
     #[command(hide = true)]
@@ -49,10 +52,10 @@ pub(crate) struct RunArgs {
     candidates: Vec<String>,
     #[arg(long)]
     set: String,
-    /// Speaker hints used as references and for optional calibration.
+    /// Speaker hints for references, or only for fitting with --calibrate.
     #[arg(long)]
     manifest: Option<PathBuf>,
-    /// Fit thresholds per embedding model; re-resolve only the active model.
+    /// Fit run-local thresholds on a disjoint manifest. Leaves the library and config unchanged.
     #[arg(long, requires = "manifest")]
     calibrate: bool,
 }
@@ -67,11 +70,30 @@ pub(crate) struct WorkerArgs {
     manifest: Option<PathBuf>,
     #[arg(long, requires = "manifest")]
     calibrate_only: bool,
+    #[arg(long)]
+    thresholds: Option<String>,
+}
+
+impl BenchCmd {
+    pub(crate) fn startup_error(&self, error: Error, stage: &str) -> Error {
+        if matches!(self, Self::Run(_)) {
+            Error::Service {
+                code: error.code(),
+                message: stage.into(),
+            }
+        } else {
+            error
+        }
+    }
 }
 
 pub(super) fn dispatch(ctx: &mut Ctx<'_>, action: BenchCmd) -> Result<()> {
-    let config = ctx.config()?;
-    let lib = ctx.library_existing(&config)?;
+    let config = ctx
+        .config()
+        .map_err(|e| action.startup_error(e, "cannot load benchmark configuration"))?;
+    let lib = ctx
+        .library_existing(&config)
+        .map_err(|e| action.startup_error(e, "cannot open benchmark library"))?;
     let env = Env {
         lib: &lib,
         config: &config,
@@ -109,7 +131,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, action: BenchCmd) -> Result<()> {
                 )?;
                 writeln!(
                     out,
-                    "Correct reference_text in set.json, then set reference_checked to true."
+                    "Review both reference_text and any reference_words in set.json before setting reference_checked to true."
                 )
             })
         }
@@ -146,7 +168,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, action: BenchCmd) -> Result<()> {
                 &mut launch,
             )?;
             ctx.emit(to_value(&result)?, |out| {
-                writeln!(out, "Candidate\tWER\tDER\tJER\tClusters/speaker\tNaming\tEstimated fixes/meeting\tSeconds\tPeak bytes")?;
+                writeln!(out, "Candidate\tHistorical WER\tDER\tJER\tClusters/speaker\tNaming\tEstimated fixes/meeting\tSeconds\tPeak bytes")?;
                 for candidate in &result.results.candidates {
                     let Some(m) = &candidate.metrics else {
                         writeln!(out, "{}\tunavailable: {}", candidate.candidate,
@@ -158,6 +180,47 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, action: BenchCmd) -> Result<()> {
                         figure(&m.clusters_per_true_speaker), figure(&m.naming_accuracy),
                         figure(&m.estimated_manual_fixes_per_meeting),
                         figure(&m.time_to_transcript_s), figure(&m.peak_rss_bytes))?;
+                    writeln!(out, "  Naming and estimated fixes cover {} of {} excerpts.", m.naming_excerpts, result.results.excerpts)?;
+                    let degraded = candidate.excerpts.iter().filter(|e| e.degraded_voiceprints).count();
+                    if degraded > 0 {
+                        writeln!(out, "  Degraded voiceprints in {degraded} excerpts. Naming, estimated fixes and publication preview unavailable there.")?;
+                    }
+                    let incomplete = candidate.excerpts.iter().filter(|e| e.incomplete_source_hashes).count();
+                    if incomplete > 0 {
+                        writeln!(out, "  Missing source hashes in {incomplete} excerpts. Naming and publication preview unavailable there. Use --handling reference for multi-source imports.")?;
+                    }
+                    let unverified: Vec<_> = candidate.excerpts.iter()
+                        .filter(|e| e.paired_mic_without_me_verification)
+                        .map(|e| e.id.as_str()).collect();
+                    if !unverified.is_empty() {
+                        writeln!(out, "  Mic + system without independent Me samples, calibration or enabled automatic naming in {} of {} excerpts ({}). Exclude these from the pilot. Retained echo can affect WER and speaker groups.",
+                            unverified.len(), result.results.excerpts, unverified.join(", "))?;
+                    }
+                    if let Some(words) = &m.annotated {
+                        let c = &words.counts;
+                        writeln!(out,"  Track-aligned WER {} ({} of {} excerpts), {} omissions, {} substitutions, {} insertions, {} overlapping reference words.",
+                            figure(&words.wer),m.annotated_excerpts,result.results.excerpts,c.edits.deletions,c.edits.substitutions,c.edits.insertions,c.overlap)?;
+                        if let Some(view) = &c.displayed {
+                            let a = view.recognized;
+                            writeln!(out, "  Displayed voice on correct text — {} correct, {} wrong, {} absent, {} uncertain. Text and voice correct over all words {}.",
+                                a.correct,a.wrong,a.absent,a.uncertain,figure(&words.displayed_text_and_voice))?;
+                            if let Some([low, high]) = view.recognized_correct_range {
+                                writeln!(out, "  Equally good speaker mappings give {low} to {high} correct attributions.")?;
+                            }
+                        } else {
+                            writeln!(out, "  Displayed attribution unavailable.")?;
+                        }
+                    } else {
+                        writeln!(out, "  Track and word metrics unavailable without checked annotations on matching tracks.")?;
+                    }
+                    if let Some(exec) = &m.execution {
+                        writeln!(out, "  CPU seconds {}. Language condition verified {}. Initial vocabulary control verified {}.",
+                            figure(&exec.cpu_s), exec.language_verified,exec.vocabulary_verified)?;
+                        if !exec.cost_complete {
+                            writeln!(out, "  Cost comparison inconclusive. Worker CPU seconds {}. Worker peak bytes {}.",
+                                figure(&exec.worker_cpu_s), figure(&exec.worker_peak_rss_bytes))?;
+                        }
+                    }
                     if let Some(source) = &m.diarization_reference {
                         writeln!(out, "  Diarization reference: {source}; collar 0.25 s.")?;
                     }
@@ -176,6 +239,12 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, action: BenchCmd) -> Result<()> {
                     candidate: args.candidate,
                     manifest: args.manifest,
                     calibrate_only: args.calibrate_only,
+                    thresholds: args
+                        .thresholds
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .map_err(|_| Error::InvalidInput("invalid benchmark thresholds".into()))?,
                 },
                 usage.as_ref(),
             )?;
@@ -203,13 +272,18 @@ fn worker_command(
         .arg(&request.candidate)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::null());
     match data_override {
         Some(data) => command.env(broscribe_platform::paths::ENV_DATA_DIR, data),
         None => command.env_remove(broscribe_platform::paths::ENV_DATA_DIR),
     };
     if let Some(manifest) = &request.manifest {
         command.arg("--manifest").arg(manifest);
+    }
+    if let Some(t) = request.thresholds {
+        command
+            .arg("--thresholds")
+            .arg(serde_json::json!(t).to_string());
     }
     if request.calibrate_only {
         command.arg("--calibrate-only");
@@ -247,6 +321,15 @@ mod tests {
     fn bench_grammar_requires_set_candidates_and_calibration_manifest() {
         for args in [
             vec!["broscribe", "bench", "run", "active", "--set", "synthetic"],
+            vec![
+                "broscribe",
+                "bench",
+                "run",
+                "whisper-large-v3-turbo@en:empty",
+                "whisper-large-v3-turbo@en:approved",
+                "--set",
+                "synthetic",
+            ],
             vec![
                 "broscribe",
                 "bench",
