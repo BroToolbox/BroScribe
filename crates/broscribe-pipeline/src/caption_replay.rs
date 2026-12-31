@@ -20,7 +20,7 @@ use broscribe_core::ledger::Store;
 use broscribe_core::schema::{Meeting, Person, SpeakerGroup};
 use broscribe_core::{Library, MeetingId, Result, SpeakerId, WriteTx, cleanup, ops};
 use broscribe_models::SpeakerEmbedder;
-use broscribe_readers::alignment::{self, CaptionNaming, RangeEmbeddings};
+use broscribe_readers::alignment::{self, Candidate, CaptionNaming, RangeEmbeddings};
 use broscribe_readers::{ActivityNaming, RosterMember, activity};
 
 use crate::Env;
@@ -612,39 +612,41 @@ fn drop_forgotten_with<'a, T: Clone>(
     meeting: &Meeting,
     roster: &[RosterMember],
     names: &[T],
-    warn_missing_person: bool,
-    participant_of: impl for<'m> Fn(&'m Meeting, &T) -> Option<&'m broscribe_core::schema::Participant>,
+    evidence: &str,
     name_of: impl Fn(&T) -> &str,
     is_self: impl Fn(&T) -> bool,
-    match_person: impl Fn(&T, &'a [Person], &[RosterMember], &Meeting) -> Option<&'a Person>,
+    match_person: impl Fn(&T, &'a [Person], &[RosterMember], &Meeting) -> Candidate<&'a Person>,
 ) -> Result<Vec<T>> {
     let mut kept = Vec::with_capacity(names.len());
     for naming in names {
-        let mut unlinked = None;
-        let person = match participant_of(meeting, naming) {
-            Some(participant) => match &participant.person_id {
-                Some(id) => match people.iter().find(|p| p.id == *id) {
-                    Some(p) => Some(p),
-                    None => {
-                        if warn_missing_person {
-                            tracing::warn!(
-                                meeting = %meeting.id,
-                                person = %id,
-                                "caption participant links a person missing from the library; \
-                                 skipping its caption naming"
-                            );
-                        }
-                        continue;
-                    }
-                },
-                // Forgetting the person cleared the link.
-                None => continue,
-            },
-            None => {
-                unlinked = Some((name_of(naming), is_self(naming)));
-                match_person(naming, people, roster, meeting)
+        let name = name_of(naming);
+        let own = is_self(naming);
+        let (link, matched) = broscribe_readers::evidence::reader_match(
+            meeting,
+            (!own).then_some(name),
+            evidence,
+            people,
+            || match_person(naming, people, roster, meeting),
+        );
+        let person = matched.unique();
+        if let Candidate::One(row) = link
+            && person.is_none()
+        {
+            if evidence == "captions"
+                && let Some(id) = &row.person_id
+            {
+                tracing::warn!(
+                    meeting = %meeting.id,
+                    person = %id,
+                    "caption participant links a person missing from the library; \
+                     skipping its caption naming"
+                );
             }
-        };
+            continue;
+        }
+        // A disputed link still vetoes pooling that voice. Never let a
+        // namesake's tombstone remove the veto.
+        let unlinked = matches!(link, Candidate::Unknown).then_some((name, own));
         if broscribe_readers::evidence::identity_is_current(lib, meeting, roster, unlinked, person)?
         {
             kept.push(naming.clone());
@@ -673,11 +675,10 @@ pub(crate) fn drop_forgotten(
         meeting,
         roster,
         names,
-        true,
-        crate::record::caption_participant,
+        "captions",
         |n| &n.name,
         |n| n.is_self,
-        |n, people, roster, _| alignment::match_person(n, people, roster),
+        |n, people, roster, _| alignment::caption_candidate(n, people, roster),
     )
 }
 
@@ -696,12 +697,11 @@ pub(crate) fn drop_forgotten_activity(
         meeting,
         roster,
         names,
-        false,
-        crate::record::activity_participant,
+        "ui_activity",
         |n| &n.name,
         |_| false,
         |n, people, roster, meeting| {
-            activity::match_person_deterministic(&n.name, people, roster, &meeting.participants)
+            activity::activity_candidate(&n.name, people, roster, &meeting.participants)
         },
     )
 }
@@ -1847,12 +1847,19 @@ pub(crate) mod tests {
     fn recheck_withdraws_the_local_users_name_that_rested_on_an_unproven_link() {
         use broscribe_core::schema::AutoNameSource::{Captions, Voice};
         let own_row = &["calendar", "captions"][..];
-        for (assignment, source, evidence, kept) in [
-            (Assignment::Auto, Some(Captions), own_row, false),
-            (Assignment::Auto, Some(Voice), own_row, true),
-            (Assignment::Confirmed, None, own_row, true),
+        for (assignment, source, evidence, disputed, kept) in [
+            (Assignment::Auto, Some(Captions), own_row, false, false),
+            (Assignment::Auto, Some(Captions), own_row, true, false),
+            (Assignment::Auto, Some(Voice), own_row, true, true),
+            (Assignment::Confirmed, None, own_row, true, true),
             // Their merge.
-            (Assignment::Auto, Some(Captions), &["captions"][..], true),
+            (
+                Assignment::Auto,
+                Some(Captions),
+                &["captions"][..],
+                false,
+                true,
+            ),
         ] {
             let fx = Fixture::new();
             let id = caption_named_meeting(&fx);
@@ -1860,10 +1867,14 @@ pub(crate) mod tests {
             let voice = second_voice(&fx, &id).id;
             ops::with_index(&fx.lib, |tx, index| {
                 let mut meeting = tx.library().load_meeting(&id)?;
+                let original = meeting.participants.clone();
                 for p in &mut meeting.participants {
                     p.person_id = Some(me.id.clone());
                     p.is_self = true;
                     p.evidence = evidence.iter().map(|e| (*e).to_owned()).collect();
+                }
+                if disputed {
+                    meeting.participants.extend(original);
                 }
                 let speaker = meeting.speaker_mut(voice).unwrap();
                 speaker.person_id = Some(me.id.clone());
@@ -1877,7 +1888,7 @@ pub(crate) mod tests {
             let linked = fx.lib.load_meeting(&id).unwrap().participants;
             let model = caption_models().embedder.model_id().to_owned();
             crate::reresolve::re_resolve(&fx.lib, &model, None).unwrap();
-            let case = format!("{assignment:?} {source:?} {evidence:?}");
+            let case = format!("{assignment:?} {source:?} {evidence:?} disputed={disputed}");
             let speaker = second_voice(&fx, &id);
             let expected = if kept {
                 (Some(me.id.clone()), assignment)
@@ -2436,6 +2447,23 @@ mod bounded_caption_tests {
         assert_eq!(
             evidence.cues[&ActivitySignal::Speaking],
             [ActivityMethod::Unknown].into()
+        );
+        let mut disputed = loaded.clone();
+        for person in [&existing_person_id, &voice_person_id] {
+            disputed
+                .participants
+                .push(broscribe_core::schema::Participant {
+                    name: Some(existing_person.name.clone()),
+                    person_id: Some(person.clone()),
+                    evidence: vec!["ui_activity".into()],
+                    ..Default::default()
+                });
+        }
+        assert!(
+            EvidenceReader::new(&lib)
+                .for_meeting(&dir, &disputed)
+                .unwrap()
+                .is_empty()
         );
         let mut rejected = loaded.clone();
         rejected.speakers[0]

@@ -13,7 +13,7 @@ use broscribe_core::schema::{
 };
 use broscribe_core::{MeetingId, PersonId, SpeakerId};
 
-use crate::alignment::{RangeEmbeddings, Setup, Track, remote_candidates};
+use crate::alignment::{Candidate, RangeEmbeddings, Setup, Track, remote_candidate};
 use crate::{
     ActiveSpeakerEvent, ActivityMethod, ActivitySignal, RosterMember, SpeakerActivityEvent,
 };
@@ -1207,9 +1207,8 @@ fn normalize_local_part(text: &str) -> String {
 }
 
 /// Deterministic person resolution for UI activity names (no LLM):
-/// 1. Exact folded name or alias in `people` (must be unique).
-/// 2. Exact roster e-mail match against `people[].emails` (must be unique).
-/// 3. Exact e-mail local-part match against `people[].emails` or calendar
+/// 1. Exact folded name, alias or roster e-mail (must agree).
+/// 2. Exact e-mail local-part match against `people[].emails` or calendar
 ///    attendee e-mails (must be unique; never merges on partial names).
 pub fn match_person_deterministic<'a>(
     name: &str,
@@ -1217,46 +1216,39 @@ pub fn match_person_deterministic<'a>(
     roster: &[RosterMember],
     participants: &[Participant],
 ) -> Option<&'a Person> {
-    let unique = |items: Vec<&'a Person>| (items.len() == 1).then(|| items[0]);
-    let folded = folded_name(name);
-    if folded.is_empty() {
-        return None;
-    }
+    activity_candidate(name, people, roster, participants).unique()
+}
 
-    let candidates = remote_candidates(&folded, people, roster);
-    if !candidates.is_empty() {
-        return unique(candidates);
+pub fn activity_candidate<'a>(
+    name: &str,
+    people: &'a [Person],
+    roster: &[RosterMember],
+    participants: &[Participant],
+) -> Candidate<&'a Person> {
+    let folded = folded_name(name);
+    let candidate = remote_candidate(&folded, people, roster);
+    if !matches!(candidate, Candidate::Unknown) {
+        return candidate;
     }
 
     // Unique e-mail local-part match (e.g. "j.smith" or "jsmith" ↔ "j.smith@example.invalid").
     let key = normalize_local_part(name);
     if key.len() < 3 {
-        return None;
+        return Candidate::Unknown;
     }
     let email_matches_key = |email: &str| {
         email
             .split_once('@')
             .is_some_and(|(local, _)| normalize_local_part(local) == key)
     };
-    let mut by_local: Vec<&'a Person> = people
+    let attendees: BTreeSet<_> = participants
         .iter()
-        .filter(|p| !p.is_self && p.emails.iter().any(|e| email_matches_key(e)))
+        .filter(|p| !p.is_self && p.email.as_deref().is_some_and(email_matches_key))
+        .filter_map(|p| p.person_id.as_ref())
         .collect();
-    if by_local.is_empty() {
-        // Also check calendar/roster participants linked to a person.
-        let mut seen = BTreeSet::new();
-        for part in participants {
-            if let Some(email) = part.email.as_deref()
-                && email_matches_key(email)
-                && let Some(pid) = part.person_id.as_ref()
-                && seen.insert(pid)
-                && let Some(person) = people.iter().find(|p| !p.is_self && p.id == *pid)
-            {
-                by_local.push(person);
-            }
-        }
-    }
-    unique(by_local)
+    Candidate::from_matches(people.iter().filter(|p| {
+        !p.is_self && (attendees.contains(&p.id) || p.emails.iter().any(|e| email_matches_key(e)))
+    }))
 }
 
 /// Mode allowed by the evidence and existing assignment, before resolving a
@@ -1835,8 +1827,18 @@ mod tests {
         let p2 = Person::new(PersonId::parse("p-123456").unwrap(), "Marco Costa");
         assert!(match_person_deterministic("Marco", std::slice::from_ref(&p2), &[], &[]).is_none());
 
-        // A unique local part cannot break an alias or roster e-mail tie.
         let mut people = [p, p2];
+        let mut attendee = Participant {
+            email: Some("dsolis@calendar.invalid".into()),
+            person_id: Some(people[0].id.clone()),
+            ..Default::default()
+        };
+        let by_prefix = |row| match_person_deterministic("dsolis", &people, &[], &[row]);
+        assert_eq!(by_prefix(attendee.clone()).unwrap().id, people[0].id);
+        attendee.person_id = Some(people[1].id.clone());
+        assert!(by_prefix(attendee).is_none());
+
+        // A unique local part cannot break an alias or roster e-mail tie.
         for person in &mut people {
             person.aliases.push("dsolis".into());
             person.emails.push("shared@example.invalid".into());

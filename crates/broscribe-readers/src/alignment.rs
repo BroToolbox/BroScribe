@@ -238,7 +238,32 @@ fn content_words(text: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Aliases/exact names, then an exact roster-email join. Never partial names.
+/// Only an unknown name permits creating a profile or trying a weaker signal.
+#[derive(Clone, Copy, Debug)]
+pub enum Candidate<T> {
+    Unknown,
+    One(T),
+    Ambiguous,
+}
+
+impl<T> Candidate<T> {
+    pub fn unique(self) -> Option<T> {
+        match self {
+            Self::One(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(super) fn from_matches(mut matches: impl Iterator<Item = T>) -> Self {
+        match matches.next() {
+            None => Self::Unknown,
+            Some(_) if matches.next().is_some() => Self::Ambiguous,
+            Some(one) => Self::One(one),
+        }
+    }
+}
+
+/// Aliases, exact names and a matching roster address must agree. Never partial names.
 /// Ambiguous matches are deliberately unresolved rather than merged, and
 /// someone else's caption never matches the local user.
 pub fn match_person<'a>(
@@ -246,49 +271,54 @@ pub fn match_person<'a>(
     people: &'a [Person],
     roster: &[RosterMember],
 ) -> Option<&'a Person> {
-    let candidates = if naming.is_self {
-        people.iter().filter(|p| p.is_self).collect()
+    caption_candidate(naming, people, roster).unique()
+}
+
+pub fn caption_candidate<'a>(
+    naming: &CaptionNaming,
+    people: &'a [Person],
+    roster: &[RosterMember],
+) -> Candidate<&'a Person> {
+    if naming.is_self {
+        Candidate::from_matches(people.iter().filter(|p| p.is_self))
     } else {
-        remote_candidates(&folded_name(&naming.name), people, roster)
-    };
-    (candidates.len() == 1).then(|| candidates[0])
+        remote_candidate(&folded_name(&naming.name), people, roster)
+    }
 }
 
 // Only an empty result permits activity matching to try the e-mail local part.
 // Multiple exact matches stay ambiguous, even if a weaker cue is unique.
-pub(super) fn remote_candidates<'a>(
+pub(super) fn remote_candidate<'a>(
     folded: &str,
     people: &'a [Person],
     roster: &[RosterMember],
-) -> Vec<&'a Person> {
-    let exact: Vec<_> = people
-        .iter()
-        .filter(|p| {
-            !p.is_self
-                && (folded_name(&p.name) == folded
-                    || p.aliases.iter().any(|a| folded_name(a) == folded))
-        })
-        .collect();
-    if !exact.is_empty() {
-        return exact;
+) -> Candidate<&'a Person> {
+    if folded.is_empty() {
+        return Candidate::Ambiguous;
     }
-    let emails: Vec<_> = roster
+    // A name alone cannot tell apart two remote roster entries with
+    // different addresses, even if only one of them has a profile.
+    let mut emails = roster
         .iter()
         .filter(|r| !r.is_self && folded_name(&r.name) == folded)
-        .filter_map(|r| r.email.as_ref())
-        .collect();
-    if emails.is_empty() {
-        return Vec::new();
+        .filter_map(|r| r.email.as_deref())
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
+    let address = emails.next();
+    if let Some(first) = address
+        && emails.any(|e| !e.eq_ignore_ascii_case(first))
+    {
+        return Candidate::Ambiguous;
     }
-    people
-        .iter()
-        .filter(|p| {
-            !p.is_self
-                && p.emails
-                    .iter()
-                    .any(|email| emails.iter().any(|e| e.eq_ignore_ascii_case(email)))
-        })
-        .collect()
+    // Count each person once. An address pointing to a different profile
+    // from the exact name is a conflict, not a tie breaker.
+    Candidate::from_matches(people.iter().filter(|p| {
+        !p.is_self
+            && (folded_name(&p.name) == folded
+                || p.aliases.iter().any(|a| folded_name(a) == folded)
+                || address
+                    .is_some_and(|e| p.emails.iter().any(|a| a.trim().eq_ignore_ascii_case(e))))
+    }))
 }
 
 /// Does not override confirmed assignments or remembered rejections.
@@ -827,7 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_alias_then_roster_email_never_partial_names() {
+    fn exact_alias_and_roster_email_never_partial_names() {
         let people = [Person {
             aliases: vec!["Daria".into()],
             emails: vec!["invented@example.invalid".into()],
@@ -850,6 +880,30 @@ mod tests {
             .is_some()
         );
     }
+    #[test]
+    fn a_label_with_two_remote_roster_addresses_is_not_a_unique_profile() {
+        let label = naming("Alex Example", false);
+        let row = |email: &str| RosterMember {
+            name: "Example, Álex (Guest)".into(),
+            email: Some(email.into()),
+            is_self: false,
+        };
+        let alex = Person {
+            emails: vec!["a@example.invalid".into()],
+            ..Person::new(PersonId::parse("p-aaaaaa").unwrap(), &label.name)
+        };
+        let mut people = vec![alex];
+        let repeated = [row("a@example.invalid"), row(" A@example.invalid ")];
+        assert!(match_person(&label, &people, &repeated).is_some());
+        let rival = row("b@example.invalid");
+        assert!(match_person(&label, &people, &[repeated[0].clone(), rival.clone()]).is_none());
+        people.push(Person {
+            emails: vec![rival.email.clone().unwrap()],
+            ..Person::new(PersonId::parse("p-bbbbbb").unwrap(), "Other Name")
+        });
+        assert!(match_person(&label, &people, &[rival]).is_none());
+    }
+
     #[test]
     fn someone_elses_caption_never_matches_the_local_user() {
         let person = |id: &str, name: &str, is_self| Person {
