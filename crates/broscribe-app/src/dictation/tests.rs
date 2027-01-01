@@ -956,6 +956,19 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
         assert!(capture(cx).is_none());
         ctl.update(cx, |c, cx| c.cancel(cx));
     }
+    edit_config(&state, cx, |c| {
+        c.dictation.hold_literal = false;
+        c.dictation.toggle_literal = true;
+    });
+    for kind in [HotkeyKind::Hold, HotkeyKind::Toggle] {
+        begin(Origin::Shortcut(kind), Some(0), cx);
+        assert!(capture(cx).is_none());
+        ctl.update(cx, |c, cx| c.cancel(cx));
+    }
+    begin(Origin::Shortcut(HotkeyKind::AiToggle), Some(0), cx);
+    assert!(capture(cx).is_some());
+    ctl.update(cx, |c, cx| c.cancel(cx));
+    edit_config(&state, cx, |c| c.dictation.toggle_literal = false);
     for invalidate in [
         (|app: &mut TargetApp| app.secure_input = true) as fn(&mut TargetApp),
         |app| app.pid = std::process::id(),

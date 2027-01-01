@@ -112,6 +112,17 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
   Dispatching Escape inside GPUI closed the panel and the editor
   recovered the keyboard with the same field selected. This probe
   exercised window behavior only.
+- [x] On macOS, with a synthetic AppKit editor and GPUI panel, a
+  click-through window covered only part of the panel. The editor alone
+  still passed the area check. Checking both windows succeeded before
+  and after the obstruction and failed while it was present. The panel
+  check declined after Escape closed the window. No text was read.
+- [x] In the GPUI test host, losing native panel evidence while the GPUI
+  layout stayed visible closed the preview and restored Escape. The
+  microphone stayed on and the next shortcut could open a new preview.
+- [ ] *Verify* changes between observations, including a window covering
+  Revoke after the last worker check, displays with different scales,
+  moving between Spaces and a panel overlapping a maximized editor.
 - [ ] *Verify* the dictation preview on a native desktop before enabling it.
   Confirm the displayed terms match the authorized selection and disappear
   on a focus change, interruption or revocation. Check an input with no matches

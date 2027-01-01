@@ -62,7 +62,10 @@ fn unsupported(why: impl Into<String>) -> Error {
 }
 
 /// The `NSWindow` of the app's own view behind `window`.
-fn ns_window(window: &dyn HasWindowHandle, _mtm: MainThreadMarker) -> Result<Retained<NSWindow>> {
+pub(crate) fn ns_window(
+    window: &dyn HasWindowHandle,
+    _mtm: MainThreadMarker,
+) -> Result<Retained<NSWindow>> {
     let handle = window
         .window_handle()
         .map_err(|e| unsupported(format!("recording controls has no native window: {e}")))?;
@@ -503,23 +506,16 @@ impl RecordingOverlay for MacRecordingOverlay {
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| unsupported("the preview requires the main thread"))?;
         let panel = ns_window(window, mtm)?;
-        let editor_in_front = || {
-            editor_pid != 0
-                && editor_pid != std::process::id()
-                && NSWorkspace::sharedWorkspace()
-                    .frontmostApplication()
-                    .is_some_and(|app| u32::try_from(app.processIdentifier()) == Ok(editor_pid))
-        };
-        if panel.isVisible() || !editor_in_front() {
+        if panel.isVisible() || !editor_in_front(editor_pid) {
             return Err(unsupported("the original editor must be in front"));
         }
         // Only a dedicated nonactivating panel may temporarily own Escape.
         // Closing it returns the keyboard without activating another app.
         let presence = self.present_new(window, OverlayPlacement::RightEdge)?;
-        if editor_in_front() {
+        if editor_in_front(editor_pid) {
             panel.makeKeyWindow();
         }
-        if !panel.isKeyWindow() || !editor_in_front() {
+        if !panel.isKeyWindow() || !editor_in_front(editor_pid) {
             panel.orderOut(None);
             return Err(unsupported("could not focus the dictation preview"));
         }
@@ -551,6 +547,14 @@ impl RecordingOverlay for MacRecordingOverlay {
         }
         Ok(false)
     }
+}
+
+pub(crate) fn editor_in_front(pid: u32) -> bool {
+    pid != 0
+        && pid != std::process::id()
+        && NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .is_some_and(|app| u32::try_from(app.processIdentifier()) == Ok(pid))
 }
 
 #[cfg(test)]

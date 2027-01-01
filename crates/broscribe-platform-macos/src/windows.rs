@@ -7,6 +7,7 @@
 //! mic usage and app identity.
 
 mod document;
+mod preview;
 pub use document::MacDictationTextReader;
 
 use std::collections::HashMap;
@@ -34,7 +35,10 @@ use objc2_foundation::NSPoint;
 
 use crate::mic_usage::bundle_id_for_pid;
 
-pub struct MacWindowInspector;
+#[derive(Default)]
+pub struct MacWindowInspector {
+    preview: Option<preview::Panel>,
+}
 
 impl MacWindowInspector {
     /// Whether window titles are readable (Screen Recording granted). Never
@@ -54,6 +58,16 @@ enum Listing {
 }
 
 impl WindowInspector for MacWindowInspector {
+    fn bind_dictation_panel(
+        &mut self,
+        window: &dyn raw_window_handle::HasWindowHandle,
+        editor_pid: u32,
+    ) -> Option<Box<dyn Fn() -> bool>> {
+        let (panel, current) = preview::Panel::bind(window, editor_pid)?;
+        self.preview = Some(panel);
+        Some(current)
+    }
+
     fn windows(&self) -> Result<Vec<WindowInfo>> {
         Ok(self
             .enumerate(Listing::Detection)?
@@ -87,7 +101,7 @@ impl WindowInspector for MacWindowInspector {
     }
 
     fn document_area_clear(&self, window: &WindowCandidate, area: DocumentArea) -> bool {
-        clear_area(window, area).is_some()
+        clear_area(window, area, self.preview.as_ref()).is_some()
     }
 
     fn window_app_ids(&self) -> Result<Vec<String>> {
@@ -236,7 +250,11 @@ fn dock_clear(pid: i32, screen: AxRect, scale: u32, crop: AxRect, target: u64) -
     rx.recv_timeout(limit).ok()?
 }
 
-fn clear_area(window: &WindowCandidate, area: DocumentArea) -> Option<()> {
+fn clear_area(
+    window: &WindowCandidate,
+    area: DocumentArea,
+    preview: Option<&preview::Panel>,
+) -> Option<()> {
     // The on-screen list is front to back. Unlike the picker, keep every
     // layer and every owner, including menus and our own chooser.
     let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID)?;
@@ -255,35 +273,51 @@ fn clear_area(window: &WindowCandidate, area: DocumentArea) -> Option<()> {
             let frame = bounds(&dict)?;
             let (_, screen, scale) = display_for(frame)?;
             let crop = area.project(frame, scale)?;
-            let mut dock = None;
-            for other in list.iter().take(index) {
-                if opacity(&other) == Some(0.0) {
-                    continue;
-                }
-                let obstacle = bounds(&other)?;
-                if crop.disjoint(obstacle) {
-                    continue;
-                }
-                // Only one exact Dock surface qualifies. Menus, smaller
-                // Dock windows and any other intersecting owner still block.
-                if dock.is_some()
-                    || obstacle != screen
-                    || number(&other, layer)?
-                        != i64::from(CGWindowLevelForKey(CGWindowLevelKey::DockWindowLevelKey))
-                    || opacity(&other) != Some(1.0)
-                    || !on_screen(&other)
-                {
-                    return None;
-                }
-                dock = Some(i32::try_from(number(&other, pid)?).ok()?);
+            if let Some(panel) = preview {
+                panel.check(&list, index, window.pid)?;
             }
-            if let Some(pid) = dock {
-                dock_clear(pid, screen, scale, crop, window.window_id)?;
-            }
-            return Some(());
+            return unobscured(&list, index, screen, scale, crop, window.window_id);
         }
     }
     None
+}
+
+fn unobscured(
+    list: &CFArray<WindowDict>,
+    index: usize,
+    screen: AxRect,
+    scale: u32,
+    crop: AxRect,
+    target: u64,
+) -> Option<()> {
+    // SAFETY: immutable Core Graphics window dictionary keys.
+    let (layer, pid) = unsafe { (kCGWindowLayer, kCGWindowOwnerPID) };
+    let mut dock = None;
+    for other in list.iter().take(index) {
+        if opacity(&other) == Some(0.0) {
+            continue;
+        }
+        let obstacle = bounds(&other)?;
+        if crop.disjoint(obstacle) {
+            continue;
+        }
+        // Only one exact Dock surface qualifies. Menus, smaller
+        // Dock windows and any other intersecting owner still block.
+        if dock.is_some()
+            || obstacle != screen
+            || number(&other, layer)?
+                != i64::from(CGWindowLevelForKey(CGWindowLevelKey::DockWindowLevelKey))
+            || opacity(&other) != Some(1.0)
+            || !on_screen(&other)
+        {
+            return None;
+        }
+        dock = Some(i32::try_from(number(&other, pid)?).ok()?);
+    }
+    if let Some(pid) = dock {
+        dock_clear(pid, screen, scale, crop, target)?;
+    }
+    Some(())
 }
 
 impl MacWindowInspector {
@@ -458,7 +492,9 @@ mod tests {
     #[test]
     #[ignore = "reads this Mac's window list"]
     fn real_window_list() {
-        let windows = MacWindowInspector.windows().expect("window list");
+        let windows = MacWindowInspector::default()
+            .windows()
+            .expect("window list");
         let with_bundle = windows.iter().filter(|w| w.bundle_id.is_some()).count();
         let with_title = windows.iter().filter(|w| w.title.is_some()).count();
         println!(

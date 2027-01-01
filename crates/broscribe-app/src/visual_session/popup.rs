@@ -155,8 +155,11 @@ impl VisualSession {
             && window.is_visible()
             && let Some(opening) = self.opening.take()
         {
-            if opening.capture.active() {
-                self.mount_dictation(opening.choice, window, cx);
+            if opening.capture.active()
+                && let Some(pid) = opening.capture.editor_pid()
+                && let Some(choice) = opening.choice.bind_panel(window, pid)
+            {
+                self.mount_dictation(choice, window, cx);
             } else {
                 cx.notify();
             }

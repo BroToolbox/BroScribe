@@ -14,13 +14,26 @@ use gpui::{Role, VisualTestContext};
 use std::cell::Cell;
 use std::sync::{
     Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-struct Notes;
+#[derive(Default)]
+struct Notes {
+    hidden: Arc<AtomicBool>,
+}
 impl DesktopSubscription for Notes {}
 
 impl WindowInspector for Notes {
+    fn bind_dictation_panel(
+        &mut self,
+        _: &dyn broscribe_platform::overlay::HasWindowHandle,
+        pid: u32,
+    ) -> Option<Box<dyn Fn() -> bool>> {
+        assert_eq!(pid, fake_target().pid);
+        let hidden = self.hidden.clone();
+        Some(Box::new(move || !hidden.load(Ordering::SeqCst)))
+    }
+
     fn windows(&self) -> broscribe_platform::Result<Vec<broscribe_platform::WindowInfo>> {
         panic!("no titles")
     }
@@ -56,7 +69,7 @@ impl WindowInspector for Notes {
                     region: None,
                 })
             }),
-            attach: Box::new(|| Some(Box::new(Notes))),
+            attach: Box::new(|| Some(Box::<Notes>::default())),
         })
     }
 
@@ -157,7 +170,7 @@ fn dictation_preview_reads_once_after_shortcut_selection_and_consent(cx: &mut Te
             view.update(cx, |this, cx| {
                 this.choose_dictation(
                     &state,
-                    Box::new(Notes),
+                    Box::<Notes>::default(),
                     move |_, _, _| surface.get(),
                     window,
                     cx,
@@ -257,7 +270,7 @@ fn popup_waits_for_focus_and_returns_escape_without_stopping_the_mic(cx: &mut Te
     let open = |cx: &mut TestAppContext| {
         cx.update(|cx| {
             panel.open(
-                Box::new(Notes),
+                Box::<Notes>::default(),
                 |_, _, _| DictationSurface::EditorWithIndicator,
                 cx,
             )
@@ -321,6 +334,7 @@ fn review_popup(handle: gpui::AnyWindowHandle, cx: &mut TestAppContext) -> Visua
 enum EndPreview {
     Escape,
     LostEditor,
+    LostPanel,
     FailedRead,
 }
 
@@ -335,6 +349,11 @@ fn popup_closes_on_editor_loss_during_draw(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn popup_closes_when_native_panel_is_lost_despite_visible_layout(cx: &mut TestAppContext) {
+    check_dismissal(cx, EndPreview::LostPanel);
+}
+
+#[gpui::test]
 fn popup_closes_on_failed_read_during_draw(cx: &mut TestAppContext) {
     check_dismissal(cx, EndPreview::FailedRead);
 }
@@ -346,9 +365,13 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
     let (reader, count) = counting_reader(!matches!(end, EndPreview::FailedRead));
     let panel = DictationPanel::new(&state, reader);
     let surface = Rc::new(Cell::new(DictationSurface::EditorWithIndicator));
+    let hidden = Arc::new(AtomicBool::new(false));
     let open = |cx: &mut TestAppContext| {
         let surface = surface.clone();
-        cx.update(|cx| panel.open(Box::new(Notes), move |_, _, _| surface.get(), cx))
+        let notes = Notes {
+            hidden: hidden.clone(),
+        };
+        cx.update(|cx| panel.open(Box::new(notes), move |_, _, _| surface.get(), cx))
     };
     let handle = open(cx).unwrap();
     let mut visual = review_popup(handle, cx);
@@ -360,7 +383,11 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
         if matches!(end, EndPreview::Escape) {
             cx.simulate_keystrokes(handle, "escape");
         } else {
-            surface.set(DictationSurface::Unavailable);
+            if matches!(end, EndPreview::LostPanel) {
+                hidden.store(true, Ordering::SeqCst);
+            } else {
+                surface.set(DictationSurface::Unavailable);
+            }
             visual.update(|window, cx| window.draw(cx).clear(cx));
         }
     }
@@ -377,6 +404,7 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
     cx.run_until_parked();
     begin(&fakes, &active, cx);
     surface.set(DictationSurface::EditorWithIndicator);
+    hidden.store(false, Ordering::SeqCst);
     let fresh = open(cx).unwrap();
     let _visual = review_popup(fresh, cx);
     cx.simulate_keystrokes(fresh, "escape");
