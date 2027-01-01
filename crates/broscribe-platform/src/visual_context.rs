@@ -411,6 +411,9 @@ pub enum Method {
 /// Native evidence for one specific method. Unknowns fail closed.
 pub struct Observation {
     pub target: Target,
+    /// A valid selection whose visible range moved since acquisition.
+    /// Never use this for lost identity, permission or visibility.
+    pub range_changed: bool,
     /// False for hidden, minimized or even partially covered selections.
     pub unobscured: bool,
     pub permitted: bool,
@@ -427,8 +430,8 @@ pub struct Request {
     deadline: Instant,
 }
 
-/// Matches inspections of the same grant, without retaining its authority
-/// or the selected document. A later selection can reuse the same scope.
+/// Matches one acquisition and all its display checks without retaining
+/// access. A meeting refresh gets a new identity within the same consent.
 pub struct GrantId(Weak<()>);
 
 impl PartialEq for GrantId {
@@ -508,7 +511,7 @@ impl Request {
         (observed == *target && self.current()).then_some(observed)
     }
 
-    fn check(&self, reader: &mut dyn LocalTextReader, method: Method) -> Option<()> {
+    fn check(&self, reader: &mut dyn LocalTextReader, method: Method) -> Option<Observation> {
         self.current().then_some(())?;
         let seen = reader.inspect(self, method)?;
         (seen.target == self.scope.target
@@ -517,21 +520,23 @@ impl Request {
             && seen.isolated
             && !seen.protected
             && self.current())
-        .then_some(())
+        .then_some(seen)
     }
 
-    fn before_use(&self, reader: &mut dyn LocalTextReader, method: Method) -> Option<()> {
+    fn before_use(&self, reader: &mut dyn LocalTextReader, method: Method) -> Option<Observation> {
         self.settings_current().then_some(())?;
         self.confirmed_target()?;
-        self.check(reader, method)?;
-        self.settings_current().then_some(())
+        let seen = self.check(reader, method)?;
+        self.settings_current().then_some(seen)
     }
 
     fn run(&self, reader: &mut dyn LocalTextReader) -> Option<Text> {
         for method in [Method::Accessibility, Method::LocalOcr] {
             // Bracket each attempt independently. Keep the method-specific
             // checks adjacent to acquisition, even if a window query stalls.
-            self.before_use(reader, method)?;
+            if self.before_use(reader, method)?.range_changed {
+                return None;
+            }
             // Date the actual read, including a separate OCR attempt. A
             // worker queue or a slow check before display must not move it.
             let acquired = Instant::now();
@@ -539,7 +544,9 @@ impl Request {
             if value.len() > MAX_TEXT_BYTES {
                 return None;
             }
-            self.check(reader, method)?;
+            if self.check(reader, method)?.range_changed {
+                return None;
+            }
             self.confirmed_target()?;
             self.settings_current().then_some(())?;
             if !self.scope.allow_local_ocr || !value.trim().is_empty() || method == Method::LocalOcr
@@ -571,7 +578,12 @@ enum Work {
     Acquire(mpsc::SyncSender<Option<Text>>),
     // The text stays with the owner. Never fetch pixels or text again
     // just because a reply spent time waiting for the host.
-    Check(Method, mpsc::SyncSender<Instant>),
+    Check(Method, mpsc::SyncSender<DisplayCheck>),
+}
+
+struct DisplayCheck {
+    started: Instant,
+    range_changed: bool,
 }
 
 enum Read {
@@ -583,7 +595,7 @@ enum Read {
 struct Presentation {
     text: Text,
     first_shown: Option<Instant>,
-    checked: mpsc::Receiver<Instant>,
+    checked: mpsc::Receiver<DisplayCheck>,
     deadline: Instant,
 }
 
@@ -649,8 +661,11 @@ impl ContextReader {
                         }
                         Work::Check(method, reply) => {
                             let started = Instant::now();
-                            if request.before_use(&mut reader, method).is_some() {
-                                let _ = reply.try_send(started);
+                            if let Some(seen) = request.before_use(&mut reader, method) {
+                                let _ = reply.try_send(DisplayCheck {
+                                    started,
+                                    range_changed: seen.range_changed,
+                                });
                             }
                         }
                     }
@@ -787,6 +802,10 @@ impl ContextReader {
             self.active = Some(grant);
             return false;
         }
+        // The next slide may have a different visible text range. Only a
+        // new acquisition may replace that range, never a repaint. Keep
+        // the original scope and document probe across all refreshes.
+        grant.generation = Arc::new(());
         let Some(read) = self.submit(&grant.scope, &grant.generation, &grant.probe) else {
             drop(grant);
             self.revoke();
@@ -817,14 +836,22 @@ impl ContextReader {
             // An idle preview has no reusable approval. Its next check must
             // not reset the meeting's refresh interval.
             Read::Complete(text, at) => (text, Some(at), Instant::now() + MAX_AGE),
-            Read::Checking(p) => {
+            Read::Checking(mut p) => {
                 let result = p.checked.try_recv();
                 let now = Instant::now();
                 if now >= p.deadline {
                     return None;
                 }
                 grant.read = match result {
-                    Ok(at) if now.duration_since(at) < MAX_HANDOFF => {
+                    Ok(check) if now.duration_since(check.started) < MAX_HANDOFF => {
+                        if check.range_changed {
+                            // Never redisplay stale cues or acquire on a repaint.
+                            // Only meetings have a scheduled next sample.
+                            let Content::Meeting(slide) = &mut p.text.content else {
+                                return None;
+                            };
+                            *slide = None;
+                        }
                         self.update = None;
                         Read::Complete(p.text, p.first_shown.unwrap_or(now))
                     }

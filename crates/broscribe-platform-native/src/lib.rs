@@ -29,6 +29,7 @@ pub mod uninstall;
 #[cfg(not(target_os = "macos"))]
 mod watcher;
 
+use broscribe_platform::visual_context::{ContextReader, Purpose};
 use broscribe_platform::{
     AppPaths, AppUiReader, AudioPlayer, BrowserLauncher, CalendarAuthority, DecoderChain,
     FollowUpLauncher, LibraryWatcher, MicCapture, MicUsageMonitor, ProcessProbe, ResourceUsage,
@@ -471,14 +472,24 @@ impl NativePlatform {
 
     /// One worker per profile for the opt-in dictation preview. Creating
     /// the worker neither requests permission nor reads a document.
-    pub fn dictation_context_reader() -> Option<broscribe_platform::visual_context::ContextReader> {
+    pub fn dictation_context_reader() -> Option<ContextReader> {
+        Self::context_reader(Purpose::Dictation)
+    }
+
+    /// The caller must independently verify a continuous window share and
+    /// obtain consent. The shipping app does not install a meeting reader.
+    pub fn presentation_context_reader() -> Option<ContextReader> {
+        Self::context_reader(Purpose::Meeting)
+    }
+
+    fn context_reader(purpose: Purpose) -> Option<ContextReader> {
         #[cfg(target_os = "macos")]
-        return broscribe_platform::visual_context::ContextReader::new(
-            imp::MacDictationTextReader::default(),
-        )
-        .ok();
+        return ContextReader::new(imp::MacTextReader::new(purpose)).ok();
         #[cfg(not(target_os = "macos"))]
-        None
+        {
+            let _ = purpose;
+            None
+        }
     }
 
     pub fn dictation_output() -> Box<dyn broscribe_platform::DictationOutput> {

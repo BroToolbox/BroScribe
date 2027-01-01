@@ -8,7 +8,7 @@
 
 mod document;
 mod preview;
-pub use document::MacDictationTextReader;
+pub use document::MacTextReader;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
