@@ -162,6 +162,13 @@ pub struct WindowInfo {
 pub trait DocumentPanelProbe {
     fn present(&self) -> bool;
 
+    /// Give keyboard focus to the slides after consent, or take it back
+    /// for a fresh review after pausing. Only called without a reader
+    /// grant. Never forward keys or activate another application.
+    fn set_slide_keyboard(&self, _slides: bool) -> bool {
+        false
+    }
+
     /// Check the panel's own accessibility tree for the localized active
     /// status and an enabled Revoke button that supports a press. Never
     /// invoke the button or inspect the document here.

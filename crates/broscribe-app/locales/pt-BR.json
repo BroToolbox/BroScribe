@@ -4975,6 +4975,7 @@
   "visual.accessibility": "Apenas acessibilidade. Sem imagens.",
   "visual.ocr": "Primeiro, a acessibilidade. Se ela não retornar texto, o BroScribe poderá ler uma imagem desta seleção no dispositivo e descartá-la.",
   "visual.allow": "Permitir acesso",
+  "visual.slide_keyboard": "Devolver o controle do teclado à apresentação após permitir o acesso",
   "visual.revoke": "Revogar acesso",
   "visual.pause": "Pausar acesso",
   "visual.choose_window": "Escolha uma janela",

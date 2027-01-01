@@ -113,15 +113,20 @@ impl Choice {
                 {
                     return;
                 }
+                let panel: Rc<dyn DocumentPanelProbe> = panel.into();
                 let host = SharedWindow {
                     state: self.state,
                     _close: self.close,
                     scope: scope.clone(),
                     requests: selection.picker.requests.clone(),
-                    panel,
+                    panel: panel.clone(),
                     access: self.access,
                 };
-                view.offer_meeting(selection, Rc::new(host), window, cx);
+                if view.offer_meeting(selection, Rc::new(host), window, cx)
+                    && let Some(preview) = &mut view.preview
+                {
+                    preview.slides = Some(panel);
+                }
             },
             window,
             cx,
@@ -134,7 +139,7 @@ struct SharedWindow {
     _close: Entity<()>,
     scope: Scope,
     requests: VisualContextRequests,
-    panel: Box<dyn DocumentPanelProbe>,
+    panel: Rc<dyn DocumentPanelProbe>,
     access: Box<dyn AppUiReader>,
 }
 
@@ -148,7 +153,6 @@ impl PreviewHost for SharedWindow {
             || !app.data_dir_watched()
             || app.settings_library_mismatch().is_some()
             || self.requests != app.config().visual_context
-            || !window.is_window_active()
             || !window.is_visible()
             || !self.access.is_trusted()
             || !self.panel.present()
@@ -168,6 +172,36 @@ impl PreviewHost for SharedWindow {
             excluded: false,
             paused: false,
         })
+    }
+}
+
+impl Panel {
+    pub(super) fn wait_for_keyboard(&mut self, window: &mut Window, cx: &Context<VisualSession>) {
+        // AppKit briefly hides the popup while releasing the key. Allow
+        // one visibility interval for both notifications before drawing
+        // the indicator. No reader grant exists during this transition.
+        let settle = cx.background_executor().timer(Duration::from_millis(200));
+        let id = self.safe.clone();
+        self.handoff = Some(cx.spawn_in(window, async move |view, cx| {
+            settle.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                let Some(panel) = view.panel.as_mut().filter(|panel| panel.safe == id) else {
+                    return;
+                };
+                if panel.slide_keyboard == window.is_window_active()
+                    || !view
+                        .preview
+                        .as_ref()
+                        .and_then(|p| p.host.live(window, cx))
+                        .is_some_and(|live| panel.may_offer(live))
+                {
+                    view.revoke(window, cx);
+                    return;
+                }
+                panel.handoff = None;
+                cx.notify();
+            });
+        }));
     }
 }
 

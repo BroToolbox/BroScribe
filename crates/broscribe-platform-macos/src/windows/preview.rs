@@ -29,14 +29,49 @@ struct Presentation {
     expected: Panel,
     window: Weak<NSWindow>,
     mtm: MainThreadMarker,
+    returned_keyboard: std::cell::Cell<bool>,
 }
 
 impl DocumentPanelProbe for Presentation {
     fn present(&self) -> bool {
-        self.window
-            .load()
-            .and_then(|panel| Panel::sample(&panel, self.expected.editor_pid, self.mtm))
-            == Some(self.expected)
+        let Some(panel) = self.window.load() else {
+            return false;
+        };
+        if panel.isKeyWindow() {
+            self.returned_keyboard.set(false);
+        } else if !self.returned_keyboard.get() {
+            return false;
+        }
+        Panel::sample(&panel, self.expected.editor_pid, self.mtm) == Some(self.expected)
+    }
+
+    fn set_slide_keyboard(&self, slides: bool) -> bool {
+        let Some(panel) = self.window.load() else {
+            return false;
+        };
+        if !self.present() {
+            return false;
+        }
+        if !slides {
+            panel.makeKeyWindow();
+            return panel.isKeyWindow() && self.present();
+        }
+        if !panel.isKeyWindow() {
+            return false;
+        }
+        // AppKit gives back the key when the nonactivating popup leaves
+        // the screen. Bring the same panel back without taking it again.
+        // No grant exists during the transition.
+        panel.orderOut(None);
+        if !editor_in_front(self.expected.editor_pid) {
+            return false;
+        }
+        panel.orderFrontRegardless();
+        if panel.isKeyWindow() {
+            return false;
+        }
+        self.returned_keyboard.set(true);
+        self.present()
     }
 
     fn has_indicator(&self, status: &str, revoke: &str) -> bool {
@@ -95,6 +130,9 @@ impl Panel {
     ) -> Option<(Self, Box<dyn DocumentPanelProbe>)> {
         let mtm = MainThreadMarker::new()?;
         let panel = ns_window(window, mtm).ok()?;
+        if !panel.isKeyWindow() {
+            return None;
+        }
         let expected = Self::sample(&panel, pid, mtm)?;
         // The first query activates GPUI's lazy accessibility tree. Do it
         // before mounting the chooser so Allow doesn't see a placeholder.
@@ -105,13 +143,13 @@ impl Panel {
                 expected,
                 window: Weak::from_retained(&panel),
                 mtm,
+                returned_keyboard: std::cell::Cell::new(false),
             }),
         ))
     }
 
     fn sample(panel: &NSWindow, editor_pid: u32, mtm: MainThreadMarker) -> Option<Self> {
         if !editor_in_front(editor_pid)
-            || !panel.isKeyWindow()
             || !panel.isVisible()
             || !panel.isOnActiveSpace()
             || panel.isMiniaturized()

@@ -101,6 +101,10 @@ impl broscribe_platform::DocumentPanelProbe for SlidePanel {
         true
     }
 
+    fn set_slide_keyboard(&self, _: bool) -> bool {
+        true
+    }
+
     fn has_indicator(&self, status: &str, revoke: &str) -> bool {
         status == "On-screen text access is on" && revoke == "Revoke access"
     }
@@ -560,8 +564,7 @@ fn presentation_tracks_one_share_from_opening_through_consent(cx: &mut TestAppCo
             v.panel.as_ref().unwrap().scope.session.clone()
         })
     };
-    let allow = |visual: &mut VisualTestContext| {
-        dialog_gate::click(visual, "visual-change", Role::Button);
+    let expect_slide = |visual: &mut VisualTestContext| {
         let deadline = Instant::now() + Duration::from_secs(4);
         while !labels(visual).contains("Example text") {
             assert!(Instant::now() < deadline);
@@ -576,7 +579,8 @@ fn presentation_tracks_one_share_from_opening_through_consent(cx: &mut TestAppCo
     };
 
     let session = review(&mut next, visual);
-    allow(visual);
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    expect_slide(visual);
     std::thread::spawn(move || {
         drop(next);
         assert!(!session.active(), "invalidate before the next GPUI turn");
@@ -586,12 +590,36 @@ fn presentation_tracks_one_share_from_opening_through_consent(cx: &mut TestAppCo
     visual.run_until_parked();
     assert_dismissed(visual);
 
-    // Keep the share and controls intact. No focus event, redraw or
-    // scheduled text refresh tells the panel that the slide is covered.
     let clock = visual.update(|_, cx| cx.background_executor().clone());
     let mut share = PresentationShare::new(shared.clone());
+    // Choosing the option does not release the keyboard during consent.
+    review(&mut share, visual);
+    dialog_gate::click(visual, "visual-slide-keyboard", Role::CheckBox);
+    visual.deactivate_window();
+    assert_dismissed(visual);
+    visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+
+    // A native request alone is insufficient if GPUI still sees the
+    // popup holding the keyboard.
+    review(&mut share, visual);
+    dialog_gate::click(visual, "visual-slide-keyboard", Role::CheckBox);
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    clock.advance_clock(Duration::from_millis(250));
+    visual.run_until_parked();
+    assert_dismissed(visual);
+
     let session = review(&mut share, visual);
-    allow(visual);
+    dialog_gate::click(visual, "visual-slide-keyboard", Role::CheckBox);
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    visual.deactivate_window();
+    visual.simulate_visibility_change(WindowVisibility::Hidden);
+    assert!(!view.read_with(visual, |v, _| v.started));
+    visual.simulate_visibility_change(WindowVisibility::Visible);
+    clock.advance_clock(Duration::from_millis(250));
+    expect_slide(visual);
+    // Keep the share and controls intact. No focus event, redraw or
+    // scheduled text refresh tells the panel that the slide is covered.
     clock.advance_clock(Duration::from_millis(250));
     visual.run_until_parked();
     assert!(session.active() && labels(visual).contains("Example text"));
@@ -602,6 +630,8 @@ fn presentation_tracks_one_share_from_opening_through_consent(cx: &mut TestAppCo
     assert_dismissed(visual);
 
     // The same window can switch files even before the user grants access.
+    visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
     covered.store(false, Ordering::SeqCst);
     let session = review(&mut share, visual);
     changed.store(true, Ordering::SeqCst);
