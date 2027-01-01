@@ -159,27 +159,27 @@ pub struct WindowInfo {
 }
 
 /// Checks on the UI thread for the exact window bound to one request.
-pub trait DictationPanelProbe {
+pub trait DocumentPanelProbe {
     fn present(&self) -> bool;
 
     /// Check the panel's own accessibility tree for the localized active
     /// status and an enabled Revoke button that supports a press. Never
-    /// invoke the button or inspect the editor here.
+    /// invoke the button or inspect the document here.
     fn has_indicator(&self, status: &str, revoke: &str) -> bool;
 }
 
 pub trait WindowInspector: Send + Sync {
     fn windows(&self) -> Result<Vec<WindowInfo>>;
 
-    /// Bind the dedicated dictation panel on the UI thread before listing
+    /// Bind the dedicated document panel on the UI thread before listing
     /// windows. The returned UI check vetoes stale presentations. The same
     /// inspector must also check for windows covering the panel whenever it
-    /// checks the editor area on a worker. Neither check authorizes a read.
-    fn bind_dictation_panel(
+    /// checks the selected area on a worker. Neither check authorizes a read.
+    fn bind_document_panel(
         &mut self,
         _window: &dyn crate::overlay::HasWindowHandle,
         _editor_pid: u32,
-    ) -> Option<Box<dyn DictationPanelProbe>> {
+    ) -> Option<Box<dyn DocumentPanelProbe>> {
         None
     }
 

@@ -1,7 +1,10 @@
 //! A fresh, nonactivating window per explicit request. Only the single
 //! reader worker is reused. No old window surface can appear on reopening.
 
-use super::{ContextReader, VisualCapture, VisualSession, dictation};
+use super::{
+    ContextReader, PresentationShare, VisualCapture, VisualSession, VisualSource, dictation,
+    presentation,
+};
 use crate::state::AppState;
 use crate::ui::{assets, theme, windows::close_window_checked};
 use broscribe_platform::WindowInspector;
@@ -15,15 +18,25 @@ use gpui::{
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 /// Keep one per profile. No automatic opening on the microphone path.
-pub struct DictationPanel {
+pub struct DictationPanel(Popup);
+
+/// One test-host worker per profile. No production share source is installed.
+pub struct PresentationPanel(Popup);
+
+struct Popup {
     state: WeakEntity<AppState>,
     reader: Rc<RefCell<Option<ContextReader>>>,
     inspector: Box<dyn Fn() -> Box<dyn WindowInspector>>,
 }
 
+enum Choice {
+    Dictation(dictation::Choice),
+    Presentation(presentation::Choice),
+}
+
 pub(super) struct Opening {
     capture: VisualCapture,
-    choice: dictation::Choice,
+    choice: Choice,
     pub(super) focus: FocusHandle,
     _timeout: Task<()>,
 }
@@ -44,31 +57,80 @@ impl DictationPanel {
         reader: ContextReader,
         inspector: impl Fn() -> Box<dyn WindowInspector> + 'static,
     ) -> Self {
-        Self {
+        Self(Popup {
             state: state.downgrade(),
             reader: Rc::new(RefCell::new(Some(reader))),
             inspector: Box::new(inspector),
-        }
+        })
     }
 
     /// Call from a user action only. Bind the shortcut, editor and panel
     /// inside the host, without relying on a caller's visibility claim.
     pub fn open(&self, cx: &mut App) -> Option<AnyWindowHandle> {
+        self.0.open(VisualSource::Dictation, cx)
+    }
+}
+
+impl PresentationPanel {
+    pub fn native(state: &Entity<AppState>) -> Option<Self> {
+        Some(Self(Popup {
+            state: state.downgrade(),
+            reader: Rc::new(RefCell::new(Some(
+                NativePlatform::presentation_context_reader()?,
+            ))),
+            inspector: Box::new(NativePlatform::window_inspector),
+        }))
+    }
+
+    /// Only on user request. The source must retain the uninterrupted share
+    /// and drop it immediately on stop, switch or loss of sharing evidence.
+    pub fn open(&self, share: &mut PresentationShare, cx: &mut App) -> Option<AnyWindowHandle> {
+        self.0.open(VisualSource::Presentation(share), cx)
+    }
+}
+
+impl Popup {
+    fn open(&self, source: VisualSource<'_>, cx: &mut App) -> Option<AnyWindowHandle> {
         let state = self.state.upgrade()?;
         let mut available = self.reader.try_borrow_mut().ok()?;
         available.as_ref()?;
         let app = state.read(cx);
-        if !dictation::permitted(app, cx) {
-            state.update(cx, |state, _| state.visual_policy.revoke());
-            return None;
-        }
-        let controller = app.dictation()?.read(cx);
-        let capture = controller.session()?.visual_capture()?;
+        // Pin both the source and the capture before waiting for a window.
+        let (capture, (pid, document), overlay, choice, close) = match source {
+            VisualSource::Dictation => {
+                if !dictation::permitted(app, cx) {
+                    state.update(cx, |state, _| state.visual_policy.revoke());
+                    return None;
+                }
+                let controller = app.dictation()?.read(cx);
+                let capture = controller.session()?.visual_capture()?;
+                let target = capture.editor_window()?;
+                let overlay = controller.overlay().clone();
+                let choice = dictation::Choice::pin(&state, (self.inspector)(), cx);
+                let escape = choice.escape.clone()?;
+                (capture, target, overlay, Choice::Dictation(choice), escape)
+            }
+            VisualSource::Presentation(share) => {
+                let capture = app.daemon()?.read(cx).visual_capture()?;
+                let choice = presentation::Choice::pin(
+                    &state,
+                    share,
+                    (self.inspector)(),
+                    NativePlatform::app_ui_reader(),
+                    cx,
+                )?;
+                let close = choice.close.clone();
+                let target = (choice.shared.pid, choice.shared.window_id);
+                (
+                    capture,
+                    target,
+                    NativePlatform::recording_overlay(),
+                    Choice::Presentation(choice),
+                    close,
+                )
+            }
+        };
         let end = capture.end.upgrade()?;
-        let (pid, editor_window) = capture.editor_window()?;
-        let overlay = controller.overlay().clone();
-        let choice = dictation::Choice::pin(&state, (self.inspector)(), cx);
-        let escape = choice.escape.clone()?;
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -105,10 +167,10 @@ impl DictationPanel {
                     view.await_focus(capture, choice, window, cx);
                     view
                 });
-                // The same Escape owner moves from startup to chooser to
+                // The same lifetime moves from startup to chooser to
                 // consent and preview. Its release also covers revocation
                 // during a draw, when GPUI can suppress view notifications.
-                cx.observe_release_in(&escape, window, |_, window, cx| {
+                cx.observe_release_in(&close, window, |_, window, cx| {
                     let dialog =
                         window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
                     close_window_checked(window, cx);
@@ -130,7 +192,7 @@ impl DictationPanel {
         let handle: AnyWindowHandle = handle.into();
         handle
             .update(cx, |_, window, cx| {
-                match overlay.present_dictation_preview(&*window, pid, editor_window) {
+                match overlay.present_document_preview(&*window, pid, document) {
                     Ok(presence) => {
                         cx.observe_release(&root, move |_, _| drop(presence))
                             .detach();
@@ -150,7 +212,7 @@ impl VisualSession {
     fn await_focus(
         &mut self,
         capture: VisualCapture,
-        choice: dictation::Choice,
+        choice: Choice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -174,22 +236,25 @@ impl VisualSession {
     }
 
     // AppKit can make the panel key before GPUI has received either
-    // notification. Never reselect the shortcut at notification time.
+    // notification. Never reselect the source at notification time.
     pub(super) fn present_when_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.is_window_active()
             && window.is_visible()
-            && let Some(mut opening) = self.opening.take()
+            && let Some(opening) = self.opening.take()
         {
             // Require accessibility support, even when no assistive
             // technology is connected yet.
-            if window.is_a11y_enabled()
-                && opening.capture.active()
-                && let Some(observe) = opening.choice.bind_panel(window, opening.capture)
-            {
-                self.mount_dictation(opening.choice, observe, window, cx);
-            } else {
-                cx.notify();
+            if window.is_a11y_enabled() && opening.capture.active() {
+                match opening.choice {
+                    Choice::Dictation(mut choice) => {
+                        if let Some(observe) = choice.bind_panel(window, opening.capture) {
+                            return self.mount_dictation(choice, observe, window, cx);
+                        }
+                    }
+                    Choice::Presentation(choice) => return choice.mount(self, window, cx),
+                }
             }
+            cx.notify();
         }
     }
 }

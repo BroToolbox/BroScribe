@@ -35,6 +35,7 @@ enum Step {
 
 pub struct VisualChooser {
     owner: WindowId,
+    ocr_available: bool,
     session: Option<SessionId>,
     purpose: Purpose,
     opener: Option<WeakFocusHandle>,
@@ -50,6 +51,11 @@ pub struct VisualChooser {
 impl EventEmitter<ChooserEvent> for VisualChooser {}
 
 impl VisualChooser {
+    pub(super) fn accessibility_only(mut self) -> Self {
+        self.ocr_available = false;
+        self
+    }
+
     /// Inspect only the selected row, off the UI loop, from selection through
     /// Review and subsequent read attempts. Use the same platform source
     /// that listed the windows.
@@ -117,6 +123,7 @@ impl VisualChooser {
         }
         Self {
             owner,
+            ocr_available: purpose == Purpose::Meeting,
             session: None,
             purpose,
             opener,
@@ -344,7 +351,7 @@ impl Form {
             .then_some((area, self.ocr))
     }
 
-    fn render(&self, cx: &Context<VisualChooser>) -> impl IntoElement {
+    fn render(&self, ocr_available: bool, cx: &Context<VisualChooser>) -> impl IntoElement {
         let t = |key| i18n::t(key, cx);
         let target = &self.bound.target;
         let source = i18n::fmt(
@@ -421,7 +428,7 @@ impl Form {
                 .text_role(TextRole::Caption),
             );
         }
-        if self.bound.picker.purpose == Purpose::Meeting {
+        if ocr_available {
             body = body.child(single_press(
                 kit::Checkbox::new("visual-ocr")
                     .label(t(Key::VisualUseOcr))
@@ -503,7 +510,7 @@ impl Render for VisualChooser {
             Step::Checking { .. } => Key::VisualChecking,
             Step::Failed => Key::VisualUnavailable,
             Step::Edit(form) => {
-                body = body.child(form.render(cx));
+                body = body.child(form.render(self.ocr_available, cx));
                 let shown = form.choice(cx);
                 let review = kit::Button::new("visual-review")
                     .label(t(Key::VisualReview))

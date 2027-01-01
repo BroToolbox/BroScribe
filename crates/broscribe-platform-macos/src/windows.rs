@@ -58,11 +58,11 @@ enum Listing {
 }
 
 impl WindowInspector for MacWindowInspector {
-    fn bind_dictation_panel(
+    fn bind_document_panel(
         &mut self,
         window: &dyn raw_window_handle::HasWindowHandle,
         editor_pid: u32,
-    ) -> Option<Box<dyn broscribe_platform::DictationPanelProbe>> {
+    ) -> Option<Box<dyn broscribe_platform::DocumentPanelProbe>> {
         let (panel, current) = preview::Panel::bind(window, editor_pid)?;
         self.preview = Some(panel);
         Some(current)

@@ -530,7 +530,7 @@ impl RecordingOverlay for MacRecordingOverlay {
         Ok(OverlayFocus::Native)
     }
 
-    fn present_dictation_preview(
+    fn present_document_preview(
         &self,
         window: &dyn HasWindowHandle,
         editor_pid: u32,
@@ -540,7 +540,7 @@ impl RecordingOverlay for MacRecordingOverlay {
             .ok_or_else(|| unsupported("the preview requires the main thread"))?;
         let panel = ns_window(window, mtm)?;
         if panel.isVisible() || !editor_in_front(editor_pid) {
-            return Err(unsupported("the original editor must be in front"));
+            return Err(unsupported("the document app must be in front"));
         }
         // Only a dedicated nonactivating panel may temporarily own Escape.
         // Closing it returns the keyboard without activating another app.
@@ -555,7 +555,7 @@ impl RecordingOverlay for MacRecordingOverlay {
             OverlayPlacement::RightEdge
         };
         if !editor_in_front(editor_pid) {
-            return Err(unsupported("the original editor must be in front"));
+            return Err(unsupported("the document app must be in front"));
         }
         let presence = self.present_new(window, placement)?;
         if editor_in_front(editor_pid) {
@@ -563,7 +563,7 @@ impl RecordingOverlay for MacRecordingOverlay {
         }
         if !panel.isKeyWindow() || !editor_in_front(editor_pid) {
             panel.orderOut(None);
-            return Err(unsupported("could not focus the dictation preview"));
+            return Err(unsupported("could not focus the document preview"));
         }
         Ok(presence)
     }

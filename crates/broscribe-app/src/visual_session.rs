@@ -6,7 +6,7 @@ pub use chooser::{ChooserEvent, VisualChooser};
 mod dictation;
 pub use dictation::DictationSurface;
 mod popup;
-pub use popup::DictationPanel;
+pub use popup::{DictationPanel, PresentationPanel};
 mod picker;
 pub use picker::{Area, VisualSelection, WindowList};
 mod policy;

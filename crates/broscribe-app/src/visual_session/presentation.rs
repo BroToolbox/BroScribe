@@ -1,12 +1,12 @@
-//! A single transient slide below the consent controls. No production
-//! meeting host supplies sharing evidence or a document reader yet.
+//! A single transient slide below the consent controls. Only test hosts
+//! supply window sharing events so far.
 
 use super::*;
 use crate::state::AppState;
 use crate::ui::format::format_clock_seconds;
-use broscribe_platform::WindowInspector;
 use broscribe_platform::visual_context::{Method, Slide, WindowCandidate};
-use gpui::Div;
+use broscribe_platform::{AppUiReader, DocumentPanelProbe, WindowInspector};
+use gpui::{Div, Task, WeakEntity};
 
 /// Owned by the source of sharing events, never by the chooser or panel.
 /// One uninterrupted share of a single whole window. The user can restrict
@@ -44,40 +44,134 @@ impl Drop for PresentationShare {
     }
 }
 
-impl VisualSession {
-    /// Start from an explicit user action. The host must independently
-    /// check the selected document, crop, sharing and indicator at display.
-    pub fn choose_presentation(
-        &mut self,
+pub(super) struct Choice {
+    state: WeakEntity<AppState>,
+    pub(super) shared: WindowCandidate,
+    pub(super) close: Entity<()>,
+    picker: Task<Option<VisualPicker>>,
+    inspector: Box<dyn WindowInspector>,
+    access: Box<dyn AppUiReader>,
+}
+
+impl Choice {
+    pub(super) fn pin(
         state: &Entity<AppState>,
         share: &mut PresentationShare,
         inspector: Box<dyn WindowInspector>,
-        host: impl FnOnce(&Scope) -> Rc<dyn PreviewHost> + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if window.window_handle().window_id() != self.owner {
-            return;
+        access: Box<dyn AppUiReader>,
+        cx: &mut App,
+    ) -> Option<Self> {
+        let app = state.read(cx);
+        let requests = &app.config().visual_context;
+        if !app.data_dir_watched()
+            || app.settings_library_mismatch().is_some()
+            || !requests.meetings
+            || requests
+                .excluded_apps
+                .contains(&broscribe_core::config::VisualAppId::parse(&share.window.app_id).ok()?)
+            || !access.is_trusted()
+        {
+            return None;
         }
-        self.revoke(window, cx);
-        if !window.is_window_active() || !window.is_visible() {
-            return;
-        }
+        let shared = share.window.clone();
         let picker = state.update(cx, |state, cx| {
             state.visual_picker(VisualSource::Presentation(share), cx)
         });
-        let chooser =
-            cx.new(|cx| VisualChooser::loading(Purpose::Meeting, picker, inspector, window, cx));
-        self.mount_chooser(
+        Some(Self {
+            state: state.downgrade(),
+            shared,
+            close: cx.new(|_| ()),
+            picker,
+            inspector,
+            access,
+        })
+    }
+
+    pub(super) fn mount(
+        mut self,
+        view: &mut VisualSession,
+        window: &mut Window,
+        cx: &mut Context<VisualSession>,
+    ) {
+        // The same inspector checks both the panel and the slide on the
+        // window stack before authorizing any selection or reading text.
+        let Some(panel) = self.inspector.bind_document_panel(window, self.shared.pid) else {
+            return;
+        };
+        let chooser = cx.new(|cx| {
+            VisualChooser::loading(Purpose::Meeting, self.picker, self.inspector, window, cx)
+                .accessibility_only()
+        });
+        view.mount_chooser(
             chooser,
-            move |this, selection, window, cx| {
-                this.offer_meeting(selection, host(selection.scope()), window, cx);
+            move |view, selection, window, cx| {
+                let scope = selection.scope();
+                if scope.allow_local_ocr
+                    || scope.target.pid != self.shared.pid
+                    || scope.target.window_id != self.shared.window_id
+                    || scope.target.app_id != self.shared.app_id
+                {
+                    return;
+                }
+                let host = SharedWindow {
+                    state: self.state,
+                    _close: self.close,
+                    scope: scope.clone(),
+                    requests: selection.picker.requests.clone(),
+                    panel,
+                    access: self.access,
+                };
+                view.offer_meeting(selection, Rc::new(host), window, cx);
             },
             window,
             cx,
         );
     }
+}
 
+struct SharedWindow {
+    state: WeakEntity<AppState>,
+    _close: Entity<()>,
+    scope: Scope,
+    requests: VisualContextRequests,
+    panel: Box<dyn DocumentPanelProbe>,
+    access: Box<dyn AppUiReader>,
+}
+
+impl PreviewHost for SharedWindow {
+    fn live(&self, window: &Window, cx: &App) -> Option<Live<'_>> {
+        let state = self.state.upgrade()?;
+        let app = state.read(cx);
+        // The session depends on both the original recording and the
+        // source-owned share. Neither is kept alive by this popup.
+        if !self.scope.session.active()
+            || !app.data_dir_watched()
+            || app.settings_library_mismatch().is_some()
+            || self.requests != app.config().visual_context
+            || !window.is_window_active()
+            || !window.is_visible()
+            || !self.access.is_trusted()
+            || !self.panel.present()
+        {
+            return None;
+        }
+        let shown = self.panel.has_indicator(
+            i18n::t(Key::VisualAllowed, cx),
+            i18n::t(Key::VisualRevoke, cx),
+        );
+        Some(Live {
+            current: Some(&self.scope),
+            indicator: shown.then_some(&self.scope),
+            requests: &self.requests,
+            accessibility_permission: true,
+            local_ocr_permission: false,
+            excluded: false,
+            paused: false,
+        })
+    }
+}
+
+impl VisualSession {
     /// The host must revoke immediately on loss of sharing, including
     /// between samples. A refresh timer is not a visibility observation.
     pub fn offer_meeting(

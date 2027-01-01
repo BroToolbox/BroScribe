@@ -4,7 +4,7 @@ use crate::ui::a11y_tree;
 use crate::ui::kit::{self, dialog_gate, focus_harness};
 use crate::visual_session::{DictationPanel, DictationSurface, VisualSession};
 use broscribe_platform::{
-    DictationPanelProbe, WindowInspector,
+    DocumentPanelProbe, WindowInspector,
     fakes::{FakeDesktopInterruptions, FakeLocalTextReader},
     visual_context::{
         ContextReader, DesktopSubscription, DocumentArea, DocumentInspection, Method, Observation,
@@ -27,7 +27,7 @@ struct Notes {
 }
 impl DesktopSubscription for Notes {}
 
-impl DictationPanelProbe for Notes {
+impl DocumentPanelProbe for Notes {
     fn present(&self) -> bool {
         !self.hidden.load(Ordering::SeqCst)
     }
@@ -40,11 +40,11 @@ impl DictationPanelProbe for Notes {
 }
 
 impl WindowInspector for Notes {
-    fn bind_dictation_panel(
+    fn bind_document_panel(
         &mut self,
         _: &dyn broscribe_platform::overlay::HasWindowHandle,
         pid: u32,
-    ) -> Option<Box<dyn DictationPanelProbe>> {
+    ) -> Option<Box<dyn DocumentPanelProbe>> {
         assert_eq!(pid, fake_target().pid);
         Some(Box::new(self.clone()))
     }

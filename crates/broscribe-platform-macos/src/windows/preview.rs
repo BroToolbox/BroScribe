@@ -5,7 +5,7 @@ use super::{
     WindowDict, appkit_rect, bounds, display_for, number, on_screen, opacity, rect, unobscured,
 };
 use crate::overlay::{editor_in_front, ns_window};
-use broscribe_platform::{AxRect, DictationPanelProbe};
+use broscribe_platform::{AxRect, DocumentPanelProbe};
 use objc2::rc::Weak;
 use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::{
@@ -31,7 +31,7 @@ struct Presentation {
     mtm: MainThreadMarker,
 }
 
-impl DictationPanelProbe for Presentation {
+impl DocumentPanelProbe for Presentation {
     fn present(&self) -> bool {
         self.window
             .load()
@@ -92,7 +92,7 @@ impl Panel {
     pub(super) fn bind(
         window: &dyn HasWindowHandle,
         pid: u32,
-    ) -> Option<(Self, Box<dyn DictationPanelProbe>)> {
+    ) -> Option<(Self, Box<dyn DocumentPanelProbe>)> {
         let mtm = MainThreadMarker::new()?;
         let panel = ns_window(window, mtm).ok()?;
         let expected = Self::sample(&panel, pid, mtm)?;

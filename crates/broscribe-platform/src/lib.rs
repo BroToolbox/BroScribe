@@ -80,8 +80,8 @@ pub use trust::{TlsTrust, TrustStore};
 pub use ui::{
     AX_ROLES, AX_TRANSIENT, AnnouncementPriority, Announcer, AppUiReader, AxChange,
     AxChangeCallback, AxIncomplete, AxLimits, AxNode, AxObservation, AxRect, AxScope,
-    AxScopePolicy, AxTree, DialogButtonOrder, DictationPanelProbe, DisplayAccessibility,
-    DisplayPreferences, DisplaySubscription, DocumentContext, MenuItemSpec, NoDisplayAccessibility,
+    AxScopePolicy, AxTree, DialogButtonOrder, DisplayAccessibility, DisplayPreferences,
+    DisplaySubscription, DocumentContext, DocumentPanelProbe, MenuItemSpec, NoDisplayAccessibility,
     NoVisualTileReader, NoopAnnouncer, StatusClickSender, StatusIcon, StatusItem, TaskbarState,
     VisualInspectOutcome, VisualTileQuery, VisualTileReader, VisualTileResult, WindowInfo,
     WindowInspector, ax_transient, is_ax_transient,
