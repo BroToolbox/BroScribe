@@ -69,7 +69,7 @@ pub(crate) fn live_status(
     let (kind, key) = match session.phase {
         Phase::Arming => (StatusKind::Pending, popup::input_key(session)),
         Phase::Listening => (StatusKind::Info, popup::input_key(session)),
-        Phase::Writing => (StatusKind::Pending, Key::DictationPopupWriting),
+        Phase::Writing => (StatusKind::Pending, popup::writing_key(session)),
         Phase::Done(done) => (StatusKind::Done, popup::done_key(done)),
         Phase::Failed(failure) => (StatusKind::Attention, popup::failure_key(failure)),
     };

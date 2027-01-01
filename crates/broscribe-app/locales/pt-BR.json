@@ -6280,6 +6280,8 @@
   "dictation.popup.no_speech": "Ditado sem texto",
   "dictation.input_timing": "{status} · Primeiro sinal após cerca de {ms} ms",
   "dictation.popup.writing": "Escrevendo…",
+  "dictation.popup.review_spelling": "Revise a grafia",
+  "dictation.popup.close_review": "Fechar revisão de grafia",
   "dictation.popup.pasted": "Colagem solicitada",
   "dictation.popup.copied": "Copiado",
   "dictation.popup.saved": "Salvo em Recentes",
