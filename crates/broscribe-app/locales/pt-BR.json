@@ -4849,7 +4849,7 @@
   "vocab.changed": "A lista ou os ajustes mudaram. Verifique de novo.",
   "vocab.preview": "Dicas para {model} usando apenas a lista salva. A verificação fica neste dispositivo.",
   "vocab.no_consent": "Nenhum provedor de resumo padrão tem permissão para receber a lista.",
-  "vocab.providers": "Provedores padrão autorizados a receber palavras permitidas nos resumos e modelos: {providers}.",
+  "vocab.providers": "Com os ajustes padrão, as palavras permitidas podem ser enviadas a {providers} nos resumos e modelos.",
   "vocab.prepared": "Cabe nas dicas de fala",
   "vocab.skipped": "Omitida por limite ou repetição",
   "vocab.unsupported": "Modelo sem suporte a dicas",

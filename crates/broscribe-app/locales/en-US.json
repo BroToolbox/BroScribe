@@ -5056,7 +5056,7 @@
   "vocab.changed": "The list or settings changed. Check again.",
   "vocab.preview": "Speech hints for {model} with the saved list alone. This check stays on your device.",
   "vocab.no_consent": "None of your default summary providers has permission to receive this list.",
-  "vocab.providers": "Default providers allowed to receive eligible words for summaries and templates: {providers}.",
+  "vocab.providers": "{providers} can receive eligible words for summaries and templates under your default settings.",
   "vocab.prepared": "Fits the speech prompt",
   "vocab.skipped": "Skipped (limit or duplicate)",
   "vocab.unsupported": "Speech hints unsupported",
