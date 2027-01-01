@@ -5522,6 +5522,16 @@ pub(crate) enum DictateCmd {
 pub(crate) enum SpellingCmd {
     /// Print the approved local pairs.
     List,
+    /// Preview a UTF-8 TSV with a header of preferred, then variant (tab-separated).
+    /// Each row proposes one global spelling for plain dictation. The Word list is unchanged.
+    Import {
+        file: PathBuf,
+        /// Approve new rows only. Read JSON with revision and selected file line numbers.
+        #[arg(long)]
+        spec_stdin: bool,
+    },
+    /// Remove remaining rules from an import using its batch ID from import or list.
+    UndoImport { batch: String },
     /// Number the exact occurrences in a saved transcript without changing it.
     Preview { meeting: broscribe_core::MeetingId },
     /// Correct only the selected occurrences from a current preview.

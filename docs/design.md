@@ -1505,13 +1505,17 @@ local to the current dictation.
 
 After saving a short transcript correction, the user can explicitly approve
 the changed phrase for plain dictation. Only the two terms go into the
-profile's private `dictation/spellings.json` (version 1, up to 256 pairs,
+profile's private `dictation/spellings.json` (up to 256 pairs,
 four words and 64 characters per term). These rules survive clearing Recent
 and deleting a meeting. They are independent of the provider Word list.
 Suggestions use only text the user edits in BroScribe. Speaker names,
 profiles and voice matches never supply suggestions or create links.
 Forgetting a person leaves independently approved rules intact. Users can
 inspect and remove them under Dictation → Local spellings.
+
+**Preview glossary** accepts a local UTF-8 TSV with a header of `preferred` and `variant` separated by a tab, then one pair per row. The limits are 256 nonblank rows and 256 KiB. Preview marks duplicates, invalid pairs and conflicting variants. Only selected new pairs can be approved. A change to the input or saved spellings invalidates approval. Rules apply across languages. Undo removes only the pairs still owned by that import, leaving subsequent manual changes intact. The private file uses version 2 while it records import batches and version 1 otherwise. Imported spellings never join the provider Word list.
+
+The CLI previews with `dictate spelling import <file>`. Add `--spec-stdin` and send the preview's `revision` and `selected` physical line numbers as JSON. `dictate spelling list` shows the batch on imported rules. Use `dictate spelling undo-import <batch>` to undo that import. Like other local spellings these operations are excluded from MCP.
 
 Plain dictation applies the longest exact whole phrase once at each
 position, preserving case and accent distinctions. Optional cleanup

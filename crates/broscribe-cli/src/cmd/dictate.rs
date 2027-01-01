@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use broscribe_core::dictation::{
     DictationDeliveryRecord, DictationId, DictationRetryPreview, DictationStage, DictationStore,
+    GlossaryStatus, SpellingSelection,
 };
 use broscribe_core::{Error, Result};
 use broscribe_ipc::Call;
@@ -50,6 +51,51 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
         DictateCmd::Unload => Call::DictationUnload,
         DictateCmd::Spelling { action } => {
             let store = DictationStore::new(ctx.data_dir());
+            if let SpellingCmd::Import { file, spec_stdin } = action {
+                if spec_stdin {
+                    let choice: SpellingSelection =
+                        ctx.input_json("dictate spelling import").map_err(|_| {
+                            Error::InvalidInput(
+                                "Supply the preview revision and selected file lines as JSON."
+                                    .into(),
+                            )
+                        })?;
+                    ctx.check_request_cancelled()?;
+                    let batch = store.import_glossary(&file, &choice)?;
+                    let added = choice.selected.len();
+                    return ctx.emit(serde_json::json!({"batch": batch, "added": added}), |out| {
+                        writeln!(out, "Local spellings added: {added}. Batch: {batch}")
+                    });
+                }
+                let preview = store.preview_glossary(&file)?;
+                return ctx.emit(value(&preview)?, |out| {
+                    for row in preview.rows {
+                        let status = match row.status {
+                            GlossaryStatus::New => "new",
+                            GlossaryStatus::Duplicate => "duplicate",
+                            GlossaryStatus::Conflict => "conflict",
+                            GlossaryStatus::Invalid => "invalid",
+                        };
+                        write!(out, "{}. {status}", row.line)?;
+                        if let Some(pair) = row.pair {
+                            write!(out, "  {} → {}", pair.heard, pair.written)?;
+                        }
+                        writeln!(out)?;
+                    }
+                    writeln!(
+                        out,
+                        "Available slots: {}\nRevision: {}",
+                        preview.available, preview.revision
+                    )
+                });
+            }
+            if let SpellingCmd::UndoImport { batch } = action {
+                ctx.check_request_cancelled()?;
+                let removed = store.undo_glossary(&batch)?;
+                return ctx.emit(serde_json::json!({"removed": removed}), |out| {
+                    writeln!(out, "Imported spellings removed: {removed}")
+                });
+            }
             if let SpellingCmd::Preview { meeting } = action {
                 let lib = ctx.library_existing(&ctx.config()?)?;
                 let preview = store.review_spellings(&lib.load_meeting(&meeting)?)?;
@@ -68,10 +114,14 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
                 return super::write::apply_spellings(ctx, &store, &meeting);
             }
             if matches!(action, SpellingCmd::List) {
-                let pairs = store.spellings()?;
+                let pairs = store.saved_spellings()?;
                 return ctx.emit(value(&pairs)?, |out| {
-                    for pair in pairs {
-                        writeln!(out, "{} → {}", pair.heard, pair.written)?;
+                    for saved in pairs {
+                        write!(out, "{} → {}", saved.pair.heard, saved.pair.written)?;
+                        if let Some(batch) = saved.batch {
+                            write!(out, "  (batch {batch})")?;
+                        }
+                        writeln!(out)?;
                     }
                     Ok(())
                 });

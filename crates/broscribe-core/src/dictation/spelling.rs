@@ -3,10 +3,13 @@
 use super::{DictationStore, MAX_TEXT_BYTES, open_regular, write_private};
 use crate::{Error, Result, fsutil, names::is_whole_word};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Read as _;
 use unicode_normalization::char::is_combining_mark;
+
+mod glossary;
+pub use glossary::{GlossaryPreview, GlossaryRow, GlossaryStatus};
 
 const FILE: &str = "spellings.json";
 const MAX_PAIRS: usize = 256;
@@ -24,6 +27,24 @@ pub struct Spelling {
 struct FileContents {
     version: u32,
     pairs: Vec<Spelling>,
+    /// Heard term → import ID. Remove ownership even if the same rule is
+    /// added back later. Never keep deleted terms in an undo log.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    batches: BTreeMap<String, String>,
+}
+
+impl FileContents {
+    fn schema_version(&self) -> u32 {
+        if self.batches.is_empty() { 1 } else { 2 }
+    }
+}
+
+#[derive(Serialize)]
+pub struct SavedSpelling {
+    #[serde(flatten)]
+    pub pair: Spelling,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
 }
 
 fn part(c: char) -> bool {
@@ -141,12 +162,33 @@ impl Spelling {
 impl DictationStore {
     /// An atomic profile snapshot, independent of Recent and its retention.
     pub fn spellings(&self) -> Result<Vec<Spelling>> {
+        Ok(self.spelling_file()?.pairs)
+    }
+
+    pub fn saved_spellings(&self) -> Result<Vec<SavedSpelling>> {
+        let mut data = self.spelling_file()?;
+        Ok(data
+            .pairs
+            .into_iter()
+            .map(|pair| SavedSpelling {
+                batch: data.batches.remove(&pair.heard),
+                pair,
+            })
+            .collect())
+    }
+
+    fn spelling_file(&self) -> Result<FileContents> {
+        let empty = || FileContents {
+            version: 1,
+            pairs: Vec::new(),
+            batches: BTreeMap::new(),
+        };
         if !self.root_exists()? {
-            return Ok(Vec::new());
+            return Ok(empty());
         }
         let path = self.root.join(FILE);
         let Some(file) = open_regular(&path, OpenOptions::new().read(true))? else {
-            return Ok(Vec::new());
+            return Ok(empty());
         };
         let mut bytes = Vec::new();
         file.take(MAX_FILE + 1)
@@ -158,16 +200,44 @@ impl DictationStore {
         }
         let data: FileContents = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         let mut seen = HashSet::new();
-        if data.version != 1
+        if data.version != data.schema_version()
             || data.pairs.len() > MAX_PAIRS
             || !data
                 .pairs
                 .iter()
                 .all(|p| p.valid() && seen.insert(&p.heard))
+            || !data.batches.iter().all(|(term, id)| {
+                seen.contains(term) && id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+            })
         {
             return Err(invalid());
         }
-        Ok(data.pairs)
+        Ok(data)
+    }
+
+    fn locked_spellings(&self) -> Result<(super::DictationLock, FileContents)> {
+        let lock = self.lock()?;
+        let data = self.spelling_file()?;
+        // A crash mid-write may leave a private copy of a removed rule.
+        self.delete_files(super::matching_files(&self.root, |name| {
+            name.to_str()
+                .and_then(fsutil::atomic_temp_target)
+                .is_some_and(|(target, _)| target == FILE)
+        })?)?;
+        Ok((lock, data))
+    }
+
+    fn write_spellings(&self, mut data: FileContents) -> Result<()> {
+        data.version = data.schema_version();
+        let path = self.root.join(FILE);
+        let bytes = fsutil::json_bytes(&path, &data)?;
+        if data.pairs.len() > MAX_PAIRS || bytes.len() as u64 > MAX_FILE {
+            return Err(Error::Service {
+                code: "spelling_limit",
+                message: "Remove a saved spelling before adding another.".into(),
+            });
+        }
+        write_private(&path, &bytes)
     }
 
     /// Adding cannot overwrite a different correction. Removing checks both
@@ -178,14 +248,8 @@ impl DictationStore {
                 "Use two different short terms of up to four words and 64 characters each.".into(),
             ));
         }
-        let _lock = self.lock()?;
-        let mut pairs = self.spellings()?;
-        // A crash mid-write may leave a private copy of a removed rule.
-        self.delete_files(super::matching_files(&self.root, |name| {
-            name.to_str()
-                .and_then(fsutil::atomic_temp_target)
-                .is_some_and(|(target, _)| target == FILE)
-        })?)?;
+        let (_lock, mut data) = self.locked_spellings()?;
+        let pairs = &mut data.pairs;
         let index = pairs.iter().position(|p| p.heard == pair.heard);
         if index.is_some_and(|i| pairs[i] != *pair) {
             return Err(Error::Service {
@@ -194,23 +258,14 @@ impl DictationStore {
             });
         }
         match (index, remember) {
-            (None, true) if pairs.len() == MAX_PAIRS => {
-                return Err(Error::Service {
-                    code: "spelling_limit",
-                    message: "Remove a saved spelling before adding another.".into(),
-                });
-            }
             (None, true) => pairs.push(pair.clone()),
             (Some(i), false) => {
                 pairs.remove(i);
+                data.batches.remove(&pair.heard);
             }
             _ => return Ok(false),
         }
-        let path = self.root.join(FILE);
-        write_private(
-            &path,
-            &fsutil::json_bytes(&path, &FileContents { version: 1, pairs })?,
-        )?;
+        self.write_spellings(data)?;
         Ok(true)
     }
 

@@ -788,6 +788,50 @@ fn retry_requires_a_known_complete_step_and_never_invents_a_missing_original(
 }
 
 #[gpui::test]
+fn glossary_preview_cancels_then_approves_only_a_selected_line_and_undoes_it(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let store = state.read_with(cx, |s, _| DictationStore::new(&s.paths().data_dir));
+    let path = dir.path().join("glossary.tsv");
+    std::fs::write(
+        &path,
+        "preferred\tvariant\nTestTerm\ttest term\nOther\tother\nOther\tother",
+    )
+    .unwrap();
+    let vcx = mount(&state, cx);
+    vcx.simulate_resize(size(px(1280.), px(1400.)));
+    vcx.run_until_parked();
+    click_id(vcx, "dictation-spellings");
+    for cancel in [true, false] {
+        click_id(vcx, "glossary-choose");
+        let chosen = path.clone();
+        vcx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
+        vcx.run_until_parked();
+        assert!(text(vcx, "glossary-approve").contains("(0)"));
+        assert!(has(vcx, "glossary-skip-4"));
+        assert!(!has(vcx, "glossary-line-4"));
+        click_id(vcx, "glossary-line-2");
+        assert!(text(vcx, "glossary-approve").contains("(1)"));
+        assert!(store.spellings().unwrap().is_empty());
+        if cancel {
+            click_id(vcx, "glossary-cancel");
+            assert!(store.spellings().unwrap().is_empty());
+        } else {
+            click_id(vcx, "glossary-approve");
+        }
+    }
+    assert_eq!(
+        store.plain_text("test term other", None, false),
+        "TestTerm other"
+    );
+    click_id(vcx, "glossary-undo-0");
+    assert!(store.spellings().unwrap().is_empty());
+}
+
+#[gpui::test]
 fn local_spellings_are_private_until_opened_and_can_be_removed(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let state = dictation_state(cx, dir.path(), quiet);
