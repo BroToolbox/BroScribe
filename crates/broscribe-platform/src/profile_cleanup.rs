@@ -1563,6 +1563,8 @@ mod parity {
             "calendar.json",
             "captions.jsonl",
             "title.json",
+            broscribe_core::cleanup::VISUAL_CONTEXT,
+            ".visual-context.json.mark",
         ];
         let paths = names.map(|name| dir.join(name));
         for path in &paths {

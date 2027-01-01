@@ -43,6 +43,8 @@ pub(crate) use removal::copy_exclusive_tracked;
 #[cfg(test)]
 pub(crate) use removal::set_copy_exclusive_failpoint;
 pub const OPEN_CHUNK_PROOF: &str = ".open-checkpoint";
+/// Reserved for selected text staged in a capture. Cleanup only, no reader.
+pub const VISUAL_CONTEXT: &str = "visual-context.json";
 pub use removal::{CAPTURE_METADATA, DiscardJournalFile, DiscardJournalProof};
 #[cfg(any(test, feature = "test-support"))]
 pub use source_checks::*;
@@ -54,6 +56,10 @@ pub fn journal_proof_path(path: &Path) -> PathBuf {
     ))
 }
 
+fn journal_proof_target(name: &str) -> Option<&str> {
+    name.strip_prefix('.')?.strip_suffix(".mark")
+}
+
 /// A journal metadata file's proof: its content mark, bound to the capture
 /// whose manifest sits beside it, so a file and proof copied from another
 /// journal never verify here.
@@ -61,6 +67,9 @@ pub fn journal_proof_path(path: &Path) -> PathBuf {
 struct JournalProof {
     mark: crate::ledger::Mark,
     capture: crate::ledger::Mark,
+    // Older proofs omit the name. Keep their canonical bytes unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sidecar: Option<String>,
 }
 
 pub fn journal_metadata_mark(path: &Path) -> Option<crate::ledger::Mark> {
@@ -148,11 +157,20 @@ fn journal_proof_bytes(proof: &Path, mark: &crate::ledger::Mark) -> Result<Vec<u
     if let crate::ledger::Mark::Capture { library, .. } = &mut capture {
         *library = None;
     }
+    // A roster and its proof renamed together must not become visual evidence,
+    // or vice versa, even within the same capture.
+    let sidecar = proof
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(journal_proof_target)
+        .filter(|name| *name == VISUAL_CONTEXT)
+        .map(str::to_owned);
     crate::fsutil::json_bytes(
         proof,
         &JournalProof {
             mark: mark.clone(),
             capture,
+            sidecar,
         },
     )
 }
@@ -1678,6 +1696,8 @@ mod tests {
         const SIDECARS: &[&str] = &[
             "\"roster.json\"",
             "\"captions.jsonl\"",
+            "\"visual-context.json\"",
+            "VISUAL_CONTEXT",
             "\"calendar.json\"",
             "\"title.json\"",
             "\".broscribe-saved.json\"",

@@ -1606,12 +1606,13 @@ fn snapshot_diverges_from_proof(
 }
 
 /// Session metadata a capture journal may hold beside its audio.
-pub const CAPTURE_METADATA: [&str; 6] = [
+pub const CAPTURE_METADATA: [&str; 7] = [
     crate::lifecycle::SESSION_MANIFEST,
     "title.json",
     "roster.json",
     "captions.jsonl",
     "calendar.json",
+    super::VISUAL_CONTEXT,
     ".broscribe-saved.json",
 ];
 
@@ -1686,8 +1687,7 @@ impl CaptureWalk {
                     }
                 }
                 (None, Some(t)) if CAPTURE_METADATA.contains(&t) && version.kind == Kind::File => {
-                    if let Ok(Some((expected, _))) =
-                        crate::lifecycle::owned_journal_file(location, t)
+                    if let Ok(Some(expected)) = crate::lifecycle::journal_removal_mark(location, t)
                         && let Ok(mark) =
                             hash_file_for(&folder, &at, version, expected.is_full_file())
                         && mark == expected
@@ -1703,14 +1703,12 @@ impl CaptureWalk {
                 }
                 (None, Some(t))
                     if version.kind == Kind::File
-                        && t.strip_prefix('.')
-                            .and_then(|t| t.strip_suffix(".mark"))
-                            .is_some_and(|t| {
-                                matches!(
-                                    crate::lifecycle::owned_journal_file(location, t),
-                                    Ok(Some(_))
-                                )
-                            }) =>
+                        && super::journal_proof_target(t).is_some_and(|t| {
+                            matches!(
+                                crate::lifecycle::journal_removal_mark(location, t),
+                                Ok(Some(_))
+                            )
+                        }) =>
                 {
                     Some(Contents {
                         version,

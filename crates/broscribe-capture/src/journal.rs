@@ -2240,7 +2240,7 @@ pub fn clean_offline_files(dir: &Path, discard_unsaved: bool, apply: bool) -> Re
 }
 
 /// Removes (or with `apply` false, only verifies) metadata file `name` and
-/// its proof when [`broscribe_core::lifecycle::owned_journal_file`] proves it
+/// its proof when [`broscribe_core::lifecycle::journal_removal_mark`] proves it
 /// this capture's; anything else stays. Whether both were (or would be) removed.
 fn remove_owned_metadata(
     store: &broscribe_core::cleanup::StoreRoot,
@@ -2248,7 +2248,7 @@ fn remove_owned_metadata(
     name: &str,
     apply: bool,
 ) -> Result<bool> {
-    let Ok(Some((mark, _))) = broscribe_core::lifecycle::owned_journal_file(dir, name) else {
+    let Ok(Some(mark)) = broscribe_core::lifecycle::journal_removal_mark(dir, name) else {
         return Ok(false);
     };
     let path = dir.join(name);
@@ -4218,6 +4218,8 @@ mod tests {
     /// unproven or changed file stays for the generic pass to report.
     #[test]
     fn r67_offline_cleanup_removes_only_proven_journal_evidence() {
+        use broscribe_core::cleanup::VISUAL_CONTEXT;
+
         let root = tempfile::tempdir().unwrap();
         let w = writer(root.path());
         let dir = w.dir().to_owned();
@@ -4225,6 +4227,8 @@ mod tests {
         let path = |name: &str| dir.join(name);
         let proof = |name: &str| broscribe_core::cleanup::journal_proof_path(&dir.join(name));
         broscribe_core::cleanup::write_journal_metadata(&path("roster.json"), &["owned"]).unwrap();
+        broscribe_core::cleanup::write_journal_metadata(&path(VISUAL_CONTEXT), &["BUG-42"])
+            .unwrap();
         broscribe_core::cleanup::write_journal_metadata(&path("calendar.json"), &["x"]).unwrap();
         fs::write(path("calendar.json"), b"[\"y\"]").unwrap();
         fs::write(path("captions.jsonl"), b"restored personal file").unwrap();
@@ -4253,9 +4257,16 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let expected = vec![path("roster.json"), proof("roster.json")];
+        let expected = vec![
+            path("roster.json"),
+            proof("roster.json"),
+            path(VISUAL_CONTEXT),
+            proof(VISUAL_CONTEXT),
+        ];
         assert_eq!(clean_offline_files(&dir, false, false).unwrap(), expected);
+        assert!(path(VISUAL_CONTEXT).is_file() && proof(VISUAL_CONTEXT).is_file());
         assert_eq!(clean_offline_files(&dir, false, true).unwrap(), expected);
+        assert!(!path(VISUAL_CONTEXT).exists() && !proof(VISUAL_CONTEXT).exists());
         assert!(!path("roster.json").exists() && !proof("roster.json").exists());
         assert_eq!(fs::read(path("calendar.json")).unwrap(), b"[\"y\"]");
         assert!(proof("calendar.json").is_file());
@@ -4264,6 +4275,28 @@ mod tests {
             b"restored personal file"
         );
         assert!(path("title.json").is_file() && proof("title.json").is_file());
+    }
+
+    #[test]
+    fn visual_context_restored_after_preview_is_left_for_manual_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = writer(root.path()).dir().to_owned();
+        let path = dir.join(broscribe_core::cleanup::VISUAL_CONTEXT);
+        let proof = broscribe_core::cleanup::journal_proof_path(&path);
+        broscribe_core::cleanup::write_journal_metadata(&path, &["BUG-42"]).unwrap();
+        assert!(
+            clean_offline_files(&dir, true, false)
+                .unwrap()
+                .contains(&path)
+        );
+        let mut restored = fs::read(&path).unwrap();
+        let last_digit = restored.iter_mut().find(|byte| **byte == b'2').unwrap();
+        *last_digit = b'3';
+        fs::write(&path, &restored).unwrap();
+        let removed = clean_offline_files(&dir, true, true).unwrap();
+        assert!(!removed.contains(&path) && !removed.contains(&proof));
+        assert_eq!(fs::read(path).unwrap(), restored);
+        assert!(proof.is_file());
     }
 
     #[test]
