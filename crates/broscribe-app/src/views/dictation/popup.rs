@@ -995,6 +995,25 @@ impl Render for DictationPopup {
                     });
                 })
         });
+        let terms = controller.preview_available(cx).then(|| {
+            let controller = self.controller.clone();
+            let serial = session.serial;
+            let label = i18n::t_in(locale, Key::DictationPopupTerms);
+            Button::new("dictation-popup-terms")
+                .custom(palette.ghost(cx))
+                .xsmall()
+                .accessibility_label(label)
+                .tooltip(label)
+                .child(
+                    svg()
+                        .path(IconName::FileText.path())
+                        .size(px(14.))
+                        .text_color(palette.ink),
+                )
+                .on_click(move |_, _, cx| {
+                    DictationController::open_preview(&controller, serial, cx)
+                })
+        });
         let cancel = active.then(|| {
             let controller = self.controller.clone();
             let (action, hint) = if session.awaiting_spelling() {
@@ -1046,6 +1065,7 @@ impl Render for DictationPopup {
                         .child(label),
                 )
             })
+            .children(terms)
             .children(chip)
             .children(cancel);
         let body = if session.languages_open {
