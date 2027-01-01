@@ -10685,6 +10685,41 @@ fn pending_rewrite(f: &Fixture) -> broscribe_core::dictation::DictationEntry {
 }
 
 #[test]
+fn glossary_import_requires_selected_file_lines_and_never_extends_the_word_list() {
+    let f = Fixture::new();
+    let path = f.tmp.path().join("in/terms.tsv");
+    std::fs::write(
+        &path,
+        "preferred\tvariant\nTestTerm\ttest term\nOther\tother",
+    )
+    .unwrap();
+    let list = ["dictate", "spelling", "list"];
+    let preview = ["dictate", "spelling", "import", path.to_str().unwrap()];
+    let apply = [&preview[..], &["--spec-stdin"]].concat();
+    let words = ["settings", "word-list"];
+    let original = f.json(&words);
+    let shown = f.json(&preview);
+    assert_eq!(shown["rows"][0]["status"], "new");
+    assert_eq!(f.json(&list), serde_json::json!([]));
+    let spec = serde_json::json!({"revision": shown["revision"], "selected":[2]}).to_string();
+    let result = f.json_stdin(&apply, &spec);
+    assert_eq!(result["added"], 1);
+    assert_ne!(f.run_stdin(&apply, &spec).0, 0);
+    assert_eq!(f.json(&preview)["rows"][0]["status"], "duplicate");
+    assert_eq!(
+        f.json(&list),
+        serde_json::json!([{"heard":"test term","written":"TestTerm","batch":result["batch"]}])
+    );
+    assert_eq!(f.json(&words), original);
+    let batch = result["batch"].as_str().unwrap();
+    assert_eq!(
+        f.json(&["dictate", "spelling", "undo-import", batch])["removed"],
+        1
+    );
+    assert_eq!(f.json(&list), serde_json::json!([]));
+}
+
+#[test]
 fn approved_spellings_apply_only_selected_hits_and_reject_stale_previews() {
     use broscribe_core::schema::{Meeting, ProcessingStatus, Segment, Source, now};
     let f = Fixture::new();

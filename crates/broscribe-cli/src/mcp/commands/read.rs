@@ -399,6 +399,23 @@ impl Server {
                 },
             ),
             param_route(
+                "ask_meeting",
+                "Local keyword hits and replies wholly within [from,to) in seconds or HH:MM:SS. Ask in the source language.",
+                false,
+                |p: QuestionInput| {
+                    (
+                        Command::Meeting {
+                            action: MeetingCmd::Ask {
+                                meeting: p.meeting_id,
+                                from: p.from,
+                                to: p.to,
+                            },
+                        },
+                        Some(p.question),
+                    )
+                },
+            ),
+            param_route(
                 "find_transcript",
                 "Find text or speaker labels in a saved transcript.",
                 false,

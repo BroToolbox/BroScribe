@@ -6,6 +6,7 @@ use crate::views::providers::ProviderRow;
 use crate::views::settings::args;
 use broscribe_core::queue::{JobId, JobState, Queue};
 use broscribe_core::translation::{Line, View};
+use gpui::component::Selectable as _;
 
 #[derive(serde::Deserialize)]
 struct Receipt {
@@ -21,18 +22,67 @@ enum Submission {
     Failed,
 }
 
+#[derive(Debug, PartialEq)]
+enum DisplayLine {
+    Current(String),
+    Missing,
+    Stale,
+}
+
+impl DisplayLine {
+    fn for_turn(view: &View<'_>, line: &TranscriptLine) -> Self {
+        let mut pieces = Vec::new();
+        for id in &line.segment_ids {
+            match view.line(*id) {
+                Line::Current(s) => pieces.push(s),
+                Line::Blank => {}
+                Line::Missing => return Self::Missing,
+                Line::Stale => return Self::Stale,
+            }
+        }
+        if pieces.is_empty() {
+            Self::Missing
+        } else {
+            Self::Current(pieces.join(" "))
+        }
+    }
+
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Current(text) => Some(text),
+            Self::Missing | Self::Stale => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Reading {
     language: String,
+    comparing: bool,
     providers: Option<Vec<ProviderRow>>,
     submitting: bool,
     lookup: Option<gpui::Task<()>>,
     submissions: BTreeMap<String, Submission>,
-    // A missing entry means this entire turn should fall back to the original.
-    lines: Option<Vec<Option<String>>>,
+    lines: Option<Vec<DisplayLine>>,
     // Folded translated lines for Find; `None` entries reuse `MeetingData::folded_line_texts`.
     folded: Option<Vec<Option<String>>>,
     any_stale: bool,
+}
+
+impl MeetingData {
+    // Keep the transcript's one virtual list, filter and playback cursor.
+    // In a comparison each row is one timed segment, even within a long turn.
+    fn comparison_lines(&self) -> Vec<TranscriptLine> {
+        transcript::transcript(&self.meeting, &self.people, &TranscriptFilter::default())
+            .iter()
+            .map(TranscriptLine::from)
+            .collect()
+    }
+
+    fn replace_lines(&mut self, lines: Vec<TranscriptLine>) {
+        (self.folded_line_texts, self.transcript_speaker_keys) = transcript_indexes(&lines);
+        self.lines = lines;
+    }
 }
 
 impl Reading {
@@ -58,12 +108,56 @@ impl Reading {
         self.lines.is_some()
     }
 
-    pub(super) fn text<'a>(&'a self, ix: usize, original: &'a str) -> &'a str {
+    pub(super) fn comparing(&self) -> bool {
+        self.comparing && self.active()
+    }
+
+    pub(super) fn prepare_comparison(&mut self, data: &mut MeetingData) {
+        if self.comparing {
+            if data.meeting.translations.contains_key(&self.language) {
+                data.replace_lines(data.comparison_lines());
+            } else {
+                // Reprocessing can remove all saved translations.
+                self.comparing = false;
+            }
+        }
+    }
+
+    pub(super) fn translated(&self, ix: usize) -> Option<&str> {
         self.lines
             .as_ref()
             .and_then(|lines| lines.get(ix))
-            .and_then(Option::as_deref)
-            .unwrap_or(original)
+            .and_then(DisplayLine::text)
+    }
+
+    pub(super) fn text<'a>(&'a self, ix: usize, original: &'a str) -> &'a str {
+        self.translated(ix).unwrap_or(original)
+    }
+
+    pub(super) fn comparison_text(&self, ix: usize, locale: Locale) -> &str {
+        match self.lines.as_ref().and_then(|lines| lines.get(ix)) {
+            Some(DisplayLine::Current(text)) => text,
+            Some(DisplayLine::Stale) => i18n::t_in(locale, Key::MeetingTranslationOutdated),
+            _ => i18n::t_in(locale, Key::MeetingTranslationMissing),
+        }
+    }
+
+    pub(super) fn copy_text<'a>(
+        &'a self,
+        ix: usize,
+        original: &'a str,
+        locale: Locale,
+    ) -> std::borrow::Cow<'a, str> {
+        if !self.comparing() {
+            return self.text(ix, original).into();
+        }
+        let source = i18n::t_in(locale, Key::MeetingTranslationOriginal);
+        let target = language_display_name_in(locale, &self.language);
+        format!(
+            "{source} · {original}\n{target} · {}",
+            self.comparison_text(ix, locale)
+        )
+        .into()
     }
 
     pub(super) fn folded_text<'a>(&'a self, ix: usize, original_folded: &'a str) -> &'a str {
@@ -84,25 +178,11 @@ impl Reading {
             let mut lines = Vec::with_capacity(data.lines.len());
             let mut folded = Vec::with_capacity(data.lines.len());
             for line in &data.lines {
-                let mut pieces = Vec::new();
-                let mut stale = false;
-                for id in &line.segment_ids {
-                    match view.line(*id) {
-                        Line::Current(s) => pieces.push(s),
-                        Line::Blank => {}
-                        Line::Stale => {
-                            stale = true;
-                            break;
-                        }
-                    }
-                }
-                let translated = (!stale && !pieces.is_empty()).then(|| pieces.join(" "));
-                if translated.is_none() {
-                    any_stale = true;
-                }
+                let translated = DisplayLine::for_turn(&view, line);
+                any_stale |= translated.text().is_none();
                 folded.push(
                     translated
-                        .as_deref()
+                        .text()
                         .map(broscribe_core::names::fold_search_text),
                 );
                 lines.push(translated);
@@ -122,13 +202,24 @@ impl Reading {
 }
 
 impl MeetingView {
-    fn resplice_transcript_rows(&mut self) {
+    pub(super) fn resplice_transcript_rows(&mut self) {
+        if self.transcript_rows.is_empty() {
+            return;
+        }
+        self.snapshot_playback_away();
+        self.transcript_invalidated = true;
+        let scroll = self.transcript_list.logical_scroll_top();
         let start = self.transcript_item(0);
-        self.transcript_list.splice_focusable(
-            start..start + self.transcript_rows.len(),
-            self.transcript_rows.iter().cloned().map(Some),
-        );
+        let end = start + self.transcript_rows.len();
+        self.transcript_list
+            .splice_focusable(start..end, self.transcript_rows.iter().cloned().map(Some));
         self.hint_transcript_row_heights();
+        self.place_transcript().scroll_to(scroll);
+        if scroll.offset_in_item > gpui::Pixels::ZERO && (start..end).contains(&scroll.item_ix) {
+            // Re-arm GPUI's absolute scroll clamp if the anchor row shrank.
+            self.transcript_list
+                .remeasure_items(scroll.item_ix..scroll.item_ix + 1);
+        }
     }
 
     pub(super) fn resume_translation(&mut self, cx: &mut Context<Self>) {
@@ -178,26 +269,89 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_translation(language, self.translation.comparing(), window, cx);
+    }
+
+    fn toggle_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let language = if self.translation.language.is_empty() {
+            let Some((lang, _)) = self
+                .data
+                .as_ref()
+                .and_then(|d| d.meeting.translations.first_key_value())
+            else {
+                return;
+            };
+            lang.clone()
+        } else {
+            self.translation.language.clone()
+        };
+        self.show_translation(&language, !self.translation.comparing(), window, cx);
+    }
+
+    fn show_translation(
+        &mut self,
+        language: &str,
+        compare: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.translation.submitting || self.line_edit.is_some() {
             return;
         }
+        self.spelling_review = None;
+        self.close_line_actions(Some(window), cx);
         let Some(data) = &self.data else {
             return;
         };
-        self.spelling_review = None;
+        let compare = compare
+            && data.meeting.translations.contains_key(language)
+            && broscribe_core::translation::normalize_lang(language)
+                .is_ok_and(|tag| tag == language);
+        let lines = (compare != self.translation.comparing()).then(|| {
+            if compare {
+                data.comparison_lines()
+            } else {
+                shown_lines(&data.meeting, &data.people)
+            }
+        });
+        if let Some(lines) = &lines {
+            // An Activity jump may have selected an earlier, overlapping voice.
+            let at = self.playback.position_s;
+            let activity = self.playback.activity_line.and_then(|ix| {
+                let speaker = data.lines.get(ix)?.speaker;
+                lines
+                    .iter()
+                    .rposition(|line| line.speaker == speaker && line.start <= at && at < line.end)
+            });
+            self.sync_transcript_rows(Some(lines), self.timeline.clone(), window, cx);
+            self.playback.activity_line = activity;
+            self.playback.current_line = activity.or_else(|| line_at(lines, at));
+        }
+        let Some(data) = self.data.as_mut() else {
+            return;
+        };
+        if let Some(lines) = lines {
+            data.replace_lines(lines);
+        }
+        self.translation.comparing = compare;
         self.translation.language = language.to_owned();
-        let _ = self.translation.refresh(data);
-        self.close_line_actions(Some(window), cx);
+        self.translation.refresh(data);
         self.transcript_copy_status = None;
         self.lookup_translation_providers(cx);
         self.update_find(cx);
         self.resplice_transcript_rows();
+        if (self.playback.playing || (compare && self.playback.loaded))
+            && self.following_transcript
+            && let Some(ix) = self.playback.current_line
+        {
+            self.reveal_transcript_line(ix);
+        }
         cx.notify();
     }
 
     fn lookup_translation_providers(&mut self, cx: &mut Context<Self>) {
         self.translation.lookup = None;
-        if !self.translation.language.is_empty() {
+        if !self.translation.language.is_empty() && !self.translation.comparing() {
             self.translation.providers = None;
             let lookup = self
                 .state
@@ -252,15 +406,30 @@ impl MeetingView {
                 Self::select_translation,
             )
             .compact()
-            .disabled(
-                self.translation.submitting || self.line_edit.is_some() || self.busy.is_some(),
-            ),
+            .disabled(!self.can_change_reading()),
         )
+    }
+
+    fn can_change_reading(&self) -> bool {
+        !self.translation.submitting && self.line_edit.is_none() && self.busy.is_none()
+    }
+
+    pub(super) fn comparison_button(&self, cx: &Context<Self>) -> Button {
+        button(
+            "translation-compare",
+            i18n::t(Key::MeetingTranslationCompare, cx),
+            self.can_change_reading()
+                && (self.translation.language.is_empty() || self.translation.active()),
+            cx,
+            Self::toggle_comparison,
+        )
+        .small()
+        .selected(self.translation.comparing())
     }
 
     pub(super) fn translation_status(&self, cx: &Context<Self>) -> Option<Div> {
         let lang = &self.translation.language;
-        if lang.is_empty() || self.line_edit.is_some() {
+        if lang.is_empty() || self.line_edit.is_some() || self.translation.comparing() {
             return None;
         }
         let mut row = div()
@@ -359,6 +528,7 @@ impl MeetingView {
         cx: &mut Context<Self>,
     ) {
         if self.translation.language != lang
+            || self.translation.comparing()
             || self.busy.is_some()
             || self.translation.submitting
             || self.line_edit.is_some()
@@ -524,6 +694,151 @@ mod tests {
             .unwrap();
         let run = queue.get(&job_id).unwrap().generation_run;
         (queue, super::Receipt { job_id, run })
+    }
+
+    #[gpui::test]
+    fn comparison_follows_segments_across_seeks_language_changes_and_edits(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (meeting, visual, _, lib, synthetic, _dir) =
+            super::super::tests::open_edited_rooted(cx, |m, _| {
+                m.segments[1].speaker = m.segments[0].speaker;
+                let mut french = make_translation(m, "fr", |s| format!("Passage {}", s.id));
+                french.segments.remove(1);
+                french.segments.reverse();
+                m.translations.insert("fr".into(), french);
+                m.translations.insert(
+                    "es".into(),
+                    make_translation(m, "es", |s| format!("Frase {}", s.id)),
+                );
+            });
+        meeting.update_in(visual, |view, window, cx| {
+            assert_eq!(view.data.as_ref().unwrap().lines.len(), 2);
+            view.set_position(11., false, window, cx);
+            view.toggle_comparison(window, cx);
+            assert!(view.translation.comparing());
+            assert_eq!(view.translation.language(), "es");
+            assert!(view.translation.lookup.is_none());
+            assert_eq!(view.data.as_ref().unwrap().lines.len(), 3);
+            assert_eq!(view.playback.current_line, Some(1));
+            assert_eq!(view.translation.translated(1), Some("Frase 2"));
+            view.select_translation("fr", window, cx);
+            assert!(view.translation.comparing());
+            assert!(view.translation.lookup.is_none());
+            assert_eq!(view.playback.position_s, 11.);
+            assert_eq!(view.playback.current_line, Some(1));
+            assert_eq!(
+                view.translation.comparison_text(1, super::Locale::EnUs),
+                "No translation saved"
+            );
+            for (at, ix, text) in [(16., 2, "Passage 3"), (6., 0, "Passage 1")] {
+                view.set_position(at, true, window, cx);
+                assert_eq!(view.playback.current_line, Some(ix));
+                assert_eq!(view.translation.translated(ix), Some(text));
+            }
+            view.select_transcript_row(1, window, cx);
+            assert_eq!(view.focused_playback_position(window), Some(10.));
+            view.open_transcript_text_edit(1, window, cx);
+            assert!(view.line_edit.is_none());
+            view.select_translation("", window, cx);
+            assert_eq!(view.focused_transcript_row(window), Some(0));
+            view.select_translation("fr", window, cx);
+            view.toggle_comparison(window, cx);
+        });
+        let mut m = lib.load_meeting(&synthetic.meeting).unwrap();
+        m.segments[0].text = "Corrected".into();
+        m.segments[2].speaker = m.segments[0].speaker;
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        meeting.update_in(visual, |view, w, cx| view.reload(w, cx));
+        visual.run_until_parked();
+        meeting.update_in(visual, |view, window, cx| {
+            assert!(view.translation.comparing());
+            assert_eq!(
+                view.translation.comparison_text(0, super::Locale::EnUs),
+                "Translation out of date"
+            );
+            assert_eq!(view.translation.translated(2), Some("Passage 3"));
+            let text = view
+                .translation
+                .copy_text(0, "Corrected", super::Locale::EnUs);
+            assert!(text.contains("Corrected") && !text.contains("Passage 1"));
+            view.open_find(window, cx);
+            for (query, expected) in [
+                ("corrected", vec![0]),
+                ("passage", vec![2]),
+                ("line", vec![1, 2]),
+            ] {
+                view.find_input
+                    .update(cx, |input, cx| input.set_value(query, window, cx));
+                view.update_find(cx);
+                assert_eq!(view.find_hits, expected);
+            }
+            view.select_translation("", window, cx);
+            assert!(!view.translation.comparing());
+            assert_eq!(view.data.as_ref().unwrap().lines.len(), 1);
+            assert_eq!(view.playback.position_s, 6.);
+        });
+    }
+
+    #[gpui::test]
+    fn comparing_a_paused_monologue_reveals_the_current_segment(cx: &mut gpui::TestAppContext) {
+        let (meeting, visual, _, _, _, _dir) =
+            super::super::tests::open_edited_rooted(cx, |m, _| {
+                let speaker = m.segments[0].speaker;
+                m.segments = (0..50)
+                    .map(|id| {
+                        let t = f64::from(id);
+                        Segment::new(id + 1, "t0", speaker, t, t + 1., "One line")
+                    })
+                    .collect();
+                m.translations.insert(
+                    "fr".into(),
+                    make_translation(m, "fr", |_| "Une ligne".into()),
+                );
+            });
+        meeting.update_in(visual, |v, w, cx| {
+            v.playback.loaded = true;
+            v.following_transcript = true;
+            v.set_position(36., false, w, cx);
+            v.toggle_comparison(w, cx);
+        });
+        kit::dialog_gate::draw(visual);
+        meeting.read_with(visual, |v, _| {
+            assert_eq!(v.playback.current_line, Some(36));
+            assert!(!v.transcript_row_outside(v.transcript_row(36).unwrap()));
+        });
+    }
+
+    #[gpui::test]
+    fn comparison_wraps_both_languages_within_the_same_timed_row(cx: &mut gpui::TestAppContext) {
+        let (meeting, visual, _, _, _, _dir) =
+            super::super::tests::open_edited_rooted(cx, |m, _| {
+                m.translations.insert(
+                    "fr".into(),
+                    make_translation(m, "fr", |s| format!("Passage {}", s.id)),
+                );
+            });
+        meeting.update_in(visual, |view, window, cx| {
+            view.toggle_comparison(window, cx)
+        });
+        for width in [1440., 440.] {
+            kit::resize(visual, width, 960.);
+            visual.run_until_parked();
+            meeting.update_in(visual, |view, window, cx| {
+                view.select_transcript_row(0, window, cx)
+            });
+            kit::dialog_gate::draw(visual);
+            let source = visual.debug_bounds("comparison-original-0").unwrap();
+            let target = visual.debug_bounds("comparison-target-0").unwrap();
+            if width > 1000. {
+                assert_eq!(source.top(), target.top());
+                assert!(source.right() < target.left());
+            } else {
+                assert_eq!(source.left(), target.left());
+                assert!(source.bottom() < target.top());
+                assert!(target.right() <= gpui::px(width));
+            }
+        }
     }
 
     #[gpui::test]

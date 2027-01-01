@@ -384,6 +384,15 @@ pub(super) struct ModelHealthInput {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct QuestionInput {
+    pub(super) meeting_id: String,
+    pub(super) question: String,
+    pub(super) from: String,
+    pub(super) to: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct FindTranscriptInput {
     pub(super) meeting_id: String,
     /// Literal text or speaker label.
@@ -462,7 +471,6 @@ pub(super) struct StartRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BookmarkRecordingInput {
-    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     pub(super) label: Option<String>,
 }
@@ -470,7 +478,6 @@ pub(super) struct BookmarkRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NoteRecordingInput {
-    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     pub(super) text: String,
 }
@@ -478,7 +485,6 @@ pub(super) struct NoteRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LangRecordingInput {
-    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     /// BCP 47 tag.
     pub(super) language: String,
@@ -487,7 +493,6 @@ pub(super) struct LangRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TagRecordingInput {
-    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     /// `+tag`/`tag` adds, `-tag` removes.
     #[serde(default)]
@@ -497,7 +502,6 @@ pub(super) struct TagRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ParticipantRecordingInput {
-    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     pub(super) action: ParticipantArg,
     /// Person ID/email/name.
@@ -516,7 +520,6 @@ pub(super) struct TitleRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AutoStopRecordingInput {
-    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     pub(super) enabled: bool,
     /// Detected app ID (requires `enabled: true`).
@@ -534,7 +537,6 @@ pub(super) struct RecordingPromptInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LiveAttributeInput {
-    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     /// Turn ID from get_live_preview.
     pub(super) turn_id: String,

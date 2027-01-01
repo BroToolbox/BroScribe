@@ -3404,6 +3404,28 @@ fn mcp_file_and_setup_commands_use_cli_inputs_and_replies() {
 
         // Stdin-backed inputs are handled by the MCP request and never read
         // from the JSON-RPC transport.
+        let question = "What is on the roadmap?";
+        let answer = ok(
+            &client,
+            "ask_meeting",
+            json!({"meeting_id":id,"question":question,"from":"0","to":"1:00:00"}),
+        )
+        .await;
+        assert_eq!(
+            answer,
+            cli_with_input(
+                &root,
+                &["meeting", "ask", id, "--from", "0", "--to", "1:00:00"],
+                question
+            )
+        );
+        assert!(answer["quotes"].as_array().unwrap().iter().any(|q| {
+            q["text"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("roadmap")
+        }));
         let found = ok(
             &client,
             "find_transcript",

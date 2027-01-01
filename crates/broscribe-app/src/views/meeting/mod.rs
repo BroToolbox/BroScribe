@@ -38,6 +38,7 @@ mod header;
 mod history;
 mod overview;
 mod passages;
+mod questions;
 pub(crate) mod recording_actions;
 use recording_actions::RecordingResult;
 mod render;
@@ -157,6 +158,22 @@ fn shown_lines(meeting: &Meeting, people: &PeopleLookup) -> Vec<TranscriptLine> 
     ));
     transcript::annotate_emptied_edits(meeting, &mut lines);
     lines
+}
+
+fn transcript_indexes(lines: &[TranscriptLine]) -> (Vec<String>, Vec<(String, usize)>) {
+    let folded = lines
+        .iter()
+        .map(|line| broscribe_core::names::fold_search_text(&line.text))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut speakers = Vec::new();
+    for (ix, line) in lines.iter().enumerate() {
+        let key = saved_transcript::line_speaker_key(line);
+        if seen.insert(key.clone()) {
+            speakers.push((key, ix));
+        }
+    }
+    (folded, speakers)
 }
 
 /// `transcript attribute <meeting> --fingerprints-stdin [--clear]` (the
@@ -1615,18 +1632,7 @@ fn load_meeting_data_inner(
         });
     let reference_voices = reference_voices(lib, cache_dir, &meeting, &speakers);
     let lines = shown_lines(&meeting, &people);
-    let folded_line_texts = lines
-        .iter()
-        .map(|line| broscribe_core::names::fold_search_text(&line.text))
-        .collect();
-    let mut seen_speakers = std::collections::HashSet::new();
-    let mut transcript_speaker_keys = Vec::new();
-    for (ix, line) in lines.iter().enumerate() {
-        let key = saved_transcript::line_speaker_key(line);
-        if seen_speakers.insert(key.clone()) {
-            transcript_speaker_keys.push((key, ix));
-        }
-    }
+    let (folded_line_texts, transcript_speaker_keys) = transcript_indexes(&lines);
     let live_review = live_review_items(&meeting);
     let live_review_segments = index_live_review_segments(&meeting, &live_review);
     let mut segment_indices = HashMap::with_capacity(meeting.segments.len());
@@ -3290,6 +3296,7 @@ pub struct MeetingView {
     translation: translation::Reading,
     follow_up_open: bool,
     passages: passages::Review,
+    question: Option<questions::Panel>,
     created_reminders: Vec<follow_up::CreatedReminder>,
     bookmark_dialog: Option<gpui::component::dialog::DialogId>,
     notes: document::Notes,
@@ -3683,6 +3690,7 @@ impl MeetingView {
             translation: translation::Reading::default(),
             follow_up_open: false,
             passages: passages::Review::default(),
+            question: None,
             created_reminders: Vec::new(),
             bookmark_dialog: None,
             rail_scroll: ScrollHandle::new(),
@@ -3785,6 +3793,7 @@ impl MeetingView {
     pub(crate) fn dialog_open(&self) -> bool {
         self.follow_up_open
             || self.passages.dialog.is_some()
+            || self.question.is_some()
             || self.bookmark_dialog.is_some()
             || self.export.is_some()
             || self.delete.is_some()
@@ -4319,6 +4328,11 @@ impl MeetingView {
         }
         self.full_reload_pending = false;
         self.translation.loaded();
+        if result.is_err() {
+            self.close_question(window, cx);
+        } else if let Some(panel) = &mut self.question {
+            panel.invalidate();
+        }
         if self.passages.active()
             && self.data.as_ref().is_some_and(|old| {
                 result.as_ref().ok().is_none_or(|new| {
@@ -4329,7 +4343,7 @@ impl MeetingView {
         {
             self.clear_passages(window, cx);
         }
-        let data = match result {
+        let mut data = match result {
             Ok(data) => data,
             Err(e) => {
                 self.interrupt_note(cx);
@@ -4364,6 +4378,7 @@ impl MeetingView {
                 return;
             }
         };
+        self.translation.prepare_comparison(&mut data);
         let first_load = self.data.is_none();
         if (data.retention_pending.is_none()
             && self
@@ -4824,25 +4839,8 @@ impl MeetingView {
             );
         }
         self.data = Some(data);
-        if translation_changed && !self.transcript_rows.is_empty() {
-            self.snapshot_playback_away();
-            self.transcript_invalidated = true;
-            let scroll = self.transcript_list.logical_scroll_top();
-            let start = self.transcript_item(0);
-            let end = start + self.transcript_rows.len();
-            self.transcript_list
-                .splice_focusable(start..end, self.transcript_rows.iter().cloned().map(Some));
-            self.hint_transcript_row_heights();
-            self.place_transcript().scroll_to(scroll);
-            if scroll.offset_in_item > gpui::Pixels::ZERO
-                && scroll.item_ix >= start
-                && scroll.item_ix < end
-            {
-                // Re-arm GPUI's `PendingScroll::Absolute` clamp so a shrinking
-                // translated anchor row never overshoots its new measured height.
-                self.transcript_list
-                    .remeasure_items(scroll.item_ix..scroll.item_ix + 1);
-            }
+        if translation_changed {
+            self.resplice_transcript_rows();
         }
         self.prune_hidden_line_clip(cx);
         // A job already running when the page opens: its end is a change too.
@@ -5065,7 +5063,15 @@ impl MeetingView {
     fn state_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         let left = !matches!(state.route(), Route::Meeting { id } if *id == self.meeting_id);
-        if left || self.passages.root != state.library().root() {
+        if left
+            || self
+                .question
+                .as_ref()
+                .is_some_and(|p| p.root != state.library().root())
+        {
+            self.close_question(window, cx);
+        }
+        if left || self.passages.root != self.state.read(cx).library().root() {
             self.clear_passages(window, cx);
         }
         if left {
@@ -7497,9 +7503,10 @@ impl MeetingView {
     /// fingerprints taken now. The scope starts at "All of Voice N's lines"
     /// (only "Only this line" when the line has no speaker).
     pub fn start_line_naming(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_line_naming(ix, None, window, cx);
+        self.open_line_naming(ix, Some(NamingScope::SpeakerLines), window, cx);
     }
 
+    /// With no scope choice, the picker may only attribute this line.
     fn open_line_naming(
         &mut self,
         ix: usize,
@@ -7520,11 +7527,11 @@ impl MeetingView {
             return;
         };
         let target = NamingTarget::Line {
-            speaker: line.speaker,
+            speaker: scope.and(line.speaker),
             segment_ids: line.segment_ids.clone(),
             fingerprints,
             scope: if line.speaker.is_some() {
-                scope.unwrap_or(NamingScope::SpeakerLines)
+                scope.unwrap_or(NamingScope::ThisLine)
             } else {
                 NamingScope::ThisLine
             },

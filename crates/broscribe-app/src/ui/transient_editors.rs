@@ -101,6 +101,8 @@ const SURFACES: &[Surface] = &[
     ("views/meeting/mod.rs", "new", Popover, 2, Component),
     ("views/meeting/document.rs", "confirm_pending_notes", Confirm, 1, SharedConfirmation),
     ("views/meeting/follow_up.rs", "present_follow_up", Dialog, 1, Component),
+    ("views/meeting/questions.rs", "present_question", Dialog, 1, Component),
+    ("views/meeting/questions.rs", "present_question", Field, 1, In("Interval question")),
     ("views/meeting/passages.rs", "present_passages", Dialog, 1, Component),
     ("views/meeting/passages.rs", "reread_menu", Menu, 1, Component),
     ("views/meeting/mod.rs", "present_export_from", Dialog, 1, Component),

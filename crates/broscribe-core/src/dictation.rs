@@ -27,7 +27,7 @@ mod spelling;
 mod spelling_review;
 pub use recording::{DictationRecognition, DictationRecording, MAX_CAPTURE_SECONDS};
 pub use rewrite::{RewriteReview, RewriteWarning, rewrite_warning};
-pub use spelling::Spelling;
+pub use spelling::{GlossaryPreview, GlossaryRow, GlossaryStatus, SavedSpelling, Spelling};
 pub use spelling_review::{SpellingReview, SpellingSelection};
 
 const RECENTS: &str = "recents.json";

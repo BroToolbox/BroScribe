@@ -101,12 +101,22 @@ pub fn review_passages(
             .copied()
             .filter(|&i| has_text(&meeting.segments[i]))
             .collect();
-        for pair in spoken.windows(2) {
+        for (index, pair) in spoken.windows(2).enumerate() {
             let (i, j) = (pair[0], pair[1]);
             let (a, b) = (&meeting.segments[i], &meeting.segments[j]);
+            // A tied reply may have no speaker. Only call that a change
+            // when two distinct nearby voices bracket it on this track.
+            let between_voices = || {
+                b.speaker.is_none()
+                    && !attribution[j].line
+                    && spoken.get(index + 2).is_some_and(|&k| {
+                        (0.0..=1.0).contains(&(meeting.segments[k].start - b.end))
+                            && voice_changed(i, k)
+                    })
+            };
             if (0.0..=1.0).contains(&(b.start - a.end))
                 && b.end - b.start <= 1.5
-                && voice_changed(i, j)
+                && (voice_changed(i, j) || between_voices())
                 && mask
                     .get(mask.partition_point(|&(_, end)| end <= b.start))
                     .is_none_or(|&(start, _)| start >= b.end)
@@ -371,6 +381,34 @@ mod tests {
             review(&m, &[]).passages[1].reason,
             PassageReason::ShortReply
         );
+    }
+
+    #[test]
+    fn an_unassigned_brief_reply_requires_two_distinct_nearby_voices_on_its_track() {
+        let mut m = meeting();
+        let a = SpeakerId::new(1).unwrap();
+        let b = SpeakerId::new(2).unwrap();
+        m.segments = vec![
+            Segment::new(1, "remote", Some(a), 1., 3., "Monday?"),
+            Segment::new(2, "remote", None, 3.25, 3.75, "No"),
+            Segment::new(3, "local", Some(b), 3.8, 6., "Tuesday"),
+        ];
+        assert!(review(&m, &[]).passages.is_empty());
+        m.segments[2].track = "remote".into();
+        let report = review(&m, &[]);
+        assert_eq!(report.passages.len(), 1);
+        assert_eq!(report.passages[0].reason, PassageReason::ShortReply);
+        assert_eq!(report.passages[0].segment_ids, [2]);
+        m.segments[2].speaker = Some(a);
+        assert!(review(&m, &[]).passages.is_empty());
+        m.segments[2].speaker = Some(b);
+        m.segments[2].start = 5.;
+        assert!(review(&m, &[]).passages.is_empty());
+        m.segments[2].start = 3.8;
+        m.segments[1].speech_overlap = vec![[3.25, 3.75]];
+        let report = review(&m, &[]);
+        assert_eq!(report.passages.len(), 1);
+        assert_eq!(report.passages[0].reason, PassageReason::Overlap);
     }
 
     #[test]
