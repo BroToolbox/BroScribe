@@ -28,7 +28,7 @@ use broscribe_platform::overlay::{
     OverlayFocus, OverlayPlacement, OverlayPresence, OverlayRect, RecordingOverlay, clamp_into,
     dictation_notch_frame, dictation_pill_frame, pick_screen, right_center,
 };
-use broscribe_platform::{Error, Result};
+use broscribe_platform::{AxRect, Error, Result};
 use objc2::MainThreadMarker;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
@@ -47,6 +47,58 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub struct MacRecordingOverlay {
     previous_key: RefCell<Option<Weak<NSWindow>>>,
     dictation_popups: RefCell<Vec<RcWeak<DictationPopup>>>,
+}
+
+// The recording controls and the preview use separate overlay adapters.
+// Track only the single recording panel, never other app windows by title.
+thread_local! {
+    static CONTROLS: RefCell<Weak<NSWindow>> = RefCell::default();
+}
+
+pub(crate) fn recording_controls(_mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
+    CONTROLS
+        .with_borrow(Weak::load)
+        .filter(|window| window.isVisible() && window.isOnActiveSpace() && !window.isMiniaturized())
+}
+
+// AppKit can choose the controls as the next key window even when
+// closing a preview that has already returned the keyboard to the slides.
+struct PreviewPresence {
+    _presence: Box<dyn OverlayPresence>,
+    mtm: MainThreadMarker,
+}
+
+impl OverlayPresence for PreviewPresence {}
+
+impl Drop for PreviewPresence {
+    fn drop(&mut self) {
+        let Some(controls) = recording_controls(self.mtm) else {
+            return;
+        };
+        // Switching to another app also dismisses the preview. Keep the
+        // keyboard with that new app, without reactivating the source.
+        let Some(pid) = foreground_app() else {
+            return;
+        };
+        if controls.isKeyWindow() {
+            return;
+        }
+        let id = controls.windowNumber();
+        // GPUI queues the native close when it drops the GPUI window.
+        // Check once behind it, only for the same controls and foreground app.
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new()
+                && let Some(controls) = recording_controls(mtm)
+                && controls.windowNumber() == id
+                && controls.isKeyWindow()
+                && controls.attachedSheet().is_none()
+                && foreground_app() == Some(pid)
+            {
+                controls.orderOut(None);
+                controls.orderFrontRegardless();
+            }
+        });
+    }
 }
 
 fn rect(r: NSRect) -> OverlayRect {
@@ -95,13 +147,13 @@ fn first_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     screens.into_iter().nth(index)
 }
 
-// Keep the familiar right edge unless the preview would cover the editor.
-// Both frames are in AppKit points, including on secondary displays.
+// All frames use AppKit points, including on secondary displays.
 fn preview_frame(
     visible: OverlayRect,
     size: NSSize,
-    editor: broscribe_platform::AxRect,
-) -> OverlayRect {
+    editor: Option<AxRect>,
+    controls: Option<OverlayRect>,
+) -> Option<OverlayRect> {
     let right = right_center(visible, size.width, size.height, OVERLAY_INSET);
     let left = OverlayRect {
         x: visible.x + OVERLAY_INSET,
@@ -109,22 +161,54 @@ fn preview_frame(
     };
     let top = visible.top() - OVERLAY_INSET - right.height;
     let bottom = visible.y + OVERLAY_INSET;
-    for frame in [
+    let editor = editor.map(|e| OverlayRect::new(e.x, e.y, e.width, e.height));
+    let edges = [
         right,
         left,
         OverlayRect { y: top, ..right },
         OverlayRect { y: bottom, ..right },
-    ] {
-        if frame.right() <= editor.x
-            || editor.max_x() <= frame.x
-            || frame.top() <= editor.y
-            || editor.max_y() <= frame.y
-        {
-            return frame;
+        OverlayRect { y: top, ..left },
+        OverlayRect { y: bottom, ..left },
+    ];
+    let mut fallback = None;
+    let mut try_frame = |frame: &OverlayRect| {
+        if !visible.contains(frame) || controls.is_some_and(|c| overlaps(*frame, c)) {
+            return false;
+        }
+        // A smaller selection may clear the preview. Never cover Stop.
+        fallback.get_or_insert(*frame);
+        editor.is_none_or(|e| !overlaps(*frame, e))
+    };
+    if let Some(frame) = edges.into_iter().find(&mut try_frame) {
+        return Some(frame);
+    }
+    // Both edges may be occupied. Try the gap between the two windows,
+    // giving up the padding before giving up on the entire slide.
+    if let Some(c) = controls {
+        for gap in [OVERLAY_INSET, 0.] {
+            let xs = [c.x - right.width - gap, c.right() + gap, right.x, left.x];
+            let ys = [
+                right.y,
+                top,
+                bottom,
+                c.y - right.height - gap,
+                c.top() + gap,
+            ];
+            for x in xs {
+                for y in ys {
+                    let frame = OverlayRect { x, y, ..right };
+                    if try_frame(&frame) {
+                        return Some(frame);
+                    }
+                }
+            }
         }
     }
-    // A user-selected crop may still fit even if the whole editor cannot.
-    right
+    fallback
+}
+
+fn overlaps(a: OverlayRect, b: OverlayRect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.top() && b.y < a.top()
 }
 
 fn notch_geometry(screen: &NSScreen) -> Option<NotchGeometry> {
@@ -337,6 +421,16 @@ impl Drop for MacOverlayPresence {
     }
 }
 
+fn show_panel(panel: &Retained<NSWindow>) -> Box<dyn OverlayPresence> {
+    panel.orderFrontRegardless();
+    let weak = Weak::from_retained(panel);
+    observe_screens(move |mtm| {
+        if let Some(panel) = weak.load() {
+            reclamp(&panel, mtm);
+        }
+    })
+}
+
 impl RecordingOverlay for MacRecordingOverlay {
     fn capability(&self) -> OverlayCapability {
         OverlayCapability::NonactivatingPanel
@@ -369,14 +463,8 @@ impl RecordingOverlay for MacRecordingOverlay {
             // frame (PNL-56): moved only when it no longer fits there.
             OverlayPlacement::AsOpened => reclamp(&panel, mtm),
         }
-        panel.orderFrontRegardless();
-
-        let weak = Weak::from_retained(&panel);
-        Ok(observe_screens(move |mtm| {
-            if let Some(panel) = weak.load() {
-                reclamp(&panel, mtm);
-            }
-        }))
+        CONTROLS.set(Weak::from_retained(&panel));
+        Ok(show_panel(&panel))
     }
 
     fn present_existing(&self, window: &dyn HasWindowHandle) -> Result<()> {
@@ -544,20 +632,28 @@ impl RecordingOverlay for MacRecordingOverlay {
         }
         // Only a dedicated nonactivating panel may temporarily own Escape.
         // Closing it returns the keyboard without activating another app.
-        let placement = if let Some(editor) =
-            crate::windows::editor_frame(editor_pid, editor_window, mtm)
-            && let Some(screen) = first_screen(mtm)
-        {
-            let frame = preview_frame(rect(screen.visibleFrame()), panel.frame().size, editor);
-            panel.setFrame_display(ns_rect(frame), false);
-            OverlayPlacement::AsOpened
-        } else {
-            OverlayPlacement::RightEdge
-        };
+        let screen = first_screen(mtm).ok_or_else(|| unsupported("no preview display"))?;
+        let editor = crate::windows::editor_frame(editor_pid, editor_window, mtm);
+        let controls = recording_controls(mtm).map(|w| rect(w.frame()));
+        let frame = preview_frame(
+            rect(screen.visibleFrame()),
+            panel.frame().size,
+            editor,
+            controls,
+        )
+        .ok_or_else(|| unsupported("no room beside the recording controls"))?;
+        configure_panel(&panel)?;
+        panel.setLevel(NSFloatingWindowLevel);
+        panel.setFrame_display(ns_rect(frame), false);
+        if controls.is_some_and(|c| overlaps(rect(panel.frame()), c)) {
+            return Err(unsupported(
+                "the preview would cover the recording controls",
+            ));
+        }
         if !editor_in_front(editor_pid) {
             return Err(unsupported("the document app must be in front"));
         }
-        let presence = self.present_new(window, placement)?;
+        let presence = show_panel(&panel);
         if editor_in_front(editor_pid) {
             panel.makeKeyWindow();
         }
@@ -565,7 +661,10 @@ impl RecordingOverlay for MacRecordingOverlay {
             panel.orderOut(None);
             return Err(unsupported("could not focus the document preview"));
         }
-        Ok(presence)
+        Ok(Box::new(PreviewPresence {
+            _presence: presence,
+            mtm,
+        }))
     }
 
     fn return_user_focus(&self, window: &dyn HasWindowHandle) -> Result<bool> {
@@ -595,12 +694,14 @@ impl RecordingOverlay for MacRecordingOverlay {
     }
 }
 
+fn foreground_app() -> Option<u32> {
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    let pid = u32::try_from(app.processIdentifier()).ok()?;
+    (pid != 0 && pid != std::process::id()).then_some(pid)
+}
+
 pub(crate) fn editor_in_front(pid: u32) -> bool {
-    pid != 0
-        && pid != std::process::id()
-        && NSWorkspace::sharedWorkspace()
-            .frontmostApplication()
-            .is_some_and(|app| u32::try_from(app.processIdentifier()) == Ok(pid))
+    foreground_app() == Some(pid)
 }
 
 #[cfg(test)]
@@ -616,13 +717,15 @@ mod tests {
             preview_frame(
                 screen,
                 size,
-                broscribe_platform::AxRect {
+                Some(AxRect {
                     x,
                     y,
                     width,
                     height,
-                },
+                }),
+                None,
             )
+            .unwrap()
         };
         let left = OverlayRect {
             x: screen.x + OVERLAY_INSET,
@@ -632,6 +735,28 @@ mod tests {
         assert_eq!(place(-1350., 120., 300., 200.), right);
         assert!(place(-1500., -200., 1500., 300.).y >= 100.);
         assert_eq!(place(-1500., -200., 1500., 900.), right);
+    }
+
+    #[test]
+    fn preview_fits_between_slides_and_controls_or_leaves_stop_accessible() {
+        let screen = OverlayRect::new(-1512., 54., 1512., 894.);
+        let size = NSSize::new(540., 500.);
+        let controls = right_center(screen, 420., 712., OVERLAY_INSET);
+        let place = |width| {
+            let slides = AxRect {
+                x: screen.x,
+                y: screen.y,
+                width,
+                height: screen.height,
+            };
+            preview_frame(screen, size, Some(slides), Some(controls)).unwrap()
+        };
+        assert_eq!(place(510.).x, controls.x - OVERLAY_INSET - size.width);
+        assert_eq!(place(536.).x, controls.x - size.width);
+        assert!(!overlaps(place(screen.width), controls));
+        let small = OverlayRect::new(0., 0., 900., 650.);
+        let controls = right_center(small, 420., 600., OVERLAY_INSET);
+        assert_eq!(preview_frame(small, size, None, Some(controls)), None);
     }
 
     #[test]
