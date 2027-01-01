@@ -3469,6 +3469,9 @@ impl MeetingView {
             cx.observe(
                 &state.read(cx).model_catalog().clone(),
                 |this, catalog, cx| {
+                    if this.passages.dialog.is_some() {
+                        cx.notify();
+                    }
                     let catalog = catalog.read(cx);
                     if !catalog.loaded() || catalog.error().is_some() {
                         return;

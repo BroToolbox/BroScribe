@@ -2467,6 +2467,29 @@ pub(crate) struct SearchArgs {
     pub page: PageArgs,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct RereadArgs {
+    pub meeting: String,
+    /// Track ID from meeting review-passages.
+    #[arg(long)]
+    pub track: String,
+    /// Start in meeting seconds.
+    #[arg(long)]
+    pub start: f64,
+    /// End in meeting seconds, at most 25 seconds after the start.
+    #[arg(long)]
+    pub end: f64,
+    /// Revision from meeting review-passages.
+    #[arg(long)]
+    pub expect: String,
+    /// Installed local speech model ID. Defaults to the active ASR model.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Use a supported language hint or auto instead of the saved language spans.
+    #[arg(long)]
+    pub lang: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum MeetingCmd {
     /// Check recording files and reconcile the saved availability.
@@ -2506,6 +2529,8 @@ pub(crate) enum MeetingCmd {
         #[arg(long)]
         expect: Option<String>,
     },
+    /// Compare a local transcription of one track with the saved lines, without saving.
+    RereadPassage(RereadArgs),
     /// Bookmark a moment of a finished meeting, or remove a bookmark.
     Bookmark {
         meeting: String,

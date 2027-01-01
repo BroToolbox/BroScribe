@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{Meeting, sha256_json};
+use crate::schema::{Meeting, ProcessingStatus, TrackRole, sha256_json};
 use crate::{Error, MeetingId, Result, ledger, publication};
 
 const VERSION: u8 = 1;
@@ -50,6 +50,69 @@ pub struct Passage {
     pub reason: PassageReason,
     pub source: PassageSource,
     pub segment_ids: Vec<u32>,
+}
+
+/// Private, transient response to an explicit local request. Never include it
+/// in a report: unlike the listening suggestions it contains transcript text.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PassageReading {
+    pub revision: String,
+    pub track: String,
+    /// Actual audio window in meeting seconds, including context.
+    pub start: f64,
+    pub end: f64,
+    pub model: String,
+    /// Whole saved segments on this track that intersect the window.
+    pub original: String,
+    pub text: String,
+}
+
+pub fn can_reread(meeting: &Meeting, passage: &Passage) -> bool {
+    passage.reason != PassageReason::Unavailable
+        && reading_window(meeting, &passage.track, passage.start, passage.end).is_some()
+}
+
+/// Keep each ASR call under 30 seconds, including two seconds of context on
+/// either side. Trim context at device outages. A missing chunk has no known
+/// end, so do not infer a safe time to resume from its minimum duration.
+pub fn reading_window(m: &Meeting, track: &str, from: f64, to: f64) -> Option<(f64, f64)> {
+    if !matches!(
+        m.processing.status,
+        ProcessingStatus::Done | ProcessingStatus::Analyzed
+    ) || !(0.0 <= from && from < to && to <= m.duration_s && to <= (from + 25.0).next_up())
+    {
+        return None;
+    }
+    let role = if m.tracks.is_empty() && track == "t0" {
+        TrackRole::Mixed
+    } else {
+        let mut tracks = m.tracks.iter().filter(|t| t.id == track);
+        let role = tracks.next()?.role;
+        if tracks.next().is_some()
+            || (role == TrackRole::Mic && m.tracks.iter().any(|t| t.role == TrackRole::System))
+        {
+            return None;
+        }
+        role
+    };
+    let mut start = (from - 2.).max(0.);
+    let mut end = (to + 2.).min(m.duration_s);
+    for pause in m.track_pauses.iter().filter(|p| p.track == role) {
+        if pause.from_s >= to {
+            end = end.min(pause.from_s);
+        } else {
+            start = start.max(pause.to_s.unwrap_or(m.duration_s));
+        }
+    }
+    for gap in m
+        .processing
+        .missing_audio_gaps
+        .iter()
+        .filter(|g| g.track == role)
+    {
+        end = end.min(gap.at_s);
+    }
+    (start <= from && to <= end).then_some((start, end))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

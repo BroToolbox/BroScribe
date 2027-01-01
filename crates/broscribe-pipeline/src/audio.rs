@@ -445,6 +445,7 @@ fn parts_of(ranges: &[Range], offset_s: f64) -> Vec<Part<usize>> {
 struct RangeSink {
     resample: Resample16k,
     kept: KeptSamples,
+    lost: bool,
     /// Largest magnitude from this sample of the track on.
     peak_from: usize,
     peak: f32,
@@ -454,6 +455,7 @@ impl RangeSink {
     fn new(parts: &[Part<usize>], peak_from: usize) -> Self {
         Self {
             resample: Resample16k::new(),
+            lost: false,
             kept: KeptSamples {
                 total: 0,
                 parts: parts.iter().map(|p| (p.clone(), Vec::new())).collect(),
@@ -485,6 +487,10 @@ impl RangeSink {
 }
 
 impl PcmSink for RangeSink {
+    fn lost(&mut self, frames: u64) {
+        self.lost |= frames != 0;
+    }
+
     fn format(&mut self, sample_rate: u32) -> Result<()> {
         self.resample.format(sample_rate)
     }
@@ -494,6 +500,27 @@ impl PcmSink for RangeSink {
         self.keep();
         Ok(())
     }
+}
+
+/// Keep only a single track-local window. A decoder can replace lost
+/// packets with silence for playback, but that is not recognition evidence.
+pub(crate) fn decode_passage(
+    chain: &DecoderChain,
+    path: &Path,
+    index: usize,
+    part: Part<usize>,
+) -> Result<Vec<f32>> {
+    let (sink, ..) = decode_checked(
+        chain,
+        path,
+        Some(index),
+        || RangeSink::new(std::slice::from_ref(&part), usize::MAX),
+        |s| s.resample.emitted_s(),
+    )?;
+    if sink.lost {
+        return Err(Error::InvalidInput("incomplete audio track".into()));
+    }
+    Ok(sink.finish().0.parts.remove(0).1)
 }
 
 /// Emitted duration and container duration may differ by this share before

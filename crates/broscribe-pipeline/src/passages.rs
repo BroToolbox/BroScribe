@@ -10,6 +10,8 @@ use broscribe_platform::{DecoderChain, PcmSink};
 use crate::audio::{self, CheckedFiles, Resample16k, TARGET_RATE};
 use crate::{multitrack, ranges};
 
+mod reading;
+pub use reading::{ReadingRequest, reread_passage};
 mod report;
 pub use report::review_passages;
 
