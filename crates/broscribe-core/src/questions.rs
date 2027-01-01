@@ -65,6 +65,30 @@ const FILLER: &str = "do be been being we they i it you your he she our there a 
     quem quando como que qual quais onde porque quanto quantos quanta quantas foi de da das do dos o os as e para em um uma na nas nos ao aos por com sobre dito pelo pela pelos pelas esta estao ser vai vamos tem ter voce voces eu ele ela eles elas gente isso
     qui quand comment quel quelle quels quelles pourquoi ou est le la les un une des du pour sur et avec dans ce en au aux il elle se sont nous vous je tu ils elles";
 
+fn question_labels(question: &str) -> HashMap<String, HashSet<String>> {
+    let mut labels: HashMap<_, HashSet<_>> = HashMap::new();
+    let mut previous = "";
+    let mut query = words(question).peekable();
+    while let Some(word) = query.next() {
+        // A final letter or an explicit capital can name a plan. The article
+        // in "plan a launch" and the conjunction in "plano e prazo" cannot.
+        if let [letter] = word.as_bytes()
+            && letter.is_ascii_alphabetic()
+            && (query.peek().is_none() || !matches!(word, "a" | "e" | "i" | "o"))
+        {
+            let prefix = fold_search_text(previous);
+            if matches!(prefix.as_str(), "plan" | "plano" | "option" | "opcao") {
+                labels
+                    .entry(prefix)
+                    .or_default()
+                    .insert(word.to_ascii_lowercase());
+            }
+        }
+        previous = word;
+    }
+    labels
+}
+
 pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<Answer> {
     let (from, to) = time(from)
         .zip(time(to))
@@ -78,6 +102,7 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
             "Enter a question of at most 1024 bytes.".into(),
         ));
     }
+    let labels = question_labels(question);
     let folded = fold_search_text(question);
     let mut terms = HashSet::new();
     let mut previous = "";
@@ -93,11 +118,14 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
         }
         previous = word;
     }
-    // Portuguese "no contrato" is a preposition, English "who said no?" a negation.
-    if terms.len() > 1
+    // The preposition in "no contrato" needs a following word. A final
+    // "no" is meaningful even in a short question like "Anyone voted no?".
+    if previous != "no"
+        && !terms.contains("yes")
         && !EN_QUESTION.split_whitespace().any(|w| terms.contains(w))
-        && !terms.contains("said")
-        && !terms.contains("say")
+        && !["said", "say", "vote", "voted", "votes", "voting"]
+            .iter()
+            .any(|w| terms.contains(w))
     {
         terms.remove("no");
     }
@@ -107,6 +135,7 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
     {
         terms.remove(w);
     }
+    let asks_for_reply = terms.contains("no") || terms.contains("yes");
     let mut ids = HashSet::new();
     if meeting.segments.iter().any(|s| !ids.insert(s.id)) {
         return Err(Error::InvalidInput(
@@ -125,11 +154,29 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
     for i in (0..order.len()).filter(|&i| inside(i)) {
         included += 1;
         let text = fold_search_text(&at(i).text);
-        let matched: HashSet<_> = words(&text).filter_map(|w| terms.get(w).copied()).collect();
-        if !matched.is_empty() {
-            for &word in &matched {
-                *frequency.entry(word).or_insert(0usize) += 1;
+        let mut matched = HashSet::new();
+        let mut label_match = labels.is_empty();
+        let mut previous = "";
+        for word in words(&text) {
+            if let Some(&term) = terms.get(word) {
+                matched.insert(term);
             }
+            // A loose article in "a change to Plan B" cannot answer "Plan A?".
+            if !label_match && word.len() == 1 {
+                label_match = labels
+                    .get(previous)
+                    .is_some_and(|letters| letters.contains(word));
+            }
+            previous = word;
+        }
+        // Measure rarity across all complete segments, even other plans or votes.
+        for &word in &matched {
+            *frequency.entry(word).or_insert(0usize) += 1;
+        }
+        if !matched.is_empty()
+            && label_match
+            && (!asks_for_reply || matched.contains("no") || matched.contains("yes"))
+        {
             ranked.push((matched, i));
         }
     }
@@ -199,14 +246,23 @@ mod tests {
                 "C’est lundi et mardi au bureau.",
                 1,
             ),
-            ("Who said no?", "No, Monday.", "They're on time.", 1),
+            ("Who said no?", "No, Monday.", "I said yes.", 1),
+            ("Anyone voted no?", "I voted no.", "I voted yes.", 1),
+            ("Anyone voted no?", "No.", "I voted yes.", 1),
+            ("Any no votes?", "No votes.", "Yes votes.", 1),
+            ("Who voted yes?", "Yes.", "I voted no.", 1),
+            ("Was the vote yes or no?", "No.", "We held a vote.", 1),
             (
                 "What about C++?",
                 "We'll use C++ for the compiler.",
                 "C'est lundi.",
                 1,
             ),
-            ("Plan C's status?", "Plan C", "Plan B", 6),
+            ("Plan A?", "Plan A.", "A change to Plan B.", 1),
+            ("Plano A?", "O plano a.", "A opção A e o plano B.", 1),
+            ("Opção A?", "A opcao a.", "O plano A e a opção B.", 1),
+            ("Plan C's status?", "Plan C", "Plan B", 1),
+            ("A plan a team can use?", "A team.", "A date.", 1),
             ("Release budget?", "Budget", "Release", 6),
         ] {
             for (i, s) in m.segments.iter_mut().enumerate() {
@@ -215,6 +271,12 @@ mod tests {
             let a = ask(&m, "0", "50", query).unwrap();
             assert_eq!(a.quotes.first().map(|q| q.segment_id), Some(1), "{query}");
             assert_eq!(a.matches, matches, "{query}");
+            if matches == 1 {
+                assert!(
+                    ask(&m, "8", "50", query).unwrap().quotes.is_empty(),
+                    "{query}"
+                );
+            }
         }
     }
 
