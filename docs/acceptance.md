@@ -120,9 +120,17 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
 - [x] In the GPUI test host, losing native panel evidence while the GPUI
   layout stayed visible closed the preview and restored Escape. The
   microphone stayed on and the next shortcut could open a new preview.
-- [ ] *Verify* changes between observations, including a window covering
-  Revoke after the last worker check, displays with different scales,
-  moving between Spaces and a panel overlapping a maximized editor.
+- [x] In the GPUI test host, a window covering the panel after the terms
+  appeared ended access without another input or forced draw. The same
+  shortcut could not read again. Losing the panel at consent closed it
+  without spending the attempt.
+- [x] A standalone GPUI probe sampled the macOS window stack every 200 ms
+  with a synthetic AppKit editor. The first sample after a click-through
+  window covered part of the panel failed even though the panel kept focus.
+  With the editor maximized, the panel blocked the whole window and left
+  a separate corner clear for all eleven samples. No document text was read.
+- [ ] *Verify* short obstructions between samples, a busy UI, displays with
+  different scales and moving between Spaces.
 - [ ] *Verify* the dictation preview on a native desktop before enabling it.
   Confirm the displayed terms match the authorized selection and disappear
   on a focus change, interruption or revocation. Check an input with no matches

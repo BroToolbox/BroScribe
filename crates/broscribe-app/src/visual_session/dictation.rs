@@ -2,13 +2,14 @@
 //! The recording path never creates this view or waits for its checks.
 
 use super::{
-    ChooserEvent, DictationHost, Live, Purpose, Scope, VisualChooser, VisualContextRequests,
-    VisualPicker, VisualSession,
+    ChooserEvent, DictationHost, Layout, Live, Purpose, Scope, VisualChooser,
+    VisualContextRequests, VisualPicker, VisualSelection, VisualSession,
 };
 use crate::state::AppState;
 use broscribe_platform::WindowInspector;
+use futures::future::{Either, select};
 use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity, Window};
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 /// Fresh evidence independent of the picker and its saved coordinates.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub(super) struct Choice {
 struct Editor {
     state: WeakEntity<AppState>,
     _escape: Option<Entity<()>>,
+    _visibility: Task<()>,
     scope: Scope,
     requests: VisualContextRequests,
     observe: Observe,
@@ -74,6 +76,74 @@ impl DictationHost for Editor {
 }
 
 impl VisualSession {
+    // Covering part of the window need not cause a GPUI draw or an
+    // activation event. While consent or terms are on screen, sample
+    // the stack without redrawing, reading text or requesting a refresh.
+    fn watch_visibility(
+        selection: &VisualSelection,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Task<()> {
+        let session = selection.scope.session.clone();
+        let area = selection.scope.target.area();
+        let probe = selection.probe.clone();
+        let interrupt = selection.picker.interrupt.clone();
+        let slots = selection.picker.probes.clone();
+        let clock = cx.background_executor().clone();
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                clock.timer(Duration::from_millis(200)).await;
+                if !session.active() {
+                    return;
+                }
+                let shown = cx.update(|window, cx| {
+                    let view = view.upgrade()?;
+                    let view = view.read(cx);
+                    let panel = view.panel.as_ref()?;
+                    if panel.scope.session != session {
+                        return None;
+                    }
+                    // The timer can run between Allow and the first paint.
+                    // The reader can't start until that paint completes.
+                    if panel.layout.get() == Layout::Waiting {
+                        return Some(());
+                    }
+                    if !panel.shown(window) {
+                        return None;
+                    }
+                    let live = view.dictation.as_ref()?.live(window, cx)?;
+                    (!panel.one_shot() || live.indicator == Some(&panel.scope)).then_some(())
+                });
+                if !matches!(shown, Ok(Some(()))) {
+                    break;
+                }
+                // A stuck call keeps the profile's slot, never the consent
+                // or the GPUI window. No second sample queues behind it.
+                let (Some(slot), Some(area)) = (slots.acquire(), area) else {
+                    break;
+                };
+                let probe = probe.clone();
+                let current = session.clone();
+                let cancel = interrupt.clone();
+                let limit = Duration::from_millis(500);
+                let deadline = clock.now() + limit;
+                let timeout = clock.timer(limit);
+                let check = cx.background_spawn(async move {
+                    let _slot = slot;
+                    if current.active() && !probe.area_clear(area) {
+                        // Invalidate in-flight reads before waiting on GPUI.
+                        cancel();
+                    }
+                });
+                match select(check, timeout).await {
+                    Either::Left(_) if clock.now() < deadline => {}
+                    _ => break,
+                }
+            }
+            interrupt();
+        })
+    }
+
     /// Call only from an explicit user action in this view's window.
     /// Supply a nonblocking, independent observation of the original editor,
     /// crop and control visibility. Report uncertainty as Unavailable and
@@ -125,6 +195,7 @@ impl VisualSession {
                 let host = Editor {
                     state: state.clone(),
                     _escape: escape.take(),
+                    _visibility: Self::watch_visibility(selection, window, cx),
                     scope: selection.scope().clone(),
                     requests: selection.picker.requests.clone(),
                     observe: observe.clone(),

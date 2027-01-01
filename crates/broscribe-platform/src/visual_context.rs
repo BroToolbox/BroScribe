@@ -130,6 +130,13 @@ impl DocumentProbe {
         matches.next() == Some(&self.row) && matches.next().is_none()
     }
 
+    /// Worker only. Check the stack for this row without touching the
+    /// document inspector, which may be busy acquiring text. A clear
+    /// area alone never establishes identity or authorizes a read.
+    pub fn area_clear(&self, area: DocumentArea) -> bool {
+        self.windows.document_area_clear(&self.row, area)
+    }
+
     /// Worker only. Before area selection, establish identity and size.
     /// On Review and every read, also check exactly the requested pixels.
     pub fn observe(
@@ -146,7 +153,7 @@ impl DocumentProbe {
             return None;
         }
         if let Some(area) = area
-            && (!current() || !self.windows.document_area_clear(&self.row, area))
+            && (!current() || !self.area_clear(area))
         {
             return None;
         }
