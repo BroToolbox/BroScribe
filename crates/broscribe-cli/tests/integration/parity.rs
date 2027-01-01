@@ -100,6 +100,7 @@ fn seed_n(lib_dir: &Path, count: usize) -> Vec<MeetingId> {
             });
         }
         m.enrichment = Some(Enrichment {
+            sources: Default::default(),
             provider: "fake".into(),
             model: None,
             requested_model: None,
@@ -806,6 +807,23 @@ fn show_and_get_meeting_project_the_same_enrichment() {
     std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
     f.cli_ok(&["speakers", "name", &legacy, "S1", "Ana Example"]);
 
+    let path = PathBuf::from(
+        f.cli_ok(&["show", f.ids[1].as_str()])["path"]
+            .as_str()
+            .unwrap(),
+    )
+    .join("meeting.json");
+    let mut m: Meeting = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let result = m.enrichment.as_mut().unwrap();
+    let decision = result.decisions[0].id.clone();
+    let action = result.actions[0].id.clone();
+    result.sources.decisions.insert(
+        decision.clone(),
+        vec![broscribe_core::ops::segment_fingerprint(&m.segments[1])],
+    );
+    result.actions[0].due_user_set = true;
+    std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+
     let ids: Vec<String> = f.ids[..3].iter().map(|id| id.as_str().to_owned()).collect();
     let mcp = f.mcp(
         ids.iter()
@@ -823,6 +841,18 @@ fn show_and_get_meeting_project_the_same_enrichment() {
         let shown = f.cli_ok(&["show", id]);
         assert_eq!(shown["enrichment"], meeting["enrichment"], "{id}");
         let e = &shown["enrichment"];
+        if i == 1 {
+            assert_eq!(
+                e["sources"]["decisions"][&decision],
+                json!({"state":"current","segment_ids":[1]})
+            );
+            assert_eq!(
+                e["sources"]["actions"][&action],
+                json!({"state":"unavailable","user_edited":true})
+            );
+        } else {
+            assert!(e.get("sources").is_none());
+        }
         assert_eq!(e["provider"], "fake");
         let first = if i == 0 { "Ana Example" } else { "Speaker 1" };
         assert_eq!(e["summary"], format!("{first} and Speaker 2 met."));

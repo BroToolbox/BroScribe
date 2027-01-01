@@ -77,6 +77,7 @@ fn seed(lib_dir: &Path) {
         });
     }
     m.enrichment = Some(Enrichment {
+        sources: Default::default(),
         provider: "fake".into(),
         model: None,
         requested_model: None,

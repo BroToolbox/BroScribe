@@ -4903,6 +4903,7 @@ mod tests {
             .rejected_person_ids
             .push(p_rejected.id.clone());
         let enr = schema::Enrichment {
+            sources: Default::default(),
             provider: "local".into(),
             model: Some("test".into()),
             requested_model: None,

@@ -13403,6 +13403,7 @@ mod tests {
             .speaker_groups
             .push(SpeakerGroup::new(s1, [s2], GroupOrigin::User));
         old_rich.enrichment = Some(Enrichment {
+            sources: Default::default(),
             provider: "fake".into(),
             model: None,
             requested_model: None,

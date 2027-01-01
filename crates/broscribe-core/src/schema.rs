@@ -776,6 +776,12 @@ pub struct Enrichment {
     pub tags: Vec<String>,
     #[serde(default)]
     pub decisions: Vec<Decision>,
+    /// Local links to the transcript turns cited for decisions and tasks.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::summary_sources::Citations::is_empty"
+    )]
+    pub sources: crate::summary_sources::Citations,
     #[serde(default)]
     pub actions: Vec<Action>,
     /// The user's instructions the prompt carried (`[enrichment]
@@ -3051,6 +3057,7 @@ pub(crate) mod tests {
 
     fn enrichment() -> Enrichment {
         Enrichment {
+            sources: Default::default(),
             provider: "claude-cli".into(),
             model: None,
             requested_model: None,

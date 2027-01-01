@@ -39,6 +39,9 @@ pub enum ReplyStatus {
 pub struct ReplyDecision {
     pub text: String,
     pub at_s: f64,
+    /// Spoken turn numbers local to this summary request. No inferred times.
+    #[serde(default)]
+    pub sources: Vec<u32>,
     pub by_speaker: Option<String>,
     pub by_name: Option<String>,
 }
@@ -48,6 +51,9 @@ pub struct ReplyDecision {
 pub struct ReplyAction {
     pub text: String,
     pub at_s: f64,
+    /// Spoken turn numbers local to this summary request. No inferred times.
+    #[serde(default)]
+    pub sources: Vec<u32>,
     pub owner_speaker: Option<String>,
     pub owner_name: Option<String>,
     /// `YYYY-MM-DD`.
@@ -94,6 +100,8 @@ pub fn enrichment_schema() -> Value {
     });
     let text = json!({"type": "string", "minLength": 1, "maxLength": MAX_TEXT});
     let at = json!({"type": "number", "minimum": 0});
+    let sources = json!({"type": "array", "maxItems": 4,
+        "items": {"type": "integer", "minimum": 1, "maximum": u32::MAX}});
     json!({
         "type": "object",
         "additionalProperties": false,
@@ -112,10 +120,11 @@ pub fn enrichment_schema() -> Value {
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["text", "at_s", "by_speaker", "by_name"],
+                    "required": ["text", "at_s", "sources", "by_speaker", "by_name"],
                     "properties": {
                         "text": text,
                         "at_s": at,
+                        "sources": sources,
                         "by_speaker": nullable("string"),
                         "by_name": nullable("string"),
                     }
@@ -127,10 +136,11 @@ pub fn enrichment_schema() -> Value {
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["text", "at_s", "owner_speaker", "owner_name", "due", "status"],
+                    "required": ["text", "at_s", "sources", "owner_speaker", "owner_name", "due", "status"],
                     "properties": {
                         "text": text,
                         "at_s": at,
+                        "sources": sources,
                         "owner_speaker": nullable("string"),
                         "owner_name": nullable("string"),
                         "due": nullable("string"),
@@ -250,6 +260,22 @@ pub(super) fn check_reply(value: &mut Value, schema: &Value) -> Result<(), Strin
         && let Some(reply) = value.as_object_mut()
     {
         reply.insert("title".into(), Value::Null);
+    }
+    // Older/non-strict providers may omit citations. A broken or partial
+    // link must never cause another upload or leave a misleading subset.
+    for field in ["decisions", "actions"] {
+        if let Some(shape) = schema["properties"][field]["items"]["properties"].get("sources")
+            && let Some(items) = value.get_mut(field).and_then(Value::as_array_mut)
+        {
+            for item in items {
+                if let Some(object) = item.as_object_mut() {
+                    let sources = object.entry("sources").or_insert(Value::Null);
+                    if check_schema(sources, shape).is_err() {
+                        *sources = json!([]);
+                    }
+                }
+            }
+        }
     }
     check_schema(value, schema)
 }
@@ -592,8 +618,8 @@ mod tests {
             "topics": ["release"],
             "keywords": ["launch"],
             "tags": ["planning"],
-            "decisions": [{"text": "Ship on Friday", "at_s": 12.5, "by_speaker": "S1", "by_name": null}],
-            "actions": [{"text": "{{S2}} writes notes", "at_s": 30.0, "owner_speaker": "S2",
+            "decisions": [{"text": "Ship on Friday", "at_s": 12.5, "sources": [1], "by_speaker": "S1", "by_name": null}],
+            "actions": [{"text": "{{S2}} writes notes", "at_s": 30.0, "sources": [2], "owner_speaker": "S2",
                          "owner_name": null, "due": "2026-11-20", "status": "open"}]
         })
     }
@@ -608,6 +634,16 @@ mod tests {
         let mut bad = sample();
         bad["actions"][0]["status"] = json!("maybe");
         assert!(check_schema(&bad, &schema).is_err());
+    }
+
+    #[test]
+    fn missing_or_malformed_citations_never_invent_an_anchor_or_cost_a_retry() {
+        let mut v = sample();
+        v["decisions"][0].as_object_mut().unwrap().remove("sources");
+        v["actions"][0]["sources"] = json!([1, 0]);
+        check_reply(&mut v, &enrichment_schema()).unwrap();
+        assert_eq!(v["decisions"][0]["sources"], json!([]));
+        assert_eq!(v["actions"][0]["sources"], json!([]));
     }
 
     #[test]

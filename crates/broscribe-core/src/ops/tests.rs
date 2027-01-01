@@ -1651,6 +1651,7 @@ fn tags_show_in_index_search() {
     lib.write(|tx| {
         let mut m = tx.library().load_meeting(&mid(MA))?;
         m.enrichment = Some(schema::Enrichment {
+            sources: Default::default(),
             provider: "test".into(),
             model: None,
             requested_model: None,
@@ -4508,6 +4509,7 @@ fn forgetting_a_person_removes_their_line_corrections_and_line_references() {
     lib.write(|tx| {
         tx.update_meeting(&mid(MA), |m| {
             m.enrichment = Some(schema::Enrichment {
+                sources: Default::default(),
                 provider: "test".into(),
                 model: None,
                 requested_model: None,
@@ -4588,6 +4590,7 @@ fn line_corrections_change_the_attribution_revision_and_stale_the_enrichment() {
         lib.write(|tx| {
             tx.update_meeting(&mid(MA), |m| {
                 m.enrichment = Some(schema::Enrichment {
+                    sources: Default::default(),
                     provider: "test".into(),
                     model: None,
                     requested_model: None,

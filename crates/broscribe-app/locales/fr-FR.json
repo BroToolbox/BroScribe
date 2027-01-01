@@ -176,6 +176,14 @@
   "meeting.overview.no_summary": "Le fournisseur n’a renvoyé aucun résumé pour cette réunion.",
   "meeting.overview.open_topic": "Afficher les réunions dont un sujet contient {topic}",
   "meeting.overview.topics": "Liste des sujets",
+  "summary_source.check": {
+    "one": "Vérifier {n} source",
+    "other": "Vérifier les {n} sources"
+  },
+  "summary_source.edited": "Inclut vos modifications",
+  "summary_source.open": "Afficher la transcription originale à {time} · {track}",
+  "summary_source.stale": "Source obsolète",
+  "summary_source.unavailable": "Aucune source citée",
   "meeting.ai_stale": "Les résultats de l’IA sont obsolètes.",
   "meeting.edit.title_recording": "Titre enregistré. Votre titre est prioritaire sur ceux du calendrier et de la fenêtre. Il s’affiche aussi sur l’enregistrement.",
   "meeting.edit.title_saved": "Titre enregistré. Votre titre est prioritaire sur ceux du calendrier et de la fenêtre.",

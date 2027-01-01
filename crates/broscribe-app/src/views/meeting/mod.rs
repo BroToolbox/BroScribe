@@ -1239,6 +1239,8 @@ pub struct MeetingData {
     pub people: PeopleLookup,
     /// The enrichment no longer matches the transcript or its attribution.
     pub enrichment_stale: bool,
+    /// Resolve saved citations against this exact snapshot off the UI thread.
+    summary_sources: overview::Sources,
     /// State of the meeting's enrichment job in the queue, if any.
     pub enrich_job: Option<JobState>,
     /// Possible duplicates and merge targets; empty until [`grouping_view`]
@@ -1640,7 +1642,9 @@ fn load_meeting_data_inner(
         }
     }
     let participants = participant_chips(&meeting, &people);
-    let enrichment_stale = ops::enrichment_is_stale(&meeting);
+    let sources = broscribe_core::summary_sources::SummarySources::resolve(&meeting);
+    let enrichment_stale = sources.is_stale();
+    let summary_sources = overview::Sources::new(&meeting, &sources);
     let app_name = meeting.app.clone();
     let activity = meeting_dir
         .as_deref()
@@ -1675,6 +1679,7 @@ fn load_meeting_data_inner(
         voice_review: Ok(ops::MeetingVoiceReview::default()),
         participants,
         enrichment_stale,
+        summary_sources,
         enrich_job,
         grouping: GroupingView::default(),
         live_review,

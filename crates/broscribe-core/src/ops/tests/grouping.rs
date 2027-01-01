@@ -331,6 +331,7 @@ fn shown_meeting() -> Meeting {
         .push(seg(4, 2, 2.5, "member speaking right after"));
     m.segments.sort_by(|a, b| a.start.total_cmp(&b.start));
     m.enrichment = Some(schema::Enrichment {
+        sources: Default::default(),
         provider: "test".into(),
         model: None,
         requested_model: None,

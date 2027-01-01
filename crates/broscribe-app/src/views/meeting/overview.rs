@@ -5,6 +5,7 @@ use super::*;
 use crate::ui::format::{due_labels_in, integer_in};
 use crate::ui::kit::{Checkbox, DateField, DateSelection};
 use crate::ui::rich_text::OpenLink;
+use broscribe_core::summary_sources::{SourceState, SummarySources};
 use gpui::FocusHandle;
 use gpui::base::TestTextExt as _;
 use gpui::component::popover::Popover;
@@ -44,9 +45,41 @@ struct ActionEditor {
     _subscription: Option<Subscription>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct Sources {
+    decisions: Vec<SourceState>,
+    // Display order changes when the user sorts the table.
+    actions: HashMap<String, (SourceState, bool)>,
+}
+
+impl Sources {
+    pub(super) fn new(meeting: &Meeting, sources: &SummarySources<'_>) -> Self {
+        let Some(result) = &meeting.enrichment else {
+            return Self::default();
+        };
+        // A summary without any citations gets one notice, not one per row.
+        if result.sources.is_empty() {
+            return Self::default();
+        }
+        Self {
+            decisions: result
+                .decisions
+                .iter()
+                .map(|d| sources.decision(d))
+                .collect(),
+            actions: result
+                .actions
+                .iter()
+                .map(|a| (a.id.clone(), (sources.action(a), a.is_user_edited())))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Overview {
     summary: Option<ParsedResult>,
+    open_sources: BTreeSet<String>,
     sort: Option<(SortColumn, bool)>,
     action_editor: Option<ActionEditor>,
     /// The options button the last action editor opened from, by action:
@@ -56,6 +89,7 @@ pub(super) struct Overview {
 
 impl Overview {
     pub(super) fn update(&mut self, data: &MeetingData, locale: Locale) {
+        self.open_sources.clear();
         let Some(result) = &data.meeting.enrichment else {
             self.summary = None;
             return;
@@ -135,6 +169,24 @@ impl MeetingView {
                     cx,
                 ));
             }
+            if self
+                .data
+                .as_ref()
+                .and_then(|d| d.meeting.enrichment.as_ref())
+                .is_some_and(|e| {
+                    e.sources.is_empty() && (!e.decisions.is_empty() || !e.actions.is_empty())
+                })
+            {
+                document = document.child(
+                    text_line(
+                        "summary-no-sources",
+                        Role::Label,
+                        i18n::t(Key::SummarySourceUnavailable, cx),
+                    )
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground),
+                );
+            }
             summary = summary.child(kit::as_ai_result(
                 document.children(self.generate.read(cx).summary_credit(cx)),
                 cx,
@@ -195,7 +247,7 @@ impl MeetingView {
                         .min_w_0()
                         .whitespace_normal()
                         .text_role(TextRole::Reading)
-                        .child(text),
+                        .child(text.clone()),
                 )
                 .child(
                     div()
@@ -215,6 +267,16 @@ impl MeetingView {
                         }))
                         .child(kit::focus_target(timestamp(("decision-at", ix), at, cx))),
                 )
+                .when_some(data.summary_sources.decisions.get(ix), |el, state| {
+                    el.child(self.summary_source(
+                        data,
+                        format!("decision-source-{ix}"),
+                        &text,
+                        state,
+                        false,
+                        cx,
+                    ))
+                })
         });
         Some(
             kit::stack().child(
@@ -239,6 +301,136 @@ impl MeetingView {
             self.following_transcript = false;
             self.select_transcript_row(index, window, cx);
         }
+    }
+
+    fn summary_source(
+        &self,
+        data: &MeetingData,
+        key: String,
+        item: &str,
+        state: &SourceState,
+        edited: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut group = kit::stack()
+            .min_w_0()
+            .gap(kit::SPACE_HALF)
+            .text_role(TextRole::Caption)
+            .text_color(cx.theme().muted_foreground)
+            .whitespace_normal();
+        if edited {
+            group = group.child(text_line(
+                SharedString::from(format!("{key}-edited")),
+                Role::Label,
+                i18n::t(Key::SummarySourceEdited, cx),
+            ));
+        }
+        let ids = match state {
+            SourceState::Current(ids) => ids,
+            SourceState::Stale | SourceState::Unavailable => {
+                let label = if matches!(state, SourceState::Stale) {
+                    Key::SummarySourceStale
+                } else {
+                    Key::SummarySourceUnavailable
+                };
+                return group.child(text_line(
+                    SharedString::from(format!("{key}-status")),
+                    Role::Label,
+                    i18n::t(label, cx),
+                ));
+            }
+        };
+        let open = self.overview.open_sources.contains(&key);
+        let label = i18n::plural(i18n::PluralKey::SummarySourceCheck, ids.len() as u64, cx);
+        let toggle = key.clone();
+        group = group.child(kit::focus_target(
+            kit::disclosure(
+                SharedString::from(key.clone()),
+                label.clone(),
+                open,
+                cx,
+                move |view, _, cx| {
+                    if !view.overview.open_sources.remove(&toggle) {
+                        view.overview.open_sources.insert(toggle.clone());
+                    }
+                    cx.notify();
+                },
+            )
+            .small()
+            .accessibility_label(format!("{label} · {item}")),
+        ));
+        if !open {
+            return group;
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            let segment = &data.meeting.segments[data.segment_indices[&id]];
+            let track = passages::track(&data.meeting, &segment.track, cx);
+            let shown = data.meeting.clone();
+            let link = button(
+                SharedString::from(format!("{key}-link-{i}")),
+                format_clock(segment.start),
+                true,
+                cx,
+                move |view, window, cx| {
+                    // A reload can reuse a segment ID for different words.
+                    if !view
+                        .data
+                        .as_ref()
+                        .is_some_and(|d| std::sync::Arc::ptr_eq(&d.meeting, &shown))
+                    {
+                        return;
+                    }
+                    if !view.translation.language().is_empty() {
+                        view.select_translation("", window, cx);
+                        if !view.translation.language().is_empty() {
+                            return;
+                        }
+                    }
+                    view.set_tab(MeetingTab::Transcript, cx);
+                    view.reveal_transcript_segment(id, true, window, cx);
+                },
+            )
+            .link()
+            .small()
+            .map(tabular)
+            .accessibility_label(i18n::fmt(
+                Key::SummarySourceOpen,
+                &[
+                    ("time", &spoken_position_in(i18n::locale(cx), segment.start)),
+                    ("track", track),
+                ],
+                cx,
+            ));
+            group = group
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(kit::SPACE_1)
+                        .child(kit::focus_target(link))
+                        .child(
+                            text_line(
+                                SharedString::from(format!("{key}-track-{i}")),
+                                Role::Label,
+                                track.to_owned(),
+                            )
+                            .min_w_0(),
+                        ),
+                )
+                .child(
+                    text_line(
+                        SharedString::from(format!("{key}-text-{i}")),
+                        Role::Label,
+                        segment.text.clone(),
+                    )
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_color(cx.theme().foreground),
+                );
+        }
+        group
     }
 
     fn action_sort(&self, column: SortColumn, stacked: bool, cx: &Context<Self>) -> Button {
@@ -380,7 +572,7 @@ impl MeetingView {
                                         .flex_none()
                                         .child(kit::focus_target(self.action_checkbox(row, cx))),
                                 )
-                                .child(self.action_text(ix, row, cx).flex_1())
+                                .child(self.action_text(data, ix, row, cx).flex_1())
                                 .child(
                                     div()
                                         .flex_none()
@@ -499,7 +691,7 @@ impl MeetingView {
                     )
                     .child(
                         TableCell::new().flex_1().min_w(rems(12.)).px_1().child(
-                            self.action_text(ix, row, cx)
+                            self.action_text(data, ix, row, cx)
                                 .id(("action-context", ix))
                                 .opens_context_menu(
                                     Self::action_menu_name(row, cx),
@@ -988,7 +1180,13 @@ impl MeetingView {
             }))
     }
 
-    fn action_text(&self, ix: usize, row: &ActionRow, cx: &Context<Self>) -> Div {
+    fn action_text(
+        &self,
+        data: &MeetingData,
+        ix: usize,
+        row: &ActionRow,
+        cx: &Context<Self>,
+    ) -> Div {
         let spoken = if row.stale {
             i18n::fmt(Key::MeetingActionStaleNamed, &[("text", &row.action)], cx)
         } else if row.dropped {
@@ -1027,6 +1225,19 @@ impl MeetingView {
                     cx,
                 ))
             })
+            .when_some(
+                data.summary_sources.actions.get(&row.id),
+                |el, (state, edited)| {
+                    el.child(self.summary_source(
+                        data,
+                        format!("action-source-{}", row.id),
+                        &row.action,
+                        state,
+                        *edited,
+                        cx,
+                    ))
+                },
+            )
             .when(
                 self.overview
                     .action_editor
@@ -1463,6 +1674,7 @@ mod tests {
             )
         );
         assert_eq!(tree.all("summary-stale").len(), 1);
+        assert_eq!(tree.all("summary-no-sources").len(), 1);
         assert!(tree.find("summary-stale") < tree.find("summary-h-0-0"));
         assert!(tree.find("summary-h-0-0") < tree.find("enrichment-credit"));
         assert!(tree.find("enrichment-credit") < tree.find("summary-ai-note"));
@@ -2185,6 +2397,91 @@ mod tests {
             visual.simulate_keystrokes("escape");
             draw(&mut visual);
         }
+    }
+
+    #[gpui::test]
+    fn summary_sources_follow_the_item_and_jump_to_the_exact_original(cx: &mut TestAppContext) {
+        let (handle, _, lib, fixture, _dir) = super::super::tests::open_edited(cx, |meeting, _| {
+            let mut summary = result();
+            summary.stale = false;
+            // Two people speak at the same time. Only one made the correction.
+            meeting.segments[1].start = 15.;
+            meeting.segments[1].end = 18.;
+            meeting.segments[1].text = "No, Monday.".into();
+            summary.revision = broscribe_core::index::meeting_window_revision(meeting);
+            let cited = ops::segment_fingerprint(&meeting.segments[1]);
+            summary.sources.decisions.insert(
+                "d1".into(),
+                vec![
+                    ops::segment_fingerprint(&meeting.segments[0]),
+                    cited.clone(),
+                ],
+            );
+            summary.actions[1].due_user_set = true;
+            summary.sources.actions.insert("a2".into(), vec![cited]);
+            meeting.enrichment = Some(summary);
+        });
+        cx.simulate_window_resize(handle.into(), gpui::size(px(2100.), px(1650.)));
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.set_transcript_speaker("S3", window, cx);
+                view.select_translation("fr", window, cx);
+                view.set_tab(MeetingTab::Overview, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        click(&mut visual, "decision-source-0", Role::Button);
+        let tree = visual.update(draw_and_read);
+        assert_eq!(tree.read(tree.find("decision-source-0-text-0")).1, "line 1");
+        assert_eq!(
+            tree.read(tree.find("decision-source-0-text-1")).1,
+            "No, Monday."
+        );
+        assert_eq!(tree.read(tree.find("decision-source-0-track-1")).1, "Audio");
+        assert_eq!(
+            tree.read(tree.find("decision-source-1-status")).1,
+            "No source cited"
+        );
+        click(&mut visual, "sort-action-owner", Role::Button);
+        click(&mut visual, "action-source-a2", Role::Button);
+        let tree = visual.update(draw_and_read);
+        assert_eq!(tree.read(tree.find("action-text-0")).1, "Book the room");
+        assert_eq!(
+            tree.read(tree.find("action-source-a2-edited")).1,
+            "Includes your edits"
+        );
+        assert_eq!(
+            tree.read(tree.find("action-source-a2-text-0")).1,
+            "No, Monday."
+        );
+        click(&mut visual, "action-source-a2-link-0", Role::Link);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                assert_eq!(view.tab(), MeetingTab::Transcript);
+                assert!(view.translation.language().is_empty());
+                let line = view.focused_transcript_row(window).unwrap();
+                assert_eq!(view.data.as_ref().unwrap().lines[line].segment_ids, [2]);
+                assert!(!view.playback.playing);
+                view.set_tab(MeetingTab::Overview, cx);
+            })
+            .unwrap();
+        lib.write(|tx| {
+            let mut m = tx.library().load_meeting(&fixture.meeting)?;
+            m.segments[1].text = "No, Tuesday.".into();
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+        handle
+            .update(&mut visual, |view, window, cx| view.reload(window, cx))
+            .unwrap();
+        visual.run_until_parked();
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("decision-source-0-status")).1,
+            "Source out of date"
+        );
+        assert!(tree.all("action-source-a2-link-0").is_empty());
     }
 
     #[gpui::test]

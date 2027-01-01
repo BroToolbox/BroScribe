@@ -1472,6 +1472,7 @@ mod tests {
         let mut m = sample_meeting();
         let s = |n| Some(SpeakerId::new(n).unwrap());
         m.enrichment = Some(Enrichment {
+            sources: Default::default(),
             provider: "claude-cli".into(),
             model: None,
             requested_model: None,
@@ -1712,6 +1713,7 @@ mod name_safety_tests {
         use crate::schema::{Action, Decision, Enrichment, StatusSource};
         let mut m = sample_meeting();
         m.enrichment = Some(Enrichment {
+            sources: Default::default(),
             provider: "claude-cli".into(),
             model: None,
             requested_model: None,

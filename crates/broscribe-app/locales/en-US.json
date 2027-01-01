@@ -176,6 +176,14 @@
   "meeting.overview.no_summary": "The provider returned no summary text for this meeting.",
   "meeting.overview.open_topic": "Show meetings with topics containing {topic}",
   "meeting.overview.topics": "Topics list",
+  "summary_source.check": {
+    "one": "Check source",
+    "other": "Check {n} sources"
+  },
+  "summary_source.edited": "Includes your edits",
+  "summary_source.open": "Show the original transcript at {time} · {track}",
+  "summary_source.stale": "Source out of date",
+  "summary_source.unavailable": "No source cited",
   "meeting.ai_stale": "AI results are out of date.",
   "meeting.edit.title_recording": "Title saved. Your title is kept over calendar and window titles. The recording shows it too.",
   "meeting.edit.title_saved": "Title saved. Your title is kept over calendar and window titles.",
