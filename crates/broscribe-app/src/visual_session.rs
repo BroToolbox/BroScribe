@@ -228,6 +228,7 @@ fn purpose_label(purpose: Purpose, cx: &App) -> &'static str {
 #[derive(Default)]
 struct PanelFrame {
     single_button: bool,
+    keyboard_option: bool,
     proposal: bool,
     controls: RefCell<Vec<gpui::Hitbox>>,
     clipped: Cell<bool>,
@@ -265,7 +266,7 @@ impl PanelFrame {
         self.painted.get()
             && !self.clipped.get()
             // Status, purpose, source, method, buttons and any proposed edit.
-            && controls.len() == 4 + actions + usize::from(self.proposal)
+            && controls.len() == 4 + actions + usize::from(self.proposal) + usize::from(self.keyboard_option)
             && controls.iter().all(|hit| hit.is_hovered_at(hit.bounds.center(), window))
     }
 }
@@ -275,6 +276,9 @@ struct Panel {
     requests: Arc<VisualContextRequests>,
     probe: Arc<DocumentProbe>,
     phase: Phase,
+    // An opt-in during consent, effective only after the native handoff.
+    slide_keyboard: bool,
+    handoff: Option<gpui::Task<()>>,
     // Each presentation gets its own focus handle and element namespace.
     // Replacing a request with an identical one invalidates old button events.
     safe: FocusHandle,
@@ -292,9 +296,20 @@ impl Panel {
         self.phase == Phase::Allowed && self.scope.purpose == Purpose::Dictation
     }
 
+    fn returned_keyboard(&self) -> bool {
+        self.slide_keyboard && self.phase != Phase::Asking
+    }
+
+    fn awaiting_handoff(&self) -> bool {
+        self.handoff.is_some()
+    }
+
+    fn visible(&self, window: &Window) -> bool {
+        (window.is_window_active() || self.returned_keyboard()) && window.is_visible()
+    }
+
     fn shown(&self, window: &Window) -> bool {
-        window.is_window_active()
-            && window.is_visible()
+        self.visible(window)
             && self.frame.as_ref().is_some_and(|frame| {
                 frame.shown(window, if frame.single_button { 1 } else { 2 })
                     && (frame.single_button || self.action.is_rendered(window))
@@ -329,6 +344,7 @@ pub use PreviewHost as DictationHost;
 /// the host cancels it, including when a reader reports an inactive preview.
 struct MonitoredPreview {
     host: Rc<dyn PreviewHost>,
+    slides: Option<Rc<dyn broscribe_platform::DocumentPanelProbe>>,
     _visibility: gpui::Task<()>,
 }
 
@@ -371,13 +387,34 @@ impl VisualSession {
             spelling: None,
             redraw: None,
             _activation: cx.observe_window_activation(window, |this, window, cx| {
+                if this.panel.as_ref().is_some_and(Panel::awaiting_handoff) {
+                    return;
+                }
                 if !window.is_window_active() {
-                    this.revoke(window, cx);
+                    // A slide viewer may own the keyboard only after a
+                    // deliberate handoff. Keep checking both windows.
+                    if !this.panel.as_ref().is_some_and(Panel::returned_keyboard)
+                        || this
+                            .preview
+                            .as_ref()
+                            .and_then(|p| p.host.live(window, cx))
+                            .is_none()
+                    {
+                        this.revoke(window, cx);
+                    }
                 } else {
+                    if let Some(panel) = &mut this.panel
+                        && panel.returned_keyboard()
+                    {
+                        panel.slide_keyboard = false;
+                    }
                     this.present_when_ready(window, cx);
                 }
             }),
             _visibility: cx.observe_window_visibility(window, |this, visibility, window, cx| {
+                if this.panel.as_ref().is_some_and(Panel::awaiting_handoff) {
+                    return;
+                }
                 if !visibility.is_visible() {
                     this.revoke(window, cx);
                 } else {
@@ -452,6 +489,7 @@ impl VisualSession {
         }
         self.preview = Some(MonitoredPreview {
             host,
+            slides: None,
             _visibility: Self::watch_visibility(selection, window, cx),
         });
         true
@@ -530,6 +568,8 @@ impl VisualSession {
             requests,
             probe,
             phase,
+            slide_keyboard: false,
+            handoff: None,
             safe,
             action: cx.focus_handle().tab_stop(true),
             opener,
@@ -618,6 +658,18 @@ impl VisualSession {
         }
         self.started = false;
         self.redraw = None;
+        let slide_keyboard = panel.slide_keyboard && next != Phase::Asking;
+        let move_keyboard = panel.slide_keyboard && next != Phase::Paused;
+        if move_keyboard
+            && !self
+                .preview
+                .as_ref()
+                .and_then(|preview| preview.slides.as_ref())
+                .is_some_and(|slides| slides.set_slide_keyboard(slide_keyboard))
+        {
+            self.revoke(window, cx);
+            return;
+        }
         self.show(
             panel.scope.clone(),
             panel.requests.clone(),
@@ -626,6 +678,12 @@ impl VisualSession {
             window,
             cx,
         );
+        if let Some(panel) = &mut self.panel {
+            panel.slide_keyboard = slide_keyboard;
+            if move_keyboard {
+                panel.wait_for_keyboard(window, cx);
+            }
+        }
     }
 
     /// Call on the owner loop with newly sampled evidence. Before first paint
@@ -643,8 +701,7 @@ impl VisualSession {
             return Preview::Inactive;
         };
         if window.window_handle().window_id() != self.owner
-            || !window.is_window_active()
-            || !window.is_visible()
+            || !panel.visible(window)
             || !panel.may_offer(live)
             || (panel.frame.is_some() && !panel.shown(window))
         {
@@ -745,6 +802,9 @@ impl Render for VisualSession {
         if let Some((chooser, _)) = &self.chooser {
             return chooser.clone().into_any_element();
         }
+        if self.panel.as_ref().is_some_and(Panel::awaiting_handoff) {
+            return div().into_any_element();
+        }
         let terms = self.dictation_line(window, cx);
         let slide = self.presentation(window, cx);
         let Some(panel) = &mut self.panel else {
@@ -819,9 +879,11 @@ impl Render for VisualSession {
             }),
         );
         let single_button = panel.one_shot() && spelling.is_none();
+        let keyboard_option = asking && self.preview.as_ref().is_some_and(|p| p.slides.is_some());
         let proposal = spelling == Some(Key::VisualCopySpelling) && terms.is_some();
         let frame = Rc::new(PanelFrame {
             single_button,
+            keyboard_option,
             proposal,
             ..Default::default()
         });
@@ -851,6 +913,20 @@ impl Render for VisualSession {
             kit::confirm_actions(cancel, change, cx)
         };
         let lines = frame.clone();
+        let keyboard = keyboard_option.then(|| {
+            let id = panel.safe.clone();
+            kit::Checkbox::new("visual-slide-keyboard")
+                .label(i18n::t(Key::VisualSlideKeyboard, cx))
+                .checked(panel.slide_keyboard)
+                .on_change(cx.listener(move |this, checked, _, cx| {
+                    if let Some(panel) = &mut this.panel
+                        && panel.safe == id
+                    {
+                        panel.slide_keyboard = *checked;
+                        cx.notify();
+                    }
+                }))
+        });
         let purpose = if self
             .spelling
             .as_ref()
@@ -886,6 +962,7 @@ impl Render for VisualSession {
                     .min_w_0()
                     .text_role(TextRole::Body),
             )
+            .children(keyboard)
             .on_children_prepainted(move |bounds, window, _| lines.observe(bounds, window));
         let escape_id = panel.safe.clone();
         let cancel_id = panel.safe.clone();

@@ -5182,6 +5182,7 @@
   "visual.accessibility": "Accessibility only. No images.",
   "visual.ocr": "Accessibility first. If it returns no text, BroScribe can read an image of this selection locally and discard it.",
   "visual.allow": "Allow access",
+  "visual.slide_keyboard": "Return keyboard control to the slides after you allow access",
   "visual.revoke": "Revoke access",
   "visual.pause": "Pause access",
   "visual.choose_window": "Choose a window",
