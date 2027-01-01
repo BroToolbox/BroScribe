@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+mod slide;
 mod spelling;
 mod terms;
+pub use slide::{Slide, SlideCues};
 pub use spelling::{DictationSample, SpellingChange, SpellingPreview};
 
 const MAX_AGE: Duration = Duration::from_secs(3);
@@ -285,6 +287,7 @@ impl DictationRead {
 pub struct SessionId {
     capture: Weak<()>,
     dictation_read: DictationRead,
+    recording: Option<(Instant, Duration)>,
     policy: Weak<()>,
     settings: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -292,15 +295,19 @@ pub struct SessionId {
 impl SessionId {
     /// The host check must expire this policy on a mismatch. It must not
     /// own either lifetime or depend on the UI processing a notification.
+    /// Meetings supply a monotonic anchor and the recording position
+    /// (pauses excluded) for this uninterrupted capture interval.
     pub fn new(
         capture: Weak<()>,
         dictation_read: DictationRead,
+        recording: Option<(Instant, Duration)>,
         policy: Weak<()>,
         settings: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
         Self {
             capture,
             dictation_read,
+            recording,
             policy,
             settings: Arc::new(settings),
         }
@@ -349,6 +356,7 @@ impl Scope {
         self.session.active()
             && !self.profile.trim().is_empty()
             && (self.purpose == Purpose::Dictation) == t.editor.is_some()
+            && (self.purpose != Purpose::Meeting || self.session.recording.is_some())
             && t.pid != 0
             && t.window_id != 0
             && t.incarnation != 0
@@ -474,16 +482,14 @@ struct Text {
 }
 
 enum Content {
-    Meeting(String),
+    Meeting(Option<Box<Slide>>),
     Dictation(Vec<String>),
 }
 
 impl Text {
     fn preview(&self) -> Preview<'_> {
         match &self.content {
-            Content::Meeting(value) if !value.trim().is_empty() => {
-                Preview::Ready(self.method, value)
-            }
+            Content::Meeting(Some(slide)) => Preview::Slide(self.method, slide),
             Content::Dictation(terms) if !terms.is_empty() => Preview::Terms(self.method, terms),
             _ => Preview::Empty,
         }
@@ -529,6 +535,9 @@ impl Request {
             // Bracket each attempt independently. Keep the method-specific
             // checks adjacent to acquisition, even if a window query stalls.
             self.before_use(reader, method)?;
+            // Date the actual read, including a separate OCR attempt. A
+            // worker queue or a slow check before display must not move it.
+            let acquired = Instant::now();
             let value = reader.read(self, method)?;
             if value.len() > MAX_TEXT_BYTES {
                 return None;
@@ -541,7 +550,11 @@ impl Request {
                 // Decide on OCR from the original response. Filtering a
                 // nonempty selection must never authorize a pixel read.
                 let content = match self.scope.purpose {
-                    Purpose::Meeting => Content::Meeting(value),
+                    Purpose::Meeting => {
+                        let (anchor, elapsed) = self.scope.session.recording?;
+                        let at = elapsed.checked_add(acquired.checked_duration_since(anchor)?)?;
+                        Content::Meeting(Slide::extract(&value, at))
+                    }
                     Purpose::Dictation => Content::Dictation(terms::extract(&value)),
                 };
                 return Some(Text { method, content });
@@ -582,6 +595,8 @@ struct Grant {
     probe: Arc<DocumentProbe>,
     generation: Arc<()>,
     read: Read,
+    // Only during refresh. Never present the previous sample while pending.
+    previous: Option<Box<Slide>>,
 }
 
 /// Borrowed only for the current host update. No Debug, serialization,
@@ -590,8 +605,9 @@ pub enum Preview<'a> {
     Inactive,
     Pending,
     Empty,
-    /// Only meeting selections can return the original text.
-    Ready(Method, &'a str),
+    /// Likely visual cues only. Display with the selection, method and
+    /// uncertainty. Never treat this as speech or as speaker evidence.
+    Slide(Method, &'a Slide),
     /// Dictation returns at most eight distinct spelling candidates.
     Terms(Method, &'a [String]),
 }
@@ -676,6 +692,7 @@ impl ContextReader {
             probe,
             generation,
             read,
+            previous: None,
         });
         true
     }
@@ -771,13 +788,23 @@ impl ContextReader {
             self.revoke();
             return false;
         };
+        if let Read::Complete(
+            Text {
+                content: Content::Meeting(previous),
+                ..
+            },
+            _,
+        ) = grant.read
+        {
+            grant.previous = previous;
+        }
         grant.read = read;
         self.active = Some(grant);
         true
     }
 
     fn advance(&mut self, mut grant: Grant) -> Option<Grant> {
-        let (text, first_shown, deadline) = match grant.read {
+        let (mut text, first_shown, deadline) = match grant.read {
             Read::Pending(ref result, deadline) => match result.try_recv() {
                 Ok(Some(text)) if Instant::now() < deadline => (text, None, deadline),
                 Err(mpsc::TryRecvError::Empty) if Instant::now() < deadline => return Some(grant),
@@ -803,6 +830,17 @@ impl ContextReader {
                 return Some(grant);
             }
         };
+        let previous = grant.previous.take();
+        if let Content::Meeting(Some(slide)) = &mut text.content {
+            if first_shown.is_some() {
+                slide.changed = false;
+            } else if let Some(prior) = previous
+                && prior.cues == slide.cues
+            {
+                slide.first_seen = prior.first_seen;
+                slide.changed = false;
+            }
+        }
         let (reply, checked) = mpsc::sync_channel(1);
         self.enqueue(
             &grant.scope,

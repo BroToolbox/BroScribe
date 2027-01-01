@@ -26,7 +26,7 @@ pub(super) fn extract(text: &str) -> Vec<String> {
     terms
 }
 
-fn sensitive(text: &str) -> bool {
+pub(super) fn sensitive(text: &str) -> bool {
     if text.contains('=') || text.chars().any(|c| c.is_control() && !c.is_whitespace()) {
         return true;
     }

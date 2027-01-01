@@ -17,7 +17,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     sync::{Arc, OnceLock, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use broscribe_core::config::VisualContextRequests;
@@ -40,6 +40,7 @@ use crate::ui::{kit, text_line};
 /// invalidates worker requests immediately, even before GPUI delivers the
 /// release callback that clears the panel and returns keyboard focus.
 pub(crate) struct CaptureOwner {
+    recording: Option<(Instant, Duration)>,
     lifetime: Arc<()>,
     dictation_read: DictationRead,
     review_until: Arc<OnceLock<Instant>>,
@@ -65,8 +66,13 @@ impl CaptureOwner {
             .is_some_and(|end| Instant::now() < *end)
     }
 
-    pub(crate) fn new<T: 'static>(interval: CaptureInterval, cx: &mut Context<T>) -> Self {
+    pub(crate) fn new<T: 'static>(
+        interval: CaptureInterval,
+        elapsed: Option<Duration>,
+        cx: &mut Context<T>,
+    ) -> Self {
         Self {
+            recording: elapsed.map(|at| (Instant::now(), at)),
             lifetime: Arc::new(()),
             dictation_read: DictationRead::default(),
             review_until: Default::default(),
@@ -80,6 +86,7 @@ impl CaptureOwner {
 
     pub(crate) fn handle(&self) -> VisualCapture {
         VisualCapture {
+            recording: self.recording,
             lifetime: Arc::downgrade(&self.lifetime),
             dictation_read: self.dictation_read.clone(),
             review_until: self.review_until.clone(),
@@ -93,6 +100,7 @@ impl CaptureOwner {
 
 /// Only AppState can bind the controller to checked preferences.
 pub(crate) struct VisualCapture {
+    pub(crate) recording: Option<(Instant, Duration)>,
     lifetime: Weak<()>,
     dictation_read: DictationRead,
     review_until: Arc<OnceLock<Instant>>,
@@ -141,6 +149,7 @@ impl VisualPicker {
         let session = SessionId::new(
             capture.lifetime,
             capture.dictation_read,
+            capture.recording,
             binding.token,
             move || {
                 if current() {
@@ -616,7 +625,7 @@ impl VisualSession {
                 self.wake_on_check(cx);
                 return None;
             }
-            Preview::Inactive | Preview::Ready(..) => return None,
+            Preview::Inactive | Preview::Slide(..) => return None,
         };
         if let Some(controls) = &mut self.spelling {
             controls.offer();

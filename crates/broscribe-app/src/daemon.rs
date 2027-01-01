@@ -1009,10 +1009,14 @@ impl DaemonClient {
         {
             return;
         }
-        *current = Some((
-            state.pid,
-            CaptureOwner::new(CaptureInterval::Meeting(interval), cx),
-        ));
+        // The agent's recording clock excludes pauses. Anchor only this
+        // uninterrupted interval, never project through a pause or restart.
+        *current = Duration::try_from_secs_f64(next.elapsed_s).ok().map(|at| {
+            (
+                state.pid,
+                CaptureOwner::new(CaptureInterval::Meeting(interval), Some(at), cx),
+            )
+        });
     }
 
     /// Compares here, when a state arrives or the stream ends, so whoever
@@ -2549,6 +2553,7 @@ mod tests {
                 d.visual_capture().unwrap()
             };
             let first = sync(d, cx);
+            assert_eq!(first.recording.unwrap().1, Duration::from_secs(5));
             d.received(
                 Event::StopReader {
                     session_id: "a".into(),
@@ -2600,7 +2605,15 @@ mod tests {
             backwards.recording.as_mut().unwrap().elapsed_s -= 1.0;
             let mut resumed = state.clone();
             resumed.recording.as_mut().unwrap().capture_interval = std::num::NonZeroU64::new(2);
-            for next in [restarted, later, replacement, backwards, resumed] {
+            resumed.recording.as_mut().unwrap().elapsed_s = 8.25;
+            let before_resume = sync(d, cx);
+            d.received(Event::State(resumed), cx);
+            assert_eq!(
+                d.visual_capture().unwrap().recording.unwrap().1,
+                Duration::from_millis(8250)
+            );
+            assert!(!before_resume.active());
+            for next in [restarted, later, replacement, backwards] {
                 let prior = sync(d, cx);
                 d.received(Event::State(next), cx);
                 assert!(!prior.active() && d.visual_capture().is_some());
