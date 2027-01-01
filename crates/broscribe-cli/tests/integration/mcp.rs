@@ -105,6 +105,7 @@ fn seed(lib_dir: &Path) -> MeetingId {
         });
     }
     m.enrichment = Some(Enrichment {
+        sources: Default::default(),
         provider: "fake".into(),
         model: None,
         requested_model: None,

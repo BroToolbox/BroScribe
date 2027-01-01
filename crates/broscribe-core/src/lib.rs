@@ -43,6 +43,7 @@ pub mod render;
 pub mod retention;
 pub mod schema;
 pub mod secret;
+pub mod summary_sources;
 pub mod templates;
 #[cfg(feature = "test-support")]
 pub mod test_support;

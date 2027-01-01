@@ -1910,6 +1910,13 @@ pub(crate) enum SettingsCmd {
     /// An AI provider turned on with terms that name the word list also
     /// receives them with each summary and template.
     WordList,
+    /// Preview local speech hints, permitted summary vocabulary and exact
+    /// local spellings. May load the active model. Sends no requests.
+    WordUsage {
+        /// Check the dictation recognizer instead of the meeting model.
+        #[arg(long)]
+        dictation: bool,
+    },
     /// Replace the saved recognition word list in one edit.
     ReplaceWords {
         /// Read JSON with "baseline" (the words returned by word-list) and
@@ -2488,6 +2495,9 @@ pub(crate) struct RereadArgs {
     /// Use a supported language hint or auto instead of the saved language spans.
     #[arg(long)]
     pub lang: Option<String>,
+    /// Include model load and recognition time, excluding audio verification and decoding.
+    #[arg(long)]
+    pub timing: bool,
 }
 
 #[derive(Debug, Subcommand)]

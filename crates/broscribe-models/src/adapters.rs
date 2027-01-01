@@ -149,6 +149,12 @@ pub trait Asr {
         None
     }
 
+    /// Ordered indices into the last list supplied to `set_hotwords` that
+    /// made the initial prompt. This does not imply audio was decoded.
+    fn hotword_indices(&self) -> Option<&[usize]> {
+        None
+    }
+
     /// Biases recognition towards `terms` (attendee names, known people,
     /// configured terms; earlier terms take priority when the runtime's prompt
     /// limit is reached). Ignored unless `accepts_hotwords()`; replaces any

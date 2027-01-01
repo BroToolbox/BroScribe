@@ -1942,6 +1942,7 @@ mod tests {
             first.rejected_person_ids = vec![bea.clone()];
             add_unmatched_speaker(&mut m, &bea);
             m.enrichment = Some(Enrichment {
+                sources: Default::default(),
                 provider: "fake".into(),
                 model: None,
                 requested_model: None,
@@ -2342,6 +2343,7 @@ mod tests {
                 let mut m = tx.library().load_meeting(&id)?;
                 m.segments[0].text = "old synthetic transcription".into();
                 m.enrichment = Some(Enrichment {
+                    sources: Default::default(),
                     provider: "fake".into(),
                     model: None,
                     requested_model: None,

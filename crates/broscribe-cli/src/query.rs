@@ -231,7 +231,8 @@ pub(crate) fn people_rows(
 /// enrichment.
 pub(crate) fn enrichment_view(m: &Meeting, people: &render::PeopleLookup) -> Value {
     m.enrichment.as_ref().map_or(Value::Null, |e| {
-        json!({
+        let sources = broscribe_core::summary_sources::SummarySources::resolve(m);
+        let mut view = json!({
             "summary": export::summary_text(m, people, render::NameStyle::Json),
             "provider": e.provider,
             "instructions": e.instructions,
@@ -244,8 +245,22 @@ pub(crate) fn enrichment_view(m: &Meeting, people: &render::PeopleLookup) -> Val
             "model_reported": e.model_reported,
             "created_at": e.created_at,
             "can_restore": m.previous_enrichment.is_some(),
-            "stale": broscribe_core::ops::enrichment_is_stale(m),
-        })
+            "stale": sources.is_stale(),
+        });
+        // Meeting metadata must not grant access to the transcript, or to
+        // text fingerprints. Resolve the IDs through the separate read tools.
+        if !e.sources.is_empty() {
+            view["sources"] = json!({
+                "decisions": e.decisions.iter().map(|d| (&d.id, sources.decision(d)))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+                "actions": e.actions.iter().map(|a| {
+                    let mut row = json!(sources.action(a));
+                    row["user_edited"] = json!(a.is_user_edited());
+                    (&a.id, row)
+                }).collect::<std::collections::BTreeMap<_, _>>()
+            });
+        }
+        view
     })
 }
 

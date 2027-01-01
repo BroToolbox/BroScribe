@@ -147,6 +147,20 @@ fn llm_destinations<'a>(
     Ok(destinations)
 }
 
+fn destination_label(
+    config: &Config,
+    registry: &ProviderRegistry,
+    (entry, grant, _): &LlmDestination<'_>,
+) -> String {
+    // Include the consented origin and a short ID for colliding custom
+    // servers, without exposing URL paths.
+    let name = registry.display_name(config, &entry.id);
+    match grant.origin() {
+        Some(origin) => format!("{name} ({origin})"),
+        None => name,
+    }
+}
+
 pub fn llm_preview(
     config: &Config,
     registry: &ProviderRegistry,
@@ -157,15 +171,7 @@ pub fn llm_preview(
         |destinations| {
             destinations
                 .iter()
-                .map(|(entry, grant, _)| {
-                    // Nobody receives anything unnamed; colliding custom servers
-                    // include a short ID suffix without exposing URL paths.
-                    let name = registry.display_name(config, &entry.id);
-                    match grant.origin() {
-                        Some(origin) => format!("{name} ({origin})"),
-                        None => name,
-                    }
-                })
+                .map(|dest| destination_label(config, registry, dest))
                 .collect()
         },
         ProviderConsent::fingerprint,
@@ -320,32 +326,58 @@ fn accepts_word_list(config: &Config, provider: &str) -> bool {
     (config.provider(provider)).is_some_and(|p| p.is_consented() && p.word_list)
 }
 
-/// What a summary or template request ends with: the Word list, newest
-/// entries first, without any that holds a forgotten name. Empty when nobody
-/// can tell which names were forgotten.
-fn word_list(lib: &Library, config: &Config) -> String {
-    let Ok(forgotten) = ForgottenNames::read(lib) else {
-        return String::new();
-    };
-    let (mut words, mut room) = (String::new(), WORD_LIST_CHARS);
-    for word in config.hotwords.iter().rev() {
+/// Configured summary destinations whose current consent includes the list.
+/// A local preview never probes availability or authorizes a request.
+pub fn word_list_providers(config: &Config, registry: &ProviderRegistry) -> Vec<String> {
+    llm_destinations(config, registry, None)
+        .unwrap_or_default()
+        .iter()
+        .filter(|(entry, _, _)| accepts_word_list(config, &entry.id))
+        .map(|dest| destination_label(config, registry, dest))
+        .collect()
+}
+
+/// Visit the actual sanitized lines and their original indices. The settings
+/// preview and the send gate must agree even if two lines look alike.
+pub fn visit_word_list(
+    lib: &Library,
+    config: &Config,
+    mut include: impl FnMut(usize, &str),
+) -> Result<()> {
+    let forgotten = ForgottenNames::read(lib)?;
+    let mut room = WORD_LIST_CHARS;
+    for (index, word) in config.hotwords.iter().enumerate().rev() {
         let Ok(Some(word)) = Config::hotword_text(word) else {
             continue;
         };
         // No entry can close the block.
         let line = word.replace(['<', '>'], " ");
         let line = line.trim();
-        let size = line.chars().count() + usize::from(!words.is_empty());
+        let size = line.chars().count() + usize::from(room < WORD_LIST_CHARS);
         // Without the brackets it can read as a name that it was not before.
         let forgotten = |text: &str| forgotten.held_in(text);
         if line.is_empty() || size > room || forgotten(word) || line != word && forgotten(line) {
             continue;
         }
         room -= size;
+        include(index, line);
+    }
+    Ok(())
+}
+
+/// What a summary or template request ends with: the Word list, newest
+/// entries first, without any that holds a forgotten name. Empty when nobody
+/// can tell which names were forgotten.
+fn word_list(lib: &Library, config: &Config) -> String {
+    let mut words = String::new();
+    let read = visit_word_list(lib, config, |_, line| {
         if !words.is_empty() {
             words.push('\n');
         }
         words.push_str(line);
+    });
+    if read.is_err() {
+        return String::new();
     }
     if words.is_empty() {
         return words;
@@ -1450,6 +1482,7 @@ pub(crate) mod tests {
         config.profile.llm = vec![gw_a.into(), gw_b.into()];
         let reg_gw = ProviderRegistry::load_with_config(data, &config).unwrap();
         let preview = llm_preview(&config, &reg_gw, None).unwrap();
+        assert_eq!(word_list_providers(&config, &reg_gw), preview.label);
         assert_eq!(preview.label.len(), 2);
         assert_ne!(preview.label[0], preview.label[1]);
         assert!(

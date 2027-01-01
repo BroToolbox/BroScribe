@@ -50,6 +50,34 @@ pub const MAX_PREFERRED_LANGUAGES: usize = 32;
 /// Default minimum talk time for unnamed voices in the main Review queue.
 pub const REVIEW_MIN_SPEECH_S: f64 = 3.0;
 
+/// One local snapshot. No capture, transcript text or provider request is needed.
+#[derive(Serialize, Deserialize)]
+pub struct WordUsage {
+    pub revision: u64,
+    pub model: String,
+    pub summary_providers: Vec<String>,
+    pub terms: Vec<TermUsage>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TermUsage {
+    pub word: String,
+    pub recognition: WordHint,
+    /// Actual line eligible for the default summary chain, after filtering.
+    pub summary_word: Option<String>,
+    /// At least one approved, local-only spelling has this exact output.
+    pub local_spelling: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WordHint {
+    Prepared,
+    Skipped,
+    Unsupported,
+    Unavailable,
+}
+
 fn validate_review_min_speech_s(seconds: f64) -> Result<()> {
     if !seconds.is_finite() || seconds < 0.0 {
         return Err(Error::InvalidInput(

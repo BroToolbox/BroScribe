@@ -4823,6 +4823,7 @@ endpoint = "embeddings"
             // A speaker that matches no voice after reanalysis.
             m.speakers.push(Speaker::new(ghost, "t0"));
             m.enrichment = Some(Enrichment {
+                sources: Default::default(),
                 provider: "fake".into(),
                 model: None,
                 requested_model: None,

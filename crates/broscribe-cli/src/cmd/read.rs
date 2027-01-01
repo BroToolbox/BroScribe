@@ -585,11 +585,9 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
                     (Some(model), false) => format!("{model} (requested)"),
                     (None, _) => "provider default model".to_owned(),
                 };
-                let stale = if ops::enrichment_is_stale(&m) {
-                    "  (stale)"
-                } else {
-                    ""
-                };
+                use broscribe_core::summary_sources::{SourceState, SummarySources};
+                let sources = SummarySources::resolve(&m);
+                let stale = if sources.is_stale() { "  (stale)" } else { "" };
                 writeln!(
                     out,
                     "summary:  {} · {model} · {}{stale}",
@@ -598,6 +596,25 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
                 )?;
                 if let Some(instructions) = &e.instructions {
                     writeln!(out, "summary instructions: {instructions}")?;
+                }
+                if !e.sources.is_empty() {
+                    let decisions = e
+                        .decisions
+                        .iter()
+                        .map(|d| ("decision", &d.id, sources.decision(d), false));
+                    let actions = e
+                        .actions
+                        .iter()
+                        .map(|a| ("action", &a.id, sources.action(a), a.is_user_edited()));
+                    for (kind, id, state, edited) in decisions.chain(actions) {
+                        let label = if edited { " (edited)" } else { "" };
+                        let citation = match state {
+                            SourceState::Current(ids) => format!("transcript segments {ids:?}"),
+                            SourceState::Unavailable => "no source cited".to_owned(),
+                            SourceState::Stale => "source out of date".to_owned(),
+                        };
+                        writeln!(out, "  {kind} {id}{label}: {citation}")?;
+                    }
                 }
             }
             if let Some(body) = &m.notes_body {

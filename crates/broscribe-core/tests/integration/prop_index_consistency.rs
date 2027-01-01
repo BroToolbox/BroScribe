@@ -245,6 +245,7 @@ fn build_meeting(
     if with_enrichment {
         let rev = broscribe_core::index::meeting_window_revision(&meeting);
         meeting.enrichment = Some(Enrichment {
+            sources: Default::default(),
             provider: "synthetic-local".into(),
             model: Some("synthetic-v1".into()),
             requested_model: Some("synthetic-v1".into()),

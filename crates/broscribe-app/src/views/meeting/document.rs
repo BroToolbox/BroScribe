@@ -563,7 +563,7 @@ impl MeetingView {
         }
     }
 
-    fn recording(&self, cx: &App) -> bool {
+    pub(super) fn recording(&self, cx: &App) -> bool {
         self.state
             .read(cx)
             .daemon()

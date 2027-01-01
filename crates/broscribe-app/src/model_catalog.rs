@@ -522,24 +522,14 @@ pub(crate) struct HotwordNote {
     pub profiles: Vec<String>,
 }
 
-/// [`HotwordNote`] from `models list`: the model active for `asr` (else
-/// `configured_asr`), only when the list says it takes no hints.
-pub(crate) fn hotword_note(
-    locale: Locale,
-    list: &ModelsList,
-    configured_asr: &str,
-) -> Option<HotwordNote> {
+/// The model for this settings section can differ from the meeting model.
+pub(crate) fn hotword_note(locale: Locale, list: &ModelsList, model: &str) -> Option<HotwordNote> {
     let accepts = |id: &str| {
         list.rows
             .iter()
             .find(|r| r.id == id)
             .and_then(|r| r.accepts_hotwords)
     };
-    let model = list
-        .rows
-        .iter()
-        .find(|r| r.active_for.iter().any(|role| role == ROLE_ASR))
-        .map_or(configured_asr, |r| r.id.as_str());
     if accepts(model) != Some(false) {
         return None;
     }

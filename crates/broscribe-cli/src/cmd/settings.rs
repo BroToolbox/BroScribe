@@ -192,6 +192,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 Ok(())
             })
         }
+        SettingsCmd::WordUsage { dictation } => word_usage(ctx, dictation),
         SettingsCmd::ReplaceWords { .. } => replace_words(ctx),
         SettingsCmd::RemoveWord { word } => {
             let (_, removed) = Config::update(ctx.data_dir(), |config| {
@@ -685,6 +686,101 @@ fn calendar(ctx: &mut Ctx<'_>, action: Option<CalendarSettingsCmd>) -> Result<()
             "Calendar invitees for name suggestions: {}",
             if on { "on" } else { "off" }
         )
+    })
+}
+
+fn word_usage(ctx: &mut Ctx<'_>, dictation: bool) -> Result<()> {
+    use broscribe_core::config::{TermUsage, WordHint, WordUsage};
+    use broscribe_models::{Registry, Role, outbound};
+
+    let config = ctx.config()?;
+    let model = if dictation {
+        config
+            .dictation
+            .asr_model
+            .as_ref()
+            .unwrap_or(&config.profile.asr)
+    } else {
+        &config.profile.asr
+    };
+    let mut hints = vec![WordHint::Unavailable; config.hotwords.len()];
+    if !hints.is_empty()
+        && let Ok(entry) = Registry::load(ctx.data_dir())?.require_as(model, Role::Asr)
+        && super::models::supports_this_platform(entry)
+    {
+        // Avoid loading a large recognizer that cannot take hints. Custom
+        // Whisper entries may omit the registry flag, but use the same adapter.
+        if !entry.accepts_hotwords && entry.runtime != broscribe_models::whisper::RUNTIME {
+            hints.fill(WordHint::Unsupported);
+        } else if super::daemon::optional_call(ctx.data_dir(), broscribe_ipc::Call::RecordStatus)?
+            .is_none_or(|s| s["recording"].is_null())
+            && let Ok(mut asr) = ctx.deps.models.load_asr(model)
+        {
+            if !asr.accepts_hotwords() {
+                hints.fill(WordHint::Unsupported);
+            } else if asr.set_hotwords(&config.hotwords).is_ok()
+                && let Some(indices) = asr.hotword_indices()
+            {
+                hints.fill(WordHint::Skipped);
+                for &index in indices {
+                    hints[index] = WordHint::Prepared;
+                }
+            }
+        }
+    }
+
+    let providers = ProviderRegistry::load_with_config(ctx.data_dir(), &config)?;
+    let summary_providers = outbound::word_list_providers(&config, &providers);
+    let spellings = DictationStore::new(ctx.data_dir()).spellings()?;
+    let mut terms: Vec<_> = config
+        .hotwords
+        .iter()
+        .zip(hints)
+        .map(|(word, recognition)| TermUsage {
+            word: word.clone(),
+            recognition,
+            summary_word: None,
+            local_spelling: spellings.iter().any(|pair| &pair.written == word),
+        })
+        .collect();
+    if !summary_providers.is_empty() && !terms.is_empty() {
+        outbound::visit_word_list(&ctx.library_existing(&config)?, &config, |i, line| {
+            terms[i].summary_word = Some(line.to_owned());
+        })?;
+    }
+    let report = WordUsage {
+        revision: config.revision(),
+        model: model.clone(),
+        summary_providers,
+        terms,
+    };
+    ctx.emit(json!(report), |out| {
+        writeln!(out, "Local preview for {}. Nothing was sent.", report.model)?;
+        if report.summary_providers.is_empty() {
+            writeln!(out, "No default summary provider has word list consent.")?;
+        } else {
+            writeln!(
+                out,
+                "Eligible summary providers: {}",
+                report.summary_providers.join(", ")
+            )?;
+        }
+        for term in &report.terms {
+            let hint = match term.recognition {
+                WordHint::Prepared => "fits the speech prompt",
+                WordHint::Skipped => "skipped (limit or duplicate)",
+                WordHint::Unsupported => "speech hints unsupported",
+                WordHint::Unavailable => "speech hints not checked",
+            };
+            let summary = term.summary_word.as_deref().unwrap_or("excluded");
+            let spelling = if term.local_spelling {
+                " · approved local spelling"
+            } else {
+                ""
+            };
+            writeln!(out, "{} · {hint} · summary: {summary}{spelling}", term.word)?;
+        }
+        Ok(())
     })
 }
 

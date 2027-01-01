@@ -2590,6 +2590,7 @@ fn whitespace_only_summaries_do_not_count_as_summaries() {
     let set_summary = |id: &MeetingId, summary: &str, stale: bool| {
         let mut m = lib.load_meeting(id).unwrap();
         m.enrichment = Some(crate::schema::Enrichment {
+            sources: Default::default(),
             provider: "ollama".into(),
             model: Some("test-model".into()),
             requested_model: None,
@@ -3131,6 +3132,7 @@ fn upsert_people_skips_fts_on_metadata_edit_and_refreshes_name_and_self_changes(
     // text ("Me" vs "Voice 1"), so `upsert_person` must refresh `enrichment_fts`.
     let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
     m1.enrichment = Some(crate::schema::Enrichment {
+        sources: Default::default(),
         provider: "fake".into(),
         model: Some("fake".into()),
         requested_model: None,
@@ -3210,6 +3212,7 @@ fn numbered_mic_labels_find_their_voice_and_no_other() {
     s1.person_id = None;
     s1.assignment = Assignment::None;
     m_unnamed.enrichment = Some(crate::schema::Enrichment {
+        sources: Default::default(),
         provider: "fake".into(),
         model: Some("fake".into()),
         requested_model: None,
@@ -3308,6 +3311,7 @@ fn v18_to_v19_migration_backfills_fts_rowids_and_due_indexes() {
     let (_tmp, lib) = setup();
     let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
     m1.enrichment = Some(crate::schema::Enrichment {
+        sources: Default::default(),
         provider: "fake".into(),
         model: Some("fake".into()),
         requested_model: None,

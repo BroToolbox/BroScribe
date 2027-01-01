@@ -47,6 +47,7 @@ fn result(id: &str, name: &str, markdown: &str, p1: &str, stale: bool) -> Templa
 fn meeting() -> Meeting {
     let mut m = sample_meeting();
     m.enrichment = Some(Enrichment {
+        sources: Default::default(),
         provider: "fake".into(),
         model: None,
         requested_model: None,

@@ -176,6 +176,10 @@ impl Asr for WhisperAsr {
         Some(self.prompt.counts())
     }
 
+    fn hotword_indices(&self) -> Option<&[usize]> {
+        Some(&self.prompt.indices)
+    }
+
     fn set_hotwords(&mut self, terms: &[String]) -> Result<()> {
         let limit = prompt_limit(self.ctx.n_text_ctx());
         self.prompt.replace(terms, limit, |text| {
@@ -192,7 +196,7 @@ impl Asr for WhisperAsr {
 #[derive(Default)]
 struct HotwordPrompt {
     terms: Vec<String>,
-    applied_terms: usize,
+    indices: Vec<usize>,
     tokens: Vec<WhisperTokenId>,
 }
 
@@ -200,7 +204,7 @@ impl HotwordPrompt {
     fn counts(&self) -> HotwordCounts {
         HotwordCounts {
             received_terms: self.terms.len(),
-            applied_terms: self.applied_terms,
+            applied_terms: self.indices.len(),
             prompt_tokens: self.tokens.len(),
         }
     }
@@ -226,7 +230,11 @@ impl HotwordPrompt {
                 tokens.len()
             )));
         }
-        self.applied_terms = if tokens.is_empty() { 0 } else { applied };
+        self.indices = if tokens.is_empty() {
+            Vec::new()
+        } else {
+            applied
+        };
         self.tokens = tokens;
         self.terms = terms.to_vec();
         Ok(())
@@ -303,20 +311,22 @@ pub(crate) fn fit_prompt(
     terms: &[String],
     max_tokens: usize,
     mut count: impl FnMut(&str) -> Result<usize>,
-) -> Result<(String, usize)> {
+) -> Result<(String, Vec<usize>)> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut clean: Vec<&str> = Vec::with_capacity(terms.len());
-    for term in terms {
+    let mut indices = Vec::new();
+    for (index, term) in terms.iter().enumerate() {
         let term = term.trim();
         if term.is_empty() || term.contains('\0') {
             continue;
         }
         if seen.insert(term.to_lowercase()) {
             clean.push(term);
+            indices.push(index);
         }
     }
     if clean.is_empty() {
-        return Ok((String::new(), 0));
+        return Ok((String::new(), indices));
     }
     // Binary search for the longest contiguous prefix that fits `max_tokens`
     // in O(log N) tokenizer calls instead of O(N), then scan remaining shorter
@@ -334,14 +344,14 @@ pub(crate) fn fit_prompt(
             hi = mid - 1;
         }
     }
-    let mut applied = lo;
+    let mut applied = indices[..lo].to_vec();
     let mut prompt = clean[..lo].join(PROMPT_SEPARATOR);
     if lo >= clean.len() || best_tokens >= max_tokens {
         return Ok((prompt, applied));
     }
     // `clean[lo]` itself did not fit right after `clean[..lo]`; try later,
     // potentially shorter terms in order while headroom remains.
-    for &term in &clean[lo + 1..] {
+    for (&term, &index) in clean[lo + 1..].iter().zip(&indices[lo + 1..]) {
         let len = prompt.len();
         if !prompt.is_empty() {
             prompt.push_str(PROMPT_SEPARATOR);
@@ -351,7 +361,7 @@ pub(crate) fn fit_prompt(
         if tokens > max_tokens {
             prompt.truncate(len);
         } else {
-            applied += 1;
+            applied.push(index);
             if tokens == max_tokens {
                 break;
             }
@@ -488,20 +498,23 @@ mod tests {
         // "Ana Lima, Bruno, Kubernetes" = 4 words + 2 commas.
         assert_eq!(
             fit_prompt(&terms, 6, fake_count).unwrap(),
-            ("Ana Lima, Bruno, Kubernetes".into(), 3)
+            ("Ana Lima, Bruno, Kubernetes".into(), vec![0, 1, 4])
         );
         assert_eq!(
             fit_prompt(&terms, 4, fake_count).unwrap(),
-            ("Ana Lima, Bruno".into(), 2)
+            ("Ana Lima, Bruno".into(), vec![0, 1])
         );
         assert_eq!(
             fit_prompt(&terms, 1, fake_count).unwrap(),
-            ("Bruno".into(), 1)
+            ("Bruno".into(), vec![1])
         );
-        assert_eq!(fit_prompt(&terms, 0, fake_count).unwrap(), ("".into(), 0));
+        assert_eq!(
+            fit_prompt(&terms, 0, fake_count).unwrap(),
+            ("".into(), vec![])
+        );
         assert_eq!(
             fit_prompt(&[], prompt_limit(448), fake_count).unwrap(),
-            (String::new(), 0)
+            (String::new(), vec![])
         );
     }
 
@@ -510,12 +523,12 @@ mod tests {
         let terms = words(&["Ana", "a very long product name here", "Bia", "nul\0term"]);
         assert_eq!(
             fit_prompt(&terms, 3, fake_count).unwrap(),
-            ("Ana, Bia".into(), 2)
+            ("Ana, Bia".into(), vec![0, 2])
         );
         // Never more than the limit, however many terms there are.
         let many: Vec<String> = (0..1_000).map(|i| format!("Term{i}")).collect();
         let (prompt, applied) = fit_prompt(&many, MAX_PROMPT_TOKENS, fake_count).unwrap();
-        assert_eq!(applied, 112);
+        assert_eq!(applied.len(), 112);
         assert!(fake_count(&prompt).unwrap() <= MAX_PROMPT_TOKENS);
         assert!(prompt.starts_with("Term0, Term1,"));
     }
