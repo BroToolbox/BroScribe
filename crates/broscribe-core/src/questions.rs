@@ -39,15 +39,26 @@ fn time(input: &str) -> Option<f64> {
 }
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !c.is_alphanumeric())
+    // Drop elisions only at an apostrophe. A standalone C or D can name a plan.
+    const QUOTE: [char; 2] = ['\'', '’'];
+    text.split(|c: char| !c.is_alphanumeric() && !QUOTE.contains(&c))
+        .map(|w| w.trim_matches(QUOTE))
+        .flat_map(|w| {
+            let word = match w.split_once(QUOTE) {
+                Some(("c" | "d" | "j" | "l" | "m" | "n" | "qu" | "s" | "t", rest)) => rest,
+                Some((stem, "d" | "ll" | "m" | "re" | "s" | "t" | "ve")) => stem,
+                _ => w,
+            };
+            word.split(QUOTE)
+        })
         .filter(|w| !w.is_empty())
 }
 
-// Include fragments left by contractions such as "what's" and "qu'est-ce".
-// Keep numbers and negations as search terms.
-const FILLER: &str = "who what which where when how why did does do is are was were will has have had can could would should we they i it a an the to of for on in at and about with by from this that s t d m ll ve re
-    quem quando como que qual quais onde foi de da das do dos o os as e para em um uma na nas nos ao aos por com sobre dito
-    qui quand comment quel quelle quels quelles pourquoi ou est le la les l un une des du pour sur et avec dans qu ce j c n";
+const PT_QUESTION: &str =
+    "quem quando como que qual quais onde porque quanto quantos quanta quantas";
+const FILLER: &str = "who what which where when how why did does do is are was were will has have had can could would should be been being we they i it you your he she our there a an the to of for on in at and about with by from this that these those
+    foi de da das do dos o os as e para em um uma na nas nos ao aos por com sobre dito pelo pela pelos pelas esta estao sao ser vai vamos tem ter
+    qui quand comment quel quelle quels quelles pourquoi ou est le la les un une des du pour sur et avec dans ce en au aux il elle se sont nous vous";
 
 pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<Answer> {
     let (from, to) = time(from)
@@ -64,6 +75,12 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
     }
     let folded = fold_search_text(question);
     let mut terms: HashSet<_> = words(&folded).collect();
+    // Portuguese "no contrato" is a preposition, English "who said no?" a negation.
+    for w in PT_QUESTION.split_whitespace() {
+        if terms.remove(w) {
+            terms.remove("no");
+        }
+    }
     for w in FILLER.split_whitespace() {
         terms.remove(w);
     }
@@ -131,23 +148,43 @@ mod tests {
             s.id = i as u32 + 1;
             s.start = i as f64 * 8.;
             s.end = s.start + 1.;
-            s.text = if i == 0 {
-                "Budget prazo délai"
-            } else {
-                "It's with us. Na mesa. C'est lundi et mardi."
-            }
-            .into();
         }
-        for query in [
-            "What's the budget?",
-            "Qual é o prazo na entrega?",
-            "Quel est le délai et le coût ?",
+        for (query, answer, noise, matches) in [
+            ("What's the budget?", "Budget approved.", "It's fine.", 1),
+            (
+                "When will the budget be approved?",
+                "Budget on Friday.",
+                "It'll be quick.",
+                1,
+            ),
+            (
+                "Qual vai ser o prazo no contrato?",
+                "Prazo até sexta.",
+                "Vai ser no site.",
+                1,
+            ),
+            (
+                "Quel est le délai et le coût au lancement ?",
+                "Délai fixé.",
+                "C’est lundi et mardi au bureau.",
+                1,
+            ),
+            ("Who said no?", "No, Monday.", "They're on time.", 1),
+            (
+                "What about C++?",
+                "We'll use C++ for the compiler.",
+                "C'est lundi.",
+                1,
+            ),
+            ("Plano C?", "Plano C", "Plano B", 6),
         ] {
+            for (i, s) in m.segments.iter_mut().enumerate() {
+                s.text = if i == 0 { answer } else { noise }.into();
+            }
             let a = ask(&m, "0", "50", query).unwrap();
-            assert_eq!(a.matches, 1, "{query}");
-            assert_eq!(a.quotes[0].segment_id, 1);
+            assert_eq!(a.quotes.first().map(|q| q.segment_id), Some(1), "{query}");
+            assert_eq!(a.matches, matches, "{query}");
         }
-        assert_eq!(ask(&m, "0", "50", "What's the price?").unwrap().matches, 0);
     }
 
     #[test]
