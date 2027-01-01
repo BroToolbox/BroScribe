@@ -161,6 +161,18 @@ pub struct WindowInfo {
 pub trait WindowInspector: Send + Sync {
     fn windows(&self) -> Result<Vec<WindowInfo>>;
 
+    /// Bind the dedicated dictation panel on the UI thread before listing
+    /// windows. The returned UI check vetoes stale presentations. The same
+    /// inspector must also check for windows covering the panel whenever it
+    /// checks the editor area on a worker. Neither check authorizes a read.
+    fn bind_dictation_panel(
+        &mut self,
+        _window: &dyn crate::overlay::HasWindowHandle,
+        _editor_pid: u32,
+    ) -> Option<Box<dyn Fn() -> bool>> {
+        None
+    }
+
     /// Fresh metadata for a user-initiated document picker. Omit hidden
     /// and minimized windows. A row is not proof of unobscured content or
     /// document identity. Never read a title, ask for permission, or fetch

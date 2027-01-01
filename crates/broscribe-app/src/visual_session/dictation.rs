@@ -138,6 +138,21 @@ impl VisualSession {
 }
 
 impl Choice {
+    /// Keep the native panel check separate from the host's evidence
+    /// about the editor, crop and displayed controls.
+    pub(super) fn bind_panel(mut self, window: &Window, editor_pid: u32) -> Option<Self> {
+        let current = self.inspector.bind_dictation_panel(window, editor_pid)?;
+        let observe = self.observe;
+        self.observe = Rc::new(move |scope, window, cx| {
+            if current() {
+                observe(scope, window, cx)
+            } else {
+                DictationSurface::Unavailable
+            }
+        });
+        Some(self)
+    }
+
     pub(super) fn pin(
         state: &Entity<AppState>,
         inspector: Box<dyn WindowInspector>,

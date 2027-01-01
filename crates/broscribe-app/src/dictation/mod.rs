@@ -992,7 +992,13 @@ impl DictationController {
             commands: None,
             triggered,
             started: None,
-            visual_eligible: matches!(origin, Origin::Shortcut(_)) && !embedded && !literal,
+            // The chooser needs the keyboard. With Fn held, even Tab
+            // cancels dictation independently of the Escape binding.
+            visual_eligible: matches!(
+                origin,
+                Origin::Shortcut(HotkeyKind::Toggle | HotkeyKind::AiToggle)
+            ) && !embedded
+                && !literal,
             visual_capture: None,
             visual_prompt: None,
             first_signal_ms: None,

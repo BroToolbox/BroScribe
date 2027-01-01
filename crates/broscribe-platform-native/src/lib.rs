@@ -175,7 +175,7 @@ impl NativePlatform {
 
     /// On-screen windows (meeting detection); titles only with Screen Recording.
     pub fn window_inspector() -> Box<dyn WindowInspector> {
-        Box::new(imp::MacWindowInspector)
+        Box::new(imp::MacWindowInspector::default())
     }
 
     /// Whether window titles are readable; never prompts for the permission.
