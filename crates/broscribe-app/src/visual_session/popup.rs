@@ -5,6 +5,7 @@ use super::{ContextReader, DictationSurface, Scope, VisualCapture, VisualSession
 use crate::state::AppState;
 use crate::ui::{assets, theme, windows::close_window_checked};
 use broscribe_platform::WindowInspector;
+use broscribe_platform_native::NativePlatform;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Task, WeakEntity,
     Window, WindowBounds, WindowKind, WindowOptions,
@@ -17,6 +18,7 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 pub struct DictationPanel {
     state: WeakEntity<AppState>,
     reader: Rc<RefCell<Option<ContextReader>>>,
+    inspector: Box<dyn Fn() -> Box<dyn WindowInspector>>,
 }
 
 pub(super) struct Opening {
@@ -27,10 +29,25 @@ pub(super) struct Opening {
 }
 
 impl DictationPanel {
-    pub fn new(state: &Entity<AppState>, reader: ContextReader) -> Self {
+    /// Keep the native reader across requests, but never reuse the
+    /// inspector bound to a previous popup. No chooser opens here.
+    pub fn native(state: &Entity<AppState>) -> Option<Self> {
+        Some(Self::with_adapters(
+            state,
+            NativePlatform::dictation_context_reader()?,
+            NativePlatform::window_inspector,
+        ))
+    }
+
+    pub(crate) fn with_adapters(
+        state: &Entity<AppState>,
+        reader: ContextReader,
+        inspector: impl Fn() -> Box<dyn WindowInspector> + 'static,
+    ) -> Self {
         Self {
             state: state.downgrade(),
             reader: Rc::new(RefCell::new(Some(reader))),
+            inspector: Box::new(inspector),
         }
     }
 
@@ -38,7 +55,6 @@ impl DictationPanel {
     /// the editor, region and visible indicator as for choose_dictation.
     pub fn open(
         &self,
-        inspector: Box<dyn WindowInspector>,
         observe: impl Fn(&Scope, &Window, &App) -> DictationSurface + 'static,
         cx: &mut App,
     ) -> Option<AnyWindowHandle> {
@@ -55,7 +71,7 @@ impl DictationPanel {
         let end = capture.end.upgrade()?;
         let pid = capture.editor_pid()?;
         let overlay = controller.overlay().clone();
-        let choice = dictation::Choice::pin(&state, inspector, observe, cx);
+        let choice = dictation::Choice::pin(&state, (self.inspector)(), observe, cx);
         let escape = choice.escape.clone()?;
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -168,7 +184,10 @@ impl VisualSession {
             && window.is_visible()
             && let Some(opening) = self.opening.take()
         {
-            if opening.capture.active()
+            // Require accessibility support, even when no assistive
+            // technology is connected yet.
+            if window.is_a11y_enabled()
+                && opening.capture.active()
                 && let Some(pid) = opening.capture.editor_pid()
                 && let Some(choice) = opening.choice.bind_panel(window, pid)
             {
