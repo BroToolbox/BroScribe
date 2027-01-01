@@ -75,8 +75,8 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
   CLI edits preserve unrelated exclusions. MCP cannot list or change them.
 - [x] The [synthetic reader tests](../crates/broscribe-platform/src/visual_context/tests.rs)
   cover scope and indicator changes, app exclusions, revocation, protected fields, local OCR
-  consent, stalled reads, expired replies and refresh limits. No native
-  document reader is active in the app.
+  consent, stalled reads, expired replies and refresh limits. Default and
+  shipping builds leave the native document reader off.
 - [x] In [synthetic selections](../crates/broscribe-platform/src/visual_context/terms.rs),
   dictation returns only distinct spelling candidates within the size and
   count limits. Recognized credential labels suppress the entire result.
@@ -138,6 +138,22 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
   open copied nothing. A document change during processing, unconfirmed
   speech, unrelated words and an automatic stop copied only the original.
   No case requested Paste or Return.
+- [x] On macOS, the same eight cases started from the dictation popup
+  in a debug build with `--features dictation-preview`. Pressing **Choose
+  on-screen text for this dictation** opened the chooser without reading
+  either test field. Only **Allow access** led to a read of the original
+  field. In the default build, with requests off or with the editor
+  excluded, the popup still offered Cancel and neither field was read.
+- [ ] *Verify* in an isolated macOS test profile. Build the app, CLI,
+  agent and worker together with
+  `cargo build -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker --features broscribe-app/dictation-preview`.
+  Grant Accessibility to this build. In **Settings → Dictation → Popup
+  while you speak**, select **Minimal** or **With text**. In **Settings →
+  Privacy → On-screen text requests**, allow requests during dictation.
+  Start Toggle in a test document, speak, open the chooser and check that Escape
+  returns to dictation. Reopen, select the window and area, review the
+  request and allow access. Choose **Review when I stop** and stop.
+  Confirm that copying the correction requires a separate click.
 - [ ] *Verify* the dictation preview with a real microphone, agent, system
   clipboard, keyboard shortcuts, VoiceOver and third-party editors.
   Confirm the displayed terms match the authorized selection and disappear

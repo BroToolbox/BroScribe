@@ -362,6 +362,93 @@ fn review_popup(handle: gpui::AnyWindowHandle, cx: &mut TestAppContext) -> Visua
     visual
 }
 
+fn recording_popup(fakes: &DictationFakes, cx: &mut TestAppContext) -> VisualTestContext {
+    use crate::views::dictation::popup::DictationPopup;
+    let controller = fakes.controller.clone();
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| DictationPopup::new(controller, false, window, cx));
+        gpui::component::Root::new(view, window, cx)
+    });
+    let mut popup = VisualTestContext::from_window(window.into(), cx);
+    popup.update(|window, _| window.activate_a11y_for_tests());
+    dialog_gate::draw(&mut popup);
+    popup
+}
+
+#[gpui::test]
+fn recording_popup_offers_only_the_current_shortcuts_unused_request(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    cx.executor().allow_parking();
+    let active = Arc::new(Mutex::new(None));
+    let (state, fakes) = visual_setup(cx, dir.path(), active.clone(), Default::default());
+    cx.update(crate::ui::theme::init);
+    let (reader, count) = counting_reader(true);
+    let panel = DictationPanel::with_adapters(&state, reader, || Box::new(Notes::default()));
+    fakes.controller.update(cx, |ctl, _| {
+        assert!(!ctl.has_preview_panel());
+        assert_ne!(ctl.permissions.accessibility, PermissionState::Allowed);
+        ctl.preview = Some(Rc::new(panel));
+    });
+    // Grant access in System Settings and return directly to the editor.
+    fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Allowed;
+    begin(&fakes, &active, cx);
+    let serial = fakes
+        .controller
+        .read_with(cx, |ctl, _| ctl.session().unwrap().serial);
+    let mut popup = recording_popup(&fakes, cx);
+    let terms = "Choose on-screen text for this dictation";
+    assert!(labels(&mut popup).contains(terms));
+    for enabled in [false, true] {
+        state.update(cx, |state, cx| {
+            let mut config = state.config().clone();
+            config.visual_context.dictation = enabled;
+            state.set_config(config, cx);
+        });
+        cx.run_until_parked();
+        dialog_gate::draw(&mut popup);
+        assert_eq!(labels(&mut popup).contains(terms), enabled);
+    }
+    let initial = cx.windows();
+    crate::test_support::click_id(&mut popup, "dictation-popup-terms");
+    let handle = cx
+        .windows()
+        .into_iter()
+        .find(|w| !initial.contains(w))
+        .unwrap();
+    let mut visual = review_popup(handle, cx);
+    dialog_gate::draw(&mut popup);
+    assert!(!labels(&mut popup).contains(terms));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    dialog_gate::click(&mut visual, "visual-change", Role::Button);
+    wait_for_terms(&mut visual);
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    assert!(!cx.windows().contains(&handle));
+    dialog_gate::draw(&mut popup);
+    assert!(!labels(&mut popup).contains(terms));
+
+    assert!(fakes.monitor.emit(HotkeyAction::Cancel));
+    cx.run_until_parked();
+    begin(&fakes, &active, cx);
+    let fresh = cx.windows();
+    cx.update(|cx| DictationController::open_preview(&fakes.controller, serial, cx));
+    assert_eq!(cx.windows().len(), fresh.len());
+    dialog_gate::draw(&mut popup);
+    assert!(labels(&mut popup).contains(terms));
+
+    // A revocation after paint must retire this request without a read.
+    fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Denied;
+    crate::test_support::click_id(&mut popup, "dictation-popup-terms");
+    dialog_gate::draw(&mut popup);
+    assert!(!labels(&mut popup).contains(terms));
+    assert_eq!(cx.windows().len(), fresh.len());
+    assert_eq!(phase(&fakes, cx), Some(Phase::Listening));
+    assert!(fakes.controller.read_with(cx, |ctl, _| {
+        ctl.session().unwrap().visual_capture().is_none()
+    }));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
 fn cover_with_dialog(
     handle: gpui::AnyWindowHandle,
     visual: &mut VisualTestContext,
@@ -673,15 +760,7 @@ fn spelling_review(cx: &mut TestAppContext, end: ReviewEnd) {
         );
     }
     let popup = matches!(end, ReviewEnd::Close).then(|| {
-        use crate::views::dictation::popup::DictationPopup;
-        let controller = fakes.controller.clone();
-        let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| DictationPopup::new(controller, false, window, cx));
-            gpui::component::Root::new(view, window, cx)
-        });
-        let mut popup = VisualTestContext::from_window(window.into(), cx);
-        popup.update(|window, _| window.activate_a11y_for_tests());
-        dialog_gate::draw(&mut popup);
+        let mut popup = recording_popup(&fakes, cx);
         let before = labels(&mut popup);
         assert!(before.contains("Writing…") && before.contains("Cancel dictation"));
         popup

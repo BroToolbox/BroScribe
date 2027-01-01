@@ -40,7 +40,7 @@ use self::chime::Cue;
 use self::link::{DictationLink, LinkCommand, LinkEvent, LinkSession};
 use crate::state::AppState;
 use crate::views::dictation::permissions::PermissionBar;
-use crate::visual_session::{CaptureOwner, VisualCapture};
+use crate::visual_session::{CaptureOwner, DictationPanel, VisualCapture};
 
 pub use broscribe_core::dictation::{INTERNAL_TARGET, TEST_TARGET};
 /// Audio level steps the popup draws; levels between steps repaint nothing.
@@ -324,6 +324,7 @@ pub struct DictationController {
     fresh: Option<DictationId>,
     recent_issue: Option<RecentIssue>,
     popup: Option<crate::views::dictation::popup::PopupWindow>,
+    preview: Option<Rc<DictationPanel>>,
     /// The kept audio playing and the player claim it holds.
     playing: Option<(DictationId, u64)>,
     #[cfg(test)]
@@ -389,7 +390,18 @@ impl DictationController {
                 }
             }
         });
-        let watch = cx.observe(&state, |this, _, cx| this.sync_shortcuts(cx));
+        let watch = cx.observe(&state, |this, _, cx| {
+            this.sync_shortcuts(cx);
+            // Privacy preferences can change while the meter is quiet.
+            if this.preview.is_some()
+                && this
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.visual_capture.is_some())
+            {
+                cx.emit(LiveInput);
+            }
+        });
         let data_dir = state.read(cx).paths().data_dir.clone();
         let mut this = Self {
             permissions: platform.monitor.permissions(),
@@ -421,6 +433,15 @@ impl DictationController {
             fresh: None,
             recent_issue: None,
             popup: None,
+            preview: if cfg!(all(
+                debug_assertions,
+                feature = "dictation-preview",
+                not(test)
+            )) {
+                DictationPanel::native(&state).map(Rc::new)
+            } else {
+                None
+            },
             playing: None,
             #[cfg(test)]
             delivery_hold: None,
@@ -538,6 +559,67 @@ impl DictationController {
         self.session.as_ref()
     }
 
+    pub(crate) fn has_preview_panel(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    /// Offering the chooser must not poll the OS on every meter update.
+    /// Opening it still checks live permissions, settings and the editor.
+    pub(crate) fn preview_available(&self, cx: &App) -> bool {
+        if !self.has_preview_panel() || self.permissions.accessibility != PermissionState::Allowed {
+            return false;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        let Some(state) = self.state.upgrade() else {
+            return false;
+        };
+        let state = state.read(cx);
+        let requests = &state.config().visual_context;
+        state.data_dir_watched()
+            && state.daemon().is_some()
+            && requests.dictation
+            && session.phase == Phase::Listening
+            && session.visual_prompt.is_none()
+            && session.visual_capture().is_some()
+            && state.settings_library_mismatch().is_none()
+            && session
+                .target
+                .as_ref()
+                .and_then(|t| t.bundle_id.as_deref())
+                .and_then(|id| broscribe_core::config::VisualAppId::parse(id).ok())
+                .is_some_and(|id| !requests.excluded_apps.contains(&id))
+    }
+
+    pub(crate) fn open_preview(controller: &Entity<Self>, serial: u64, cx: &mut App) {
+        let current = controller.read(cx);
+        let Some(state) = current.state.upgrade() else {
+            return;
+        };
+        if state.read(cx).dictation() != Some(controller)
+            || current
+                .session()
+                .is_none_or(|session| session.serial != serial)
+        {
+            return;
+        }
+        // A permission change since the button was painted must also
+        // retire the capture. Opening the panel takes Escape on this
+        // controller, so release the update before calling open.
+        let panel = controller.update(cx, |this, cx| {
+            this.refresh_permissions(cx);
+            if this.preview_available(cx) {
+                this.preview.clone()
+            } else {
+                None
+            }
+        });
+        if let Some(panel) = panel {
+            panel.open(cx);
+        }
+    }
+
     /// Escape belongs to the chooser through consent and preview. Replacing
     /// the subscription prevents an old panel from rearming the shortcut.
     pub(crate) fn visual_prompt(&mut self, cx: &mut Context<Self>) -> Option<Entity<()>> {
@@ -552,9 +634,11 @@ impl DictationController {
                     this.settle(Phase::Done(Done::Saved), cx);
                 }
                 this.sync_cancel_hotkey();
+                cx.emit(LiveInput);
             }
         }));
         self.sync_cancel_hotkey();
+        cx.emit(LiveInput);
         Some(owner)
     }
 
@@ -1217,6 +1301,11 @@ impl DictationController {
                     // neutral active label, never the invitation to speak.
                     session.phase = Phase::Listening;
                     session.level = step;
+                    // A grant can arrive while the editor is frontmost.
+                    // Sample once on the first signal, never on meter ticks.
+                    if session.visual_capture.is_some() && self.preview.is_some() {
+                        self.permissions.accessibility = self.sample_permissions().accessibility;
+                    }
                     cx.notify();
                     return;
                 }

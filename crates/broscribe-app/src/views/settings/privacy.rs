@@ -190,7 +190,16 @@ impl SettingsView {
     }
 
     fn render_visual_context_requests(&self, locale: Locale, cx: &Context<Self>) -> Div {
-        let requests = &self.state.read(cx).config().visual_context;
+        let state = self.state.read(cx);
+        let requests = &state.config().visual_context;
+        let note = if state
+            .dictation()
+            .is_some_and(|ctl| ctl.read(cx).has_preview_panel())
+        {
+            Key::SettingsPrivacyVisualPreview
+        } else {
+            Key::SettingsPrivacyVisualNote
+        };
         let dictation = self.config_switch_row(
             [
                 "visual-dictation-title",
@@ -226,10 +235,7 @@ impl SettingsView {
         settings_section(
             "privacy-visual-context",
             i18n::t_in(locale, Key::SettingsPrivacyVisualHeading),
-            Some((
-                "privacy-visual-note",
-                i18n::t_in(locale, Key::SettingsPrivacyVisualNote).into(),
-            )),
+            Some(("privacy-visual-note", i18n::t_in(locale, note).into())),
             settings_card(cx)
                 .child(settings_card_row(false, cx).child(dictation))
                 .child(settings_card_row(true, cx).child(meetings)),

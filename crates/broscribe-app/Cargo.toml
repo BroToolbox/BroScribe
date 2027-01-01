@@ -7,6 +7,10 @@ license.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[features]
+# Native acceptance builds only. The release app never installs the reader.
+dictation-preview = []
+
 [lib]
 path = "src/lib.rs"
 
