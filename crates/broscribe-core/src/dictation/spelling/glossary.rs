@@ -58,10 +58,27 @@ fn parse_pair(line: &str) -> Option<Spelling> {
         heard: variant.trim().into(),
         written: preferred.trim().into(),
     };
-    // Apply the same safeguards as learning from a correction (e.g. no
-    // number changes), but keep any explicit disambiguating context.
-    Spelling::from_edit(&pair.heard, &pair.written)?;
-    pair.valid().then_some(pair)
+    // Explicit imports can also format a product version ("Cloud9" to
+    // "Cloud 9"). Never join numeric groups or change the version number.
+    fn version(s: &str) -> Option<(&str, &str)> {
+        let (name, digits) = s.split_at(s.find(|c: char| c.is_ascii_digit())?);
+        let name = name.strip_suffix([' ', '-']).unwrap_or(name);
+        (!name.is_empty()
+            && name.chars().all(char::is_alphabetic)
+            && digits.bytes().all(|c| c.is_ascii_digit()))
+        .then_some((name, digits))
+    }
+    if !pair.valid() {
+        return None;
+    }
+    if Spelling::from_edit(&pair.heard, &pair.written).is_none() {
+        let (a, before) = version(&pair.heard)?;
+        let (b, after) = version(&pair.written)?;
+        if before != after || !a.eq_ignore_ascii_case(b) {
+            return None;
+        }
+    }
+    Some(pair)
 }
 
 impl DictationStore {
@@ -195,6 +212,10 @@ mod tests {
     #[test]
     fn glossary_discloses_conflicts_and_rechecks_selected_rows_without_partial_writes() {
         use GlossaryStatus::*;
+        assert!(parse_pair("Cloud 9\tcloud9").is_some());
+        assert!(parse_pair("Test 4\tTest-4").is_some());
+        assert!(parse_pair("Test 4\tTest-5").is_none());
+        assert!(parse_pair("Test 4 2\tTest42").is_none());
         let dir = tempfile::tempdir().unwrap();
         let store = DictationStore::new(dir.path());
         let path = dir.path().join("glossary.tsv");

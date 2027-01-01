@@ -39,63 +39,52 @@ impl DictationView {
         }
         let store = DictationStore::new(&self.state.read(cx).paths().data_dir);
         let work = cx.background_spawn(async move {
-            let mut review = None;
-            match action {
-                Action::Open => {}
-                Action::Remove(pair) => {
-                    store
-                        .set_spelling(&pair, false)
-                        .map_err(|_| Key::DictationSpellingFailed)?;
-                }
-                Action::Preview(path) => {
-                    let preview = store
-                        .preview_glossary(&path)
-                        .map_err(|_| Key::GlossaryInvalidFile)?;
-                    review = Some(Review {
-                        path,
-                        preview,
-                        selected: BTreeSet::new(),
-                    });
-                }
-                Action::Approve(path, choice) => {
-                    store
-                        .import_glossary(&path, &choice)
-                        .map_err(|e| match e.code() {
-                            "spelling_limit" => Key::DictationSpellingLimit,
-                            "preview_changed" => Key::GlossaryChanged,
-                            _ => Key::DictationSpellingFailed,
-                        })?;
-                }
-                Action::Undo(batch) => {
-                    store
-                        .undo_glossary(&batch)
-                        .map_err(|_| Key::DictationSpellingFailed)?;
-                }
+            let result = match action {
+                Action::Open => Ok(None),
+                Action::Remove(pair) => store
+                    .set_spelling(&pair, false)
+                    .map(|_| None)
+                    .map_err(|_| Key::DictationSpellingFailed),
+                Action::Preview(path) => store
+                    .preview_glossary(&path)
+                    .map(|preview| {
+                        Some(Review {
+                            path,
+                            preview,
+                            selected: BTreeSet::new(),
+                        })
+                    })
+                    .map_err(|_| Key::GlossaryInvalidFile),
+                Action::Approve(path, choice) => store
+                    .import_glossary(&path, &choice)
+                    .map(|_| None)
+                    .map_err(|e| match e.code() {
+                        "spelling_limit" => Key::DictationSpellingLimit,
+                        "preview_changed" => Key::GlossaryChanged,
+                        _ => Key::DictationSpellingFailed,
+                    }),
+                Action::Undo(batch) => store
+                    .undo_glossary(&batch)
+                    .map(|_| None)
+                    .map_err(|_| Key::DictationSpellingFailed),
+            };
+            // A rejected import can mean the saved list itself changed.
+            match store.saved_spellings() {
+                Ok(pairs) => (pairs, result),
+                Err(_) => (Vec::new(), Err(Key::DictationSpellingFailed)),
             }
-            store
-                .saved_spellings()
-                .map(|pairs| (pairs, review))
-                .map_err(|_| Key::DictationSpellingFailed)
         });
         panel.review = None;
         panel.pending = Some(cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let (pairs, result) = work.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(panel) = &mut this.spellings else {
                     return;
                 };
                 panel.pending = None;
-                match result {
-                    Ok((pairs, review)) => {
-                        panel.pairs = pairs;
-                        panel.review = review;
-                        panel.message = None;
-                    }
-                    Err(key) => {
-                        panel.pairs.clear();
-                        panel.message = Some(key);
-                    }
-                }
+                panel.pairs = pairs;
+                panel.message = result.as_ref().err().copied();
+                panel.review = result.ok().flatten();
                 cx.notify();
             });
         }));
@@ -188,12 +177,15 @@ impl DictationView {
             } else {
                 (StatusKind::Info, Key::DictationSpellingEmpty)
             };
-            return body.child(kit::status_line(
+            body = body.child(kit::status_line(
                 "dictation-spellings-status",
                 kind,
                 i18n::t(key, cx),
                 cx,
             ));
+            if panel.pending.is_some() || panel.pairs.is_empty() {
+                return body;
+            }
         }
         // Imports append adjacent rules. Individual removals preserve order.
         for (index, group) in panel.pairs.chunk_by(|a, b| a.batch == b.batch).enumerate() {

@@ -827,6 +827,12 @@ fn glossary_preview_cancels_then_approves_only_a_selected_line_and_undoes_it(
         store.plain_text("test term other", None, false),
         "TestTerm other"
     );
+    std::fs::write(&path, "preferred,variant\nwrong,file").unwrap();
+    click_id(vcx, "glossary-choose");
+    vcx.simulate_path_prompt_response(move |_| Some(vec![path]));
+    vcx.run_until_parked();
+    assert!(has(vcx, "dictation-spellings-status"));
+    assert!(has(vcx, "dictation-spelling-remove-0"));
     click_id(vcx, "glossary-undo-0");
     assert!(store.spellings().unwrap().is_empty());
 }
