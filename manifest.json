@@ -1,0 +1,65 @@
+{
+  "images": {
+    "actions.png": {
+      "height": 800,
+      "pixels_sha256": "1e820f506032e227be50b28dd96abe4c485d8d2c8be67cc1c973fdd3e2bfe4cf",
+      "sha256": "1f6ca2a254ab0edd380486ca8a76cdf7bf14c34ef82e6be706666239eb51b407",
+      "width": 1280
+    },
+    "library.png": {
+      "height": 800,
+      "pixels_sha256": "58d33f19eb595ec6d237db43d351bbe46b6ad5cbcbaba0101c59c957bb58df38",
+      "sha256": "ceb804e8eba65a3b981688c488521dc85e15fe0e7e3f85917f564d4f43e69d00",
+      "width": 1280
+    },
+    "meeting-dark.png": {
+      "height": 800,
+      "pixels_sha256": "205f9abc23ce1f263948f2f98499cac72f4145afc7bfcbbce8a3e95359c0d576",
+      "sha256": "e9b8ec573848138d4b9b34666bba9302bf82f2c096a6d4ad84cae93c2ba25083",
+      "width": 1280
+    },
+    "meeting.png": {
+      "height": 800,
+      "pixels_sha256": "2f0dc381c30d860707160881eeaa720b44032327ebbc9a2e529c0ef5a48918f0",
+      "sha256": "2edbc95fad341501b997e5f77c2138d92f53fe7b9d2a6017e8d903000f777a70",
+      "width": 1280
+    },
+    "meetings.png": {
+      "height": 800,
+      "pixels_sha256": "3484b33824f3a73b450fd91c4e9b362d94907df498e837727d73d7501f8a3530",
+      "sha256": "8581193c7ba849ac7627aad3062ab9faad6892095a8cde11bf96951120c63f49",
+      "width": 1280
+    },
+    "people.png": {
+      "height": 800,
+      "pixels_sha256": "ce46f46d776bbc6752e5125738dcbcbe7035fb284ff746bf83f1a3bf1b16e5f3",
+      "sha256": "e6cc62f65a57d4d608723ce3471b184547a259b25a0558deace45d026db2c74f",
+      "width": 1280
+    },
+    "recording.png": {
+      "height": 800,
+      "pixels_sha256": "e2fda673b5ce7fd3e7aae3252ef8b5a1e278b8e00f7aaa49be1a95b75833e2cb",
+      "sha256": "bf4a2cb712dc19ad43927ed96aa7399562301f6aa1f9cba6628f4b55f8ec0634",
+      "width": 1280
+    },
+    "review.png": {
+      "height": 800,
+      "pixels_sha256": "5d1e086e647cdfe1df86f8b23c21ba93ed441bf87b516e40ccccc7b51b29d91b",
+      "sha256": "618621b0768deca69b8919a8e9b4f0f9dc4994175f8bcf9e72fae1d75d3a5d7a",
+      "width": 1280
+    },
+    "search.png": {
+      "height": 800,
+      "pixels_sha256": "ac217cbe4bd3248df8848ae43ffc26da334b2f1c1c09a770977ab40f7323b8f4",
+      "sha256": "31581cdbee2a649e40ae448144ee75093922d7d89e91213ef748cecedae06d65",
+      "width": 1280
+    },
+    "settings.png": {
+      "height": 800,
+      "pixels_sha256": "931802e3de644ce3d09aadaf3fca9a28c28451b26e4f4247ee308af22efd6ed9",
+      "sha256": "d7169bfde8120d3e3fcb5085450ac480a1e70a60bdeb906215e5c0a4d3af553f",
+      "width": 1280
+    }
+  },
+  "source_commit": "58921c044494338339907f4efa00403a1567fd68"
+}
