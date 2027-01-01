@@ -29,14 +29,13 @@ pub(super) fn permitted(state: &AppState, cx: &App) -> bool {
             .is_some_and(|controller| controller.read(cx).visual_access())
 }
 
-type Observe = Rc<dyn Fn(&Scope, &Window, &App) -> DictationSurface>;
+pub(super) type Observe = Rc<dyn Fn(&Scope, &Window, &App) -> DictationSurface>;
 
 pub(super) struct Choice {
     state: WeakEntity<AppState>,
     pub(super) escape: Option<Entity<()>>,
     picker: Task<Option<VisualPicker>>,
     inspector: Box<dyn WindowInspector>,
-    observe: Observe,
 }
 
 struct Editor {
@@ -79,7 +78,7 @@ impl DictationHost for Editor {
 impl VisualSession {
     // Covering part of the window need not cause a GPUI draw or an
     // activation event. While consent or terms are on screen, sample
-    // the stack without redrawing, reading text or requesting a refresh.
+    // the stack and original document without redrawing or reading text.
     fn watch_visibility(
         selection: &VisualSelection,
         window: &Window,
@@ -129,9 +128,14 @@ impl VisualSession {
                 let limit = Duration::from_millis(500);
                 let deadline = clock.now() + limit;
                 let timeout = clock.timer(limit);
+                let worker_clock = clock.clone();
                 let check = cx.background_spawn(async move {
                     let _slot = slot;
-                    if current.active() && !probe.area_clear(area) {
+                    if current.active()
+                        && !probe.editor_visible(area, || {
+                            current.active() && worker_clock.now() < deadline
+                        })
+                    {
                         // Invalidate in-flight reads before waiting on GPUI.
                         cancel();
                     }
@@ -164,13 +168,14 @@ impl VisualSession {
         if !window.is_window_active() || !window.is_visible() {
             return;
         }
-        let choice = Choice::pin(state, inspector, observe, cx);
-        self.mount_dictation(choice, window, cx);
+        let choice = Choice::pin(state, inspector, cx);
+        self.mount_dictation(choice, Rc::new(observe), window, cx);
     }
 
     pub(super) fn mount_dictation(
         &mut self,
         choice: Choice,
+        observe: Observe,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -179,7 +184,6 @@ impl VisualSession {
             mut escape,
             picker,
             inspector,
-            observe,
         } = choice;
         let chooser = cx.new(|cx| VisualChooser::dictation(picker, inspector, window, cx));
         let events = cx.subscribe_in(&chooser, window, move |this, source, event, window, cx| {
@@ -210,36 +214,40 @@ impl VisualSession {
 }
 
 impl Choice {
-    /// Keep the native panel check separate from the host's evidence
-    /// about the editor, crop and displayed controls.
-    pub(super) fn bind_panel(mut self, window: &Window, editor_pid: u32) -> Option<Self> {
+    /// Compare the independent shortcut identity with the checked selection.
+    /// The UI checks the committed panel and its controls. The inspector
+    /// checks the editor and crop off the UI thread, including between draws.
+    pub(super) fn bind_panel(
+        &mut self,
+        window: &Window,
+        capture: super::VisualCapture,
+    ) -> Option<Observe> {
+        let (editor_pid, _) = capture.editor_window()?;
         let current = self.inspector.bind_dictation_panel(window, editor_pid)?;
-        let observe = self.observe;
-        self.observe = Rc::new(move |scope, window, cx| {
-            if !current.present() {
+        Some(Rc::new(move |scope, window, cx| {
+            if !capture.matches_editor(scope)
+                || !window.is_window_active()
+                || !window.is_visible()
+                || !current.present()
+            {
                 return DictationSurface::Unavailable;
             }
             // Consent can be offered before the active indicator exists.
-            // Once authorized, both observations must agree on every sample.
-            match observe(scope, window, cx) {
+            // Panel::shown independently requires the painted controls.
+            if current.has_indicator(
+                i18n::t(Key::VisualAllowed, cx),
+                i18n::t(Key::VisualRevoke, cx),
+            ) {
                 DictationSurface::EditorWithIndicator
-                    if !current.has_indicator(
-                        i18n::t(Key::VisualAllowed, cx),
-                        i18n::t(Key::VisualRevoke, cx),
-                    ) =>
-                {
-                    DictationSurface::Editor
-                }
-                other => other,
+            } else {
+                DictationSurface::Editor
             }
-        });
-        Some(self)
+        }))
     }
 
     pub(super) fn pin(
         state: &Entity<AppState>,
         inspector: Box<dyn WindowInspector>,
-        observe: impl Fn(&Scope, &Window, &App) -> DictationSurface + 'static,
         cx: &mut App,
     ) -> Self {
         // Pin the capture now, before the first await. A later shortcut
@@ -262,7 +270,6 @@ impl Choice {
             escape,
             picker,
             inspector,
-            observe: Rc::new(observe),
         }
     }
 }

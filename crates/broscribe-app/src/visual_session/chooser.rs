@@ -196,7 +196,10 @@ impl VisualChooser {
         let interrupt = list.picker.interrupt.clone();
         let work = list.picker.probe(cx, move |current| {
             let check = inspector.document_inspector(purpose, &row, interrupt, current)?;
-            let probe = DocumentProbe::new(row, inspector, check.inspect);
+            if purpose == Purpose::Dictation && check.watch_editor.is_none() {
+                return None;
+            }
+            let probe = DocumentProbe::new(row, inspector, check.inspect, check.watch_editor);
             let target = probe.observe(None, current)?;
             Some((probe, target, check.attach))
         });
