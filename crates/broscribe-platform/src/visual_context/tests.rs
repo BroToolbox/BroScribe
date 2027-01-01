@@ -63,6 +63,7 @@ fn selection(owner: &Arc<()>) -> Scope {
         session: SessionId::new(
             Arc::downgrade(owner),
             DictationRead::default(),
+            Some((Instant::now(), Duration::from_secs(10))),
             Arc::downgrade(owner),
             || true,
         ),
@@ -171,13 +172,13 @@ fn expect_preview(reader: &mut ContextReader, scope: &Scope, expected: Option<(M
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
-            Preview::Ready(method, value) if scope.purpose == Purpose::Meeting => {
-                Some((method, value))
+            Preview::Slide(method, slide) if scope.purpose == Purpose::Meeting => {
+                Some((method, slide.cues.title.as_deref().unwrap()))
             }
             Preview::Terms(method, [term]) if scope.purpose == Purpose::Dictation => {
                 Some((method, term.as_str()))
             }
-            Preview::Terms(..) | Preview::Ready(..) => panic!("unexpected preview for purpose"),
+            Preview::Terms(..) | Preview::Slide(..) => panic!("unexpected preview for purpose"),
             Preview::Inactive => None,
             Preview::Empty => panic!("unexpected empty preview"),
         };
@@ -195,6 +196,7 @@ fn fresh_consent_requires_an_exact_live_selection_and_indicator() {
         session: SessionId::new(
             Arc::downgrade(&other),
             DictationRead::default(),
+            Some((Instant::now(), Duration::from_secs(10))),
             Arc::downgrade(&owner),
             || true,
         ),
@@ -526,6 +528,7 @@ fn cancelling_a_queued_attempt_and_replacing_the_grant_cannot_repeat_dictation()
     scope.session = SessionId::new(
         Arc::downgrade(&owner),
         scope.session.dictation_read.clone(),
+        None,
         Arc::downgrade(&policy),
         || true,
     );
@@ -546,6 +549,7 @@ fn showing_a_dictation_preview_again_checks_for_missed_edits_without_another_rea
     scope.session = SessionId::new(
         Arc::downgrade(&owner),
         DictationRead::default(),
+        None,
         Arc::downgrade(&owner),
         move || current.load(Ordering::SeqCst),
     );
@@ -680,7 +684,7 @@ fn ocr_requires_consent_and_a_successful_empty_read() {
             assert_eq!(reads, [Accessibility, LocalOcr]);
             assert!(matches!(
                 text.as_ref().map(Text::preview),
-                Some(Preview::Ready(LocalOcr, "slide"))
+                Some(Preview::Slide(LocalOcr, s)) if s.cues.title.as_deref() == Some("slide")
             ));
         } else {
             assert_eq!(reads, [Accessibility]);
@@ -739,6 +743,75 @@ fn stalled_reader_cannot_reuse_a_grant_or_accumulate_observations() {
 }
 
 #[test]
+fn slide_runs_follow_acquisitions_not_paints_and_end_on_empty_or_new_consent() {
+    let owner = Arc::new(());
+    let scope = selection(&owner);
+    let same = "Sprint  plan\n(BUG-42) BUG-42\n10:01";
+    let mut samples = [
+        same,
+        "Sprint plan\nBUG-42\n10:02",
+        "Sprint plan\nBUG-43",
+        "Sprint plan\nBUG-43\nPassword",
+        "Sprint plan\nBUG-43",
+        "Sprint plan\nBUG-43",
+    ]
+    .into_iter();
+    let mut reader = ContextReader::new(FakeLocalTextReader {
+        inspect: visible,
+        read: move |_: &Request, method| {
+            assert_eq!(method, Accessibility);
+            Some(samples.next().unwrap().to_owned())
+        },
+    })
+    .unwrap();
+    let observe = |reader: &mut ContextReader, ticket: Option<&str>, changed: bool| {
+        let deadline = Instant::now() + MAX_AGE;
+        loop {
+            match reader.preview(live(&scope)) {
+                Preview::Pending => {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                Preview::Empty if ticket.is_none() => return None,
+                Preview::Slide(Accessibility, slide) => {
+                    assert_eq!(slide.cues.title.as_deref(), Some("Sprint plan"));
+                    assert_eq!(slide.cues.tickets, [ticket.unwrap()]);
+                    assert_eq!(slide.changed, changed);
+                    return Some((slide.first_seen, slide.last_seen));
+                }
+                _ => panic!("unexpected slide preview"),
+            }
+        }
+    };
+    let refresh = |reader: &mut ContextReader| {
+        let Read::Complete(_, first) = &mut reader.active.as_mut().unwrap().read else {
+            panic!("expected an approved sample")
+        };
+        *first -= MIN_INTERVAL;
+        assert!(reader.refresh(live(&scope)));
+    };
+    assert!(reader.start(&scope, live(&scope), probe(&scope)));
+    let first = observe(&mut reader, Some("BUG-42"), true).unwrap();
+    assert!(first.0 >= Duration::from_secs(10));
+    assert_eq!(first.0, first.1);
+    assert_eq!(observe(&mut reader, Some("BUG-42"), false), Some(first));
+    refresh(&mut reader);
+    let repeated = observe(&mut reader, Some("BUG-42"), false).unwrap();
+    assert_eq!(first.0, repeated.0);
+    assert!(repeated.1 >= first.1);
+    refresh(&mut reader);
+    let next = observe(&mut reader, Some("BUG-43"), true).unwrap();
+    assert_eq!(next.0, next.1);
+    refresh(&mut reader);
+    assert_eq!(observe(&mut reader, None, false), None);
+    refresh(&mut reader);
+    observe(&mut reader, Some("BUG-43"), true);
+    reader.revoke();
+    assert!(reader.start(&scope, live(&scope), probe(&scope)));
+    observe(&mut reader, Some("BUG-43"), true);
+}
+
+#[test]
 fn one_shot_dictation_throttled_meetings_and_late_results() {
     let owner = Arc::new(());
     let mut reader = ContextReader::new(FakeLocalTextReader {
@@ -780,7 +853,7 @@ fn one_shot_dictation_throttled_meetings_and_late_results() {
     reply
         .send(Some(Text {
             method: Accessibility,
-            content: Content::Meeting("late".into()),
+            content: Content::Meeting(Slide::extract("late", Duration::ZERO)),
         }))
         .unwrap();
     reader.active.as_mut().unwrap().read = Read::Pending(result, Instant::now());
@@ -806,7 +879,7 @@ fn a_timely_read_does_not_extend_the_deadline_or_make_a_late_approval_valid() {
         reply
             .send(Some(Text {
                 method: Accessibility,
-                content: Content::Meeting("slide".into()),
+                content: Content::Meeting(Slide::extract("slide", Duration::ZERO)),
             }))
             .unwrap();
         let deadline = Instant::now() + MAX_AGE - Duration::from_secs(1);
@@ -842,6 +915,7 @@ fn a_settings_edit_during_inspection_or_acquisition_prevents_reads_and_replies()
             scope.session = SessionId::new(
                 Arc::downgrade(&owner),
                 DictationRead::default(),
+                Some((Instant::now(), Duration::from_secs(10))),
                 Arc::downgrade(&owner),
                 move || settings.load(Ordering::SeqCst),
             );
@@ -883,6 +957,7 @@ fn ending_capture_or_policy_during_a_read_prevents_ocr_before_ui_cleanup() {
         scope.session = SessionId::new(
             Arc::downgrade(&owner),
             DictationRead::default(),
+            Some((Instant::now(), Duration::from_secs(10))),
             Arc::downgrade(&policy),
             || true,
         );

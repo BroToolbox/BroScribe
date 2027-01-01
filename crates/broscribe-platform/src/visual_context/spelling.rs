@@ -48,7 +48,7 @@ impl ContextReader {
             return SpellingPreview::Inactive;
         }
         let change = match self.present(grant) {
-            Preview::Inactive | Preview::Ready(..) => return SpellingPreview::Inactive,
+            Preview::Inactive | Preview::Slide(..) => return SpellingPreview::Inactive,
             Preview::Pending => return SpellingPreview::Pending,
             Preview::Empty => None,
             Preview::Terms(_, terms) if sample.speech_confirmed && !sample.literal => {

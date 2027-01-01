@@ -39,7 +39,8 @@ fn capture(
             CaptureInterval::Dictation(broscribe_core::dictation::DictationId::generate())
         }
     };
-    view.update(visual, |_, cx| CaptureOwner::new(interval, cx))
+    let elapsed = (purpose == Purpose::Meeting).then_some(Duration::from_secs(12));
+    view.update(visual, |_, cx| CaptureOwner::new(interval, elapsed, cx))
 }
 
 static ENABLED: VisualContextRequests = VisualContextRequests {
@@ -245,7 +246,11 @@ fn expect_text(view: &Entity<VisualSession>, scope: &Scope, visual: &mut VisualT
     while !visual.update(|window, cx| {
         view.update(cx, |this, cx| match this.poll(live(scope), window, cx) {
             Preview::Pending => false,
-            Preview::Ready(Method::Accessibility, "Example text") => true,
+            Preview::Slide(Method::Accessibility, slide) => {
+                assert_eq!(slide.cues.title.as_deref(), Some("Example text"));
+                assert!(slide.first_seen >= Duration::from_secs(12));
+                true
+            }
             _ => panic!("missing local preview"),
         })
     }) {
@@ -922,7 +927,11 @@ fn chooser(cx: &mut TestAppContext, scenario: Scenario) -> ChooserFixture<'_> {
     });
     // Open the chooser only after the test harness activates its window.
     let session = host.update(visual, |_, cx| {
-        CaptureOwner::new(CaptureInterval::Meeting(std::num::NonZeroU64::MIN), cx)
+        CaptureOwner::new(
+            CaptureInterval::Meeting(std::num::NonZeroU64::MIN),
+            Some(Duration::from_secs(12)),
+            cx,
+        )
     });
     let watch = Watch {
         lifetime: Arc::new(()),

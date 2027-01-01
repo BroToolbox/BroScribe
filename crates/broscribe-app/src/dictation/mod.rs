@@ -1293,6 +1293,7 @@ impl DictationController {
                         {
                             session.visual_capture = Some(CaptureOwner::new(
                                 broscribe_ipc::protocol::CaptureInterval::Dictation(dictation_id),
+                                None,
                                 cx,
                             ));
                         }
