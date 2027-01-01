@@ -161,7 +161,7 @@ fn candidate(word: &str) -> bool {
     (2..=4).contains(&count)
 }
 
-fn acronym(s: &str) -> bool {
+pub(super) fn acronym(s: &str) -> bool {
     (2..=6).contains(&s.len())
         && s.bytes().all(|b| b.is_ascii_uppercase())
         && !(s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))

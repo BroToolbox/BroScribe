@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+mod spelling;
 mod terms;
+pub use spelling::{DictationSample, SpellingChange};
 
 const MAX_AGE: Duration = Duration::from_secs(3);
 const MIN_INTERVAL: Duration = Duration::from_secs(2);

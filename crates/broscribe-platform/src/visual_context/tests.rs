@@ -578,6 +578,37 @@ fn showing_a_dictation_preview_again_checks_for_missed_edits_without_another_rea
     );
     assert!(reader.take_dictation_update().is_none());
     expect_preview(&mut reader, &scope, Some((Accessibility, "GPUI")));
+    let sample = || DictationSample {
+        session: &scope.session,
+        speech_confirmed: true,
+        literal: false,
+        recognized: "use g p u i",
+        processed: "Use G P U I.",
+    };
+    let other = Arc::new(());
+    let other_scope = selection(&other);
+    for denied in [
+        DictationSample {
+            session: &other_scope.session,
+            ..sample()
+        },
+        DictationSample {
+            literal: true,
+            ..sample()
+        },
+        DictationSample {
+            speech_confirmed: false,
+            ..sample()
+        },
+    ] {
+        assert!(reader.preview_spelling(live(&scope), sample()).is_none());
+        wait(&mut reader);
+        assert!(reader.preview_spelling(live(&scope), denied).is_none());
+    }
+    assert!(reader.preview_spelling(live(&scope), sample()).is_none());
+    wait(&mut reader);
+    let change = reader.preview_spelling(live(&scope), sample()).unwrap();
+    assert_eq!((change.before, change.after), ("G P U I", "GPUI"));
     valid.store(false, Ordering::SeqCst);
     expect_preview(&mut reader, &scope, None);
     valid.store(true, Ordering::SeqCst);
