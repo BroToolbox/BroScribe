@@ -1,6 +1,7 @@
 //! Extractive answers use only complete original segments inside the requested
 //! window. Resolve their IDs against the same snapshot in the caller.
-use std::collections::{BTreeSet, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::{Error, Result, names::fold_search_text, schema::Meeting, transcript};
 
@@ -41,12 +42,17 @@ fn time(input: &str) -> Option<f64> {
 fn words(text: &str) -> impl Iterator<Item = &str> {
     // Drop elisions only at an apostrophe. A standalone C or D can name a plan.
     const QUOTE: [char; 2] = ['\'', '’'];
-    text.split(|c: char| !c.is_alphanumeric() && !QUOTE.contains(&c))
+    text.split("-t-") // French inversion, as in "a-t-on".
+        .flat_map(|part| part.split(|c: char| !c.is_alphanumeric() && !QUOTE.contains(&c)))
         .map(|w| w.trim_matches(QUOTE))
         .flat_map(|w| {
+            // Handle "C's" and "O'Brien's" before French elisions.
+            let w = match w.rsplit_once(QUOTE) {
+                Some((stem, "d" | "ll" | "m" | "re" | "s" | "t" | "ve")) => stem,
+                _ => w,
+            };
             let word = match w.split_once(QUOTE) {
                 Some(("c" | "d" | "j" | "l" | "m" | "n" | "qu" | "s" | "t", rest)) => rest,
-                Some((stem, "d" | "ll" | "m" | "re" | "s" | "t" | "ve")) => stem,
                 _ => w,
             };
             word.split(QUOTE)
@@ -54,11 +60,10 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|w| !w.is_empty())
 }
 
-const PT_QUESTION: &str =
-    "quem quando como que qual quais onde porque quanto quantos quanta quantas";
-const FILLER: &str = "who what which where when how why did does do is are was were will has have had can could would should be been being we they i it you your he she our there a an the to of for on in at and about with by from this that these those
-    foi de da das do dos o os as e para em um uma na nas nos ao aos por com sobre dito pelo pela pelos pelas esta estao sao ser vai vamos tem ter
-    qui quand comment quel quelle quels quelles pourquoi ou est le la les un une des du pour sur et avec dans ce en au aux il elle se sont nous vous";
+const EN_QUESTION: &str = "who what which where when how why did does is are was were will has have had can could would should";
+const FILLER: &str = "do be been being we they i it you your he she our there a an the to of for on in at and about with by from this that these those me us my his her him their them
+    quem quando como que qual quais onde porque quanto quantos quanta quantas foi de da das do dos o os as e para em um uma na nas nos ao aos por com sobre dito pelo pela pelos pelas esta estao ser vai vamos tem ter voce voces eu ele ela eles elas gente isso
+    qui quand comment quel quelle quels quelles pourquoi ou est le la les un une des du pour sur et avec dans ce en au aux il elle se sont nous vous je tu ils elles";
 
 pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<Answer> {
     let (from, to) = time(from)
@@ -76,12 +81,17 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
     let folded = fold_search_text(question);
     let mut terms: HashSet<_> = words(&folded).collect();
     // Portuguese "no contrato" is a preposition, English "who said no?" a negation.
-    for w in PT_QUESTION.split_whitespace() {
-        if terms.remove(w) {
-            terms.remove("no");
-        }
+    if terms.len() > 1
+        && !EN_QUESTION.split_whitespace().any(|w| terms.contains(w))
+        && !terms.contains("said")
+        && !terms.contains("say")
+    {
+        terms.remove("no");
     }
-    for w in FILLER.split_whitespace() {
+    for w in EN_QUESTION
+        .split_whitespace()
+        .chain(FILLER.split_whitespace())
+    {
         terms.remove(w);
     }
     let mut ids = HashSet::new();
@@ -97,22 +107,27 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
         from <= s.start && s.start < s.end && s.end <= to
     };
     let mut included = 0;
+    let mut frequency = HashMap::new();
     let mut ranked = Vec::new();
     for i in (0..order.len()).filter(|&i| inside(i)) {
         included += 1;
         let text = fold_search_text(&at(i).text);
-        let score = words(&text)
-            .filter(|w| terms.contains(w))
-            .collect::<HashSet<_>>()
-            .len();
-        if score > 0 {
-            ranked.push((score, i));
+        let matched: HashSet<_> = words(&text).filter_map(|w| terms.get(w).copied()).collect();
+        if !matched.is_empty() {
+            for &word in &matched {
+                *frequency.entry(word).or_insert(0usize) += 1;
+            }
+            ranked.push((matched, i));
         }
     }
-    // Prefer more distinct terms, then later turns. Restore chronology and
-    // retain the immediate reply, even if it just says "No, Monday".
-    ranked.sort_unstable();
-    let hits: BTreeSet<_> = ranked.iter().rev().take(5).map(|&(_, i)| i).collect();
+    // Break equal scores by the rarest matched term within the interval.
+    // A word repeated in a single segment counts just once.
+    ranked.sort_by_cached_key(|(matched, i)| {
+        let rarest = matched.iter().map(|w| frequency[w]).min();
+        (matched.len(), Reverse(rarest), *i)
+    });
+    // Restore chronology and retain short replies such as "No, Monday".
+    let hits: BTreeSet<_> = ranked.iter().rev().take(5).map(|(_, i)| *i).collect();
     let mut selected = hits.clone();
     for &i in &hits {
         if i + 1 < order.len() && inside(i + 1) && at(i + 1).start <= at(i).end + 5. {
@@ -158,11 +173,12 @@ mod tests {
                 1,
             ),
             (
-                "Qual vai ser o prazo no contrato?",
+                "O prazo no contrato mudou?",
                 "Prazo até sexta.",
                 "Vai ser no site.",
                 1,
             ),
+            ("O que você disse do custo?", "Custo fixo.", "Você viu?", 1),
             (
                 "Quel est le délai et le coût au lancement ?",
                 "Délai fixé.",
@@ -176,7 +192,8 @@ mod tests {
                 "C'est lundi.",
                 1,
             ),
-            ("Plano C?", "Plano C", "Plano B", 6),
+            ("Plan C's status?", "Plan C", "Plan B", 6),
+            ("Release budget?", "Budget", "Release", 6),
         ] {
             for (i, s) in m.segments.iter_mut().enumerate() {
                 s.text = if i == 0 { answer } else { noise }.into();
