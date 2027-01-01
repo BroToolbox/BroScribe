@@ -131,7 +131,15 @@ automatic naming, suggestions and Off. It does not measure live accuracy.
   a separate corner clear for all eleven samples. No document text was read.
 - [ ] *Verify* short obstructions between samples, a busy UI, displays with
   different scales and moving between Spaces.
-- [ ] *Verify* the dictation preview on a native desktop before enabling it.
+- [x] On macOS, with a synthetic AppKit editor, simulated agent events
+  and a private pasteboard, each review read one field once, restored focus
+  and kept the original in Recent. Accepting copied the corrected text.
+  Closing from the popup, revoking or changing documents with a proposal
+  open copied nothing. A document change during processing, unconfirmed
+  speech, unrelated words and an automatic stop copied only the original.
+  No case requested Paste or Return.
+- [ ] *Verify* the dictation preview with a real microphone, agent, system
+  clipboard, keyboard shortcuts, VoiceOver and third-party editors.
   Confirm the displayed terms match the authorized selection and disappear
   on a focus change, interruption or revocation. Check an input with no matches
   and a fresh shortcut after cancellation. Check that the clipboard stays

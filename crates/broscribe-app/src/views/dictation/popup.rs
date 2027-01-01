@@ -809,6 +809,14 @@ pub(crate) fn input_key(session: &Session) -> Key {
     }
 }
 
+pub(crate) fn writing_key(session: &Session) -> Key {
+    if session.awaiting_spelling() {
+        Key::DictationPopupReviewSpelling
+    } else {
+        Key::DictationPopupWriting
+    }
+}
+
 /// The preview, ending in its tentative words (italic, muted); the words
 /// before them stay upright. Only the latest part shows, so the popup never
 /// grows past two lines.
@@ -930,16 +938,7 @@ impl Render for DictationPopup {
                     words.into(),
                 )
             }
-            Phase::Writing => {
-                let words = i18n::t_in(locale, Key::DictationPopupWriting);
-                (
-                    div()
-                        .text_role(TextRole::Label)
-                        .child(words)
-                        .into_any_element(),
-                    words.into(),
-                )
-            }
+            Phase::Writing => terminal(writing_key(session)),
             Phase::Done(done) => terminal(done_key(done)),
             Phase::Failed(failure) => terminal(failure_key(failure)),
         };
@@ -998,6 +997,14 @@ impl Render for DictationPopup {
         });
         let cancel = active.then(|| {
             let controller = self.controller.clone();
+            let (action, hint) = if session.awaiting_spelling() {
+                (
+                    Key::DictationPopupCloseReview,
+                    Key::DictationPopupCloseReview,
+                )
+            } else {
+                (Key::DictationPopupCancel, Key::DictationPopupCancelTitle)
+            };
             Button::new("dictation-popup-cancel")
                 .custom(palette.ghost(cx))
                 .xsmall()
@@ -1007,8 +1014,8 @@ impl Render for DictationPopup {
                         .size(px(14.))
                         .text_color(palette.ink),
                 )
-                .accessibility_label(i18n::t_in(locale, Key::DictationPopupCancel))
-                .tooltip(i18n::t_in(locale, Key::DictationPopupCancelTitle))
+                .accessibility_label(i18n::t_in(locale, action))
+                .tooltip(i18n::t_in(locale, hint))
                 .on_click(move |_, _, cx| controller.update(cx, |ctl, cx| ctl.cancel(cx)))
         });
         let bar = div()

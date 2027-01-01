@@ -6487,6 +6487,8 @@
   "dictation.popup.no_speech": "No text from dictation",
   "dictation.input_timing": "{status} · First signal after about {ms} ms",
   "dictation.popup.writing": "Writing…",
+  "dictation.popup.review_spelling": "Review spelling",
+  "dictation.popup.close_review": "Close spelling review",
   "dictation.popup.pasted": "Paste requested",
   "dictation.popup.copied": "Copied",
   "dictation.popup.saved": "Saved in Recent",

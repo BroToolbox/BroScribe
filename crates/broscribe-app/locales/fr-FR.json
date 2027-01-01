@@ -6280,6 +6280,8 @@
   "dictation.popup.no_speech": "Dictée sans texte",
   "dictation.input_timing": "{status} · Premier signal après environ {ms} ms",
   "dictation.popup.writing": "Écriture…",
+  "dictation.popup.review_spelling": "Vérifiez l’orthographe",
+  "dictation.popup.close_review": "Fermer la vérification orthographique",
   "dictation.popup.pasted": "Collage demandé",
   "dictation.popup.copied": "Copié",
   "dictation.popup.saved": "Gardé dans Récents",

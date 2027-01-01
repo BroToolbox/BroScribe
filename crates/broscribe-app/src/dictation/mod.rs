@@ -229,9 +229,14 @@ impl Session {
             .is_some_and(TargetApp::can_verify_for_dictation)
     }
 
-    /// Whether Esc or the popup's Cancel would still drop the dictation.
+    /// Esc or the popup can still stop capture or dismiss the review.
     pub fn can_cancel(&self) -> bool {
         self.is_active() && !self.delivering
+    }
+
+    /// The original is saved. Only the decision to copy is outstanding.
+    pub(crate) fn awaiting_spelling(&self) -> bool {
+        self.spelling.as_ref().is_some_and(|r| r.entry.is_some())
     }
 
     fn uses_global_escape(&self) -> bool {
@@ -1451,10 +1456,8 @@ impl DictationController {
         }
     }
 
-    /// Drops what was said, in every state before delivery: the popup goes at
-    /// once and the connection is let go, which cancels the capture (the
-    /// agent's end, if it raced, only refreshes Recent). Once the text is
-    /// being delivered there is nothing left to cancel.
+    /// Dismiss a pending spelling choice or cancel the live capture.
+    /// Once the text is being delivered there is nothing left to cancel.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_ref() else {
             return;
@@ -1462,18 +1465,18 @@ impl DictationController {
         if session.delivering {
             return;
         }
+        if session.awaiting_spelling() {
+            self.settle(Phase::Done(Done::Saved), cx);
+            return;
+        }
         if self.practice.is_some() {
             // A stop already queued for this take must not start another one.
             self.practice_boundary = Some(Instant::now());
         }
-        let saved = session.spelling.as_ref().is_some_and(|r| r.entry.is_some());
         if session.is_active() {
             session.send(LinkCommand::Cancel);
         }
         self.end(cx);
-        if saved {
-            self.refresh_recents(cx);
-        }
     }
 
     /// Opens or closes the popup's language list.

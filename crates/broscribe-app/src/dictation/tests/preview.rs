@@ -567,6 +567,11 @@ fn dismissing_a_proposal_never_delivers(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn closing_review_from_the_dictation_popup_keeps_the_saved_result(cx: &mut TestAppContext) {
+    spelling_review(cx, ReviewEnd::Close);
+}
+
+#[gpui::test]
 fn idle_spelling_proposal_expires_without_delivery(cx: &mut TestAppContext) {
     spelling_review(cx, ReviewEnd::Timeout);
 }
@@ -609,6 +614,7 @@ enum ReviewEnd {
     LimitWithoutProcessing,
     Copy,
     Escape,
+    Close,
     Timeout,
     Changed,
     Unconfirmed,
@@ -666,6 +672,20 @@ fn spelling_review(cx: &mut TestAppContext, end: ReviewEnd) {
             cx,
         );
     }
+    let popup = matches!(end, ReviewEnd::Close).then(|| {
+        use crate::views::dictation::popup::DictationPopup;
+        let controller = fakes.controller.clone();
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| DictationPopup::new(controller, false, window, cx));
+            gpui::component::Root::new(view, window, cx)
+        });
+        let mut popup = VisualTestContext::from_window(window.into(), cx);
+        popup.update(|window, _| window.activate_a11y_for_tests());
+        dialog_gate::draw(&mut popup);
+        let before = labels(&mut popup);
+        assert!(before.contains("Writing…") && before.contains("Cancel dictation"));
+        popup
+    });
     let text = if matches!(end, ReviewEnd::Unrelated) {
         "Take notes."
     } else {
@@ -691,7 +711,11 @@ fn spelling_review(cx: &mut TestAppContext, end: ReviewEnd) {
     let deadline = Instant::now() + Duration::from_secs(5);
     if matches!(
         end,
-        ReviewEnd::Copy | ReviewEnd::Escape | ReviewEnd::Timeout | ReviewEnd::Changed
+        ReviewEnd::Copy
+            | ReviewEnd::Escape
+            | ReviewEnd::Close
+            | ReviewEnd::Timeout
+            | ReviewEnd::Changed
     ) {
         while !labels(&mut visual).contains("“bro scribe” becomes “BroScribe”") {
             assert!(Instant::now() < deadline, "no spelling proposal");
@@ -702,6 +726,17 @@ fn spelling_review(cx: &mut TestAppContext, end: ReviewEnd) {
         match end {
             ReviewEnd::Timeout => cx.executor().advance_clock(Duration::from_secs(61)),
             ReviewEnd::Escape => cx.simulate_keystrokes(handle, "escape"),
+            ReviewEnd::Close => {
+                let mut popup = popup.unwrap();
+                dialog_gate::draw(&mut popup);
+                let after = labels(&mut popup);
+                assert!(
+                    after.contains("Review spelling") && after.contains("Close spelling review")
+                );
+                assert!(!after.contains("Writing…") && !after.contains("Cancel dictation"));
+                crate::test_support::click_id(&mut popup, "dictation-popup-cancel");
+                assert!(commands(&fakes).is_empty());
+            }
             _ => {
                 let button = dialog_gate::center(&mut visual, "visual-spelling", Role::Button);
                 changed.store(matches!(end, ReviewEnd::Changed), Ordering::SeqCst);
@@ -727,7 +762,7 @@ fn spelling_review(cx: &mut TestAppContext, end: ReviewEnd) {
             assert!(!d.options.keep_clipboard);
             assert!(!d.options.paste && !d.options.press_enter && !d.options.trailing_space);
         }
-        ReviewEnd::Escape | ReviewEnd::Timeout | ReviewEnd::Changed => {
+        ReviewEnd::Escape | ReviewEnd::Close | ReviewEnd::Timeout | ReviewEnd::Changed => {
             assert!(deliveries.is_empty());
             assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Saved)));
         }
