@@ -3184,11 +3184,13 @@ fn preview_journal_resolution(
                         already_saved.as_ref(),
                     )
                     .map_err(IpcError::from)?;
-                    Some(
-                        journal::capture_discard_proof(&dir, session_id, s.lib.root())
-                            .map_err(IpcError::from)?
-                            .1,
-                    )
+                    let (_, token) = journal::capture_discard_proof(&dir, session_id, s.lib.root())
+                        .map_err(IpcError::from)?;
+                    Some(discard_preview_token(
+                        &s.lib,
+                        token,
+                        already_saved.as_ref(),
+                    )?)
                 }
             };
             let legacy =
@@ -3498,19 +3500,12 @@ fn verify_saved_partial_publication(
             && recording.path.components().count() == 1
             && recording.path.file_name().is_some()
         {
-            let path = dir.join(&recording.path);
             let store = Store::library(tx.root());
             let owner = Owner::Meeting(id.clone());
             if !store.awaiting_repair(&store.file(&owner)) {
                 let _ = store.relocate_meeting(id, &dir);
             }
-            if store.recording_mark_matches(&owner, &path)
-                && cleanup::StoreRoot::open(tx.root()).is_ok_and(|root| {
-                    root.is_some_and(|root| {
-                        matches!(root.recording_matches(&path, recording), Ok(true))
-                    })
-                })
-            {
+            if lifecycle::verified_saved_recording(tx.root(), &dir, &meeting).is_some() {
                 if recording.state == RecordingState::Missing {
                     let mut index = Index::open(tx.root()).map_err(|_| index_problem())?;
                     if !ops::restore_recording_available(tx, &mut index, id, recording)
@@ -3524,6 +3519,33 @@ fn verify_saved_partial_publication(
         }
     }
     Err(audio_problem())
+}
+
+/// Bind consent to the saved partial as well as the journal. If the meeting
+/// disappears, its old token cannot authorize discarding an unsaved recording.
+fn discard_preview_token(
+    lib: &Library,
+    journal_token: String,
+    saved_meeting: Option<&schema::Meeting>,
+) -> broscribe_core::Result<String> {
+    let Some(meeting) = saved_meeting else {
+        return Ok(journal_token);
+    };
+    let unverified = || Error::Service {
+        code: broscribe_ipc::recording_words::SAVED_AUDIO_UNVERIFIED,
+        message: "BroScribe couldn’t verify the audio saved with the meeting. The original files \
+            were kept. Restore the saved audio before trying to discard the originals again."
+            .into(),
+    };
+    let dir = lib.meeting_dir(&meeting.id).map_err(|_| unverified())?;
+    let recording =
+        lifecycle::verified_saved_recording(lib.root(), &dir, meeting).ok_or_else(unverified)?;
+    broscribe_core::confirmation::digest(&(
+        journal_token,
+        &meeting.id,
+        &recording.path,
+        &recording.sha256,
+    ))
 }
 
 fn require_discard_journal_eligible(
@@ -3625,6 +3647,7 @@ fn discard_legacy_journal(
                         }
                         Err(e) => return Err(e),
                     };
+                let live_token = discard_preview_token(tx.library(), live_token, saved_meeting.as_ref())?;
                 if live_token != expected_token {
                     return Err(broscribe_core::confirmation::changed());
                 }
@@ -18301,6 +18324,18 @@ policy = "ask"
                 .any(|i| { i.session_id == session && i.code == journal::OPEN_CHUNK_MISSING })
         );
 
+        // An unsaved recording still uses the journal proof alone.
+        let unsaved =
+            preview_journal_resolution(&d.shared, session, JournalResolution::Discard, &library)
+                .unwrap();
+        assert!(unsaved["already_saved_meeting_id"].is_null());
+        assert_eq!(
+            unsaved["preview_token"],
+            journal::capture_discard_proof(&dir, session, &library)
+                .unwrap()
+                .1
+        );
+
         // Preview returns missing chunk and token without mutating journal.
         let preview = d
             .handle(call(Call::RecordResolveJournalPreview {
@@ -18403,14 +18438,14 @@ policy = "ask"
         d.finish().await;
     }
 
-    #[tokio::test]
-    async fn save_partial_journal_allows_strict_improvement_and_refuses_regression() {
-        let tmp = tempfile::tempdir().unwrap();
-        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+    async fn saved_partial_journal(
+        d: &Daemon,
+        tmp: &tempfile::TempDir,
+        session: &str,
+    ) -> (MeetingId, String, PathBuf) {
         d.shared.startup_pending.store(false, Ordering::Release);
         let root = d.shared.cfg.journal_root();
         let library = d.shared.lib.root().to_path_buf();
-        let session = "s-20261229-190002-prog";
         let mut w = journal::JournalWriter::create(
             &root,
             session,
@@ -18515,9 +18550,29 @@ policy = "ask"
                     }),
                 )?;
                 q.set_state(tx, &jid, JobState::Done, None)?;
+                let journals = broscribe_core::ledger::Store::journal(&root, tx.root());
+                journals.record(
+                    &broscribe_core::ledger::Owner::Session(session.into()),
+                    &dir,
+                    broscribe_core::ledger::Kind::Journal,
+                )?;
+                journals.adopt(session, &meeting_id)?;
+                ledger.adopt(session, &meeting_id)?;
                 Ok(())
             })
             .unwrap();
+        (meeting_id, tok2, mic_bak)
+    }
+
+    #[tokio::test]
+    async fn save_partial_journal_allows_strict_improvement_and_refuses_regression() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let session = "s-20261229-190002-prog";
+        let (meeting_id, tok2, mic_bak) = saved_partial_journal(&d, &tmp, session).await;
+        let library = d.shared.lib.root().to_path_buf();
+        let dir = d.shared.cfg.journal_root().join(session);
+        let mic_open = journal::chunk_path(&dir, journal::Track::Mic, 1);
 
         // Exact same 2-gap token returns already_saved.
         let same2 = d
@@ -18527,7 +18582,7 @@ policy = "ask"
                 resolution: JournalResolution::SavePartial,
                 library_root: library.clone(),
                 confirmed: true,
-                expect_preview: Some(tok2.clone()),
+                expect_preview: Some(tok2),
             }))
             .await
             .outcome
@@ -18622,6 +18677,146 @@ policy = "ask"
             err.code,
             broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION
         );
+        d.finish().await;
+    }
+
+    #[tokio::test]
+    async fn partial_discard_requires_verified_saved_audio_at_preview_and_confirmation() {
+        use broscribe_core::ledger::{Owner, Store};
+        use broscribe_ipc::recording_words::SAVED_AUDIO_UNVERIFIED;
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let session = "s-20261229-190003-aabb";
+        let (id, _, _) = saved_partial_journal(&d, &tmp, session).await;
+        let lib = &d.shared.lib;
+        let root = d.shared.cfg.journal_root();
+        let dir = root.join(session);
+        let audio = lib.meeting_dir(&id).unwrap().join("audio.m4a");
+        let bytes = fs::read(&audio).unwrap();
+        let proof = || journal::capture_discard_proof(&dir, session, lib.root()).unwrap();
+        let before = proof();
+        let preview = || {
+            preview_journal_resolution(&d.shared, session, JournalResolution::Discard, lib.root())
+        };
+        let reviewed = preview().unwrap();
+        assert_eq!(reviewed["already_saved_meeting_id"], json!(id));
+        assert_eq!(reviewed["originals_preserved"], false);
+        let token = reviewed["preview_token"].as_str().unwrap();
+        // The journal alone would authorize discarding an unsaved recording.
+        assert_ne!(token, before.1);
+        let refused = || {
+            assert_eq!(preview().unwrap_err().code, SAVED_AUDIO_UNVERIFIED);
+            let err = discard_legacy_journal(&d.shared, session, lib.root(), true, Some(token))
+                .unwrap_err();
+            assert_eq!(err.code, SAVED_AUDIO_UNVERIFIED);
+            assert_eq!(proof(), before);
+            assert!(!lifecycle::discard_fenced(lib.root(), &root, session));
+        };
+        fs::remove_file(&audio).unwrap();
+        refused();
+        let mut changed = bytes.clone();
+        changed[10] ^= 1;
+        fs::write(&audio, changed).unwrap();
+        refused();
+        fs::write(&audio, bytes).unwrap();
+        let ledger = Store::library(lib.root()).file(&Owner::Meeting(id.clone()));
+        let backup = tmp.path().join("meeting-ledger");
+        fs::rename(&ledger, &backup).unwrap();
+        refused();
+        fs::rename(backup, ledger).unwrap();
+        let set_state = |state| {
+            lib.write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                meeting.recording.as_mut().unwrap().state = state;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        };
+        // A deletion flag alone cannot stand in for the last copy. An exact
+        // restoration is valid even before playback updates a stale status.
+        set_state(schema::RecordingState::Deleted);
+        refused();
+        set_state(schema::RecordingState::Missing);
+        assert_eq!(preview().unwrap()["preview_token"], token);
+        assert_eq!(
+            lib.load_meeting(&id).unwrap().recording.unwrap().state,
+            schema::RecordingState::Missing
+        );
+        d.finish().await;
+    }
+
+    #[tokio::test]
+    async fn partial_discard_rechecks_saved_audio_before_cleanup_and_on_retry() {
+        use broscribe_core::cleanup::{Doubt, Target, pending_entry};
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let session = "s-20261229-190004-aabb";
+        let (id, saved_token, _) = saved_partial_journal(&d, &tmp, session).await;
+        let lib = &d.shared.lib;
+        let root = d.shared.cfg.journal_root();
+        let dir = root.join(session);
+        let audio = lib.meeting_dir(&id).unwrap().join("audio.m4a");
+        let bytes = fs::read(&audio).unwrap();
+        let proof = || {
+            journal::capture_discard_proof(&dir, session, lib.root())
+                .unwrap()
+                .0
+        };
+        let before = proof();
+        // Persist confirmation without starting the background cleanup yet.
+        lib.write(|tx| {
+            lifecycle::replace_discard_intent_with_proof(
+                tx,
+                &root,
+                session,
+                true,
+                Some(before.clone()),
+            )
+        })
+        .unwrap();
+        let retained = || {
+            assert!(!discard_cleanup(&d.shared, session).unwrap());
+            let entry = pending_entry(lib.root(), &Target::Session(session.into()))
+                .unwrap()
+                .unwrap();
+            assert!(entry.untouched && entry.can_keep_discard(), "{entry:?}");
+            assert!(
+                entry
+                    .items
+                    .iter()
+                    .any(|item| item.reason == Doubt::RetainedCapture)
+            );
+            assert!(lifecycle::discard_fenced(lib.root(), &root, session));
+            assert_eq!(proof(), before);
+            assert_eq!(
+                lib.load_meeting(&id)
+                    .unwrap()
+                    .processing
+                    .partial_rescue_token
+                    .as_deref(),
+                Some(saved_token.as_str())
+            );
+        };
+        fs::remove_file(&audio).unwrap();
+        retained();
+        fs::write(&audio, vec![0; bytes.len()]).unwrap();
+        retained();
+        fs::write(&audio, &bytes).unwrap();
+        assert!(discard_cleanup(&d.shared, session).unwrap());
+        assert!(!dir.exists());
+        assert!(!lifecycle::discard_fenced(lib.root(), &root, session));
+        assert!(
+            lib.load_meeting(&id)
+                .unwrap()
+                .processing
+                .partial_rescue_token
+                .is_none()
+        );
+        assert_eq!(fs::read(audio).unwrap(), bytes);
         d.finish().await;
     }
 }

@@ -2298,6 +2298,28 @@ pub fn owned_recording_file(dir: &Path, meeting: &Meeting) -> Option<PathBuf> {
     Some(dir.join(&rec.path))
 }
 
+/// Read-only verification of the published recording. A restored copy can
+/// match even while marked missing. The creation mark and full digest prove
+/// the saved bytes, without granting permission to remove the published file.
+pub fn verified_saved_recording<'a>(
+    library_root: &Path,
+    dir: &Path,
+    meeting: &'a Meeting,
+) -> Option<&'a schema::Recording> {
+    let recording = meeting.recording.as_ref()?;
+    let path = owned_recording_file(dir, meeting)?;
+    if recording.state == schema::RecordingState::Deleted
+        || recording.path.components().count() != 1
+        || !ledger::Store::library(library_root)
+            .recording_mark_matches(&Owner::Meeting(meeting.id.clone()), &path)
+    {
+        return None;
+    }
+    matches!(cleanup::StoreRoot::open(library_root), Ok(Some(root))
+        if matches!(root.recording_matches(&path, recording), Ok(true)))
+    .then_some(recording)
+}
+
 /// A failed local final save has already published the transcript, but its
 /// primary file is absent. Only an explicit audio removal may abandon it.
 pub fn failed_missing_recording(
@@ -4441,6 +4463,7 @@ pub fn discard_session_checked(
                 let resuming_discard = previous.as_ref().is_some_and(|entry| !entry.untouched);
                 if bound.journal_only {
                     journal_only = true;
+                    let mut saved_meeting = None;
                     if let Some(proof) = &bound.journal_proof {
                         if proof.session_id != session_id
                             || cleanup::path_identity(&proof.library_root)
@@ -4477,9 +4500,7 @@ pub fn discard_session_checked(
                             removal.doubt(&journal, retained);
                             return Ok(removal);
                         }
-                        if !meeting.processing.missing_audio_gaps.is_empty() {
-                            partial = Some(meeting);
-                        }
+                        saved_meeting = Some(meeting);
                     }
                     if let Some(mark) = mark {
                         plan_journal_only_discard(
@@ -4499,12 +4520,13 @@ pub fn discard_session_checked(
                         removal.bind_capture_proof(
                             journal_root,
                             &journal,
-                            session_id,
                             tx.root(),
                             proof,
                             resuming_discard,
+                            saved_meeting.as_ref().map(|m| &m.id),
                         )?;
                     }
+                    partial = saved_meeting.filter(|m| !m.processing.missing_audio_gaps.is_empty());
                     removal.file_in(journal_root, &intent);
                     removal.file_in(journal_root, &fence);
                     removal.order_by(|path| u8::from(path == intent || path == fence));
@@ -4614,10 +4636,10 @@ pub fn discard_session_checked(
                     removal.bind_capture_proof(
                         journal_root,
                         &journal,
-                        session_id,
                         tx.root(),
                         proof,
                         resuming_discard,
+                        None,
                     )?;
                 }
                 report.jobs_cancelled = taken.iter().map(|t| t.jobs).sum();

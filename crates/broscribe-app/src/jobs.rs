@@ -1456,6 +1456,9 @@ pub fn answered_cause_in(locale: Locale, code: &str) -> Option<&'static str> {
         broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION => {
             Key::FeedbackAgentPartialRescueRegression
         }
+        broscribe_ipc::recording_words::SAVED_AUDIO_UNVERIFIED => {
+            Key::FeedbackAgentSavedAudioUnverified
+        }
         _ => return None,
     };
     Some(i18n::t_in(locale, key))

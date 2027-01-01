@@ -2712,6 +2712,7 @@
   "feedback.agent.partial_attendance": "{label} was added as a new person, but attendance wasn't confirmed. Choose them again to retry.",
   "feedback.agent.partial_outcome": "A new name-only person was created, but this line's name wasn't saved. Choose them again to retry.",
   "feedback.agent.partial_rescue_regression": "The remaining recording audio would not recover more than the already saved partial version. Nothing was changed and original files stay on disk.",
+  "feedback.agent.saved_audio_unverified": "BroScribe couldn’t verify the audio saved with the meeting. The original files were kept. Restore the saved audio before trying to discard the originals again.",
   "feedback.agent.permission": "BroScribe isn't allowed to open a required file.",
   "feedback.agent.person_missing": "Person not found. Choose a registered person or use the typed name.",
   "feedback.agent.progress_failed": "Couldn't save setup progress.",

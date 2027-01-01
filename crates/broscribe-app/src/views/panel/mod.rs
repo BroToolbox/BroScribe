@@ -3345,6 +3345,10 @@ mod tests {
                 ("partial_outcome", Key::FeedbackAgentPartialOutcome),
                 ("stale_binding", Key::FeedbackAgentStaleBinding),
                 ("not_retryable", Key::FeedbackAgentNotRetryable),
+                (
+                    broscribe_ipc::recording_words::SAVED_AUDIO_UNVERIFIED,
+                    Key::FeedbackAgentSavedAudioUnverified,
+                ),
             ] {
                 let refusal = IpcError::new(code, "opaque /synthetic/private");
                 let text = control_error_in(locale, &refusal);

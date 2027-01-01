@@ -1968,6 +1968,24 @@ struct CaptureProofCheck {
     journal: PathBuf,
     proof: DiscardJournalProof,
     resuming: bool,
+    saved_meeting: Option<MeetingId>,
+}
+
+impl CaptureProofCheck {
+    // A saved partial is the only copy left after this discard. Re-read its
+    // recording after persisting recovery, including on every resumed attempt.
+    fn saved_audio_verified(&self, lib: &crate::Library) -> bool {
+        let Some(id) = &self.saved_meeting else {
+            return true;
+        };
+        lib.find_meeting_without_segments(id)
+            .is_ok_and(|(dir, meeting)| {
+                super::recording_session(&meeting) == Some(self.proof.session_id.as_str())
+                    && meeting.processing.status == crate::schema::ProcessingStatus::Done
+                    && crate::lifecycle::verified_saved_recording(lib.root(), &dir, &meeting)
+                        .is_some()
+            })
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2200,12 +2218,12 @@ impl Removal {
         &mut self,
         journal_root: &Path,
         journal: &Path,
-        session_id: &str,
         library_root: &Path,
         proof: &DiscardJournalProof,
         resuming: bool,
+        saved_meeting: Option<&MeetingId>,
     ) -> Result<()> {
-        if proof.session_id != session_id
+        if !matches!(&self.target, Target::Session(session) if session == &proof.session_id)
             || super::path_identity(&proof.library_root) != super::path_identity(library_root)
         {
             self.leave(journal, Left::Changed);
@@ -2228,6 +2246,7 @@ impl Removal {
                     journal: journal.to_path_buf(),
                     proof: proof.clone(),
                     resuming,
+                    saved_meeting: saved_meeting.cloned(),
                 });
                 Ok(())
             }
@@ -2243,7 +2262,7 @@ impl Removal {
         }
     }
 
-    fn recheck_capture_proof(&self) -> Option<(PathBuf, Doubt)> {
+    fn recheck_capture_proof(&self, lib: &crate::Library) -> Option<(PathBuf, Doubt)> {
         let check = self.capture_proof.as_ref()?;
         match verify_discard_proof(
             &check.journal_root,
@@ -2252,14 +2271,16 @@ impl Removal {
             check.resuming,
         ) {
             Ok(None)
-                if self
-                    .items
-                    .iter()
-                    .find(|item| item.path == check.journal)
-                    .and_then(|item| item.contents.as_ref())
-                    .is_some_and(|snapshot| {
-                        Dir::open(&check.journal).is_ok_and(|dir| snapshot.capture_unchanged(&dir))
-                    })
+                if check.saved_audio_verified(lib)
+                    && self
+                        .items
+                        .iter()
+                        .find(|item| item.path == check.journal)
+                        .and_then(|item| item.contents.as_ref())
+                        .is_some_and(|snapshot| {
+                            Dir::open(&check.journal)
+                                .is_ok_and(|dir| snapshot.capture_unchanged(&dir))
+                        })
                     && check
                         .proof
                         .missing_paths
@@ -4213,7 +4234,7 @@ fn remove_inner<T>(
     let mut files = 0;
     let mut left = Vec::new();
     let mut rollback_untouched = false;
-    let result = if let Some(item) = removal.recheck_capture_proof() {
+    let result = if let Some(item) = removal.recheck_capture_proof(tx.library()) {
         left.push(item);
         tx.index_unmark_batch(&newly_marked);
         if was_untouched {
