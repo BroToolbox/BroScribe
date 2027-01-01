@@ -2656,7 +2656,8 @@ pub(crate) mod tests {
         // authorized `<vocabulary>` block from `outbound.rs` pushes it over 4,096.
         let schema = crate::llm::enrichment_schema();
         let schema_tokens = schema_overhead_tokens(&schema);
-        let prompt = "plan ".repeat(2_000);
+        // Leave room for the decision and action citation fields in the schema.
+        let prompt = "plan ".repeat(1_800);
         let wire_without_vocab = request_body("local-4k", &prompt, &schema, true, true).to_string();
         assert!(
             PromptBudget::fits_dispatched_wire(
