@@ -301,7 +301,7 @@ fn publish_storage_receipt(lib: &Library, report: &RetentionReport) {
         .iter()
         .any(|item| item.path.ends_with(cleanup::VISUAL_CONTEXT));
     if visual_pending {
-        words.push_str(" Visual text cleanup is pending.");
+        words.push_str(" Visual text cleanup was incomplete.");
     }
     if !retained.is_empty() {
         words.push_str(" Some files stayed in place. See Copy details.");
@@ -5905,7 +5905,12 @@ mod tests {
             .unwrap();
         let report =
             apply_current(&fx.lib, &data, &fx.probe, &RetentionOptions::default()).unwrap();
-        assert!(report.left_in_place.iter().any(|item| item.path == path));
+        assert!(
+            report
+                .left_in_place
+                .iter()
+                .any(|item| { item.path == path && item.reason == cleanup::Left::Unreadable })
+        );
         assert!(path.is_file() && report.visual_text_removed.is_empty());
         let feed = activity::snapshot(&fx.lib, &fx.probe, schema::now()).unwrap();
         let row = feed
@@ -5917,7 +5922,7 @@ mod tests {
         assert!(
             row.progress
                 .words
-                .contains("Visual text cleanup is pending")
+                .contains("Visual text cleanup was incomplete")
         );
     }
 

@@ -1137,9 +1137,23 @@ impl Contents {
                 .and_then(|stamp| bound::verify(stamp, self.version))
                 .map_err(|error| Error::io_at(path, error))?;
             let manifest = std::ffi::OsStr::new(crate::lifecycle::SESSION_MANIFEST);
+            let visual = std::ffi::OsStr::new(super::VISUAL_CONTEXT);
+            // Keep the snapshot sorted for retry comparisons. Remove the text
+            // before any proof, leaving the manifest to authenticate a retry.
+            if capture {
+                if let Some((_, text)) = children.iter().find(|(name, _)| name == visual) {
+                    text.remove(&folder, &path.join(visual), false)?;
+                }
+                if children.iter().any(|(name, _)| {
+                    name.to_str().and_then(super::journal_proof_target)
+                        == Some(super::VISUAL_CONTEXT)
+                }) {
+                    crate::fsutil::sync_dir(path)?;
+                }
+            }
             for (child_name, contents) in children
                 .iter()
-                .filter(|(name, _)| !capture || name != manifest)
+                .filter(|(name, _)| !capture || (name != manifest && name != visual))
                 .chain(
                     children
                         .iter()
@@ -1707,7 +1721,8 @@ impl CaptureWalk {
                             matches!(
                                 crate::lifecycle::journal_removal_mark(location, t),
                                 Ok(Some(_))
-                            )
+                            ) || (t == super::VISUAL_CONTEXT
+                                && super::orphaned_visual_proof(location).is_some())
                         }) =>
                 {
                     Some(Contents {

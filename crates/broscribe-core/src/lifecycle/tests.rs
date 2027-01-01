@@ -1897,6 +1897,25 @@ fn discard_after_process_now_waits_for_a_running_job_then_removes_everything() {
 }
 
 #[test]
+fn visual_context_discard_resumes_between_text_and_proof_removal() {
+    let mut fx = Fx::new();
+    let data_dir = fx.data_dir();
+    fx.lib = fx.lib.with_cleanup_profile(&data_dir);
+    let dir = fx.journal(SESSION);
+    let visual = dir.join(cleanup::VISUAL_CONTEXT);
+    cleanup::write_journal_metadata(&visual, &["BUG-42"]).unwrap();
+    let proof = cleanup::journal_proof_path(&visual);
+    write_discard_intent(&fx.journal_root(), SESSION).unwrap();
+    let discard = || discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
+    crate::fsutil::fail_next_dir_sync_for(Some(SESSION));
+    assert!(!discard().complete);
+    assert!(!visual.exists());
+    assert!(proof.is_file() && dir.join(SESSION_MANIFEST).is_file());
+    assert!(discard().complete);
+    assert!(!dir.exists());
+}
+
+#[test]
 fn visual_context_proof_cannot_be_swapped_with_speaker_evidence() {
     let fx = Fx::new();
     let dir = fx.journal(SESSION);

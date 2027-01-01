@@ -177,7 +177,17 @@ fn scheduled(locale: Locale, stopped: bool, words: &str) -> Option<String> {
         Key::ActivityReceiptVisualPending,
         Key::ActivityReceiptRetained,
     ] {
-        if let Some(tail) = rest.strip_prefix(t_in(Locale::EnUs, key)) {
+        // A detailed receipt can outlive a successful retry. Describe that
+        // pass in the past tense even for the earlier wording on disk.
+        let tail = rest
+            .strip_prefix(t_in(Locale::EnUs, key))
+            .or_else(|| match key {
+                Key::ActivityReceiptVisualPending => {
+                    rest.strip_prefix("Visual text cleanup is pending.")
+                }
+                _ => None,
+            });
+        if let Some(tail) = tail {
             parts.push(t_in(locale, key).to_owned());
             rest = if tail.is_empty() {
                 tail
@@ -232,7 +242,7 @@ mod tests {
     fn scheduled_totals_keep_the_interruption_and_reject_partial_matches() {
         let totals = "Recordings removed: 1234. Kept voice readings removed: 0.";
         let interrupted = format!(
-            "{totals} Visual text files removed: 3. Leftover recording files removed: 2. Visual text cleanup is pending. Some files stayed in place. See Copy details. {}",
+            "{totals} Visual text files removed: 3. Leftover recording files removed: 2. Visual text cleanup was incomplete. Some files stayed in place. See Copy details. {}",
             StopReason::TargetChanged.summary(Some("readings:a"), ["readings:b", "meeting:c"])
         );
         for locale in Locale::ALL {
@@ -242,6 +252,11 @@ mod tests {
                     .ends_with(t_in(locale, Key::ActivityReceiptRetained))
             );
             let result = words_in(locale, Key::ActivityReceiptStopped, &interrupted);
+            let older = interrupted.replace("was incomplete.", "is pending.");
+            assert_eq!(
+                words_in(locale, Key::ActivityReceiptStopped, &older),
+                result
+            );
             assert!(result.starts_with(&words_in(locale, Key::ActivityReceiptStorage, totals)));
             assert!(result.contains(&count_in(locale, 1234)));
             assert!(result.contains(&fmt_in(

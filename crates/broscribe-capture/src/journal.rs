@@ -2145,6 +2145,7 @@ pub fn remove(dir: &Path) -> Result<()> {
     if let Some((mark, _)) = wal_info {
         let _ = store.remove_file(&dir.join(WAL_FILE), &mark);
     }
+    clean_orphaned_visual_proof(&store, dir, true)?;
     for name in broscribe_core::cleanup::CAPTURE_METADATA
         .into_iter()
         .filter(|name| *name != MANIFEST_FILE)
@@ -2218,6 +2219,7 @@ pub fn clean_offline_files(dir: &Path, discard_unsaved: bool, apply: bool) -> Re
     {
         verified.push(dir.join(WAL_FILE));
     }
+    verified.extend(clean_orphaned_visual_proof(&store, dir, apply)?);
     for name in broscribe_core::cleanup::CAPTURE_METADATA
         .into_iter()
         .filter(|name| *name != MANIFEST_FILE)
@@ -2239,6 +2241,26 @@ pub fn clean_offline_files(dir: &Path, discard_unsaved: bool, apply: bool) -> Re
     Ok(verified)
 }
 
+/// Retry before the saved marker can retire the manifest. A preview must
+/// report only the remaining proof, never the already-removed text.
+fn clean_orphaned_visual_proof(
+    store: &broscribe_core::cleanup::StoreRoot,
+    dir: &Path,
+    apply: bool,
+) -> Result<Option<PathBuf>> {
+    use broscribe_core::cleanup::{VISUAL_CONTEXT, journal_proof_path, orphaned_visual_proof};
+    let Some(expected) = orphaned_visual_proof(dir) else {
+        return Ok(None);
+    };
+    let proof = journal_proof_path(&dir.join(VISUAL_CONTEXT));
+    if apply {
+        broscribe_core::fsutil::sync_dir(dir)?;
+    }
+    Ok(store
+        .verify_or_remove_file(&proof, &expected, None, apply)?
+        .then_some(proof))
+}
+
 /// Removes (or with `apply` false, only verifies) metadata file `name` and
 /// its proof when [`broscribe_core::lifecycle::journal_removal_mark`] proves it
 /// this capture's; anything else stays. Whether both were (or would be) removed.
@@ -2254,12 +2276,19 @@ fn remove_owned_metadata(
     let path = dir.join(name);
     let proof = broscribe_core::cleanup::journal_proof_path(&path);
     let expected = broscribe_core::cleanup::journal_proof_mark(&proof, &mark)?;
-    Ok(store
+    if !store
         .verify_or_remove_file(&path, &mark, None, apply)
         .unwrap_or(false)
-        && store
-            .verify_or_remove_file(&proof, &expected, None, apply)
-            .unwrap_or(false))
+    {
+        return Ok(false);
+    }
+    if apply && name == broscribe_core::cleanup::VISUAL_CONTEXT {
+        broscribe_core::fsutil::sync_dir(dir)?;
+        return store.verify_or_remove_file(&proof, &expected, None, true);
+    }
+    Ok(store
+        .verify_or_remove_file(&proof, &expected, None, apply)
+        .unwrap_or(false))
 }
 
 fn verify_chunk(
@@ -4275,6 +4304,40 @@ mod tests {
             b"restored personal file"
         );
         assert!(path("title.json").is_file() && proof("title.json").is_file());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn visual_context_cleanup_resumes_only_with_this_captures_proof() {
+        use broscribe_core::cleanup::{VISUAL_CONTEXT, journal_proof_path, write_journal_metadata};
+        let root = tempfile::tempdir().unwrap();
+        let w = writer(root.path());
+        let dir = w.dir().to_owned();
+        w.finish(100, "stop").unwrap();
+        let text = dir.join(VISUAL_CONTEXT);
+        write_journal_metadata(&text, &["BUG-42"]).unwrap();
+        let proof = journal_proof_path(&text);
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some("s1"));
+        assert!(remove(&dir).is_err());
+        assert!(!text.exists() && proof.is_file());
+
+        let expected = fs::read(&proof).unwrap();
+        let other =
+            JournalWriter::create(root.path(), "s2", SessionMeta::default(), 1.0, 42).unwrap();
+        let foreign = other.dir().join(VISUAL_CONTEXT);
+        write_journal_metadata(&foreign, &["BUG-42"]).unwrap();
+        fs::copy(journal_proof_path(&foreign), &proof).unwrap();
+        assert!(clean_offline_files(&dir, true, true).unwrap().is_empty());
+        assert!(proof.is_file());
+
+        fs::write(&proof, expected).unwrap();
+        for apply in [false, true] {
+            let listed = clean_offline_files(&dir, true, apply).unwrap();
+            assert_eq!(listed, std::slice::from_ref(&proof));
+            assert_eq!(proof.is_file(), !apply);
+        }
+        remove(&dir).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]

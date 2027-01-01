@@ -64,7 +64,7 @@ pub fn retire(tx: &WriteTx<'_>, id: &MeetingId, request: Request<'_>) -> Result<
         return Ok(Outcome::Retained(Left::Unreadable));
     }
     let Some(lifetime) = entry.visual_lifetime else {
-        return Ok(Outcome::Retained(Left::Unlisted));
+        return Ok(Outcome::Retained(Left::Unreadable));
     };
     let due = match request {
         Request::Expire(now) => !matches!(lifetime, Lifetime::Until(end) if now < end),
@@ -89,7 +89,7 @@ pub fn retire(tx: &WriteTx<'_>, id: &MeetingId, request: Request<'_>) -> Result<
     }
 
     let Some(identity) = identity else {
-        return Ok(Outcome::Retained(Left::Unlisted));
+        return Ok(Outcome::Retained(Left::Unreadable));
     };
     let Some(root) = StoreRoot::open(tx.root())? else {
         return Ok(Outcome::Retained(Left::Unreadable));

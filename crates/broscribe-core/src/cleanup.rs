@@ -80,6 +80,25 @@ pub fn journal_metadata_mark(path: &Path) -> Option<crate::ledger::Mark> {
         .map(|proof| proof.mark)
 }
 
+/// A stopped cleanup may leave just the visual proof. Require the exact
+/// capture and filename even though the text can no longer be hashed.
+pub fn orphaned_visual_proof(dir: &Path) -> Option<crate::ledger::Mark> {
+    let path = dir.join(VISUAL_CONTEXT);
+    if present_or_unknown(&path) {
+        return None;
+    }
+    let mark = journal_metadata_mark(&path)?;
+    let crate::ledger::Mark::FullFile { sha256, .. } = &mark else {
+        return None;
+    };
+    if !is_sha256(sha256) {
+        return None;
+    }
+    let proof = journal_proof_path(&path);
+    let expected = journal_proof_mark(&proof, &mark).ok()?;
+    expected.matches_file(&proof).ok()?.then_some(expected)
+}
+
 /// Returns `true` only when `path`'s `.mark` proof file is present, regular,
 /// and holds the exact canonical capture-bound proof bytes for `mark`, without
 /// opening or reading `path` itself (safe while `path` holds an exclusive lock
