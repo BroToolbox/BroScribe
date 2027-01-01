@@ -19,11 +19,15 @@ pub(super) struct Review {
     pending: Option<Pending>,
     report: Option<Arc<PassageReport>>,
     comparison: Option<(usize, Comparison)>,
+    reading_focus: Vec<gpui::FocusHandle>,
     checked: Vec<(Passage, Assessment)>,
     pub(super) root: PathBuf,
     requested_audio: bool,
     failure: Option<Key>,
     audio_changed: bool,
+    // A successful reread verifies only its own track, never a different
+    // track or an unidentified mismatch from the full speech check.
+    retry_track: Option<String>,
 }
 
 enum Comparison {
@@ -44,6 +48,10 @@ enum Reply {
 }
 
 impl Review {
+    fn may_compare(&self, track: &str) -> bool {
+        !self.audio_changed || self.retry_track.as_deref() == Some(track)
+    }
+
     fn reading(&self, ix: usize) -> bool {
         matches!(&self.comparison, Some((index, Comparison::Pending)) if *index == ix)
     }
@@ -231,7 +239,7 @@ impl MeetingView {
             ),
             Request::Reread(shown, ix, model) if self.passages.current(shown) => {
                 let p = &shown.passages[ix];
-                if self.passages.audio_changed
+                if !self.passages.may_compare(&p.track)
                     || !shown.audio_available
                     || !matches!(data.audio, AudioSource::Available { .. })
                     || root != self.passages.root
@@ -311,17 +319,32 @@ impl MeetingView {
                 if this.state.read(cx).library().root() == this.passages.root {
                     match report {
                         Ok(Reply::Reading(ix, r)) => {
+                            this.passages.audio_changed = false;
+                            this.passages.retry_track = None;
                             this.passages.comparison = Some((ix, Comparison::Ready(r)));
                         }
                         Ok(Reply::Report(r)) => {
                             // Reading the saved metadata alone cannot clear a known mismatch.
                             if r.speech_checked {
                                 this.passages.audio_changed = false;
+                                this.passages.retry_track = None;
                             }
                             if r.audio_available && !r.passages.is_empty() {
                                 let catalog = this.state.read(cx).model_catalog().clone();
-                                catalog.update(cx, |catalog, cx| catalog.ensure_loaded(cx));
+                                catalog.update(cx, |catalog, cx| {
+                                    if catalog.error().is_some() && !catalog.loading() {
+                                        catalog.refresh(cx);
+                                    } else {
+                                        catalog.ensure_loaded(cx);
+                                    }
+                                });
                             }
+                            this.passages.reading_focus = r
+                                .passages
+                                .iter()
+                                .take(5)
+                                .map(|_| cx.focus_handle())
+                                .collect();
                             this.passages.report = Some(Arc::new(r));
                         }
                         Err(Key::MeetingPassagesRereadFailed) => {
@@ -330,12 +353,22 @@ impl MeetingView {
                             }
                         }
                         Err(error) => {
-                            this.passages.report = None;
-                            this.passages.comparison = None;
+                            this.stop_passage_audio(cx);
                             if error == Key::MeetingPassagesRecordingChanged {
                                 this.passages.audio_changed = true;
                                 this.stop_owned_playback(cx);
+                                if let Some((ix, _)) = this.passages.comparison.take()
+                                    && let Some(shown) = &this.passages.report
+                                {
+                                    this.passages.retry_track =
+                                        Some(shown.passages[ix].track.clone());
+                                    cx.notify();
+                                    return;
+                                }
+                                this.passages.retry_track = None;
                             }
+                            this.passages.report = None;
+                            this.passages.comparison = None;
                             this.passages.failure = Some(error);
                         }
                     }
@@ -425,7 +458,11 @@ impl MeetingView {
             body = body.child(status(
                 "passages-replaced",
                 StatusKind::Failed,
-                Key::MeetingPassagesRecordingChanged,
+                if self.passages.retry_track.is_some() {
+                    Key::MeetingPassagesRetryReading
+                } else {
+                    Key::MeetingPassagesRecordingChanged
+                },
             ));
         }
         if !available {
@@ -571,12 +608,15 @@ impl MeetingView {
                 |a| a.child(control(Action::Play, listen)),
             )
             .when(
-                available && !self.passages.audio_changed && can_reread(&data.meeting, p),
+                available && self.passages.may_compare(&p.track) && can_reread(&data.meeting, p),
                 |a| {
+                    let focus = &self.passages.reading_focus[ix];
                     if self.passages.reading(ix) {
-                        a.child(control(Action::CancelReading, Key::CommonCancel))
+                        a.child(
+                            control(Action::CancelReading, Key::CommonCancel).track_focus(focus),
+                        )
                     } else {
-                        a.child(self.reread_menu(report, ix, &title, cx))
+                        a.child(self.reread_menu(report, ix, &title, cx).opener(focus))
                     }
                 },
             )
@@ -639,44 +679,57 @@ impl MeetingView {
             .small()
             .dropdown_caret(true)
             .accessibility_label(name.clone());
-        kit::disable_action(trigger, self.passages.pending.is_some(), cx).opens_menu(
-            name,
-            move |menu, _, cx| {
-                let state = state.read(cx);
-                let catalog = state.model_catalog().read(cx);
-                let mut menu = menu.width(rems(21.));
-                for row in catalog.list().rows.iter().filter(|r| {
-                    r.installed()
-                        && r.platform_supported
-                        && (r.license_verified || r.id == state.config().profile.asr)
-                        && r.has_role(crate::model_catalog::ROLE_ASR)
-                }) {
-                    let model = row.id.clone();
-                    let label = catalog.list().model_name_or_id(&model);
-                    let label = if model == state.config().profile.asr {
-                        i18n::fmt(Key::MeetingPassagesActiveModel, &[("model", &label)], cx)
-                    } else {
-                        label
-                    };
-                    let shown = shown.clone();
-                    let view = view.clone();
-                    menu = menu.item(kit::MenuItem::new(label).on_click(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.load_passages(Request::Reread(&shown, ix, &model), cx)
-                        });
-                    }));
-                }
-                if menu.is_empty() {
-                    let key = if catalog.loading() {
-                        Key::CommonLoading
-                    } else {
-                        Key::MeetingPassagesNoModel
-                    };
-                    menu = menu.item(kit::MenuItem::new(i18n::t(key, cx)).disabled(true));
-                }
-                menu
-            },
-        )
+        let loading = state.read(cx).model_catalog().read(cx).loading();
+        let reason = if loading {
+            Key::CommonLoading
+        } else {
+            Key::MeetingPassagesRereading
+        };
+        let trigger = kit::disable_with_reason(
+            trigger,
+            loading || self.passages.pending.is_some(),
+            i18n::t(reason, cx),
+            cx,
+        );
+        trigger.opens_menu(name, move |menu, _, cx| {
+            let state = state.read(cx);
+            let catalog = state.model_catalog().read(cx);
+            let mut menu = menu.width(rems(21.));
+            for row in catalog.list().rows.iter().filter(|r| {
+                r.installed()
+                    && r.platform_supported
+                    && (r.license_verified || r.id == state.config().profile.asr)
+                    && r.has_role(crate::model_catalog::ROLE_ASR)
+            }) {
+                let model = row.id.clone();
+                let label = catalog.list().model_name_or_id(&model);
+                let label = if model == state.config().profile.asr {
+                    i18n::fmt(Key::MeetingPassagesActiveModel, &[("model", &label)], cx)
+                } else {
+                    label
+                };
+                let shown = shown.clone();
+                let view = view.clone();
+                menu = menu.item(kit::MenuItem::new(label).on_click(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.load_passages(Request::Reread(&shown, ix, &model), cx)
+                    });
+                }));
+            }
+            if catalog.error().is_some() {
+                let catalog = state.model_catalog().clone();
+                menu = menu.item(
+                    kit::MenuItem::new(i18n::t(Key::CommonTryAgain, cx)).on_click(move |_, cx| {
+                        catalog.update(cx, |catalog, cx| catalog.refresh(cx));
+                    }),
+                );
+            } else if menu.is_empty() {
+                menu = menu.item(
+                    kit::MenuItem::new(i18n::t(Key::MeetingPassagesNoModel, cx)).disabled(true),
+                );
+            }
+            menu
+        })
     }
 
     fn passage_action(
@@ -695,6 +748,7 @@ impl MeetingView {
                     cx.notify();
                 }
             }
+            Action::Play if self.passages.audio_changed => (),
             Action::Play => self.toggle_line_preview(
                 format!("passage-{ix}"),
                 (p.start - 2.).max(0.),
@@ -793,7 +847,7 @@ fn comparison_view(
             .w_full(),
         )
         .child(text_line("passage-original", Role::Label, words(&r.original)).w_full())
-        .child(text_line("passage-reading-heading", Role::Note, heading).w_full())
+        .child(text_line("passage-reading-heading", Role::Status, heading).w_full())
         .child(text_line("passage-reading-text", Role::Label, words(&r.text)).w_full())
 }
 
@@ -867,6 +921,23 @@ mod tests {
         press_key(visual, "escape");
         visual.run_until_parked();
         assert!(menu_commands(visual).is_empty());
+        // The user can start listening while a slow comparison is pending.
+        // A replaced file stops the sample. Only the same track can retry.
+        reply(
+            dir.path(),
+            json!({"error":{"code":"recording_changed","message":"Replaced"}}),
+        );
+        view.update_in(visual, |v, window, cx| {
+            let shown = v.passages.report.clone().unwrap();
+            v.load_passages(Request::Reread(&shown, 0, "other"), cx);
+            v.passage_action(Action::Play, 0, &shown.passages[0], window, cx);
+            assert!(v.samples.active().is_some());
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |v, _| {
+            assert!(v.samples.active().is_none() && v.passages.audio_changed);
+            assert!(!v.passages.may_compare("other-track"));
+        });
         click_meeting_control(visual, "passage-reread-0");
         reply(
             dir.path(),
@@ -879,6 +950,7 @@ mod tests {
         press_key(visual, "enter");
         visual.run_until_parked();
         let tree = visual.update(draw_and_read);
+        assert!(!tree.all("passage-play-0").is_empty());
         assert!(
             tree.read(tree.find("passage-reading-heading"))
                 .1

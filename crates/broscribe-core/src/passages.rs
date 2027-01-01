@@ -79,7 +79,7 @@ pub fn reading_window(m: &Meeting, track: &str, from: f64, to: f64) -> Option<(f
     if !matches!(
         m.processing.status,
         ProcessingStatus::Done | ProcessingStatus::Analyzed
-    ) || !(0.0 <= from && from < to && to <= m.duration_s && to - from <= 25.0)
+    ) || !(0.0 <= from && from < to && to <= m.duration_s && to <= (from + 25.0).next_up())
     {
         return None;
     }

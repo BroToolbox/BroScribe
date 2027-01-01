@@ -27,6 +27,7 @@
   "meeting.passages.empty": "Aucune suggestion d’après les données disponibles.",
   "meeting.passages.play": "Écouter avec le contexte",
   "meeting.passages.reread": "Comparer en local",
+  "meeting.passages.retry_reading": "L’enregistrement a changé. Restaurez l’original et relancez la comparaison sur la même piste pour reprendre l’écoute.",
   "meeting.passages.active_model": "{model} · Actif",
   "meeting.passages.no_model": "Aucun modèle vocal local disponible",
   "meeting.passages.rereading": "Transcription de cette piste avec le contexte…",

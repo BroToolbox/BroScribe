@@ -27,6 +27,7 @@
   "meeting.passages.empty": "No suggestions from the available evidence.",
   "meeting.passages.play": "Play with context",
   "meeting.passages.reread": "Compare locally",
+  "meeting.passages.retry_reading": "The recording changed. Restore the original and compare the same track again to resume listening.",
   "meeting.passages.active_model": "{model} · Active",
   "meeting.passages.no_model": "No local speech model available",
   "meeting.passages.rereading": "Transcribing this track with context…",

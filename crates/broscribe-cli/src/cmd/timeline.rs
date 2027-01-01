@@ -744,7 +744,7 @@ pub(super) fn review_passages(
         }
         for (track, reason) in &report.unchecked_tracks {
             let detail = match reason {
-                UncheckedReason::NotRequested => continue,
+                UncheckedReason::NotRequested => "speech detection not requested",
                 UncheckedReason::AudioUnavailable => "audio unavailable",
                 UncheckedReason::MeetingNotReady => "meeting not ready",
                 UncheckedReason::UnknownDetector => "original detector unknown",

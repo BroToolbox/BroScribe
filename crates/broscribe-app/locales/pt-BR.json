@@ -27,6 +27,7 @@
   "meeting.passages.empty": "Nenhuma sugestão com os dados disponíveis.",
   "meeting.passages.play": "Ouvir com contexto",
   "meeting.passages.reread": "Comparar localmente",
+  "meeting.passages.retry_reading": "A gravação mudou. Restaure o original e repita a comparação na mesma faixa para voltar a ouvir.",
   "meeting.passages.active_model": "{model} · Ativo",
   "meeting.passages.no_model": "Nenhum modelo de fala local disponível",
   "meeting.passages.rereading": "Transcrevendo esta faixa com contexto…",
