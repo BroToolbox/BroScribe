@@ -94,7 +94,27 @@ impl VisualPicker {
     }
 }
 
+struct SlidePanel;
+
+impl broscribe_platform::DocumentPanelProbe for SlidePanel {
+    fn present(&self) -> bool {
+        true
+    }
+
+    fn has_indicator(&self, status: &str, revoke: &str) -> bool {
+        status == "On-screen text access is on" && revoke == "Revoke access"
+    }
+}
+
 impl broscribe_platform::WindowInspector for Windows {
+    fn bind_document_panel(
+        &mut self,
+        _: &dyn broscribe_platform::overlay::HasWindowHandle,
+        pid: u32,
+    ) -> Option<Box<dyn broscribe_platform::DocumentPanelProbe>> {
+        (pid == target().pid).then(|| Box::new(SlidePanel) as _)
+    }
+
     fn windows(&self) -> broscribe_platform::Result<Vec<broscribe_platform::WindowInfo>> {
         panic!("a document picker must not ask for titles")
     }
@@ -491,19 +511,16 @@ fn presentation_tracks_one_share_from_opening_through_consent(cx: &mut TestAppCo
         };
         visual.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.choose_presentation(
+                this.revoke(window, cx);
+                let choice = presentation::Choice::pin(
                     &state,
                     share,
                     Box::new(windows),
-                    |scope| {
-                        Rc::new(TestHost {
-                            scope: scope.clone(),
-                            focused: Cell::new(true),
-                        })
-                    },
-                    window,
+                    Box::new(broscribe_platform::fakes::FakeAppUiReader::default()),
                     cx,
-                );
+                )
+                .unwrap();
+                choice.mount(this, window, cx);
             });
         });
         visual.run_until_parked();
@@ -531,6 +548,8 @@ fn presentation_tracks_one_share_from_opening_through_consent(cx: &mut TestAppCo
         assert!(kit::tab_to(visual, "Window 18 · Example.Slides"));
         focus_harness::press(visual, "enter");
         dialog_gate::draw(visual);
+        let ocr = visual.update(|_, cx| i18n::t(Key::VisualUseOcr, cx));
+        assert!(!labels(visual).contains(ocr));
         assert!(kit::tab_to(visual, "Custom area"));
         visual.simulate_keystrokes("right");
         assert!(kit::tab_to(visual, "Review request"));

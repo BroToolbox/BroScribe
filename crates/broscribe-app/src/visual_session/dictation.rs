@@ -151,7 +151,7 @@ impl Choice {
         capture: super::VisualCapture,
     ) -> Option<Observe> {
         let (editor_pid, _) = capture.editor_window()?;
-        let current = self.inspector.bind_dictation_panel(window, editor_pid)?;
+        let current = self.inspector.bind_document_panel(window, editor_pid)?;
         Some(Rc::new(move |scope, window, cx| {
             if !capture.matches_editor(scope)
                 || !window.is_window_active()

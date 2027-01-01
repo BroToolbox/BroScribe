@@ -623,7 +623,7 @@ impl broscribe_platform::overlay::RecordingOverlay for FakeOverlay {
         Ok(Box::new(FakePresence))
     }
 
-    fn present_dictation_preview(
+    fn present_document_preview(
         &self,
         _: &dyn broscribe_platform::overlay::HasWindowHandle,
         editor_pid: u32,
