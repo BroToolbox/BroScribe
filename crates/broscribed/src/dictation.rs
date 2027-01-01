@@ -110,6 +110,12 @@ impl Replay {
     }
 }
 
+enum SpeechCheck {
+    Off,
+    Requested,
+    Detected,
+}
+
 struct Active {
     id: DictationId,
     owner: ConnectionId,
@@ -132,6 +138,7 @@ struct Active {
     target_check: Option<(WorkerFence, u64)>,
     recognized: Option<(DictationText, Option<DictationStage>)>,
     rewrite_review: Option<RewriteReview>,
+    speech_check: SpeechCheck,
 }
 
 #[derive(Default)]
@@ -418,6 +425,7 @@ impl Manager {
                 target_check: None,
                 recognized: None,
                 rewrite_review: None,
+                speech_check: SpeechCheck::Off,
             });
             state.metrics.started += 1;
             self.wake.notify_one();
@@ -536,6 +544,7 @@ impl Manager {
             target_check: None,
             recognized: None,
             rewrite_review: None,
+            speech_check: SpeechCheck::Off,
         };
         let prepare = self.check_start(id).and_then(|()| {
             active.muted = config.dictation.mute_system && self.mute();
@@ -645,10 +654,15 @@ impl Manager {
         }
     }
 
-    pub(crate) fn finish(&self, owner: ConnectionId, id: &DictationId) -> Result<bool, IpcError> {
+    pub(crate) fn finish(
+        &self,
+        owner: ConnectionId,
+        id: &DictationId,
+        check_speech: bool,
+    ) -> Result<bool, IpcError> {
         let _operation = lock(&self.operation);
         lock(&self.state).check_owner(owner, id)?;
-        let processing = self.finish_capture();
+        let processing = self.finish_capture(check_speech);
         self.wake.notify_one();
         Ok(processing)
     }
@@ -690,12 +704,27 @@ impl Manager {
         worker.write(&decision).map_err(|_| stale())
     }
 
-    fn finish_capture(&self) -> bool {
+    fn finish_capture(&self, check_speech: bool) -> bool {
         let mut state = lock(&self.state);
+        let enabled = check_speech
+            && state
+                .config
+                .as_ref()
+                .is_some_and(|c| c.visual_context.dictation);
         if let Some(active) = state.active.as_mut()
             && active.recording
             && !active.meeting_pending
         {
+            if enabled
+                && !active.temporary
+                && active.params.verify_target
+                && matches!(
+                    active.params.mode,
+                    DictationMode::Toggle | DictationMode::Ai
+                )
+            {
+                active.speech_check = SpeechCheck::Requested;
+            }
             active.recording = false;
             let muted = std::mem::take(&mut active.muted);
             let audio = active.audio.clone();
@@ -1232,6 +1261,8 @@ impl Manager {
         let entry = self.store.append(entry, bytes.as_deref(), now())?;
         Ok(DictationEvent::Completed {
             dictation_id: active.id.clone(),
+            speech_detected: reason.is_none()
+                && matches!(active.speech_check, SpeechCheck::Detected),
             entry: Box::new(entry),
         })
     }
@@ -1319,7 +1350,7 @@ impl Manager {
         } else if capture_failed {
             self.end(End::Failed("dictation_microphone"));
         } else if capture_expired {
-            self.finish_capture();
+            self.finish_capture(false);
         }
         let time = Instant::now();
         self.poll_worker(time);
@@ -1664,6 +1695,7 @@ impl Manager {
         let replay = active.replay.clone();
         let literal = active.params.mode == DictationMode::Literal;
         let verify_target = active.params.verify_target;
+        let check_speech = matches!(active.speech_check, SpeechCheck::Requested);
         let (ai_rewrite, translate_to) =
             (active.params.ai_rewrite, active.params.translate_to.clone());
         active.final_sent = !recording;
@@ -1707,6 +1739,7 @@ impl Manager {
             } else {
                 WorkerRequest::Finish {
                     verify_target,
+                    check_speech,
                     fence,
                     wav: wav.path().into(),
                     ai_rewrite,
@@ -1803,7 +1836,16 @@ impl Active {
             return None;
         }
         match reply {
-            WorkerReply::Finished { result, .. } => Some(result),
+            WorkerReply::Finished {
+                result,
+                speech_detected,
+                ..
+            } => {
+                if speech_detected && matches!(self.speech_check, SpeechCheck::Requested) {
+                    self.speech_check = SpeechCheck::Detected;
+                }
+                Some(result)
+            }
             WorkerReply::ReviewRewrite { review, .. } => {
                 // A partial or untranslated input cannot stand in for the
                 // fenced input immediately preceding this rewrite.
@@ -2283,7 +2325,7 @@ mod tests {
         }
 
         fn finish(&self, id: &DictationId) -> WorkerFence {
-            self.manager.finish(OWNER, id).unwrap();
+            self.manager.finish(OWNER, id, false).unwrap();
             self.manager.tick();
             self.fence()
         }
@@ -2464,7 +2506,7 @@ mod tests {
                 .emit_partials = true;
             fixture.manager.send_audio(before_start).unwrap();
             assert!(lock(&fixture.requests).is_empty());
-            let processing = fixture.manager.finish(OWNER, &id).unwrap();
+            let processing = fixture.manager.finish(OWNER, &id, false).unwrap();
             assert!(!fixture.muter.muted());
             assert_eq!(processing, amplitude > 0.);
             if processing {
@@ -2476,6 +2518,7 @@ mod tests {
                 fixture
                     .replies
                     .send(WorkerReply::Finished {
+                        speech_detected: false,
                         fence: fixture.fence(),
                         result: DictationText {
                             asr_model: None,
@@ -2508,7 +2551,7 @@ mod tests {
             IpcError::BUSY
         );
         assert_eq!(
-            fixture.manager.finish(OTHER, &id).unwrap_err().code,
+            fixture.manager.finish(OTHER, &id, false).unwrap_err().code,
             "dictation_not_owned"
         );
         assert_eq!(
@@ -2592,6 +2635,7 @@ mod tests {
         fixture
             .replies
             .send(WorkerReply::Finished {
+                speech_detected: false,
                 fence: fixture.fence(),
                 result: DictationText {
                     asr_model: None,
@@ -2605,6 +2649,7 @@ mod tests {
             .unwrap();
         fixture.manager.tick();
         let DictationEvent::Completed {
+            speech_detected: false,
             dictation_id,
             entry,
         } = rec.try_recv().unwrap()
@@ -2658,6 +2703,7 @@ mod tests {
             let id = started.dictation_id;
             let call = |call| owner.handle(Request::new(call));
             call(Call::DictationFinish {
+                check_speech: false,
                 dictation_id: id.clone(),
             })
             .await
@@ -2690,6 +2736,7 @@ mod tests {
                     fixture
                         .replies
                         .send(WorkerReply::Finished {
+                            speech_detected: false,
                             fence,
                             result: DictationText {
                                 asr_model: None,
@@ -2773,6 +2820,7 @@ mod tests {
         fixture
             .replies
             .send(WorkerReply::Finished {
+                speech_detected: false,
                 fence,
                 result: DictationText {
                     asr_model: None,
@@ -3135,7 +3183,11 @@ mod tests {
                     result.ai_rewritten = true;
                     fixture
                         .replies
-                        .send(WorkerReply::Finished { fence, result })
+                        .send(WorkerReply::Finished {
+                            fence,
+                            result,
+                            speech_detected: false,
+                        })
                         .unwrap();
                 }
                 manager.preempt();
@@ -3243,6 +3295,7 @@ mod tests {
             }
             fixture.manager.tick();
             let DictationEvent::Completed {
+                speech_detected: false,
                 dictation_id,
                 entry,
             } = rec.try_recv().unwrap()
@@ -3317,6 +3370,7 @@ mod tests {
         fixture
             .replies
             .send(WorkerReply::Finished {
+                speech_detected: false,
                 fence,
                 result: DictationText {
                     asr_model: None,
@@ -3573,7 +3627,10 @@ mod tests {
             serde_json::json!({"dictation": dictation_id})
         );
         source
-            .handle(Request::new(Call::DictationFinish { dictation_id }))
+            .handle(Request::new(Call::DictationFinish {
+                dictation_id,
+                check_speech: false,
+            }))
             .await
             .outcome
             .unwrap();
@@ -3612,6 +3669,7 @@ mod tests {
             let manager = &daemon.shared.dictation;
             source
                 .handle(Request::new(Call::DictationFinish {
+                    check_speech: false,
                     dictation_id: started.dictation_id,
                 }))
                 .await
@@ -3627,6 +3685,7 @@ mod tests {
             fixture
                 .replies
                 .send(WorkerReply::Finished {
+                    speech_detected: false,
                     fence,
                     result: DictationText {
                         asr_model: None,
@@ -3743,6 +3802,7 @@ mod tests {
             fixture
                 .replies
                 .send(WorkerReply::Finished {
+                    speech_detected: false,
                     fence: fixture.fence(),
                     result: DictationText {
                         asr_model: None,
@@ -3941,6 +4001,7 @@ mod tests {
             fixture
                 .replies
                 .send(WorkerReply::Finished {
+                    speech_detected: false,
                     fence,
                     result: DictationText {
                         asr_model: None,
@@ -3974,6 +4035,85 @@ mod tests {
     }
 
     #[test]
+    fn speech_evidence_requires_a_requested_guarded_capture_and_stays_out_of_history() {
+        for (enabled, requested, guarded) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let fixture = Fixture::new(false, Duration::from_secs(60));
+            Config::update(fixture.data.path(), |config| {
+                config.visual_context.dictation = enabled;
+                Ok(())
+            })
+            .unwrap();
+            let manager = &fixture.manager;
+            let (send, mut events) = async_mpsc::channel(32);
+            let id = manager
+                .start(
+                    manager.reserve(Some(OWNER)).unwrap(),
+                    OWNER,
+                    send,
+                    DictationStart {
+                        verify_target: guarded,
+                        ..Default::default()
+                    },
+                    false,
+                    || false,
+                )
+                .unwrap()
+                .dictation_id;
+            assert!(manager.finish(OWNER, &id, requested).unwrap());
+            manager.tick();
+            let expected = enabled && requested && guarded;
+            assert!(matches!(lock(&fixture.requests).last(),
+                Some(WorkerRequest::Finish { check_speech, .. }) if *check_speech == expected
+            ));
+            assert!(matches!(
+                events.try_recv(),
+                Ok(DictationEvent::Processing { .. })
+            ));
+            // Even a positive reply cannot confer evidence if we never asked.
+            fixture
+                .replies
+                .send(WorkerReply::Finished {
+                    fence: fixture.fence(),
+                    speech_detected: true,
+                    result: DictationText {
+                        asr_model: None,
+                        text: "Synthetic dictation.".into(),
+                        original_text: None,
+                        source_language: None,
+                        target_language: None,
+                        ai_rewritten: false,
+                    },
+                })
+                .unwrap();
+            manager.tick();
+            let event = events.try_recv().unwrap();
+            assert_eq!(
+                event.to_line().unwrap().contains("speech_detected"),
+                expected
+            );
+            let DictationEvent::Completed {
+                speech_detected,
+                entry,
+                ..
+            } = event
+            else {
+                panic!("expected a completed dictation");
+            };
+            assert_eq!(speech_detected, expected);
+            assert!(
+                !serde_json::to_string(&entry)
+                    .unwrap()
+                    .contains("speech_detected")
+            );
+        }
+    }
+
+    #[test]
     fn finished_text_survives_an_oversized_original_and_unwritable_audio() {
         let fixture = Fixture::new(false, CAPTURE_LIMIT);
         let (id, mut events) = fixture.start();
@@ -3992,6 +4132,7 @@ mod tests {
         fixture
             .replies
             .send(WorkerReply::Finished {
+                speech_detected: false,
                 fence,
                 result: DictationText {
                     asr_model: None,
@@ -4266,6 +4407,7 @@ mod tests {
         fixture
             .replies
             .send(WorkerReply::Finished {
+                speech_detected: false,
                 fence,
                 result: DictationText {
                     asr_model: None,
@@ -4313,6 +4455,7 @@ mod tests {
         fixture
             .replies
             .send(WorkerReply::Finished {
+                speech_detected: false,
                 fence,
                 result: DictationText {
                     asr_model: None,
@@ -4382,6 +4525,7 @@ mod tests {
         assert!(fixture.manager.status().last_issue.is_none());
         replies_c
             .send(WorkerReply::Finished {
+                speech_detected: false,
                 fence,
                 result: DictationText {
                     asr_model: None,
@@ -4502,7 +4646,7 @@ mod tests {
             .unwrap();
         *lock(&fixture.manager.capture) = Some(Box::new(FailingStopCapture));
 
-        assert!(!fixture.manager.finish(OWNER, &id).unwrap());
+        assert!(!fixture.manager.finish(OWNER, &id, false).unwrap());
         assert!(!fixture.muter.muted());
         let DictationEvent::Completed { entry, .. } = rec.try_recv().unwrap() else {
             panic!("expected Copy-only completed event from queued partial");
@@ -4521,7 +4665,7 @@ mod tests {
         let (id, mut rec) = fixture.start();
         assert!(fixture.muter.muted());
         *lock(&fixture.manager.capture) = Some(Box::new(FailingStopCapture));
-        assert!(!fixture.manager.finish(OWNER, &id).unwrap());
+        assert!(!fixture.manager.finish(OWNER, &id, false).unwrap());
         assert!(!fixture.muter.muted());
         assert!(matches!(
             rec.try_recv().unwrap(),
@@ -4549,6 +4693,7 @@ mod tests {
         fixture
             .replies
             .send(WorkerReply::Finished {
+                speech_detected: false,
                 fence,
                 result: DictationText {
                     asr_model: None,
@@ -4695,6 +4840,7 @@ mod tests {
         fixture
             .replies
             .send(WorkerReply::Finished {
+                speech_detected: false,
                 fence,
                 result: DictationText {
                     asr_model: None,

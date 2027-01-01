@@ -304,6 +304,9 @@ pub enum Call {
     #[serde(rename = "dictation.finish")]
     DictationFinish {
         dictation_id: broscribe_core::dictation::DictationId,
+        /// Ask for independent speech evidence on this capture's final reply.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        check_speech: bool,
     },
     #[serde(rename = "dictation.cancel")]
     DictationCancel {

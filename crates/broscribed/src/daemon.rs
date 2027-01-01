@@ -7338,8 +7338,13 @@ fn dictation_call(
             let id = admit_dictation(s, None)?;
             to_value(&s.dictation.warmup(id)?)
         }
-        Call::DictationFinish { dictation_id } => {
-            let processing = s.dictation.finish(owner()?.0.id, &dictation_id)?;
+        Call::DictationFinish {
+            dictation_id,
+            check_speech,
+        } => {
+            let processing = s
+                .dictation
+                .finish(owner()?.0.id, &dictation_id, check_speech)?;
             Ok(json!({"processing": processing}))
         }
         Call::DictationCancel { dictation_id } => {

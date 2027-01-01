@@ -249,7 +249,12 @@ fn desktop_shortcuts_show_the_assignment_and_offer_stop_without_a_release(cx: &m
     click_id(vcx, "dictation-try");
     fakes.monitor.emit(HotkeyAction::HoldUp);
     vcx.run_until_parked();
-    assert_eq!(fakes.link.session().1, [LinkCommand::Finish]);
+    assert_eq!(
+        fakes.link.session().1,
+        [LinkCommand::Finish {
+            check_speech: false
+        }]
+    );
 }
 
 #[gpui::test]
@@ -267,7 +272,12 @@ fn try_it_tests_in_the_app_without_pasting_and_lists_the_result(cx: &mut TestApp
     send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
     assert_eq!(text(vcx, "dictation-try"), "Finish test");
     click_id(vcx, "dictation-try");
-    assert_eq!(fakes.link.session().1, [LinkCommand::Finish]);
+    assert_eq!(
+        fakes.link.session().1,
+        [LinkCommand::Finish {
+            check_speech: false
+        }]
+    );
     let saved = save_recent(
         &data_dir(&state, vcx),
         "Synthetic test words.",
@@ -277,6 +287,7 @@ fn try_it_tests_in_the_app_without_pasting_and_lists_the_result(cx: &mut TestApp
     send(
         &fakes,
         LinkEvent::Dictation(DictationEvent::Completed {
+            speech_detected: false,
             dictation_id: saved.id.clone(),
             entry: Box::new(saved),
         }),
@@ -335,7 +346,12 @@ fn temporary_text_stays_out_of_recent_and_requires_explicit_copy(cx: &mut TestAp
     let id = DictationId::generate();
     send(&fakes, LinkEvent::Started(id.clone()), vcx);
     click_id(vcx, "dictation-temporary-start");
-    assert_eq!(fakes.link.session().1, [LinkCommand::Finish]);
+    assert_eq!(
+        fakes.link.session().1,
+        [LinkCommand::Finish {
+            check_speech: false
+        }]
+    );
     send(&fakes, temporary_result(id, false), vcx);
     vcx.executor().advance_clock(Duration::from_secs(2));
     vcx.run_until_parked();

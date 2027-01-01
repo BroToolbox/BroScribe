@@ -36,7 +36,7 @@ pub enum LinkEvent {
 /// What the app asks of a running dictation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkCommand {
-    Finish,
+    Finish { check_speech: bool },
     Cancel,
     Translate(Option<String>),
     TargetDecision { attempt: u64, allowed: bool },
@@ -315,8 +315,9 @@ fn drive_with_pending(
                 command
             };
             let call = match &command {
-                LinkCommand::Finish => Call::DictationFinish {
+                LinkCommand::Finish { check_speech } => Call::DictationFinish {
                     dictation_id: id.clone(),
+                    check_speech: *check_speech,
                 },
                 LinkCommand::Cancel => Call::DictationCancel {
                     dictation_id: id.clone(),
@@ -353,8 +354,8 @@ fn drive_with_pending(
                 // Discard temporary text even if the agent finished first.
                 (LinkCommand::Cancel, reply) if temporary => return reply.map(|_| ()),
                 (LinkCommand::Cancel, Ok(_)) => cancelled = true,
-                (LinkCommand::Finish, Ok(_)) => {}
-                (LinkCommand::Finish | LinkCommand::Cancel, Err(error)) => {
+                (LinkCommand::Finish { .. }, Ok(_)) => {}
+                (LinkCommand::Finish { .. } | LinkCommand::Cancel, Err(error)) => {
                     let wait = match error.code.as_str() {
                         "dictation_not_owned" if temporary => ANSWER_TIMEOUT,
                         "dictation_not_owned" => DRAIN_WAIT,
@@ -567,7 +568,11 @@ mod tests {
         };
         let (events, mut received) = mpsc::unbounded();
         let (commands, mut queue) = mpsc::unbounded();
-        commands.unbounded_send(LinkCommand::Finish).unwrap();
+        commands
+            .unbounded_send(LinkCommand::Finish {
+                check_speech: false,
+            })
+            .unwrap();
         drive(&mut script, DictationStart::default(), &events, &mut queue)
             .expect("the buffered end settles the dictation");
         assert_eq!(

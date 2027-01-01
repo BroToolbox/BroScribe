@@ -46,6 +46,10 @@ pub(crate) struct CaptureOwner {
 }
 
 impl CaptureOwner {
+    pub(crate) fn requested_terms(&self) -> bool {
+        self.dictation_read.spent()
+    }
+
     pub(crate) fn new<T: 'static>(interval: CaptureInterval, cx: &mut Context<T>) -> Self {
         Self {
             lifetime: Arc::new(()),

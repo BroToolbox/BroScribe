@@ -7302,6 +7302,7 @@ fn literal_temporary_cli_reports_the_loaded_model_and_both_delays() {
         assert_eq!(
             finish.call,
             Call::DictationFinish {
+                check_speech: false,
                 dictation_id: dictation_id.clone()
             }
         );

@@ -93,6 +93,10 @@ pub enum DictationEvent {
     Completed {
         dictation_id: DictationId,
         entry: Box<DictationEntry>,
+        /// Private to this connection. Every window contributing text had
+        /// detected speech. This cannot establish that a given word was said.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        speech_detected: bool,
     },
     /// Only on the connection that requested temporary capture or replay. Recovered
     /// results are for manual use and must never trigger automatic paste.
@@ -189,6 +193,8 @@ pub enum WorkerRequest {
     Finish {
         #[serde(default)]
         verify_target: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        check_speech: bool,
         #[serde(flatten)]
         fence: WorkerFence,
         wav: PathBuf,
@@ -266,6 +272,8 @@ pub enum WorkerReply {
         #[serde(flatten)]
         fence: WorkerFence,
         result: DictationText,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        speech_detected: bool,
     },
     Failed {
         #[serde(flatten)]
@@ -310,6 +318,17 @@ mod tests {
     use crate::{Call, Event, Request, ServerMessage};
 
     #[test]
+    fn ordinary_finish_keeps_the_legacy_request() {
+        let request = Request::new(Call::DictationFinish {
+            dictation_id: DictationId::generate(),
+            check_speech: false,
+        });
+        let line = request.to_line().unwrap();
+        assert!(!line.contains("check_speech"));
+        assert_eq!(Request::parse(&line).unwrap(), request);
+    }
+
+    #[test]
     fn dictation_start_and_history_cursor_round_trip() {
         let id = DictationId::generate();
         for call in [
@@ -341,7 +360,10 @@ mod tests {
             Call::DictationRecentsList {
                 before: Some(id.clone()),
             },
-            Call::DictationFinish { dictation_id: id },
+            Call::DictationFinish {
+                dictation_id: id,
+                check_speech: true,
+            },
         ] {
             let request = Request::new(call);
             assert_eq!(

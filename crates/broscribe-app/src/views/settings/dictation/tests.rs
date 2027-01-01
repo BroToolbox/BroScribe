@@ -967,7 +967,12 @@ fn shortcut_practice_routes_all_three_keys_privately_and_discards_on_leave(
         v.run_until_parked();
         fakes.monitor.emit(up);
         v.run_until_parked();
-        assert_eq!(fakes.link.session().1, [LinkCommand::Finish]);
+        assert_eq!(
+            fakes.link.session().1,
+            [LinkCommand::Finish {
+                check_speech: false
+            }]
+        );
         // The window owns Escape. Practice never arms the global shortcut.
         assert!(!fakes.monitor.emit(broscribe_platform::HotkeyAction::Cancel));
         events

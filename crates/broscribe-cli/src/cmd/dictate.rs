@@ -611,6 +611,7 @@ fn start(
         }
         if !processing && finish_requested(now) {
             match client.call(Call::DictationFinish {
+                check_speech: false,
                 dictation_id: started.dictation_id.clone(),
             }) {
                 Ok(_) => finish_sent = Some(now),
@@ -676,6 +677,7 @@ fn start(
                 }
             }
             DictationEvent::Completed {
+                speech_detected: _,
                 dictation_id,
                 entry,
             } if dictation_id == started.dictation_id && !temporary => {
