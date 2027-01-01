@@ -28,8 +28,9 @@ struct EditorWindow {
 }
 
 impl VisualCapture {
-    pub(super) fn editor_pid(&self) -> Option<u32> {
-        Some(self.editor.as_ref()?.window.pid)
+    pub(super) fn editor_window(&self) -> Option<(u32, u64)> {
+        let window = &self.editor.as_ref()?.window;
+        Some((window.pid, window.window_id))
     }
 
     /// Use the shortcut's original field, never the frontmost window at

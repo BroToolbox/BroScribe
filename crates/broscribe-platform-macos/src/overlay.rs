@@ -95,6 +95,38 @@ fn first_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     screens.into_iter().nth(index)
 }
 
+// Keep the familiar right edge unless the preview would cover the editor.
+// Both frames are in AppKit points, including on secondary displays.
+fn preview_frame(
+    visible: OverlayRect,
+    size: NSSize,
+    editor: broscribe_platform::AxRect,
+) -> OverlayRect {
+    let right = right_center(visible, size.width, size.height, OVERLAY_INSET);
+    let left = OverlayRect {
+        x: visible.x + OVERLAY_INSET,
+        ..right
+    };
+    let top = visible.top() - OVERLAY_INSET - right.height;
+    let bottom = visible.y + OVERLAY_INSET;
+    for frame in [
+        right,
+        left,
+        OverlayRect { y: top, ..right },
+        OverlayRect { y: bottom, ..right },
+    ] {
+        if frame.right() <= editor.x
+            || editor.max_x() <= frame.x
+            || frame.top() <= editor.y
+            || editor.max_y() <= frame.y
+        {
+            return frame;
+        }
+    }
+    // A user-selected crop may still fit even if the whole editor cannot.
+    right
+}
+
 fn notch_geometry(screen: &NSScreen) -> Option<NotchGeometry> {
     let frame = rect(screen.frame());
     let top_inset = screen.safeAreaInsets().top;
@@ -502,6 +534,7 @@ impl RecordingOverlay for MacRecordingOverlay {
         &self,
         window: &dyn HasWindowHandle,
         editor_pid: u32,
+        editor_window: u64,
     ) -> Result<Box<dyn OverlayPresence>> {
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| unsupported("the preview requires the main thread"))?;
@@ -511,7 +544,20 @@ impl RecordingOverlay for MacRecordingOverlay {
         }
         // Only a dedicated nonactivating panel may temporarily own Escape.
         // Closing it returns the keyboard without activating another app.
-        let presence = self.present_new(window, OverlayPlacement::RightEdge)?;
+        let placement = if let Some(editor) =
+            crate::windows::editor_frame(editor_pid, editor_window, mtm)
+            && let Some(screen) = first_screen(mtm)
+        {
+            let frame = preview_frame(rect(screen.visibleFrame()), panel.frame().size, editor);
+            panel.setFrame_display(ns_rect(frame), false);
+            OverlayPlacement::AsOpened
+        } else {
+            OverlayPlacement::RightEdge
+        };
+        if !editor_in_front(editor_pid) {
+            return Err(unsupported("the original editor must be in front"));
+        }
+        let presence = self.present_new(window, placement)?;
         if editor_in_front(editor_pid) {
             panel.makeKeyWindow();
         }
@@ -560,6 +606,33 @@ pub(crate) fn editor_in_front(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_avoids_the_editor_without_moving_it_or_shrinking_the_panel() {
+        let screen = OverlayRect::new(-1500., -200., 1500., 900.);
+        let size = NSSize::new(540., 500.);
+        let right = right_center(screen, size.width, size.height, OVERLAY_INSET);
+        let place = |x, y, width, height| {
+            preview_frame(
+                screen,
+                size,
+                broscribe_platform::AxRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            )
+        };
+        let left = OverlayRect {
+            x: screen.x + OVERLAY_INSET,
+            ..right
+        };
+        assert_eq!(place(-420., 120., 300., 200.), left);
+        assert_eq!(place(-1350., 120., 300., 200.), right);
+        assert!(place(-1500., -200., 1500., 300.).y >= 100.);
+        assert_eq!(place(-1500., -200., 1500., 900.), right);
+    }
 
     #[test]
     fn notch_resize_and_pill_transition_preserve_content_height() {
