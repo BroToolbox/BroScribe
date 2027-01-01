@@ -4,13 +4,13 @@
 use super::{
     WindowDict, appkit_rect, bounds, display_for, number, on_screen, opacity, rect, unobscured,
 };
-use crate::overlay::{editor_in_front, ns_window};
+use crate::overlay::{editor_in_front, ns_window, recording_controls};
 use broscribe_platform::{AxRect, DocumentPanelProbe};
 use objc2::rc::Weak;
 use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityElement, NSFloatingWindowLevel, NSScreen, NSWindow,
-    NSWindowStyleMask,
+    NSAccessibility, NSAccessibilityElement, NSApplication, NSFloatingWindowLevel, NSScreen,
+    NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::CFArray;
 use objc2_core_graphics::{kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID};
@@ -39,7 +39,11 @@ impl DocumentPanelProbe for Presentation {
         };
         if panel.isKeyWindow() {
             self.returned_keyboard.set(false);
-        } else if !self.returned_keyboard.get() {
+        } else if !self.returned_keyboard.get()
+            || NSApplication::sharedApplication(self.mtm)
+                .keyWindow()
+                .is_some()
+        {
             return false;
         }
         Panel::sample(&panel, self.expected.editor_pid, self.mtm) == Some(self.expected)
@@ -59,10 +63,20 @@ impl DocumentPanelProbe for Presentation {
         if !panel.isKeyWindow() {
             return false;
         }
-        // AppKit gives back the key when the nonactivating popup leaves
-        // the screen. Bring the same panel back without taking it again.
-        // No grant exists during the transition.
+        // Otherwise AppKit can give the key to the recording controls
+        // instead of the slides. Restore them in the same main-loop turn,
+        // before any early return. No grant exists during the transition.
+        let controls = recording_controls(self.mtm);
+        if let Some(controls) = &controls {
+            if controls.attachedSheet().is_some() {
+                return false;
+            }
+            controls.orderOut(None);
+        }
         panel.orderOut(None);
+        if let Some(controls) = controls {
+            controls.orderFrontRegardless();
+        }
         if !editor_in_front(self.expected.editor_pid) {
             return false;
         }
