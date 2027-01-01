@@ -43,7 +43,7 @@ pub(super) fn watch_pull_stdin(cancel: Arc<AtomicBool>, pause: Option<Arc<Atomic
 }
 
 /// Whether `entry` lists this operating system (no list: any).
-fn supports_this_platform(entry: &ModelEntry) -> bool {
+pub(super) fn supports_this_platform(entry: &ModelEntry) -> bool {
     entry.platforms.is_empty() || entry.platforms.iter().any(|p| p == std::env::consts::OS)
 }
 

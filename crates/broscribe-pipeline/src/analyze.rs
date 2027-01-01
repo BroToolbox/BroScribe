@@ -299,7 +299,10 @@ pub(crate) fn transcribe_segments(
 /// Cuts `range` at language-span boundaries; pieces outside every span
 /// have no language. Spans are taken in start order; overlaps go to the
 /// earlier span.
-fn split_at_languages(range: Range, languages: &[LanguageSpan]) -> Vec<(Range, Option<&str>)> {
+pub(crate) fn split_at_languages(
+    range: Range,
+    languages: &[LanguageSpan],
+) -> Vec<(Range, Option<&str>)> {
     let mut spans: Vec<&LanguageSpan> = languages
         .iter()
         .filter(|s| s.to_s > s.from_s && !s.lang.trim().is_empty())

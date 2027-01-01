@@ -191,6 +191,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 check_audio,
                 expect,
             } => timeline::review_passages(ctx, &meeting, check_audio, expect.as_deref()),
+            MeetingCmd::RereadPassage(args) => timeline::reread_passage(ctx, args),
             MeetingCmd::Bookmark {
                 meeting,
                 at,

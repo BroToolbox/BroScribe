@@ -12,6 +12,7 @@ use broscribe_core::ops::{
     Clip, ClipFiles, ClipSource, ClipUnavailableReason, enqueue_playback_cache, locate_clip,
     locate_meeting_clip_at,
 };
+use broscribe_core::passages::PassageReport;
 use broscribe_core::render::{PeopleLookup, format_hms};
 use broscribe_core::schema::{Meeting, Recording, RecordingState, Voiceprint};
 use broscribe_core::transcript::{self, TranscriptFilter};
@@ -585,13 +586,110 @@ pub(super) fn bookmark(
     )
 }
 
+fn stale_review() -> Error {
+    Error::Service {
+        code: "passage_review_changed",
+        message: "The meeting or library changed. Open the listening suggestions again.".into(),
+    }
+}
+
+fn check_review(ctx: &Ctx<'_>, lib: &Library, report: &PassageReport) -> Result<()> {
+    let current = ctx.library_existing(&ctx.config()?)?;
+    if current.root() != lib.root() {
+        return Err(stale_review());
+    }
+    let saved = current.load_meeting(&report.meeting_id)?;
+    if !report.matches(&saved)
+        || report.audio_available != ops::recording_available(&current, &saved)
+    {
+        return Err(stale_review());
+    }
+    Ok(())
+}
+
+fn review_audio_error(error: Error) -> Error {
+    if ops::is_recording_changed(&error) {
+        recording_changed_error()
+    } else {
+        error
+    }
+}
+
+pub(super) fn reread_passage(ctx: &mut Ctx<'_>, args: crate::cli::RereadArgs) -> Result<()> {
+    use broscribe_core::config::normalize_language_tag;
+    use broscribe_models::{Registry, Role};
+    use broscribe_pipeline::passages::{self, ReadingRequest};
+
+    let config = ctx.config()?;
+    let lib = ctx.library_existing(&config)?;
+    let saved = lib.load_meeting(&super::meeting_id(&args.meeting)?)?;
+    let report = PassageReport::new(lib.root(), &saved, ops::recording_available(&lib, &saved))?;
+    if report.revision != args.expect {
+        return Err(stale_review());
+    }
+    let model = args.model.as_deref().unwrap_or(&config.profile.asr);
+    let registry = Registry::load(ctx.data_dir())?;
+    let entry = registry.require_as(model, Role::Asr)?;
+    if !super::models::supports_this_platform(entry) {
+        return Err(Error::Unsupported(
+            "This speech model cannot run on this system.".into(),
+        ));
+    }
+    // Activation is where the user can acknowledge an unverified licence.
+    entry.check_license(model == config.profile.asr)?;
+    let language = match args.lang.as_deref() {
+        None => None,
+        Some(s) if s.trim().eq_ignore_ascii_case("auto") => Some("auto".to_owned()),
+        Some(s) => {
+            let tag = normalize_language_tag(s)
+                .ok_or_else(|| Error::InvalidInput("Expected a language tag or auto.".into()))?;
+            if !entry.takes_language() || !entry.recognises_language(&tag) {
+                return Err(Error::InvalidInput(
+                    "This model cannot use the requested language hint. Try --lang auto.".into(),
+                ));
+            }
+            Some(tag)
+        }
+    };
+    ctx.check_request_cancelled()?;
+    let reading = passages::reread_passage(
+        &lib,
+        &ctx.deps.decoder,
+        ctx.deps.models.as_ref(),
+        &saved,
+        &report,
+        ReadingRequest {
+            track: &args.track,
+            range: (args.start, args.end),
+            model,
+            language: language.as_deref(),
+        },
+    )
+    .map_err(review_audio_error)?;
+    ctx.check_request_cancelled()?;
+    check_review(ctx, &lib, &report)?;
+    ctx.emit(json!(reading), |out| {
+        writeln!(
+            out,
+            "{} · {:.3}–{:.3} s · {}",
+            reading.track, reading.start, reading.end, reading.model
+        )?;
+        writeln!(out, "Saved lines touching the window\n{}", reading.original)?;
+        writeln!(
+            out,
+            "Local reading with context (unsaved)\n{}",
+            reading.text
+        )
+    })
+}
+
 pub(super) fn review_passages(
     ctx: &mut Ctx<'_>,
     meeting: &str,
     check_audio: bool,
     expect: Option<&str>,
 ) -> Result<()> {
-    use broscribe_core::passages::{PassageReason, PassageReport, UncheckedReason};
+    use broscribe_core::passages::{PassageReason, UncheckedReason};
     use broscribe_core::schema::ProcessingStatus;
     use broscribe_pipeline::passages;
 
@@ -599,12 +697,8 @@ pub(super) fn review_passages(
     let id = super::meeting_id(meeting)?;
     let saved = lib.load_meeting(&id)?;
     let report = PassageReport::new(lib.root(), &saved, ops::recording_available(&lib, &saved))?;
-    let stale = || Error::Service {
-        code: "passage_review_changed",
-        message: "The meeting or library changed. Open the listening suggestions again.".into(),
-    };
     if expect.is_some_and(|r| r != report.revision) {
-        return Err(stale());
+        return Err(stale_review());
     }
 
     let mut speech = None;
@@ -625,25 +719,14 @@ pub(super) fn review_passages(
         // recorded by the original analysis, or download a missing model.
         let mut vad = ctx.deps.models.load_vad(model)?;
         speech = Some(
-            passages::check_audio(&lib, &ctx.deps.decoder, &saved, vad.as_mut()).map_err(|e| {
-                if ops::is_recording_changed(&e) {
-                    recording_changed_error()
-                } else {
-                    e
-                }
-            })?,
+            passages::check_audio(&lib, &ctx.deps.decoder, &saved, vad.as_mut())
+                .map_err(review_audio_error)?,
         );
     }
     let report = passages::review_passages(report, &saved, speech.as_ref());
     ctx.check_request_cancelled()?;
     if check_audio {
-        let current = ctx.library_existing(&ctx.config()?)?;
-        if current.root() != lib.root()
-            || !report.matches(&current.load_meeting(&id)?)
-            || report.audio_available != ops::recording_available(&current, &saved)
-        {
-            return Err(stale());
-        }
+        check_review(ctx, &lib, &report)?;
     }
     ctx.emit(json!(report), |out| {
         writeln!(out, "Meeting {id} · revision {}", report.revision)?;

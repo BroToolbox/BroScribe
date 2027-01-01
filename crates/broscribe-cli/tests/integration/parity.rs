@@ -2982,6 +2982,39 @@ fn review_passages_analyzes_audio_only_on_explicit_cli_request_and_expires_on_ed
     assert_eq!(checked["checked_tracks"], json!(["mixed"]));
     assert_eq!(checked["passages"][1]["reason"], "possible_omission");
     assert_eq!(checked["passages"][1]["segment_ids"], json!([]));
+    // The omission has no segment to edit. It can still be heard in
+    // isolation, alongside the two saved lines touching its context.
+    let reread = [
+        "meeting",
+        "reread-passage",
+        id.as_str(),
+        "--track",
+        "mixed",
+        "--start",
+        "4.25",
+        "--end",
+        "4.75",
+        "--expect",
+        revision,
+        "--model",
+        "whisper-large-v3-turbo",
+        "--lang",
+        "en",
+    ];
+    let comparison = f.cli_ok(&reread);
+    assert_eq!(comparison["revision"], revision);
+    assert_eq!(comparison["model"], "whisper-large-v3-turbo");
+    assert_eq!(comparison["start"], 2.25);
+    assert_eq!(comparison["end"], 6.75);
+    assert_eq!(comparison["text"], "hello world");
+    assert_eq!(
+        comparison["original"],
+        format!("{}\n{}", before.segments[0].text, before.segments[1].text)
+    );
+    std::fs::write(&path, b"temporary replacement").unwrap();
+    assert_eq!(f.cli(&reread).1["error"]["code"], "recording_changed");
+    std::fs::write(&path, &audio).unwrap();
+    assert_eq!(f.cli_ok(&reread), comparison);
     assert_eq!(f.cli_ok(&args), saved);
     assert_eq!(lib.load_meeting(id).unwrap(), before);
     lib.write(|tx| {
@@ -2991,6 +3024,7 @@ fn review_passages_analyzes_audio_only_on_explicit_cli_request_and_expires_on_ed
     })
     .unwrap();
     assert_eq!(f.cli(&check).1["error"]["code"], "passage_review_changed");
+    assert_eq!(f.cli(&reread).1["error"]["code"], "passage_review_changed");
     std::fs::remove_file(path).unwrap();
     let missing = f.cli_ok(&check[..4]);
     assert_eq!(missing["audio_available"], false);
