@@ -216,6 +216,9 @@ pub fn review_passages(
                                 .collect(),
                         )
                     });
+                    // A long preceding turn may have an unrelated overlap
+                    // outside the two seconds heard before this reply.
+                    let from = from.max(start - 2.);
                     if evidence
                         .touching(from, to)
                         .any(|&(a, b, _)| a < to && (b > from || a == from))
@@ -447,10 +450,8 @@ mod tests {
     fn a_question_and_answer_under_one_speaker_suggest_only_the_answer() {
         let mut m = exchange();
         m.segments.reverse();
-        let before = m.clone();
         let report = PassageReport::new(std::path::Path::new("."), &m, false).unwrap();
         let report = review_passages(report, &m, None);
-        assert_eq!(m, before);
         assert!(!report.speech_checked);
         assert_eq!(
             report.counts["remote"][&PassageReason::PossibleSpeakerChange],

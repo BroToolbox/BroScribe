@@ -67,24 +67,38 @@ const FILLER: &str = "do be been being we they i it you your he she our there a 
 
 fn question_labels(question: &str) -> HashMap<String, HashSet<String>> {
     let mut labels: HashMap<_, HashSet<_>> = HashMap::new();
-    let mut previous = "";
     let mut query = words(question).peekable();
-    while let Some(word) = query.next() {
-        // A final letter or an explicit capital can name a plan. The article
-        // in "plan a launch" and the conjunction in "plano e prazo" cannot.
-        if let [letter] = word.as_bytes()
-            && letter.is_ascii_alphabetic()
-            && (query.peek().is_none() || !matches!(word, "a" | "e" | "i" | "o"))
-        {
-            let prefix = fold_search_text(previous);
-            if matches!(prefix.as_str(), "plan" | "plano" | "option" | "opcao") {
-                labels
-                    .entry(prefix)
-                    .or_default()
-                    .insert(word.to_ascii_lowercase());
-            }
+    while let Some(name) = query.next() {
+        let prefix = fold_search_text(name);
+        if !matches!(prefix.as_str(), "plan" | "plano" | "option" | "opcao") {
+            continue;
         }
-        previous = word;
+        // Keep the prefix across a list such as "Plan A/B" or "Plano A ou B".
+        while let Some(letter) =
+            query.next_if(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic())
+        {
+            let joined = query
+                .next_if(|w| {
+                    matches!(
+                        fold_search_text(w).as_str(),
+                        "or" | "and" | "vs" | "versus" | "ou" | "e" | "et"
+                    )
+                })
+                .is_some();
+            // "plan a launch", "plano e prazo" and "the plan I sent"
+            // use an article, conjunction or pronoun. Retain explicit "Plan I".
+            if !joined
+                && query.peek().is_some()
+                && (matches!(letter, "a" | "e" | "i" | "o")
+                    || (letter == "I" && matches!(name, "plan" | "option")))
+            {
+                break;
+            }
+            labels
+                .entry(prefix.clone())
+                .or_default()
+                .insert(letter.to_ascii_lowercase());
+        }
     }
     labels
 }
@@ -106,7 +120,17 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
     let folded = fold_search_text(question);
     let mut terms = HashSet::new();
     let mut previous = "";
+    let mut asks_for_reply = false;
     for word in words(&folded) {
+        // A vote or a spoken answer needs the literal reply. A question
+        // about "no budget" can be answered without repeating "no".
+        asks_for_reply |= word == "yes"
+            || word == "no"
+                && matches!(
+                    previous,
+                    "said" | "say" | "voted" | "vote" | "votes" | "voting" | "answered" | "replied"
+                )
+            || previous == "no" && matches!(word, "vote" | "votes");
         // Skip the verb in "quais são", but keep the name in "em São Paulo".
         let verb = word == "sao"
             && matches!(
@@ -118,15 +142,9 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
         }
         previous = word;
     }
-    // The preposition in "no contrato" needs a following word. A final
-    // "no" is meaningful even in a short question like "Anyone voted no?".
-    if previous != "no"
-        && !terms.contains("yes")
-        && !EN_QUESTION.split_whitespace().any(|w| terms.contains(w))
-        && !["said", "say", "vote", "voted", "votes", "voting"]
-            .iter()
-            .any(|w| terms.contains(w))
-    {
+    asks_for_reply |= previous == "no";
+    if !asks_for_reply {
+        // A standalone "No." cannot establish the topic "no budget".
         terms.remove("no");
     }
     for w in EN_QUESTION
@@ -135,7 +153,6 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
     {
         terms.remove(w);
     }
-    let asks_for_reply = terms.contains("no") || terms.contains("yes");
     let mut ids = HashSet::new();
     if meeting.segments.iter().any(|s| !ids.insert(s.id)) {
         return Err(Error::InvalidInput(
@@ -258,7 +275,11 @@ mod tests {
                 "C'est lundi.",
                 1,
             ),
+            ("Why is there no budget?", "Budget frozen.", "No, next.", 1),
+            ("What was the plan I'd sent?", "The plan.", "Next.", 1),
             ("Plan A?", "Plan A.", "A change to Plan B.", 1),
+            ("Plan A or B?", "Plan B.", "Plan C.", 1),
+            ("Option A/B?", "Option B.", "Option C.", 1),
             ("Plano A?", "O plano a.", "A opção A e o plano B.", 1),
             ("Opção A?", "A opcao a.", "O plano A e a opção B.", 1),
             ("Plan C's status?", "Plan C", "Plan B", 1),
