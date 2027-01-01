@@ -626,15 +626,28 @@ pub fn journal_manifest_present(dir: &Path) -> Result<bool> {
     }
 }
 
+/// A removal may verify staged visual text without exposing its contents to
+/// readers. Only a full-file proof for this name and capture is admissible.
+pub fn journal_removal_mark(dir: &Path, name: &str) -> Result<Option<Mark>> {
+    if name != cleanup::VISUAL_CONTEXT {
+        return Ok(owned_journal_file(dir, name)?.map(|(mark, _)| mark));
+    }
+    let path = dir.join(name);
+    if !cleanup::regular_file(&path)? {
+        return Ok(None);
+    }
+    Ok(cleanup::verified_journal_metadata_mark(&path).filter(Mark::is_full_file))
+}
+
 /// The recorded mark and bytes of capture journal `dir`'s metadata file
 /// `name` (title, roster, captions, calendar or saved marker), only when it
 /// provably belongs to this capture: its bytes match their recorded
 /// full-content proof, and a saved marker also names this journal's capture.
-/// Every path that reads, copies, keeps or removes one asks this; anything
-/// else stays in place and is reported.
+/// Staged visual text is never available to recording jobs through this API.
 pub fn owned_journal_file(dir: &Path, name: &str) -> Result<Option<(Mark, Vec<u8>)>> {
     let path = dir.join(name);
     if name == SESSION_MANIFEST
+        || name == cleanup::VISUAL_CONTEXT
         || !cleanup::CAPTURE_METADATA.contains(&name)
         || !cleanup::regular_file(&path)?
     {

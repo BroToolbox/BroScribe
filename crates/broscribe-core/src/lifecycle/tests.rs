@@ -886,6 +886,7 @@ fn an_unsaved_recording_keeps_its_deletion_pending_on_the_journal() {
 fn deleting_a_saved_recording_removes_its_leftover_journal() {
     let fx = Fx::new();
     let journal = fx.journal(SESSION);
+    cleanup::write_journal_metadata(&journal.join(cleanup::VISUAL_CONTEXT), &["BUG-42"]).unwrap();
     let m = recording("m-000001", ProcessingStatus::Done);
     fx.save(&m);
     let final_job = fx.enqueue(
@@ -1849,6 +1850,13 @@ fn discard_after_process_now_waits_for_a_running_job_then_removes_everything() {
     let journal = fx.journal(SESSION);
     cleanup::write_journal_metadata(&journal.join("captions.jsonl"), &serde_json::json!({}))
         .unwrap();
+    let visual = journal.join(cleanup::VISUAL_CONTEXT);
+    cleanup::write_journal_metadata(&visual, &["BUG-42"]).unwrap();
+    assert!(
+        owned_journal_file(&journal, cleanup::VISUAL_CONTEXT)
+            .unwrap()
+            .is_none()
+    );
     let m = recording("m-000001", ProcessingStatus::Provisional);
     fx.save(&m);
     fs::write(fx.dir(&m.id).join("audio.m4a"), b"aac!").unwrap();
@@ -1872,6 +1880,7 @@ fn discard_after_process_now_waits_for_a_running_job_then_removes_everything() {
     assert!(fx.lib.meeting_exists(&m.id).unwrap());
     assert!(journal.exists());
     assert!(publication_blocked(fx.lib.root(), &journal, SESSION));
+    assert!(visual.is_file() && cleanup::journal_proof_path(&visual).is_file());
     // Its commit is blocked by the intent; the job ends.
     running.fail(&fx.lib, "synthetic: discarded").unwrap();
     running.release(&fx.lib).unwrap();
@@ -1885,6 +1894,66 @@ fn discard_after_process_now_waits_for_a_running_job_then_removes_everything() {
     assert!(entry(&fx, &Target::Session(SESSION.into())).is_none());
     // Without the journal, publication stays blocked after the intent went.
     assert!(publication_blocked(fx.lib.root(), &journal, SESSION));
+}
+
+#[test]
+fn visual_context_proof_cannot_be_swapped_with_speaker_evidence() {
+    let fx = Fx::new();
+    let dir = fx.journal(SESSION);
+    let visual = dir.join(cleanup::VISUAL_CONTEXT);
+    let roster = dir.join("roster.json");
+    // Same bytes and capture. Only the intended use distinguishes the proofs.
+    for path in [&visual, &roster] {
+        cleanup::write_journal_metadata(path, &["synthetic"]).unwrap();
+    }
+    let visual_proof = cleanup::journal_proof_path(&visual);
+    let roster_proof = cleanup::journal_proof_path(&roster);
+    let original = fs::read(&visual_proof).unwrap();
+    fs::copy(&roster_proof, &visual_proof).unwrap();
+    fs::write(&roster_proof, original).unwrap();
+    assert!(owned_journal_file(&dir, "roster.json").unwrap().is_none());
+    write_discard_intent(&fx.journal_root(), SESSION).unwrap();
+    let report = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
+    assert!(
+        report.left_in_place.iter().any(|item| item.path == visual),
+        "{report:?}"
+    );
+    for path in [visual, roster, visual_proof, roster_proof] {
+        assert!(path.is_file(), "{path:?}");
+    }
+}
+
+#[test]
+fn visual_context_in_a_meeting_is_separate_from_audio_and_speaker_evidence() {
+    let fx = Fx::new();
+    let m = meeting("m-000001", Handling::Copy, "audio.m4a");
+    fx.save(&m);
+    let audio = placed_audio(&fx, &m.id, b"synthetic audio");
+    let dir = fx.dir(&m.id);
+    let path = dir.join(cleanup::VISUAL_CONTEXT);
+    fs::write(&path, b"synthetic visual text").unwrap();
+    let store = ledger::Store::library(fx.lib.root());
+    store
+        .record_mark(
+            &Owner::Meeting(m.id.clone()),
+            &path,
+            ledger::Kind::Sidecar,
+            ledger::full_file_mark(&path).unwrap(),
+        )
+        .unwrap();
+    assert!(
+        store
+            .read_meeting_sidecar(&m.id, &dir, cleanup::VISUAL_CONTEXT)
+            .is_none()
+    );
+    let saved = fx.lib.load_meeting(&m.id).unwrap();
+    let stores = stores(&fx.lib, None, None);
+    let (plan, _) = plan_recording_removal(&fx.probe, &stores, &saved, (&fx.lib, &dir));
+    assert!(plan.lists(&audio));
+    assert!(!plan.lists(&path));
+    let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    assert_eq!(report.state, DeleteState::Deleted, "{report:?}");
+    assert!(!path.exists());
 }
 
 #[test]

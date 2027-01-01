@@ -1046,7 +1046,9 @@ impl Store {
         dir: &Path,
         name: &str,
     ) -> Option<Vec<u8>> {
-        if self.kind != StoreKind::Library {
+        // The pre-upgrade fallback is only for speaker evidence. It must
+        // never grant access to visual text or other unlisted sidecars.
+        if self.kind != StoreKind::Library || !matches!(name, "captions.jsonl" | "roster.json") {
             return None;
         }
         let path = dir.join(name);
