@@ -1,6 +1,7 @@
 //! An opt-in, read-only review of the saved transcript. Only the explicit
 //! audio check runs the detector. Checked passages live in this view alone.
 use super::*;
+use crate::model_catalog::{ModelRow, ModelsList, ROLE_ASR};
 use crate::views::settings::args;
 use crate::views::speaker_review::playback_status_line;
 use broscribe_core::passages::{
@@ -16,6 +17,7 @@ use std::sync::{
 #[derive(Default)]
 pub(super) struct Review {
     pub(super) dialog: Option<gpui::component::dialog::DialogId>,
+    capture_observer: Option<gpui::Subscription>,
     pending: Option<Pending>,
     report: Option<Arc<PassageReport>>,
     comparison: Option<(usize, Comparison)>,
@@ -30,10 +32,36 @@ pub(super) struct Review {
     retry_track: Option<String>,
 }
 
-enum Comparison {
+struct Comparison {
+    // Keep at most the last two distinct successful models on this card.
+    readings: Vec<PassageReading>,
+    model: String,
+    status: ReadingStatus,
+}
+
+enum ReadingStatus {
     Pending,
-    Ready(PassageReading),
+    Idle,
     Failed,
+    Interrupted,
+}
+
+impl Comparison {
+    fn accept(&mut self, r: PassageReading) {
+        self.readings.retain(|prev| {
+            prev.model != r.model
+                && prev.revision == r.revision
+                && prev.track == r.track
+                && prev.start == r.start
+                && prev.end == r.end
+                && prev.original == r.original
+        });
+        if self.readings.len() == 2 {
+            self.readings.remove(0);
+        }
+        self.readings.push(r);
+        self.status = ReadingStatus::Idle;
+    }
 }
 
 enum Request<'a> {
@@ -44,7 +72,7 @@ enum Request<'a> {
 
 enum Reply {
     Report(PassageReport),
-    Reading(usize, PassageReading),
+    Reading(PassageReading),
 }
 
 impl Review {
@@ -53,7 +81,19 @@ impl Review {
     }
 
     fn reading(&self, ix: usize) -> bool {
-        matches!(&self.comparison, Some((index, Comparison::Pending)) if *index == ix)
+        self.comparison
+            .as_ref()
+            .is_some_and(|(index, c)| *index == ix && matches!(c.status, ReadingStatus::Pending))
+    }
+
+    fn cancel_reading(&mut self, status: ReadingStatus) {
+        if let (Some(pending), Some((_, c))) = (&self.pending, &mut self.comparison)
+            && matches!(c.status, ReadingStatus::Pending)
+        {
+            // Hold the slot until the CLI and its process tree have exited.
+            pending.0.store(true, Ordering::Release);
+            c.status = status;
+        }
     }
 
     // A delayed press must never use the same ordinal in a newer report.
@@ -83,7 +123,19 @@ fn reason(reason: PassageReason) -> Key {
     }
 }
 
-fn track<'a>(meeting: &Meeting, id: &'a str, cx: &App) -> &'a str {
+fn reading_models<'a>(
+    models: &'a ModelsList,
+    active: &'a str,
+) -> impl Iterator<Item = &'a ModelRow> {
+    models.rows.iter().filter(move |r| {
+        r.installed()
+            && r.platform_supported
+            && (r.license_verified || r.id == active)
+            && r.has_role(ROLE_ASR)
+    })
+}
+
+pub(super) fn track<'a>(meeting: &Meeting, id: &'a str, cx: &App) -> &'a str {
     use broscribe_core::schema::TrackRole;
     match meeting.tracks.iter().find(|t| t.id == id).map(|t| t.role) {
         Some(TrackRole::Mic) => i18n::t(Key::PanelJournalTrackMic, cx),
@@ -178,11 +230,25 @@ impl MeetingView {
                 )))
                 .scroll_body("passages-body", body)
         }));
+        if let Some(daemon) = self.state.read(cx).daemon().cloned() {
+            let mut recording = self.recording(cx);
+            self.passages.capture_observer = Some(cx.observe(&daemon, move |view, _, cx| {
+                let active = view.recording(cx);
+                if active != recording {
+                    recording = active;
+                    if active {
+                        view.passages.cancel_reading(ReadingStatus::Interrupted);
+                    }
+                    cx.notify();
+                }
+            }));
+        }
         self.load_passages(Request::Saved, cx);
     }
 
     fn finish_passages(&mut self, cx: &mut Context<Self>) {
         self.passages.dialog = None;
+        self.passages.capture_observer = None;
         self.passages.pending = None;
         self.passages.report = None;
         self.passages.comparison = None;
@@ -239,7 +305,8 @@ impl MeetingView {
             ),
             Request::Reread(shown, ix, model) if self.passages.current(shown) => {
                 let p = &shown.passages[ix];
-                if !self.passages.may_compare(&p.track)
+                if self.recording(cx)
+                    || !self.passages.may_compare(&p.track)
                     || !shown.audio_available
                     || !matches!(data.audio, AudioSource::Available { .. })
                     || root != self.passages.root
@@ -263,6 +330,7 @@ impl MeetingView {
                         &shown.revision,
                         "--model",
                         model,
+                        "--timing",
                     ]),
                     Key::MeetingPassagesRereadFailed,
                 )
@@ -272,9 +340,23 @@ impl MeetingView {
         self.stop_passage_audio(cx);
         self.passages.root = root.clone();
         self.passages.failure = None;
-        self.passages.comparison = reading
-            .as_ref()
-            .map(|(_, ix, _)| (*ix, Comparison::Pending));
+        self.passages.comparison = reading.as_ref().map(|(_, ix, model)| {
+            let readings = self
+                .passages
+                .comparison
+                .take()
+                .filter(|(index, _)| index == ix)
+                .map(|(_, c)| c.readings)
+                .unwrap_or_default();
+            (
+                *ix,
+                Comparison {
+                    readings,
+                    model: model.clone(),
+                    status: ReadingStatus::Pending,
+                },
+            )
+        });
         if reading.is_none() {
             self.passages.requested_audio = matches!(request, Request::Check(_));
             self.passages.report = None;
@@ -288,6 +370,7 @@ impl MeetingView {
                 .map_err(|e| match e.code.as_str() {
                     "recording_changed" => Key::MeetingPassagesRecordingChanged,
                     "passage_review_changed" => Key::MeetingPassagesChanged,
+                    "recording_active" => Key::MeetingPassagesInterrupted,
                     _ => failed,
                 })?;
             if let Some((shown, ix, model)) = reading {
@@ -300,7 +383,7 @@ impl MeetingView {
                     && r.model == model
                     && r.start <= p.start + frame
                     && r.end + frame >= p.end)
-                    .then_some(Reply::Reading(ix, r))
+                    .then_some(Reply::Reading(r))
                     .ok_or(Key::MeetingPassagesChanged);
             }
             let report: PassageReport = serde_json::from_value(json).map_err(|_| failed)?;
@@ -312,16 +395,28 @@ impl MeetingView {
         cx.spawn(async move |this, cx| {
             let report = request.await;
             let _ = this.update(cx, |this, cx| {
-                if cancel.load(Ordering::Acquire) {
+                if !this
+                    .passages
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(&p.0, &cancel))
+                {
                     return;
                 }
+                let cancelled = cancel.load(Ordering::Acquire);
                 this.passages.pending = None;
+                if cancelled {
+                    cx.notify();
+                    return;
+                }
                 if this.state.read(cx).library().root() == this.passages.root {
                     match report {
-                        Ok(Reply::Reading(ix, r)) => {
+                        Ok(Reply::Reading(r)) => {
                             this.passages.audio_changed = false;
                             this.passages.retry_track = None;
-                            this.passages.comparison = Some((ix, Comparison::Ready(r)));
+                            if let Some((_, comparison)) = &mut this.passages.comparison {
+                                comparison.accept(r);
+                            }
                         }
                         Ok(Reply::Report(r)) => {
                             // Reading the saved metadata alone cannot clear a known mismatch.
@@ -347,9 +442,16 @@ impl MeetingView {
                                 .collect();
                             this.passages.report = Some(Arc::new(r));
                         }
-                        Err(Key::MeetingPassagesRereadFailed) => {
+                        Err(
+                            error @ (Key::MeetingPassagesRereadFailed
+                            | Key::MeetingPassagesInterrupted),
+                        ) => {
                             if let Some((_, comparison)) = &mut this.passages.comparison {
-                                *comparison = Comparison::Failed;
+                                comparison.status = if error == Key::MeetingPassagesInterrupted {
+                                    ReadingStatus::Interrupted
+                                } else {
+                                    ReadingStatus::Failed
+                                };
                             }
                         }
                         Err(error) => {
@@ -669,25 +771,44 @@ impl MeetingView {
         title: &str,
         cx: &Context<Self>,
     ) -> kit::MenuButton {
-        let label = i18n::t(Key::MeetingPassagesReread, cx);
-        let name = format!("{label} · {title}");
         let view = cx.weak_entity();
         let state = self.state.clone();
         let shown = report.clone();
+        let app = state.read(cx);
+        let catalog = app.model_catalog().read(cx);
+        let another = self.passages.comparison.as_ref().is_some_and(|(index, c)| {
+            *index == ix
+                && c.readings.last().is_some_and(|last| {
+                    reading_models(catalog.list(), &app.config().profile.asr)
+                        .any(|row| row.id != last.model)
+                })
+        });
+        let label = i18n::t(
+            if another {
+                Key::MeetingPassagesAnother
+            } else {
+                Key::MeetingPassagesReread
+            },
+            cx,
+        );
+        let name = format!("{label} · {title}");
         let trigger = Button::new(("passage-reread", ix))
             .label(label)
             .small()
             .dropdown_caret(true)
             .accessibility_label(name.clone());
-        let loading = state.read(cx).model_catalog().read(cx).loading();
-        let reason = if loading {
+        let loading = catalog.loading();
+        let recording = self.recording(cx);
+        let reason = if recording {
+            Key::MeetingPassagesRecordingBusy
+        } else if loading {
             Key::CommonLoading
         } else {
             Key::MeetingPassagesRereading
         };
         let trigger = kit::disable_with_reason(
             trigger,
-            loading || self.passages.pending.is_some(),
+            recording || loading || self.passages.pending.is_some(),
             i18n::t(reason, cx),
             cx,
         );
@@ -695,12 +816,7 @@ impl MeetingView {
             let state = state.read(cx);
             let catalog = state.model_catalog().read(cx);
             let mut menu = menu.width(rems(21.));
-            for row in catalog.list().rows.iter().filter(|r| {
-                r.installed()
-                    && r.platform_supported
-                    && (r.license_verified || r.id == state.config().profile.asr)
-                    && r.has_role(crate::model_catalog::ROLE_ASR)
-            }) {
+            for row in reading_models(catalog.list(), &state.config().profile.asr) {
                 let model = row.id.clone();
                 let label = catalog.list().model_name_or_id(&model);
                 let label = if model == state.config().profile.asr {
@@ -743,8 +859,7 @@ impl MeetingView {
         match action {
             Action::CancelReading => {
                 if self.passages.reading(ix) {
-                    self.passages.pending = None;
-                    self.passages.comparison = None;
+                    self.passages.cancel_reading(ReadingStatus::Idle);
                     cx.notify();
                 }
             }
@@ -796,40 +911,26 @@ impl MeetingView {
     }
 }
 
-fn comparison_view(
-    result: &Comparison,
-    models: &crate::model_catalog::ModelsList,
-    cx: &App,
-) -> Div {
-    let panel = kit::stack().w_full().min_w_0();
-    let r = match result {
-        Comparison::Ready(r) => r,
-        Comparison::Pending => {
-            return panel.child(kit::status_line(
-                "passage-reading",
-                StatusKind::Pending,
-                i18n::t(Key::MeetingPassagesRereading, cx),
-                cx,
-            ));
-        }
-        Comparison::Failed => {
-            return panel.child(kit::status_line(
-                "passage-reading",
-                StatusKind::Failed,
-                i18n::t(Key::MeetingPassagesRereadFailed, cx),
-                cx,
-            ));
-        }
+fn comparison_view(result: &Comparison, models: &ModelsList, cx: &App) -> Div {
+    let mut panel = kit::stack().w_full().min_w_0().gap(kit::SPACE_2);
+    let status = match result.status {
+        ReadingStatus::Pending => Some((StatusKind::Pending, Key::MeetingPassagesRereading)),
+        ReadingStatus::Failed => Some((StatusKind::Failed, Key::MeetingPassagesRereadFailed)),
+        ReadingStatus::Interrupted => Some((StatusKind::Info, Key::MeetingPassagesInterrupted)),
+        ReadingStatus::Idle => None,
     };
-    let heading = i18n::fmt(
-        Key::MeetingPassagesComparison,
-        &[
-            ("model", &models.model_name_or_id(&r.model)),
-            ("from", &format_clock(r.start)),
-            ("to", &format_clock(r.end)),
-        ],
-        cx,
-    );
+    if let Some((kind, key)) = status {
+        let model = models.model_name_or_id(&result.model);
+        panel = panel.child(kit::status_line(
+            "passage-reading",
+            kind,
+            format!("{model} · {}", i18n::t(key, cx)),
+            cx,
+        ));
+    }
+    let Some(first) = result.readings.first() else {
+        return panel;
+    };
     let words = |text: &str| {
         if text.trim().is_empty() {
             i18n::t(Key::MeetingPassagesNoText, cx).to_owned()
@@ -837,7 +938,7 @@ fn comparison_view(
             text.to_owned()
         }
     };
-    panel
+    panel = panel
         .child(
             text_line(
                 "passage-original-heading",
@@ -846,9 +947,43 @@ fn comparison_view(
             )
             .w_full(),
         )
-        .child(text_line("passage-original", Role::Label, words(&r.original)).w_full())
-        .child(text_line("passage-reading-heading", Role::Status, heading).w_full())
-        .child(text_line("passage-reading-text", Role::Label, words(&r.text)).w_full())
+        .child(text_line("passage-original", Role::Label, words(&first.original)).w_full());
+    for (ix, r) in result.readings.iter().enumerate() {
+        let heading = i18n::fmt(
+            Key::MeetingPassagesComparison,
+            &[
+                ("model", &models.model_name_or_id(&r.model)),
+                ("from", &format_clock(r.start)),
+                ("to", &format_clock(r.end)),
+            ],
+            cx,
+        );
+        panel = panel
+            .child(
+                text_line(("passage-reading-heading", ix), Role::Status, heading)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w_full(),
+            )
+            .child(text_line(("passage-reading-text", ix), Role::Label, words(&r.text)).w_full());
+        if let Some(timing) = &r.timing {
+            let number = |value: f64| voice_score_number_in(i18n::locale(cx), value);
+            let detail = i18n::fmt(
+                Key::MeetingPassagesTiming,
+                &[
+                    ("elapsed", &number(timing.elapsed_s)),
+                    ("ratio", &number(timing.rtf)),
+                ],
+                cx,
+            );
+            panel = panel.child(
+                text_line(("passage-reading-time", ix), Role::Note, detail)
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground)
+                    .w_full(),
+            );
+        }
+    }
+    panel
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -886,7 +1021,7 @@ mod tests {
     use crate::ui::a11y_tree::draw_and_read;
 
     #[gpui::test]
-    fn compare_one_track_with_an_installed_model_only_while_open(cx: &mut gpui::TestAppContext) {
+    fn compare_one_track_with_two_installed_models_only_while_open(cx: &mut gpui::TestAppContext) {
         let audio = tempfile::tempdir().unwrap();
         let path = audio.path().join("test.m4a");
         std::fs::write(&path, b"synthetic").unwrap();
@@ -943,7 +1078,8 @@ mod tests {
             dir.path(),
             json!({
                 "revision":report.revision, "track":"t0", "start":6.5, "end":11.5,
-                "model":"other", "original":"line 1\nline 2", "text":"a short answer"
+                "model":"other", "original":"line 1\nline 2", "text":"a short answer",
+                "timing":{"elapsed_s":1.25, "rtf":0.25}
             }),
         );
         press_key(visual, "end");
@@ -952,20 +1088,83 @@ mod tests {
         let tree = visual.update(draw_and_read);
         assert!(!tree.all("passage-play-0").is_empty());
         assert!(
-            tree.read(tree.find("passage-reading-heading"))
+            tree.read(tree.find("passage-reading-heading-0"))
                 .1
                 .contains("Alternative")
         );
         assert_eq!(
-            tree.read(tree.find("passage-reading-text")).1,
+            tree.read(tree.find("passage-reading-text-0")).1,
             "a short answer"
+        );
+        assert!(
+            tree.read(tree.find("passage-reread-0"))
+                .1
+                .contains("Try another model")
+        );
+        // A failed attempt can be retried without losing the comparison.
+        reply(
+            dir.path(),
+            json!({"error":{"code":"model_missing","message":"Unavailable"}}),
+        );
+        click_meeting_control(visual, "passage-reread-0");
+        press_key(visual, "home");
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        let tree = visual.update(draw_and_read);
+        assert!(
+            tree.read(tree.find("passage-reading"))
+                .1
+                .contains("Current")
+        );
+        assert_eq!(
+            tree.read(tree.find("passage-reading-text-0")).1,
+            "a short answer"
+        );
+        reply(
+            dir.path(),
+            json!({
+                "revision":report.revision, "track":"t0", "start":6.5, "end":11.5,
+                "model":active, "original":"line 1\nline 2", "text":"a different answer",
+                "timing":{"elapsed_s":2.5, "rtf":0.5}
+            }),
+        );
+        click_meeting_control(visual, "passage-reread-0");
+        press_key(visual, "home");
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        let tree = visual.update(draw_and_read);
+        assert_eq!(tree.all("passage-original").len(), 1);
+        assert!(
+            tree.read(tree.find("passage-reading-time-0"))
+                .1
+                .contains("0.25")
+        );
+        assert!(
+            tree.read(tree.find("passage-reading-time-1"))
+                .1
+                .contains("0.50")
+        );
+        assert_eq!(
+            tree.read(tree.find("passage-reading-text-1")).1,
+            "a different answer"
         );
         let args = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
         assert!(args.contains(&format!(
-            "meeting reread-passage {} --track t0 --start 8.5 --end 9.5 --expect {} --model other",
+            "meeting reread-passage {} --track t0 --start 8.5 --end 9.5 --expect {} --model other --timing",
             m.id, report.revision
         )));
-        assert!(!args.contains("line 1"));
+        assert!(!args.contains("line 1") && !args.contains("a short answer"));
+        reply(
+            dir.path(),
+            json!({"error":{"code":"passage_review_changed","message":"Edited"}}),
+        );
+        click_meeting_control(visual, "passage-reread-0");
+        press_key(visual, "home");
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        let tree = visual.update(draw_and_read);
+        assert!(!tree.all("passages-failed").is_empty());
+        assert!(tree.all("passage-original").is_empty());
         press_key(visual, "escape");
         visual.run_until_parked();
         view.read_with(visual, |v, _| {
@@ -973,6 +1172,71 @@ mod tests {
             assert_eq!(v.data().unwrap().meeting, m);
         });
         app.read_with(visual, |s, _| assert_eq!(s.config().profile.asr, active));
+    }
+
+    #[gpui::test]
+    fn cancel_or_start_recording_while_a_model_is_loading(cx: &mut gpui::TestAppContext) {
+        let audio = tempfile::tempdir().unwrap();
+        let path = audio.path().join("test.m4a");
+        std::fs::write(&path, b"synthetic").unwrap();
+        let (view, visual, app, lib, _, dir) =
+            open_edited_rooted(cx, |m, s| reference_audio(&path, m, s));
+        let daemon = visual.update(|_, cx| {
+            crate::daemon::DaemonClient::detached(
+                crate::test_support::FakeTransport::no_calls(),
+                cx,
+            )
+        });
+        app.update(visual, |s, cx| s.attach_daemon(daemon.clone(), cx));
+        let m = view.read_with(visual, |v, _| v.data().unwrap().meeting.clone());
+        let mut report = PassageReport::new(lib.root(), &m, true).unwrap();
+        report.passages.push(Passage {
+            track: "t0".into(),
+            start: 8.5,
+            end: 9.5,
+            segment_ids: vec![],
+            reason: PassageReason::PossibleOmission,
+            source: PassageSource::LocalVad,
+        });
+        reply(dir.path(), json!(report));
+        click_meeting_control(visual, "review-passages");
+        let shown = view.read_with(visual, |v, _| v.passages.report.clone().unwrap());
+        view.update_in(visual, |v, window, cx| {
+            v.load_passages(Request::Reread(&shown, 0, "a"), cx);
+            assert!(v.passages.reading(0));
+            let first = v.passages.pending.as_ref().unwrap().0.clone();
+            v.passage_action(Action::CancelReading, 0, &shown.passages[0], window, cx);
+            assert!(first.load(Ordering::Acquire));
+            v.load_passages(Request::Reread(&shown, 0, "b"), cx);
+            assert!(Arc::ptr_eq(&first, &v.passages.pending.as_ref().unwrap().0));
+        });
+        visual.run_until_parked();
+        let second = view.update_in(visual, |v, _, cx| {
+            v.load_passages(Request::Reread(&shown, 0, "b"), cx);
+            daemon.update(cx, |d, cx| {
+                d.panel.recording = Some(
+                    serde_json::from_value(json!({
+                        "session_id":"live", "status":"recording", "started_at":m.started_at,
+                        "elapsed_s":0.0, "health":{"tracks":[]}
+                    }))
+                    .unwrap(),
+                );
+                cx.notify();
+            });
+            v.passages.pending.as_ref().unwrap().0.clone()
+        });
+        visual.run_until_parked();
+        assert!(second.load(Ordering::Acquire));
+        let tree = visual.update(draw_and_read);
+        assert!(
+            tree.read(tree.find("passage-reading"))
+                .1
+                .contains("stopped for recording")
+        );
+        view.update_in(visual, |v, _, cx| {
+            v.load_passages(Request::Reread(&shown, 0, "b"), cx);
+            assert!(v.passages.pending.is_none());
+        });
     }
 
     #[gpui::test]

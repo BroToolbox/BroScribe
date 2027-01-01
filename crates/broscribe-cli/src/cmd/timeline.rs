@@ -615,6 +615,21 @@ fn review_audio_error(error: Error) -> Error {
     }
 }
 
+// Never start the agent for a private comparison. The app also cancels its
+// CLI child when a capture starts during a slow model load or recognition.
+fn check_reading_idle(ctx: &Ctx<'_>) -> Result<()> {
+    ctx.check_request_cancelled()?;
+    if super::daemon::optional_call(ctx.data_dir(), broscribe_ipc::Call::RecordStatus)?
+        .is_some_and(|state| !state["recording"].is_null())
+    {
+        return Err(Error::Service {
+            code: "recording_active",
+            message: "Wait until recording ends to compare this passage.".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn reread_passage(ctx: &mut Ctx<'_>, args: crate::cli::RereadArgs) -> Result<()> {
     use broscribe_core::config::normalize_language_tag;
     use broscribe_models::{Registry, Role};
@@ -626,6 +641,16 @@ pub(super) fn reread_passage(ctx: &mut Ctx<'_>, args: crate::cli::RereadArgs) ->
     let report = PassageReport::new(lib.root(), &saved, ops::recording_available(&lib, &saved))?;
     if report.revision != args.expect {
         return Err(stale_review());
+    }
+    // A reference can disappear between two model choices without a change
+    // to meeting.json. The panel must also withdraw the previous reading.
+    if !report.audio_available
+        && saved
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.state == RecordingState::Available)
+    {
+        return Err(recording_changed_error());
     }
     let model = args.model.as_deref().unwrap_or(&config.profile.asr);
     let registry = Registry::load(ctx.data_dir())?;
@@ -651,7 +676,7 @@ pub(super) fn reread_passage(ctx: &mut Ctx<'_>, args: crate::cli::RereadArgs) ->
             Some(tag)
         }
     };
-    ctx.check_request_cancelled()?;
+    check_reading_idle(ctx)?;
     let reading = passages::reread_passage(
         &lib,
         &ctx.deps.decoder,
@@ -663,10 +688,11 @@ pub(super) fn reread_passage(ctx: &mut Ctx<'_>, args: crate::cli::RereadArgs) ->
             range: (args.start, args.end),
             model,
             language: language.as_deref(),
+            timing: args.timing,
         },
     )
     .map_err(review_audio_error)?;
-    ctx.check_request_cancelled()?;
+    check_reading_idle(ctx)?;
     check_review(ctx, &lib, &report)?;
     ctx.emit(json!(reading), |out| {
         writeln!(
@@ -674,6 +700,13 @@ pub(super) fn reread_passage(ctx: &mut Ctx<'_>, args: crate::cli::RereadArgs) ->
             "{} · {:.3}–{:.3} s · {}",
             reading.track, reading.start, reading.end, reading.model
         )?;
+        if let Some(timing) = &reading.timing {
+            writeln!(
+                out,
+                "Model load and recognition · {:.3} s · {:.3} s per second of audio",
+                timing.elapsed_s, timing.rtf
+            )?;
+        }
         writeln!(out, "Saved lines touching the window\n{}", reading.original)?;
         writeln!(
             out,

@@ -1,6 +1,6 @@
 //! A second opinion about one track. Never run the publication, speaker
 //! identification or retention stages of reprocessing for this operation.
-use broscribe_core::passages::{PassageReading, PassageReport, reading_window};
+use broscribe_core::passages::{PassageReading, PassageReport, ReadingTiming, reading_window};
 use broscribe_core::schema::Meeting;
 use broscribe_core::{Error, Library, Result, ops};
 use broscribe_models::ModelProvider;
@@ -15,6 +15,7 @@ pub struct ReadingRequest<'a> {
     pub model: &'a str,
     /// None keeps the meeting's language spans. "auto" clears hints for this read.
     pub language: Option<&'a str>,
+    pub timing: bool,
 }
 
 /// The caller checks the report revision against the open library before and
@@ -33,6 +34,7 @@ pub fn reread_passage(
         range: (from, to),
         model,
         language,
+        timing,
     } = request;
     let (a, b) = reading_window(meeting, track, from, to).ok_or_else(|| {
         Error::InvalidInput(
@@ -70,6 +72,7 @@ pub fn reread_passage(
             if samples.is_empty() || end + 0.5 / rate < to {
                 return Err(unavailable());
             }
+            let started = std::time::Instant::now();
             let asr = models.load_asr(model)?;
             // Do not gate a possible omission on the detector that may have missed it.
             let pieces = match language {
@@ -86,6 +89,13 @@ pub fn reread_passage(
                     }
                 }
             }
+            let timing = timing.then(|| {
+                let elapsed_s = started.elapsed().as_secs_f64();
+                ReadingTiming {
+                    elapsed_s,
+                    rtf: elapsed_s / (samples.len() as f64 / rate),
+                }
+            });
             let original = meeting
                 .segments
                 .iter()
@@ -102,6 +112,7 @@ pub fn reread_passage(
                 model: model.to_owned(),
                 original,
                 text: words.join(" "),
+                timing,
             })
         },
     )
@@ -167,6 +178,7 @@ mod tests {
                     range,
                     model: "fake",
                     language: None,
+                    timing: true,
                 },
             )
         };
@@ -178,6 +190,8 @@ mod tests {
         let reply = read(&m, "remote", (6., 7.)).unwrap();
         assert_eq!((reply.start, reply.end), (4., 8.));
         assert_eq!(reply.text, "hello world");
+        let timing = reply.timing.unwrap();
+        assert_eq!(timing.rtf, timing.elapsed_s / 4.);
         m.recording.as_mut().unwrap().sources[1].offset_s = -2.;
         m.track_pauses.push(TrackPause {
             track: TrackRole::System,

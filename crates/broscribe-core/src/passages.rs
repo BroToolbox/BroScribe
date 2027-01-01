@@ -65,6 +65,16 @@ pub struct PassageReading {
     /// Whole saved segments on this track that intersect the window.
     pub original: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<ReadingTiming>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReadingTiming {
+    /// Wall time from loading the model to the end of recognition.
+    pub elapsed_s: f64,
+    /// Seconds per second of decoded audio, including the surrounding context.
+    pub rtf: f64,
 }
 
 pub fn can_reread(meeting: &Meeting, passage: &Passage) -> bool {

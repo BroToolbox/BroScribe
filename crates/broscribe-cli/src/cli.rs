@@ -2488,6 +2488,9 @@ pub(crate) struct RereadArgs {
     /// Use a supported language hint or auto instead of the saved language spans.
     #[arg(long)]
     pub lang: Option<String>,
+    /// Include model load and recognition time, excluding audio verification and decoding.
+    #[arg(long)]
+    pub timing: bool,
 }
 
 #[derive(Debug, Subcommand)]

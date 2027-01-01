@@ -3011,7 +3011,16 @@ fn review_passages_analyzes_audio_only_on_explicit_cli_request_and_expires_on_ed
         comparison["original"],
         format!("{}\n{}", before.segments[0].text, before.segments[1].text)
     );
+    let mut timed = f.cli_ok(&[&reread[..], &["--timing"]].concat());
+    let timing = timed.as_object_mut().unwrap().remove("timing").unwrap();
+    assert!(
+        (timing["elapsed_s"].as_f64().unwrap() / 4.5 - timing["rtf"].as_f64().unwrap()).abs()
+            < 1e-10
+    );
+    assert_eq!(timed, comparison);
     std::fs::write(&path, b"temporary replacement").unwrap();
+    assert_eq!(f.cli(&reread).1["error"]["code"], "recording_changed");
+    std::fs::remove_file(&path).unwrap();
     assert_eq!(f.cli(&reread).1["error"]["code"], "recording_changed");
     std::fs::write(&path, &audio).unwrap();
     assert_eq!(f.cli_ok(&reread), comparison);
