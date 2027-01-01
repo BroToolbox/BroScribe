@@ -2,11 +2,82 @@
 //! meeting host supplies sharing evidence or a document reader yet.
 
 use super::*;
+use crate::state::AppState;
 use crate::ui::format::format_clock_seconds;
-use broscribe_platform::visual_context::{Method, Slide};
+use broscribe_platform::WindowInspector;
+use broscribe_platform::visual_context::{Method, Slide, WindowCandidate};
 use gpui::Div;
 
+/// Owned by the source of sharing events, never by the chooser or panel.
+/// One uninterrupted share of a single whole window. The user can restrict
+/// reading further to a crop. A display, partial share or uncertain source
+/// cannot establish this lifetime.
+pub struct PresentationShare {
+    window: WindowCandidate,
+    interrupt: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl PresentationShare {
+    /// Create only for an independently confirmed share. Drop immediately
+    /// on a stop, switch, window reuse or loss of the event source, even
+    /// between draws. A later share requires a new owner and user action.
+    pub fn new(window: WindowCandidate) -> Self {
+        Self {
+            window,
+            interrupt: None,
+        }
+    }
+
+    pub(super) fn bind(&mut self, interrupt: Arc<dyn Fn() + Send + Sync>) -> WindowCandidate {
+        if let Some(previous) = self.interrupt.replace(interrupt) {
+            previous();
+        }
+        self.window.clone()
+    }
+}
+
+impl Drop for PresentationShare {
+    fn drop(&mut self) {
+        if let Some(interrupt) = self.interrupt.take() {
+            interrupt();
+        }
+    }
+}
+
 impl VisualSession {
+    /// Start from an explicit user action. The host must independently
+    /// check the selected document, crop, sharing and indicator at display.
+    pub fn choose_presentation(
+        &mut self,
+        state: &Entity<AppState>,
+        share: &mut PresentationShare,
+        inspector: Box<dyn WindowInspector>,
+        host: impl FnOnce(&Scope) -> Rc<dyn PreviewHost> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.window_handle().window_id() != self.owner {
+            return;
+        }
+        self.revoke(window, cx);
+        if !window.is_window_active() || !window.is_visible() {
+            return;
+        }
+        let picker = state.update(cx, |state, cx| {
+            state.visual_picker(VisualSource::Presentation(share), cx)
+        });
+        let chooser =
+            cx.new(|cx| VisualChooser::loading(Purpose::Meeting, picker, inspector, window, cx));
+        self.mount_chooser(
+            chooser,
+            move |this, selection, window, cx| {
+                this.offer_meeting(selection, host(selection.scope()), window, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
     /// The host must revoke immediately on loss of sharing, including
     /// between samples. A refresh timer is not a visibility observation.
     pub fn offer_meeting(

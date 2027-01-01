@@ -1487,6 +1487,9 @@ pub fn local_fallback_allowed(
 }
 
 #[cfg(test)]
+pub(crate) use tests::recording_state;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
@@ -2286,7 +2289,8 @@ mod tests {
     fn visual_picker_requires_current_settings_even_with_a_live_recording(
         cx: &mut gpui::TestAppContext,
     ) {
-        use broscribe_platform::{fakes::FakeLibraryWatcher, visual_context::Purpose};
+        use crate::visual_session::{PresentationShare, VisualSource};
+        use broscribe_platform::{fakes::FakeLibraryWatcher, visual_context::WindowCandidate};
         let (dir, state) = crate::test_support::activity_state(cx);
         let data = dir.path().join("data");
         let file = data.join("config.toml");
@@ -2316,8 +2320,15 @@ mod tests {
             s.attach_daemon(daemon.clone(), cx);
         });
         daemon.update(cx, |d, cx| d.received(Event::State(snapshot.clone()), cx));
+        let share = std::cell::RefCell::new(PresentationShare::new(WindowCandidate {
+            app_id: "Example.Slides".into(),
+            pid: 73,
+            window_id: 18,
+        }));
         let start = |cx: &mut gpui::TestAppContext| {
-            state.update(cx, |s, cx| s.visual_picker(Purpose::Meeting, cx))
+            state.update(cx, |s, cx| {
+                s.visual_picker(VisualSource::Presentation(&mut share.borrow_mut()), cx)
+            })
         };
         let picker = |cx: &mut gpui::TestAppContext| {
             let task = start(cx);
@@ -2389,7 +2400,7 @@ mod tests {
             first.active(),
             "a stale callback must not cancel the new request"
         );
-        let denied = state.update(cx, |s, cx| s.visual_picker(Purpose::Dictation, cx));
+        let denied = state.update(cx, |s, cx| s.visual_picker(VisualSource::Dictation, cx));
         cx.run_until_parked();
         assert!(futures::executor::block_on(denied).is_none());
         assert!(
@@ -2695,7 +2706,7 @@ mod tests {
         });
     }
 
-    fn recording_state(session_id: &str) -> Event {
+    pub(crate) fn recording_state(session_id: &str) -> Event {
         let state = serde_json::from_value(serde_json::json!({
             "pid": 123,
             "version": "synthetic",

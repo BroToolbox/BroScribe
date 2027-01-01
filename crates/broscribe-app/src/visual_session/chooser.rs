@@ -61,13 +61,14 @@ impl VisualChooser {
 
     /// Keep Cancel and Escape available while the agent, settings and
     /// window list are checked. Dropping this chooser cancels the handoff.
-    pub(super) fn dictation(
+    pub(super) fn loading(
+        purpose: Purpose,
         picker: Task<Option<super::VisualPicker>>,
         inspector: Box<dyn broscribe_platform::WindowInspector>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut chooser = Self::empty(Purpose::Dictation, window, cx);
+        let mut chooser = Self::empty(purpose, window, cx);
         let task = cx.spawn_in(window, async move |this, cx| {
             let list = async {
                 let picker = picker.await?;

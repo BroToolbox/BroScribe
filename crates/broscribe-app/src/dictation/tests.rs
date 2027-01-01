@@ -1024,13 +1024,13 @@ fn visual_capture_only_lasts_while_listening_to_a_shortcut(cx: &mut TestAppConte
         let prior = capture(cx).unwrap();
         // The agent still reports a different dictation or none at all.
         let stale = state.update(cx, |s, cx| {
-            s.visual_picker(broscribe_platform::visual_context::Purpose::Dictation, cx)
+            s.visual_picker(crate::visual_session::VisualSource::Dictation, cx)
         });
         cx.run_until_parked();
         assert!(futures::executor::block_on(stale).is_none());
         *active.lock().unwrap() = Some(id.clone());
         let picker = state.update(cx, |s, cx| {
-            s.visual_picker(broscribe_platform::visual_context::Purpose::Dictation, cx)
+            s.visual_picker(crate::visual_session::VisualSource::Dictation, cx)
         });
         cx.run_until_parked();
         let picker = futures::executor::block_on(picker).unwrap();

@@ -2,8 +2,8 @@
 //! The recording path never creates this view or waits for its checks.
 
 use super::{
-    ChooserEvent, DictationHost, Live, Purpose, Scope, VisualChooser, VisualContextRequests,
-    VisualPicker, VisualSelection, VisualSession,
+    DictationHost, Live, Purpose, Scope, VisualChooser, VisualContextRequests, VisualPicker,
+    VisualSelection, VisualSession, VisualSource,
 };
 use crate::i18n::{self, Key};
 use crate::state::AppState;
@@ -197,29 +197,22 @@ impl VisualSession {
     ) {
         let Choice {
             state,
-            mut escape,
+            escape,
             picker,
             inspector,
         } = choice;
-        let chooser = cx.new(|cx| VisualChooser::dictation(picker, inspector, window, cx));
-        let events = cx.subscribe_in(&chooser, window, move |this, source, event, window, cx| {
-            if !this
-                .chooser
-                .as_ref()
-                .is_some_and(|(active, _)| active == source)
-            {
-                return;
-            }
-            this.chooser = None;
-            cx.notify();
-            if let ChooserEvent::Review(selection) = event {
+        let chooser =
+            cx.new(|cx| VisualChooser::loading(Purpose::Dictation, picker, inspector, window, cx));
+        self.mount_chooser(
+            chooser,
+            move |this, selection, window, cx| {
                 let host = Editor {
                     state: state.clone(),
-                    _escape: escape.take(),
+                    _escape: escape,
                     _visibility: Self::watch_visibility(selection, window, cx),
                     scope: selection.scope().clone(),
                     requests: selection.picker.requests.clone(),
-                    observe: observe.clone(),
+                    observe,
                 };
                 if this.offer_dictation(selection, Rc::new(host), window, cx)
                     && let Some(controller) = state
@@ -233,10 +226,10 @@ impl VisualSession {
                         cx,
                     ));
                 }
-            }
-        });
-        self.chooser = Some((chooser, events));
-        cx.notify();
+            },
+            window,
+            cx,
+        );
     }
 }
 
@@ -286,7 +279,7 @@ impl Choice {
             .and_then(|ctl| ctl.update(cx, |ctl, cx| ctl.visual_prompt(cx)));
         let picker = state.update(cx, |state, cx| {
             if permitted(state, cx) {
-                state.visual_picker(Purpose::Dictation, cx)
+                state.visual_picker(VisualSource::Dictation, cx)
             } else {
                 state.visual_policy.revoke();
                 Task::ready(None)

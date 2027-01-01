@@ -11,7 +11,9 @@ mod picker;
 pub use picker::{Area, VisualSelection, WindowList};
 mod policy;
 pub(crate) use policy::VisualPolicy;
+pub use policy::VisualSource;
 mod presentation;
+pub use presentation::PresentationShare;
 mod spelling;
 
 use std::{
@@ -26,6 +28,7 @@ use broscribe_ipc::protocol::CaptureInterval;
 
 use broscribe_platform::visual_context::{
     ContextReader, DictationRead, DocumentProbe, Live, Preview, Purpose, Scope, SessionId, Target,
+    WindowCandidate,
 };
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement as _,
@@ -135,6 +138,7 @@ pub struct VisualPicker {
     profile: String,
     purpose: Purpose,
     editor: Option<picker::Editor>,
+    shared_window: Option<WindowCandidate>,
     requests: VisualContextRequests,
 }
 
@@ -142,6 +146,7 @@ impl VisualPicker {
     fn new(
         capture: VisualCapture,
         binding: policy::Binding,
+        shared_window: Option<WindowCandidate>,
         requests: VisualContextRequests,
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
@@ -171,6 +176,7 @@ impl VisualPicker {
             profile: capture.profile,
             purpose,
             editor: capture.editor,
+            shared_window,
             requests,
         }
     }
@@ -376,6 +382,34 @@ impl VisualSession {
                 }
             }),
         }
+    }
+
+    fn mount_chooser(
+        &mut self,
+        chooser: Entity<VisualChooser>,
+        review: impl FnOnce(&mut Self, &VisualSelection, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut review = Some(review);
+        let events = cx.subscribe_in(&chooser, window, move |this, source, event, window, cx| {
+            if !this
+                .chooser
+                .as_ref()
+                .is_some_and(|(active, _)| active == source)
+            {
+                return;
+            }
+            this.chooser = None;
+            cx.notify();
+            if let ChooserEvent::Review(selection) = event
+                && let Some(review) = review.take()
+            {
+                review(this, selection, window, cx);
+            }
+        });
+        self.chooser = Some((chooser, events));
+        cx.notify();
     }
 
     /// Let the consent panel present a single dictation preview. It owns
