@@ -3612,7 +3612,7 @@ fn reduce_prompt(
          same words owned by different speakers or people are different actions, keep each). \
          If a later part revises, negates or revokes an earlier decision, preserve the final \
          outcome and note the reversal rather than keeping the revoked decision as active. \
-         Copy sources from the corresponding items, including both sides of a reversal. \
+         Copy up to four sources per item, including both sides of a reversal. \
          Keep speaker IDs, {{S#}} and {{P#}} placeholders, P# labels, at_s values, names and \
          due dates exactly as written.\n",
     );

@@ -80,6 +80,8 @@ impl Sources {
 pub(super) struct Overview {
     summary: Option<ParsedResult>,
     open_sources: BTreeSet<String>,
+    /// Keep a link's exact target only while its transcript row has focus.
+    pub(super) focused_source: Option<(u32, Subscription)>,
     sort: Option<(SortColumn, bool)>,
     action_editor: Option<ActionEditor>,
     /// The options button the last action editor opened from, by action:
@@ -90,6 +92,7 @@ pub(super) struct Overview {
 impl Overview {
     pub(super) fn update(&mut self, data: &MeetingData, locale: Locale) {
         self.open_sources.clear();
+        self.focused_source = None;
         let Some(result) = &data.meeting.enrichment else {
             self.summary = None;
             return;
@@ -388,6 +391,13 @@ impl MeetingView {
                     }
                     view.set_tab(MeetingTab::Transcript, cx);
                     view.reveal_transcript_segment(id, true, window, cx);
+                    if let Some(row) = view.transcript_cursor {
+                        let blur = cx.on_blur(&view.transcript_rows[row], window, |view, _, cx| {
+                            view.overview.focused_source = None;
+                            cx.notify();
+                        });
+                        view.overview.focused_source = Some((id, blur));
+                    }
                 },
             )
             .link()
@@ -2408,8 +2418,15 @@ mod tests {
             meeting.segments[1].start = 15.;
             meeting.segments[1].end = 18.;
             meeting.segments[1].text = "No, Monday.".into();
+            // The correction shares a displayed row with an earlier sentence.
+            let mut earlier = meeting.segments[1].clone();
+            earlier.id = 4;
+            earlier.start = 10.;
+            earlier.end = 13.;
+            earlier.text = "Friday.".into();
+            meeting.segments.insert(1, earlier);
             summary.revision = broscribe_core::index::meeting_window_revision(meeting);
-            let cited = ops::segment_fingerprint(&meeting.segments[1]);
+            let cited = ops::segment_fingerprint(&meeting.segments[2]);
             summary.sources.decisions.insert(
                 "d1".into(),
                 vec![
@@ -2461,14 +2478,23 @@ mod tests {
                 assert_eq!(view.tab(), MeetingTab::Transcript);
                 assert!(view.translation.language().is_empty());
                 let line = view.focused_transcript_row(window).unwrap();
-                assert_eq!(view.data.as_ref().unwrap().lines[line].segment_ids, [2]);
+                assert_eq!(view.data.as_ref().unwrap().lines[line].segment_ids, [4, 2]);
+                assert_eq!(view.focused_playback_position(window), Some(15.));
                 assert!(!view.playback.playing);
+                view.detail_focus.focus(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.focus_tab(MeetingTab::Transcript, window, cx);
+                assert_eq!(view.focused_playback_position(window), Some(10.));
                 view.set_tab(MeetingTab::Overview, cx);
             })
             .unwrap();
         lib.write(|tx| {
             let mut m = tx.library().load_meeting(&fixture.meeting)?;
-            m.segments[1].text = "No, Tuesday.".into();
+            m.segments[2].text = "No, Tuesday.".into();
             tx.save_meeting(&m)
         })
         .unwrap();
@@ -2480,6 +2506,10 @@ mod tests {
         assert_eq!(
             tree.read(tree.find("decision-source-0-status")).1,
             "Source out of date"
+        );
+        assert_eq!(
+            tree.read(tree.find("decision-source-1-status")).1,
+            "No source cited"
         );
         assert!(tree.all("action-source-a2-link-0").is_empty());
     }

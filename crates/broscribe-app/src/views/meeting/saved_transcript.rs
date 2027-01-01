@@ -572,7 +572,7 @@ pub(super) fn line_speaker_key(line: &TranscriptLine) -> String {
     }
 }
 
-fn segment_ranges(line: &TranscriptLine, data: &MeetingData) -> Vec<(Range<usize>, f64, f64)> {
+fn segment_ranges(line: &TranscriptLine, data: &MeetingData) -> Vec<(Range<usize>, f64, f64, u32)> {
     let mut offset = 0;
     line.segment_ids
         .iter()
@@ -585,7 +585,7 @@ fn segment_ranges(line: &TranscriptLine, data: &MeetingData) -> Vec<(Range<usize
             let end = offset + text.len();
             let bytes = offset..end;
             offset = end + 1;
-            (end <= line.text.len()).then_some((bytes, segment.start, segment.end))
+            (end <= line.text.len()).then_some((bytes, segment.start, segment.end, *id))
         })
         .collect()
 }
@@ -2460,6 +2460,7 @@ impl MeetingView {
     }
 
     pub(super) fn select_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.overview.focused_source = None;
         self.transcript_cursor = Some(ix);
         self.reveal_item(self.transcript_item(ix));
         self.transcript_rows[ix].focus(window, cx);
@@ -2478,9 +2479,28 @@ impl MeetingView {
         }
     }
 
+    fn source_in_line<'a>(
+        &self,
+        line: &TranscriptLine,
+        data: &'a MeetingData,
+    ) -> Option<&'a broscribe_core::schema::Segment> {
+        let (id, _) = self.overview.focused_source.as_ref()?;
+        if !line.segment_ids.contains(id) {
+            return None;
+        }
+        data.meeting.segments.get(*data.segment_indices.get(id)?)
+    }
+
     pub(super) fn focused_playback_position(&self, window: &Window) -> Option<f64> {
         match self.transcript_entries[self.focused_entry(window)?] {
-            Entry::Line(ix) => Some(self.data.as_ref()?.lines[ix].start),
+            Entry::Line(ix) => {
+                let data = self.data.as_ref()?;
+                let line = &data.lines[ix];
+                Some(
+                    self.source_in_line(line, data)
+                        .map_or(line.start, |s| s.start),
+                )
+            }
             Entry::Marker(ix) => Some(self.timeline[ix].at),
         }
     }
@@ -4931,16 +4951,17 @@ impl MeetingView {
         } else {
             label.into_any_element()
         };
-        let words = if can_play && line.segment_ids.len() > 1 {
+        let source = self.source_in_line(line, data);
+        let words = if (can_play || source.is_some()) && line.segment_ids.len() > 1 {
             let ranges = segment_ranges(line, data);
-            let current_range = (current && self.playback.playing)
+            let playing = (current && self.playback.playing)
                 .then(|| {
-                    ranges.iter().rev().find(|(_, start, end)| {
+                    ranges.iter().rev().find(|(_, start, end, _)| {
                         *start <= self.playback.position_s && self.playback.position_s < *end
                     })
                 })
-                .flatten()
-                .map(|(range, _, _)| range.clone());
+                .flatten();
+            let cited = source.and_then(|s| ranges.iter().find(|(_, _, _, id)| *id == s.id));
             let mut highlighted = if found {
                 broscribe_core::names::folded_match_ranges(&line.text, &self.find_query)
                     .into_iter()
@@ -4951,35 +4972,43 @@ impl MeetingView {
             } else {
                 Vec::new()
             };
-            if let Some(range) = current_range {
+            for ((range, ..), style) in cited
+                .into_iter()
+                .map(|r| (r, find_style(cx)))
+                .chain(playing.map(|r| (r, highlight_style(cx.theme().selection))))
+            {
                 highlighted
                     .retain(|(other, _)| other.end <= range.start || other.start >= range.end);
-                highlighted.push((range, highlight_style(cx.theme().selection)));
+                highlighted.push((range.clone(), style));
                 highlighted.sort_by_key(|(range, _)| range.start);
             }
             let text = StyledText::new(line.text.clone()).with_highlights(highlighted);
-            let view = cx.weak_entity();
-            let segments = line.segment_ids.clone();
-            InteractiveText::new(("seek-segment-text", ix), text)
-                .on_click(
-                    ranges.iter().map(|(range, _, _)| range.clone()).collect(),
-                    move |part, window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            if this.transcript_menu.is_none()
-                                && this
-                                    .data
-                                    .as_ref()
-                                    .and_then(|data| data.lines.get(ix))
-                                    .is_some_and(|line| line.segment_ids == segments)
-                            {
-                                cx.stop_propagation();
-                                this.select_transcript_row(ix, window, cx);
-                                this.play_from(ranges[part].1, window, cx);
-                            }
-                        });
-                    },
-                )
-                .into_any_element()
+            if !can_play {
+                text.into_any_element()
+            } else {
+                let view = cx.weak_entity();
+                let segments = line.segment_ids.clone();
+                InteractiveText::new(("seek-segment-text", ix), text)
+                    .on_click(
+                        ranges.iter().map(|(range, ..)| range.clone()).collect(),
+                        move |part, window, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                if this.transcript_menu.is_none()
+                                    && this
+                                        .data
+                                        .as_ref()
+                                        .and_then(|data| data.lines.get(ix))
+                                        .is_some_and(|line| line.segment_ids == segments)
+                                {
+                                    cx.stop_propagation();
+                                    this.select_transcript_row(ix, window, cx);
+                                    this.play_from(ranges[part].1, window, cx);
+                                }
+                            });
+                        },
+                    )
+                    .into_any_element()
+            }
         } else if found {
             highlights(&line.text).into_any_element()
         } else if let Some((_, words)) = library_match {
@@ -4999,6 +5028,13 @@ impl MeetingView {
         .when(can_play, |row| {
             row.aria_description(i18n::t(Key::MeetingTranscriptPlayFromLine, cx))
                 .aria_keyshortcuts("Enter")
+        })
+        .when_some(source, |row, segment| {
+            row.aria_description(format!(
+                "{} · {}",
+                spoken_position_in(i18n::locale(cx), segment.start),
+                segment.text
+            ))
         })
         .track_focus(
             &focus

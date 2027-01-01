@@ -81,12 +81,12 @@ impl<'a> SummarySources<'a> {
     }
 
     fn lookup(&self, sources: Option<&Vec<SegmentFingerprint>>) -> SourceState {
-        if self.stale {
-            return SourceState::Stale;
-        }
         let Some(sources) = sources.filter(|s| !s.is_empty()) else {
             return SourceState::Unavailable;
         };
+        if self.stale {
+            return SourceState::Stale;
+        }
         // A reversal can require multiple turns. Never present a partial set.
         sources
             .iter()
