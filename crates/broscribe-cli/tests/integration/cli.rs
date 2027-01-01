@@ -891,6 +891,63 @@ fn settings_remove_word_matches_the_saved_term() {
 }
 
 #[test]
+fn word_usage_keeps_local_spellings_separate_and_checks_the_default_summary_chain() {
+    use broscribe_core::config::ProviderConfig;
+    use broscribe_core::dictation::{DictationStore, Spelling};
+
+    let f = Fixture::new();
+    Library::open(f.lib()).unwrap();
+    Config::update(&f.data_dir(), |config| {
+        config.hotwords = vec!["BlueBird".into(), "Bluebird".into(), "OPS<QA>".into()];
+        config.dictation.asr_model = Some("unavailable-synthetic".into());
+        config.providers.insert(
+            "openai-http".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                word_list: true,
+                ..Default::default()
+            },
+        );
+        config.profile.llm = vec!["other".into()];
+        Ok(())
+    })
+    .unwrap();
+    let pair = Spelling {
+        heard: "Blue Bird".into(),
+        written: "BlueBird".into(),
+    };
+    DictationStore::new(&f.data_dir())
+        .set_spelling(&pair, true)
+        .unwrap();
+    let check = || f.json(&["settings", "word-usage"]);
+    let initial = check();
+    assert_eq!(initial["summary_providers"], serde_json::json!([]));
+    let rows = initial["terms"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["recognition"], "unsupported");
+    assert_eq!(rows[0]["local_spelling"], true);
+    assert_eq!(rows[1]["local_spelling"], false);
+    assert!(rows.iter().all(|row| row["summary_word"].is_null()));
+    assert!(!initial.to_string().contains(&pair.heard));
+    Config::update(&f.data_dir(), |config| {
+        config.profile.llm.clear();
+        Ok(())
+    })
+    .unwrap();
+    let allowed = f.json(&["settings", "word-usage", "--dictation"]);
+    assert_eq!(allowed["terms"][0]["recognition"], "unavailable");
+    assert_eq!(allowed["terms"][2]["summary_word"], "OPS QA");
+    Config::update(&f.data_dir(), |config| {
+        config.providers.get_mut("openai-http").unwrap().word_list = false;
+        Ok(())
+    })
+    .unwrap();
+    assert!(check()["terms"][0]["summary_word"].is_null());
+}
+
+#[test]
 fn settings_replace_words_saves_the_complete_list_only_over_its_baseline() {
     use serde_json::json;
 

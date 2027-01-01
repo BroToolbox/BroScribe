@@ -3061,6 +3061,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "default-language",
             "preferred-languages",
             "word-list",
+            "word-usage",
             "replace-words",
             "remove-word",
             "window",

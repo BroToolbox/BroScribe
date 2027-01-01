@@ -1786,6 +1786,7 @@ pub struct SettingsView {
     accessibility_trusted: Option<bool>,
     calendar_lead_last: u8,
     words: Entity<TextareaState>,
+    word_check: Option<speech_and_voices::WordCheck>,
     setup: Option<Entity<SetupAssistant>>,
     integrations: Entity<crate::views::integrations::IntegrationsView>,
     people_revision: u64,
@@ -2133,6 +2134,7 @@ impl SettingsView {
             accessibility_trusted: None,
             calendar_lead_last,
             words,
+            word_check: None,
             setup: None,
             integrations: cx.new(|cx| {
                 crate::views::integrations::IntegrationsView::new(state.clone(), window, cx)
@@ -2507,6 +2509,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.landing = None;
+        self.word_check = None;
         match page {
             SettingsPage::Privacy => self.visual_apps = privacy::OpenApps::Closed,
             SettingsPage::SpeechAndVoices => {
@@ -3106,7 +3109,16 @@ impl SettingsView {
         self.daemon_subscriptions.clear();
         if let Some(daemon) = daemon {
             self.daemon_subscriptions
-                .push(cx.observe(&daemon, |this, _, cx| {
+                .push(cx.observe(&daemon, |this, daemon, cx| {
+                    if this
+                        .word_check
+                        .as_ref()
+                        .is_some_and(|check| check.pending())
+                        && daemon.read(cx).panel.recording.is_some()
+                    {
+                        this.word_check = Some(speech_and_voices::WordCheck::Failed);
+                        cx.notify();
+                    }
                     this.maybe_switch_library(cx);
                     if this.active && this.window_page == SettingsPage::About {
                         cx.notify();

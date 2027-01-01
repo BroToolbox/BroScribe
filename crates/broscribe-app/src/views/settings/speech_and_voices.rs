@@ -1,7 +1,8 @@
 //! Settings › Speech and voices pane.
 
-use broscribe_core::config::Config;
+use broscribe_core::config::{Config, WordHint, WordUsage};
 use gpui::rems;
+use std::sync::atomic::AtomicBool;
 
 use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::model_catalog::HotwordNote;
@@ -9,6 +10,26 @@ use crate::ui::kit::Textarea;
 
 use super::render::{settings_card, settings_card_row, settings_group, settings_section};
 use super::*;
+
+pub(super) enum WordCheck {
+    Checking(Arc<AtomicBool>),
+    Ready(WordUsage, u64),
+    Failed,
+}
+
+impl WordCheck {
+    pub(super) fn pending(&self) -> bool {
+        matches!(self, Self::Checking(_))
+    }
+}
+
+impl Drop for WordCheck {
+    fn drop(&mut self) {
+        if let Self::Checking(cancel) = self {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+}
 
 pub(super) fn wrapped_tooltip(text: String) -> gpui::component::tooltip::Tooltip {
     gpui::component::tooltip::Tooltip::new(text)
@@ -240,6 +261,135 @@ impl SettingsView {
         self.render_word_list_section_for(&asr, cx)
     }
 
+    fn check_words(&mut self, cx: &mut Context<Self>) {
+        if self.word_check.as_ref().is_some_and(WordCheck::pending) {
+            self.word_check = None;
+            cx.notify();
+            return;
+        }
+        let state = self.state.read(cx);
+        let cli = state.cli().clone();
+        let people = state.people_revision();
+        let mut command = args(["settings", "word-usage"]);
+        if self.window_page == SettingsPage::Dictation {
+            command.push("--dictation".into());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.word_check = Some(WordCheck::Checking(cancel.clone()));
+        cx.notify();
+        let flag = cancel.clone();
+        let request = cx.background_spawn(async move {
+            let json = cli
+                .run_blocking_cancellable(&command, ChildKind::Command, flag)
+                .ok()?;
+            serde_json::from_value::<WordUsage>(json).ok()
+        });
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                this.word_check = Some(match result {
+                    Some(report) => WordCheck::Ready(report, people),
+                    None => WordCheck::Failed,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn word_usage(&self, asr: &str, cx: &mut Context<Self>) -> Div {
+        let locale = i18n::locale(cx);
+        let t = |key| i18n::t_in(locale, key);
+        let pending = self.word_check.as_ref().is_some_and(WordCheck::pending);
+        let button = Button::new("settings-check-words")
+            .label(t(if pending {
+                Key::CommonCancel
+            } else {
+                Key::VocabCheck
+            }))
+            .outline()
+            .disabled(self.saving.contains("word-list") && !pending)
+            .on_click(cx.listener(|this, _, _, cx| this.check_words(cx)));
+        let card = kit::stack().gap(kit::SPACE_2).child(row().child(button));
+        let state = self.state.read(cx);
+        let config = state.config();
+        let report = match &self.word_check {
+            None => return card,
+            Some(WordCheck::Checking(_)) => {
+                return card.child(kit::status_line(
+                    "settings-words-checking",
+                    StatusKind::Pending,
+                    t(Key::VocabChecking),
+                    cx,
+                ));
+            }
+            Some(WordCheck::Failed) => {
+                return card.child(error_line("settings-words-failed", t(Key::VocabFailed), cx));
+            }
+            Some(WordCheck::Ready(report, people)) => {
+                if report.model != asr
+                    || report.revision != config.revision()
+                    || *people != state.people_revision()
+                    || !report
+                        .terms
+                        .iter()
+                        .map(|term| &term.word)
+                        .eq(&config.hotwords)
+                {
+                    return card.child(muted("settings-words-changed", t(Key::VocabChanged), cx));
+                }
+                report
+            }
+        };
+        let model = state
+            .model_catalog()
+            .read(cx)
+            .list()
+            .model_name_in(locale, asr);
+        let providers = if report.summary_providers.is_empty() {
+            t(Key::VocabNoConsent).to_owned()
+        } else {
+            i18n::fmt_in(
+                locale,
+                Key::VocabProviders,
+                &[("providers", &report.summary_providers.join(", "))],
+            )
+        };
+        card.child(kit::status_line(
+            "settings-words-preview",
+            StatusKind::Done,
+            i18n::fmt_in(locale, Key::VocabPreview, &[("model", &model)]),
+            cx,
+        ))
+        .child(muted("settings-words-providers", providers, cx))
+        .children(report.terms.iter().enumerate().map(|(index, term)| {
+            let hint = t(match term.recognition {
+                WordHint::Prepared => Key::VocabPrepared,
+                WordHint::Skipped => Key::VocabSkipped,
+                WordHint::Unsupported => Key::VocabUnsupported,
+                WordHint::Unavailable => Key::VocabUnavailable,
+            });
+            let mut label = format!("{} · {hint}", term.word);
+            if !report.summary_providers.is_empty() {
+                let summary = match &term.summary_word {
+                    None => t(Key::VocabExcluded).to_owned(),
+                    Some(word) if word == &term.word => t(Key::VocabEligible).to_owned(),
+                    Some(word) => i18n::fmt_in(locale, Key::VocabSanitized, &[("word", word)]),
+                };
+                label.push_str(&format!(" · {summary}"));
+            }
+            if term.local_spelling {
+                label.push_str(&format!(" · {}", t(Key::VocabSpelling)));
+            }
+            text_line(("settings-words-usage", index), Role::Label, label)
+                .text_role(TextRole::Label)
+        }))
+        .child(muted("settings-words-corrections", t(Key::VocabReview), cx))
+    }
+
     /// The shared word list, with the note about whether `asr` (the speech
     /// model the page is about) uses it.
     pub(super) fn render_word_list_section_for(&self, asr: &str, cx: &mut Context<Self>) -> Div {
@@ -339,7 +489,8 @@ impl SettingsView {
                     count as u64,
                 ),
                 cx,
-            ));
+            ))
+            .when(count > 0, |card| card.child(self.word_usage(asr, cx)));
         settings_section(
             "settings-word-list",
             i18n::t_in(locale, Key::SettingsSpeechWordListHeading),
@@ -385,6 +536,53 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn word_usage_checks_the_shown_model_and_expires_after_an_edit(cx: &mut gpui::TestAppContext) {
+        use super::super::tests::{TestCli, draw_twice, settings_root_window_with};
+        use crate::test_support::click_id;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.hotwords.push("BlueBird".into());
+        config.dictation.asr_model = Some("synthetic-dictation".into());
+        let cli = TestCli::fake(|req, _| {
+            if req.joined() == "settings word-usage --dictation" {
+                return Ok(serde_json::json!({
+                    "revision": 1, "model": "synthetic-dictation", "summary_providers": ["Acorn"],
+                    "terms": [{"word": "BlueBird", "recognition": "prepared", "summary_word": null, "local_spelling": true}]
+                }));
+            }
+            Ok(serde_json::json!({}))
+        });
+        let (state, view, visual) = settings_root_window_with(cx, dir.path(), config, cli);
+        visual.simulate_resize(gpui::size(px(960.), px(6000.)));
+        view.update_in(visual, |view, window, cx| {
+            view.set_page(SettingsPage::Dictation, window, cx)
+        });
+        visual.run_until_parked();
+        draw_twice(visual);
+        click_id(visual, "settings-check-words");
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let label = tree.read(tree.find("settings-words-usage-0")).1;
+            assert!(label.contains("BlueBird") && label.contains("Fits the speech prompt"));
+            assert!(
+                label.contains("Excluded from summaries")
+                    && label.contains("Approved local spelling")
+            );
+            state.update(cx, |state, cx| {
+                let mut changed = state.config().clone();
+                changed.hotwords.push("API".into());
+                state.set_config(changed, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("settings-words-usage-0").is_empty());
+            tree.find("settings-words-changed");
+        });
+    }
 
     #[test]
     fn saved_word_tooltip_width_scales_with_text_size() {
