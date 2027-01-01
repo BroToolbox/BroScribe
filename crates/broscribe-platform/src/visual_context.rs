@@ -77,6 +77,7 @@ pub struct DocumentProbe {
     row: WindowCandidate,
     windows: Arc<dyn WindowInspector>,
     inspect: Mutex<InspectDocument>,
+    watch_editor: Option<WatchEditor>,
 }
 
 /// One selected row, reused on background workers through the last read.
@@ -86,12 +87,18 @@ pub type InspectDocument =
 
 pub type AttachDocumentFocus = Box<dyn FnOnce() -> Option<Box<dyn DesktopSubscription>> + Send>;
 
+/// Worker-only veto for dictation. Compare fresh metadata against the first
+/// inspection, even while the reader owns the mutable inspector. Never
+/// acquire text or establish a new identity from a timer.
+pub type WatchEditor = Box<dyn Fn(&dyn Fn() -> bool) -> bool + Send + Sync>;
+
 /// Register for focus changes on the worker before establishing identity.
 /// The UI must attach the prepared subscription before offering the area
 /// form and retain it until the selection expires, including across pauses.
 pub struct DocumentInspection {
     pub inspect: InspectDocument,
     pub attach: AttachDocumentFocus,
+    pub watch_editor: Option<WatchEditor>,
 }
 
 /// Compare native document metadata without keeping its original value.
@@ -112,12 +119,27 @@ impl DocumentProbe {
         row: WindowCandidate,
         windows: Arc<dyn WindowInspector>,
         inspect: InspectDocument,
+        watch_editor: Option<WatchEditor>,
     ) -> Arc<Self> {
         Arc::new(Self {
             row,
             windows,
             inspect: Mutex::new(inspect),
+            watch_editor,
         })
+    }
+
+    /// Check the exact crop first. Never wait for an identity check
+    /// before rejecting a panel or window that has been covered.
+    pub fn editor_visible(&self, area: DocumentArea, current: impl Fn() -> bool) -> bool {
+        current()
+            && self.area_clear(area)
+            && current()
+            && self
+                .watch_editor
+                .as_ref()
+                .is_some_and(|watch| watch(&current))
+            && current()
     }
 
     fn listed(&self) -> bool {

@@ -20,6 +20,7 @@ use std::sync::{
 
 #[derive(Clone, Default)]
 struct Notes {
+    changed: Arc<AtomicBool>,
     hidden: Arc<AtomicBool>,
     covered: Arc<AtomicBool>,
     inaccessible: Arc<AtomicBool>,
@@ -70,7 +71,11 @@ impl WindowInspector for Notes {
         _: &dyn Fn() -> bool,
     ) -> Option<DocumentInspection> {
         assert!(purpose == Purpose::Dictation && row.window_id == 7);
+        let changed = self.changed.clone();
         Some(DocumentInspection {
+            watch_editor: Some(Box::new(move |current| {
+                current() && !changed.load(Ordering::SeqCst)
+            })),
             inspect: Box::new(|row, _| {
                 Some(Target {
                     app_id: row.app_id.clone(),
@@ -287,9 +292,7 @@ fn popup_waits_for_focus_and_returns_escape_without_stopping_the_mic(cx: &mut Te
         ..Default::default()
     };
     let panel = DictationPanel::with_adapters(&state, reader, move || Box::new(notes.clone()));
-    let open = |cx: &mut TestAppContext| {
-        cx.update(|cx| panel.open(|_, _, _| DictationSurface::EditorWithIndicator, cx))
-    };
+    let open = |cx: &mut TestAppContext| cx.update(|cx| panel.open(cx));
     let first = open(cx).unwrap();
     cx.run_until_parked();
     assert!(open(cx).is_none());
@@ -410,7 +413,7 @@ fn stop_popup(visual: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn popup_closes_on_editor_loss_during_draw(cx: &mut TestAppContext) {
+fn popup_closes_on_a_silent_document_change_while_idle(cx: &mut TestAppContext) {
     check_dismissal(cx, EndPreview::LostEditor);
 }
 
@@ -444,7 +447,7 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
     let (state, fakes, active) = listening(cx, dir.path(), Default::default());
     cx.update(crate::ui::theme::init);
     let (reader, count) = counting_reader(!matches!(end, EndPreview::FailedRead));
-    let surface = Rc::new(Cell::new(DictationSurface::EditorWithIndicator));
+    let changed = Arc::new(AtomicBool::new(false));
     let hidden = Arc::new(AtomicBool::new(false));
     let covered = Arc::new(AtomicBool::new(false));
     let inaccessible = Arc::new(AtomicBool::new(false));
@@ -452,14 +455,12 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
         hidden: hidden.clone(),
         covered: covered.clone(),
         inaccessible: inaccessible.clone(),
+        changed: changed.clone(),
     };
     let panel = DictationPanel::with_adapters(&state, reader, move || Box::new(notes.clone()));
-    let open = |cx: &mut TestAppContext| {
-        let surface = surface.clone();
-        cx.update(|cx| panel.open(move |_, _, _| surface.get(), cx))
-    };
+    let open = |cx: &mut TestAppContext| cx.update(|cx| panel.open(cx));
     if matches!(end, EndPreview::LostIndicator) {
-        // The layout and the supplied host observation both look good.
+        // The layout and the editor still look good.
         // Missing native controls must still block Allow without spending
         // the one attempt for this shortcut.
         inaccessible.store(true, Ordering::SeqCst);
@@ -522,12 +523,15 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
                 "covered panel kept the terms"
             );
             covered.store(false, Ordering::SeqCst);
+        } else if matches!(end, EndPreview::LostEditor) {
+            // A different file in the same field, with no AX event,
+            // obstruction or draw. Only the worker can detect this.
+            changed.store(true, Ordering::SeqCst);
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+            assert!(!cx.windows().contains(&handle));
         } else {
-            if matches!(end, EndPreview::LostPanel) {
-                hidden.store(true, Ordering::SeqCst);
-            } else {
-                surface.set(DictationSurface::Unavailable);
-            }
+            hidden.store(true, Ordering::SeqCst);
             visual.update(|window, cx| window.draw(cx).clear(cx));
         }
     }
@@ -543,7 +547,7 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
     assert!(fakes.monitor.emit(HotkeyAction::Cancel));
     cx.run_until_parked();
     begin(&fakes, &active, cx);
-    surface.set(DictationSurface::EditorWithIndicator);
+    changed.store(false, Ordering::SeqCst);
     hidden.store(false, Ordering::SeqCst);
     let fresh = open(cx).unwrap();
     let _visual = review_popup(fresh, cx);

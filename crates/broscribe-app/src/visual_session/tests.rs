@@ -110,6 +110,7 @@ impl broscribe_platform::WindowInspector for Windows {
         let (inspect, scenario, watch) = self.inspect.lock().unwrap().take()?;
         Some(DocumentInspection {
             inspect,
+            watch_editor: None,
             attach: Box::new(move || {
                 match scenario {
                     Scenario::FocusUnavailable => return None,

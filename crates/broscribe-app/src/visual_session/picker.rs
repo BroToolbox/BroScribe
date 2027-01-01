@@ -28,6 +28,24 @@ struct EditorWindow {
 }
 
 impl VisualCapture {
+    /// The shortcut's original field remains authoritative after the
+    /// one-shot attempt has been spent. Don't take a new capture here.
+    pub(super) fn matches_editor(&self, scope: &Scope) -> bool {
+        let Some(editor) = &self.editor else {
+            return false;
+        };
+        let target = &scope.target;
+        self.active()
+            && self.profile == scope.profile
+            && scope.purpose == Purpose::Dictation
+            && scope.valid()
+            && !scope.allow_local_ocr
+            && editor.window.pid == target.pid
+            && editor.window.window_id == target.window_id
+            && editor.window.bundle_id.as_ref() == Some(&target.app_id)
+            && target.editor.as_ref() == Some(&editor.control)
+    }
+
     pub(super) fn editor_window(&self) -> Option<(u32, u64)> {
         let window = &self.editor.as_ref()?.window;
         Some((window.pid, window.window_id))
@@ -260,6 +278,7 @@ impl WindowList {
             self.entries().get(index)?.clone(),
             self.inspector.clone(),
             Box::new(move |_, _| Some(target.clone())),
+            None,
         );
         self.bind(index, current, probe)?
             .select(area, allow_local_ocr)

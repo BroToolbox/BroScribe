@@ -8,10 +8,12 @@ mod text;
 pub use text::MacDictationTextReader;
 
 use std::ptr::{self, NonNull};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use broscribe_platform::visual_context::{DocumentFingerprint, InspectDocument, Target};
+use broscribe_platform::visual_context::{
+    DocumentFingerprint, InspectDocument, Target, WatchEditor,
+};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 
 use super::*;
@@ -311,22 +313,38 @@ pub(super) fn inspector(
     let launch = geometry(purpose, row)?.launch;
     let attach = focus::prepare(row.pid, interrupt, current)?;
     let chosen = row.clone();
-    let inspect = bind(move |row, current, previous| {
+    // Both workers compare against the same immutable first observation.
+    // The timer never takes the reader's lock or initializes a selection.
+    let first = Arc::new(OnceLock::new());
+    let inspect = bind(first.clone(), move |row, current, previous| {
         if row != &chosen {
             return Err(Stop::Denied);
         }
         autoreleasepool(|_| observe(purpose, row, launch, current, previous))
     });
-    Some(DocumentInspection { inspect, attach })
+    let watch_editor = (purpose == Purpose::Dictation).then(|| -> WatchEditor {
+        Box::new(move |current| {
+            let Some((row, original, _)) = first.get() else {
+                return false;
+            };
+            autoreleasepool(|_| observe(purpose, row, launch, current, Some(original)))
+                .is_ok_and(|seen| &seen == original)
+        })
+    });
+    Some(DocumentInspection {
+        inspect,
+        attach,
+        watch_editor,
+    })
 }
 
 fn bind(
+    first: Arc<OnceLock<(WindowCandidate, Identity, u64)>>,
     mut inspect: impl FnMut(&WindowCandidate, &dyn Fn() -> bool, Option<&Identity>) -> Inspection
     + Send
     + 'static,
 ) -> InspectDocument {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let mut first: Option<(WindowCandidate, Identity, u64)> = None;
     let mut ended = false;
     Box::new(move |row, current| {
         if ended || !current() {
@@ -335,10 +353,10 @@ fn bind(
         // Lost evidence is terminal even if the old file comes back.
         // Cancellation alone preserves the binding for a fresh grant.
         ended = true;
-        if first.as_ref().is_some_and(|(saved, _, _)| saved != row) {
+        if first.get().is_some_and(|(saved, _, _)| saved != row) {
             return None;
         }
-        let seen = match inspect(row, current, first.as_ref().map(|(_, id, _)| id)) {
+        let seen = match inspect(row, current, first.get().map(|(_, id, _)| id)) {
             Ok(id) => id,
             Err(Stop::Denied) => return None,
             Err(Stop::Cancelled) => {
@@ -348,12 +366,12 @@ fn bind(
         };
         let (width, height) = seen.geometry.pixels()?;
         let editor = seen.editor.clone();
-        let incarnation = match &first {
+        let incarnation = match first.get() {
             None => {
                 let id = NEXT
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     .ok()?;
-                first = Some((row.clone(), seen, id));
+                first.set((row.clone(), seen, id)).ok()?;
                 id
             }
             Some((_, identity, id)) if identity == &seen => *id,
@@ -452,7 +470,9 @@ mod tests {
             Ok(seen)
         };
         let mut steps = [with_editor(1), with_editor(1), with_editor(2)].into_iter();
-        let mut check = bind(move |_, _, _| steps.next().expect("replaced editor revived"));
+        let mut check = bind(Default::default(), move |_, _, _| {
+            steps.next().expect("replaced editor revived")
+        });
         let target = check(&row, &|| true).unwrap();
         assert!(target.editor == Some(broscribe_platform::FocusedControl::new(1u32)));
         assert!(check(&row, &|| true) == Some(target));
@@ -474,7 +494,9 @@ mod tests {
             Err(Stop::Denied),
         ]
         .into_iter();
-        let mut check = bind(move |_, _, _| steps.next().expect("denial must end the selection"));
+        let mut check = bind(Default::default(), move |_, _, _| {
+            steps.next().expect("denial must end the selection")
+        });
         let target = check(&row, &|| true).unwrap();
         assert!(target.editor.is_none());
         assert!(check(&row, &|| true).is_none());
@@ -513,7 +535,7 @@ mod tests {
             None,
         ] {
             let mut steps = [Some(sample()), Some(sample()), change].into_iter();
-            let mut check = bind(move |_, _, _| {
+            let mut check = bind(Default::default(), move |_, _, _| {
                 steps
                     .next()
                     .expect("failed selection revived")

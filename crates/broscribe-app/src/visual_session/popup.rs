@@ -1,7 +1,7 @@
 //! A fresh, nonactivating window per explicit request. Only the single
 //! reader worker is reused. No old window surface can appear on reopening.
 
-use super::{ContextReader, DictationSurface, Scope, VisualCapture, VisualSession, dictation};
+use super::{ContextReader, VisualCapture, VisualSession, dictation};
 use crate::state::AppState;
 use crate::ui::{assets, theme, windows::close_window_checked};
 use broscribe_platform::WindowInspector;
@@ -51,13 +51,9 @@ impl DictationPanel {
         }
     }
 
-    /// Call from a user action only. The caller must independently verify
-    /// the editor, region and visible indicator as for choose_dictation.
-    pub fn open(
-        &self,
-        observe: impl Fn(&Scope, &Window, &App) -> DictationSurface + 'static,
-        cx: &mut App,
-    ) -> Option<AnyWindowHandle> {
+    /// Call from a user action only. Bind the shortcut, editor and panel
+    /// inside the host, without relying on a caller's visibility claim.
+    pub fn open(&self, cx: &mut App) -> Option<AnyWindowHandle> {
         let state = self.state.upgrade()?;
         let mut available = self.reader.try_borrow_mut().ok()?;
         available.as_ref()?;
@@ -71,7 +67,7 @@ impl DictationPanel {
         let end = capture.end.upgrade()?;
         let (pid, editor_window) = capture.editor_window()?;
         let overlay = controller.overlay().clone();
-        let choice = dictation::Choice::pin(&state, (self.inspector)(), observe, cx);
+        let choice = dictation::Choice::pin(&state, (self.inspector)(), cx);
         let escape = choice.escape.clone()?;
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -182,16 +178,15 @@ impl VisualSession {
     pub(super) fn present_when_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.is_window_active()
             && window.is_visible()
-            && let Some(opening) = self.opening.take()
+            && let Some(mut opening) = self.opening.take()
         {
             // Require accessibility support, even when no assistive
             // technology is connected yet.
             if window.is_a11y_enabled()
                 && opening.capture.active()
-                && let Some((pid, _)) = opening.capture.editor_window()
-                && let Some(choice) = opening.choice.bind_panel(window, pid)
+                && let Some(observe) = opening.choice.bind_panel(window, opening.capture)
             {
-                self.mount_dictation(choice, window, cx);
+                self.mount_dictation(opening.choice, observe, window, cx);
             } else {
                 cx.notify();
             }
