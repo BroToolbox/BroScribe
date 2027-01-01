@@ -7,7 +7,9 @@ use crate::ui::{assets, theme, windows::close_window_checked};
 use broscribe_platform::WindowInspector;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Task, WeakEntity,
-    Window, WindowBounds, WindowKind, WindowOptions, component::Root, px, size,
+    Window, WindowBounds, WindowKind, WindowOptions,
+    component::{Root, WindowExt as _},
+    px, size,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
@@ -95,7 +97,18 @@ impl DictationPanel {
                 // consent and preview. Its release also covers revocation
                 // during a draw, when GPUI can suppress view notifications.
                 cx.observe_release_in(&escape, window, |_, window, cx| {
+                    let dialog =
+                        window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
                     close_window_checked(window, cx);
+                    if dialog {
+                        // The first Close dispatches Cancel to the modal.
+                        // Finish closing this spent popup only if it agreed.
+                        window.defer(cx, |window, cx| {
+                            if !window.has_active_dialog(cx) {
+                                close_window_checked(window, cx);
+                            }
+                        });
+                    }
                 })
                 .detach();
                 cx.new(|cx| Root::new(view, window, cx))

@@ -2,8 +2,8 @@
 //! The recording path never creates this view or waits for its checks.
 
 use super::{
-    ChooserEvent, DictationHost, Layout, Live, Purpose, Scope, VisualChooser,
-    VisualContextRequests, VisualPicker, VisualSelection, VisualSession,
+    ChooserEvent, DictationHost, Live, Purpose, Scope, VisualChooser, VisualContextRequests,
+    VisualPicker, VisualSelection, VisualSession,
 };
 use crate::state::AppState;
 use broscribe_platform::WindowInspector;
@@ -105,7 +105,7 @@ impl VisualSession {
                     }
                     // The timer can run between Allow and the first paint.
                     // The reader can't start until that paint completes.
-                    if panel.layout.get() == Layout::Waiting {
+                    if panel.frame.is_none() {
                         return Some(());
                     }
                     if !panel.shown(window) {

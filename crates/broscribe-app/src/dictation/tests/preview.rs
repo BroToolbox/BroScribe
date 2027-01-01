@@ -311,6 +311,10 @@ fn popup_waits_for_focus_and_returns_escape_without_stopping_the_mic(cx: &mut Te
     assert!(!cx.windows().contains(&waiting));
     hidden.store(false, Ordering::SeqCst);
 
+    let blocked = open(cx).unwrap();
+    let mut visual = review_popup(blocked, cx);
+    cover_with_dialog(blocked, &mut visual, cx);
+
     let third = open(cx).unwrap();
     assert!(fakes.monitor.emit(HotkeyAction::Toggle));
     cx.run_until_parked();
@@ -347,11 +351,35 @@ fn review_popup(handle: gpui::AnyWindowHandle, cx: &mut TestAppContext) -> Visua
     visual
 }
 
+fn cover_with_dialog(
+    handle: gpui::AnyWindowHandle,
+    visual: &mut VisualTestContext,
+    cx: &mut TestAppContext,
+) {
+    use gpui::component::WindowExt as _;
+
+    // Neither the native window stack nor the editor changed. Let GPUI
+    // process the modal's notification before drawing its backdrop.
+    visual.update(|window, cx| {
+        window.open_dialog(cx, |dialog, _, _| dialog.title("Example dialog"));
+        assert!(window.has_active_dialog(cx));
+    });
+    if cx.windows().contains(&handle) {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    cx.run_until_parked();
+    assert!(
+        !cx.windows().contains(&handle),
+        "blocked controls stayed live"
+    );
+}
+
 enum EndPreview {
     Escape,
     LostEditor,
     LostPanel,
     CoveredWhileIdle,
+    CoveredByDialog,
     FailedRead,
 }
 
@@ -373,6 +401,11 @@ fn popup_closes_when_native_panel_is_lost_despite_visible_layout(cx: &mut TestAp
 #[gpui::test]
 fn popup_revokes_when_covered_after_terms_appear_without_another_draw(cx: &mut TestAppContext) {
     check_dismissal(cx, EndPreview::CoveredWhileIdle);
+}
+
+#[gpui::test]
+fn popup_revokes_when_a_dialog_blocks_the_controls_inside_its_window(cx: &mut TestAppContext) {
+    check_dismissal(cx, EndPreview::CoveredByDialog);
 }
 
 #[gpui::test]
@@ -406,6 +439,8 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
         wait_for_terms(&mut visual);
         if matches!(end, EndPreview::Escape) {
             cx.simulate_keystrokes(handle, "escape");
+        } else if matches!(end, EndPreview::CoveredByDialog) {
+            cover_with_dialog(handle, &mut visual, cx);
         } else if matches!(end, EndPreview::CoveredWhileIdle) {
             // GPUI and AppKit still consider the window visible. Only the
             // stack check can see the new click-through obstruction.
