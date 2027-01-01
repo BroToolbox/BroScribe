@@ -103,30 +103,48 @@ pub fn source_fingerprint(meeting: &Meeting) -> String {
 /// exactly the one that was translated.
 #[derive(Debug)]
 pub struct Lookup<'a> {
-    by_id: HashMap<u32, &'a TranslatedSegment>,
+    // A duplicated saved ID is ambiguous even if one of its rows matches.
+    by_id: HashMap<u32, Option<&'a TranslatedSegment>>,
 }
 
 impl<'a> Lookup<'a> {
     pub fn new(translation: &'a TranscriptTranslation) -> Self {
-        Self {
-            by_id: translation
-                .segments
-                .iter()
-                .map(|t| (t.segment_id, t))
-                .collect(),
+        let mut by_id = HashMap::with_capacity(translation.segments.len());
+        for t in &translation.segments {
+            by_id
+                .entry(t.segment_id)
+                .and_modify(|t| *t = None)
+                .or_insert(Some(t));
         }
+        Self { by_id }
     }
 
     /// The nonblank translation of `segment`, or `None` when it has none or the
     /// segment changed since (ID, track, times or text differ).
     pub fn text(&self, segment: &Segment) -> Option<&'a str> {
-        let t = self.by_id.get(&segment.id)?;
-        (!t.text.trim().is_empty()
-            && t.track == segment.track
-            && t.start.to_bits() == segment.start.to_bits()
-            && t.end.to_bits() == segment.end.to_bits()
-            && t.source_text_sha256 == sha256_hex(segment.text.as_bytes()))
-        .then_some(t.text.as_str())
+        match self.line(segment) {
+            Line::Current(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn line(&self, segment: &Segment) -> Line<'a> {
+        if segment.text.trim().is_empty() {
+            return Line::Blank;
+        }
+        match self.by_id.get(&segment.id) {
+            None => Line::Missing,
+            Some(Some(t)) if t.text.trim().is_empty() => Line::Missing,
+            Some(Some(t))
+                if t.track == segment.track
+                    && t.start.to_bits() == segment.start.to_bits()
+                    && t.end.to_bits() == segment.end.to_bits()
+                    && t.source_text_sha256 == sha256_hex(segment.text.as_bytes()) =>
+            {
+                Line::Current(&t.text)
+            }
+            _ => Line::Stale,
+        }
     }
 }
 
@@ -135,10 +153,19 @@ impl<'a> Lookup<'a> {
 pub enum Line<'a> {
     /// Translated, and the segment is exactly the one that was.
     Current(&'a str),
-    /// The segment was edited, split, retimed or added since.
+    /// The segment was edited, split, retimed or its ID is ambiguous.
     Stale,
+    /// No translated words were saved for this segment.
+    Missing,
     /// Nothing to translate (blank text).
     Blank,
+}
+
+impl Line<'_> {
+    /// Both conditions need a translation and count toward `stale_segments`.
+    pub fn needs_translation(self) -> bool {
+        matches!(self, Self::Stale | Self::Missing)
+    }
 }
 
 /// One meeting's stored translation into one language, read for display
@@ -182,11 +209,7 @@ impl<'a> View<'a> {
         let Some(Some(segment)) = self.by_id.get(&segment_id) else {
             return Line::Stale;
         };
-        match self.lookup.text(segment) {
-            Some(text) => Line::Current(text),
-            None if segment.text.trim().is_empty() => Line::Blank,
-            None => Line::Stale,
-        }
+        self.lookup.line(segment)
     }
 
     /// How many lines have no current translation: changed since, translated
@@ -194,7 +217,7 @@ impl<'a> View<'a> {
     pub fn stale_lines(&self) -> usize {
         self.segments
             .iter()
-            .filter(|s| !s.text.trim().is_empty() && self.line(s.id) == Line::Stale)
+            .filter(|s| !s.text.trim().is_empty() && self.line(s.id).needs_translation())
             .count()
     }
 
@@ -209,7 +232,7 @@ impl<'a> View<'a> {
             "translated_at": t.translated_at,
             "stale_segments": shown
                 .into_iter()
-                .filter(|&id| self.line(id) == Line::Stale)
+                .filter(|&id| self.line(id).needs_translation())
                 .count(),
         })
     }
@@ -370,7 +393,7 @@ mod tests {
         assert_eq!(view.stale_lines(), 1);
         m.translations.get_mut("es").unwrap().segments[0].text = "  ".into();
         let view = View::new(&m, "es").unwrap();
-        assert_eq!(view.line(1), Line::Stale);
+        assert_eq!(view.line(1), Line::Missing);
         assert_eq!(view.header([1, 2, 3])["stale_segments"], 2);
         assert_eq!(view.stale_lines(), 2);
         m.translations.get_mut("es").unwrap().segments[0].text = "es:hello".into();
@@ -385,5 +408,25 @@ mod tests {
         assert_eq!(view.line(1), Line::Stale);
         assert_eq!(view.header([1, 1, 2, 3])["stale_segments"], 3);
         assert_eq!(view.stale_lines(), 3);
+    }
+
+    #[test]
+    fn translation_pairs_follow_ids_and_ignore_speaker_changes() {
+        let mut m = meeting(vec![
+            segment(1, "first"),
+            segment(2, "second"),
+            segment(3, "third"),
+        ]);
+        let mut saved = spanish_translation(&m);
+        saved.segments.remove(1);
+        saved.segments.reverse();
+        saved.segments.push(saved.segments[1].clone());
+        m.translations.insert("es".into(), saved);
+        m.segments[2].speaker = Some(crate::SpeakerId::new(1).unwrap());
+        let view = View::new(&m, "es").unwrap();
+        assert_eq!(view.line(1), Line::Stale);
+        assert_eq!(view.line(2), Line::Missing);
+        assert_eq!(view.line(3), Line::Current("es:third"));
+        assert_eq!(view.header([1, 2, 3])["stale_segments"], 2);
     }
 }

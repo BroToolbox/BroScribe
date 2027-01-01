@@ -106,6 +106,23 @@ fn translation_is_read_per_segment_and_flags_changed_lines() {
     assert_eq!(v["segments"][1]["translation_stale"], true);
     assert!(err.contains("1 line(s) changed"), "{err}");
 
+    lib.write(|tx| {
+        tx.update_meeting(&id.parse().unwrap(), |m| {
+            m.translations.get_mut("pt-BR").unwrap().segments.remove(0);
+            Ok(())
+        })
+        .map(|_| ())
+    })
+    .unwrap();
+    let (ok, v, _, _) = run(tmp, &["transcript", &id, "--translation", "pt-BR"]);
+    assert!(ok, "{v}");
+    assert_eq!(v["translation"]["stale_segments"], 2);
+    assert_eq!(v["segments"][0]["translation_missing"], true);
+    assert_eq!(v["segments"][0]["translation_stale"], true);
+    assert_eq!(v["segments"][0]["text"], "The budget is approved");
+    assert!(v["segments"][1].get("translation_missing").is_none());
+    assert_eq!(v["segments"][1]["translation_stale"], true);
+
     // Missing translation and invalid tags are clean errors.
     let (ok, v, _, _) = run(tmp, &["transcript", &id, "--translation", "fr"]);
     assert!(!ok);

@@ -826,7 +826,7 @@ impl MeetingView {
             .child(self.document_tabs(cx))
     }
 
-    fn transcript_hint(&self, data: &MeetingData, cx: &Context<Self>) -> Stateful<Div> {
+    fn transcript_hint(&self, data: &MeetingData, cx: &Context<Self>) -> Div {
         let (id, text) = if self.translation.active()
             && let Some(saved) = data.meeting.translations.get(self.translation.language())
         {
@@ -867,17 +867,28 @@ impl MeetingView {
                 ),
             )
         };
-        text_line(id, Role::Note, text.clone())
-            .debug_selector(move || id.into())
-            .w_full()
+        div()
+            .flex()
+            .items_center()
             .min_w_0()
             .flex_none()
-            .px(kit::SPACE_3)
-            .py(kit::SPACE_1)
-            .text_role(TextRole::Caption)
-            .text_color(cx.theme().muted_foreground)
-            .truncate()
-            .tooltip(kit::title_tooltip(text))
+            .child(
+                text_line(id, Role::Note, text.clone())
+                    .debug_selector(move || id.into())
+                    .flex_1()
+                    .min_w_0()
+                    .px(kit::SPACE_3)
+                    .py(kit::SPACE_1)
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate()
+                    .tooltip(kit::title_tooltip(text)),
+            )
+            .when(
+                !data.meeting.translations.is_empty()
+                    && data.meeting.processing.status == ProcessingStatus::Done,
+                |row| row.pr(kit::SPACE_3).child(self.comparison_button(cx)),
+            )
     }
 
     fn transcript_start(&self, data: &MeetingData, cx: &Context<Self>) -> Div {

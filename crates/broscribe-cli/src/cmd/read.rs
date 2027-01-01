@@ -729,6 +729,21 @@ fn segment_value(
     v
 }
 
+/// CLI and MCP keep the source text and mark missing translations as a
+/// subset of stale rows so older clients still see the need for an update.
+pub(crate) fn attach_translation(v: &mut Value, line: translation::Line<'_>) {
+    match line {
+        translation::Line::Current(text) => v["translation"] = json!(text),
+        translation::Line::Stale | translation::Line::Missing => {
+            v["translation_stale"] = json!(true);
+            if line == translation::Line::Missing {
+                v["translation_missing"] = json!(true);
+            }
+        }
+        translation::Line::Blank => {}
+    }
+}
+
 /// Shows `view`'s translation where it is current: the translated text
 /// replaces the line's text in `shown`, and `values` (the JSON of the same
 /// segments, in order) gain `translation`, or `translation_stale` for a line
@@ -741,22 +756,14 @@ pub(crate) fn apply_translation<'m>(
     let mut stale = 0;
     let mut values = values.map(|v| v.iter_mut());
     for s in shown.iter_mut() {
-        let value = values.as_mut().and_then(Iterator::next);
-        match view.line(s.segment_id) {
-            translation::Line::Current(text) => {
-                s.text = text;
-                if let Some(v) = value {
-                    v["translation"] = json!(text);
-                }
-            }
-            translation::Line::Stale => {
-                stale += 1;
-                if let Some(v) = value {
-                    v["translation_stale"] = json!(true);
-                }
-            }
-            translation::Line::Blank => {}
+        let line = view.line(s.segment_id);
+        if let Some(v) = values.as_mut().and_then(Iterator::next) {
+            attach_translation(v, line);
         }
+        if let translation::Line::Current(text) = line {
+            s.text = text;
+        }
+        stale += usize::from(line.needs_translation());
     }
     stale
 }

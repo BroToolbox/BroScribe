@@ -482,7 +482,14 @@ pub fn merge_lines(segments: &[TranscriptSegment<'_>]) -> Vec<TranscriptLine> {
             last.edited |= s.edited;
             continue;
         }
-        lines.push(TranscriptLine {
+        lines.push(TranscriptLine::from(s));
+    }
+    lines
+}
+
+impl From<&TranscriptSegment<'_>> for TranscriptLine {
+    fn from(s: &TranscriptSegment<'_>) -> Self {
+        Self {
             start: s.start,
             end: s.end,
             speaker: s.speaker,
@@ -493,9 +500,8 @@ pub fn merge_lines(segments: &[TranscriptSegment<'_>]) -> Vec<TranscriptLine> {
             text: s.text.to_owned(),
             segment_ids: vec![s.segment_id],
             edited: s.edited,
-        });
+        }
     }
-    lines
 }
 
 /// Maps each non-empty segment ID that borders one or more emptied edited

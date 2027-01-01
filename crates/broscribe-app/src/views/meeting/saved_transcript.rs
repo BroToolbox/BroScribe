@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use crate::ui::format::integer_in;
+use crate::ui::format::{integer_in, language_display_name_in};
 use crate::ui::select::{OptionItem, Picker};
 use crate::views::export;
 use broscribe_core::confirmation;
@@ -848,7 +848,16 @@ impl MeetingView {
         let index_of = |row_key| {
             self.transcript_entries
                 .iter()
-                .position(|&entry| new_key(entry) == Some(row_key))
+                .position(|&entry| {
+                    if new_key(entry) == Some(row_key) {
+                        return true;
+                    }
+                    // Leaving comparison can put the anchor segment back
+                    // inside a merged turn, after its first segment.
+                    self.translation.comparing()
+                        && !row_key.0
+                        && matches!(entry, Entry::Line(ix) if lines[ix].segment_ids.contains(&(row_key.1 as u32)))
+                })
         };
         let start = self.transcript_item(0);
         let same_shape = all_reused
@@ -2559,7 +2568,6 @@ impl MeetingView {
                 label: &'a str,
             }
             let locale = i18n::locale(cx);
-            let translated = self.translation.active();
             // Memoize folded speaker labels per distinct label key so Meeting
             // Find folds each unique speaker once instead of once per line.
             let mut label_matches: HashMap<LabelKey<'_>, bool> = HashMap::new();
@@ -2573,12 +2581,11 @@ impl MeetingView {
                             return None;
                         }
                         let text_hit = data.folded_line_texts.get(ix).is_some_and(|original| {
-                            let haystack = if translated {
-                                self.translation.folded_text(ix, original)
-                            } else {
-                                original.as_str()
-                            };
-                            haystack.contains(&self.find_query)
+                            self.translation
+                                .folded_text(ix, original)
+                                .contains(&self.find_query)
+                                || (self.translation.comparing()
+                                    && original.contains(&self.find_query))
                         });
                         if text_hit {
                             return Some(ix);
@@ -2645,7 +2652,13 @@ impl MeetingView {
         let hits = self.find_hits.iter().map(|&ix| (ix, &data.lines[ix]));
         if self.translation.active() {
             self.replacement.skipped = hits
-                .map(|(ix, line)| count(self.translation.text(ix, &line.text)))
+                .map(|(ix, line)| {
+                    if self.translation.comparing() {
+                        count(&line.text) + self.translation.translated(ix).map_or(0, count)
+                    } else {
+                        count(self.translation.text(ix, &line.text))
+                    }
+                })
                 .sum();
             return;
         }
@@ -2928,7 +2941,7 @@ impl MeetingView {
             && let Some(line) = data.lines.get(ix)
         {
             let name = qualified_label_in(i18n::locale(cx), data, line);
-            let words = self.translation.text(ix, &line.text);
+            let words = self.translation.copy_text(ix, &line.text, i18n::locale(cx));
             let text = if name.is_empty() {
                 format!("{} {}", format_clock(line.start), words)
             } else {
@@ -3353,7 +3366,7 @@ impl MeetingView {
                 transcript::format_line(
                     line.start,
                     &qualified_label_in(locale, data, line),
-                    self.translation.text(ix, &line.text),
+                    &self.translation.copy_text(ix, &line.text, locale),
                     NameStyle::Raw,
                 )
             })
@@ -4650,6 +4663,56 @@ impl MeetingView {
         .into_any_element()
     }
 
+    fn bilingual_words(&self, ix: usize, original: &str, cx: &Context<Self>) -> Div {
+        let locale = i18n::locale(cx);
+        let column = |id: &'static str, language: String, words: &str, unavailable: bool| {
+            div()
+                .id((id, ix))
+                .debug_selector(move || format!("{id}-{ix}"))
+                .flex()
+                .flex_col()
+                .flex_basis(rems(16.))
+                .flex_grow(1.)
+                .min_w_0()
+                .child(
+                    div()
+                        .text_role(TextRole::Caption)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(language),
+                )
+                .child(if unavailable {
+                    div()
+                        .text_role(TextRole::Body)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(words.to_owned())
+                } else {
+                    div().text_role(TextRole::Reading).child(find_highlight(
+                        words,
+                        &self.find_query,
+                        cx,
+                    ))
+                })
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .w_full()
+            .gap_x(kit::SPACE_4)
+            .gap_y(kit::SPACE_2)
+            .child(column(
+                "comparison-original",
+                i18n::t_in(locale, Key::MeetingTranslationOriginal).to_owned(),
+                original,
+                false,
+            ))
+            .child(column(
+                "comparison-target",
+                language_display_name_in(locale, self.translation.language()),
+                self.translation.comparison_text(ix, locale),
+                self.translation.translated(ix).is_none(),
+            ))
+    }
+
     fn render_transcript_row(
         &mut self,
         ix: usize,
@@ -4681,9 +4744,14 @@ impl MeetingView {
             .filter(|(segment, _)| line.segment_ids.contains(segment));
         let can_play = !matches!(self.playable(), Playable::Nothing);
         if self.translation.active() {
-            let words = self.translation.text(ix, &line.text);
-            let name = qualified_label_in(i18n::locale(cx), data, line);
-            let label = format!("{} {name}", format_clock(line.start));
+            let locale = i18n::locale(cx);
+            let words = self.translation.copy_text(ix, &line.text, locale);
+            let name = qualified_label_in(locale, data, line);
+            let mut label = format!("{} {name}", format_clock(line.start));
+            if current && self.playback.playing {
+                label.push_str(" · ");
+                label.push_str(i18n::t(Key::MeetingLinePlaying, cx));
+            }
             let row = kit::list_row(
                 ("line-item", ix),
                 current || selected,
@@ -4692,17 +4760,25 @@ impl MeetingView {
             )
             .spoken(Role::ListItem, format!("{label} {words}"))
             .aria_selected(selected)
+            .when(can_play, |row| {
+                row.aria_description(i18n::t(Key::MeetingTranscriptPlayFromLine, cx))
+                    .aria_keyshortcuts("Enter")
+            })
             .in_set(row_ix, self.transcript_entries.len())
             .track_focus(&focus.clone().tab_index(0).tab_stop(selected))
             .py(kit::SPACE_2)
             .flex_col()
             .items_start()
             .child(div().text_role(TextRole::Caption).child(label))
-            .child(div().text_role(TextRole::Reading).child(find_highlight(
-                words,
-                &self.find_query,
-                cx,
-            )))
+            .child(if self.translation.comparing() {
+                self.bilingual_words(ix, &line.text, cx)
+            } else {
+                div().text_role(TextRole::Reading).child(find_highlight(
+                    &words,
+                    &self.find_query,
+                    cx,
+                ))
+            })
             .on_click(
                 cx.listener(move |this, _, window, cx| this.play_transcript_row(ix, window, cx)),
             );

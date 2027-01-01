@@ -3788,10 +3788,8 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
                 crate::cmd::read::attach_word_fields(&mut u, s, raw);
             }
             query::provenance(s, &mut u);
-            match view.as_ref().map(|v| v.line(s.segment_id)) {
-                Some(translation::Line::Current(text)) => u["translation"] = json!(text),
-                Some(translation::Line::Stale) => u["translation_stale"] = json!(true),
-                Some(translation::Line::Blank) | None => {}
+            if let Some(view) = &view {
+                crate::cmd::read::attach_translation(&mut u, view.line(s.segment_id));
             }
             u
         })

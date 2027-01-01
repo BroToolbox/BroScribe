@@ -159,6 +159,22 @@ fn shown_lines(meeting: &Meeting, people: &PeopleLookup) -> Vec<TranscriptLine> 
     lines
 }
 
+fn transcript_indexes(lines: &[TranscriptLine]) -> (Vec<String>, Vec<(String, usize)>) {
+    let folded = lines
+        .iter()
+        .map(|line| broscribe_core::names::fold_search_text(&line.text))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut speakers = Vec::new();
+    for (ix, line) in lines.iter().enumerate() {
+        let key = saved_transcript::line_speaker_key(line);
+        if seen.insert(key.clone()) {
+            speakers.push((key, ix));
+        }
+    }
+    (folded, speakers)
+}
+
 /// `transcript attribute <meeting> --fingerprints-stdin [--clear]` (the
 /// runner adds `--library <lib> --json`); the fingerprints and the person go
 /// on stdin ([`attribute_stdin`]), so a typed name never reaches argv.
@@ -1615,18 +1631,7 @@ fn load_meeting_data_inner(
         });
     let reference_voices = reference_voices(lib, cache_dir, &meeting, &speakers);
     let lines = shown_lines(&meeting, &people);
-    let folded_line_texts = lines
-        .iter()
-        .map(|line| broscribe_core::names::fold_search_text(&line.text))
-        .collect();
-    let mut seen_speakers = std::collections::HashSet::new();
-    let mut transcript_speaker_keys = Vec::new();
-    for (ix, line) in lines.iter().enumerate() {
-        let key = saved_transcript::line_speaker_key(line);
-        if seen_speakers.insert(key.clone()) {
-            transcript_speaker_keys.push((key, ix));
-        }
-    }
+    let (folded_line_texts, transcript_speaker_keys) = transcript_indexes(&lines);
     let live_review = live_review_items(&meeting);
     let live_review_segments = index_live_review_segments(&meeting, &live_review);
     let mut segment_indices = HashMap::with_capacity(meeting.segments.len());
@@ -4329,7 +4334,7 @@ impl MeetingView {
         {
             self.clear_passages(window, cx);
         }
-        let data = match result {
+        let mut data = match result {
             Ok(data) => data,
             Err(e) => {
                 self.interrupt_note(cx);
@@ -4364,6 +4369,7 @@ impl MeetingView {
                 return;
             }
         };
+        self.translation.prepare_comparison(&mut data);
         let first_load = self.data.is_none();
         if (data.retention_pending.is_none()
             && self
@@ -4824,25 +4830,8 @@ impl MeetingView {
             );
         }
         self.data = Some(data);
-        if translation_changed && !self.transcript_rows.is_empty() {
-            self.snapshot_playback_away();
-            self.transcript_invalidated = true;
-            let scroll = self.transcript_list.logical_scroll_top();
-            let start = self.transcript_item(0);
-            let end = start + self.transcript_rows.len();
-            self.transcript_list
-                .splice_focusable(start..end, self.transcript_rows.iter().cloned().map(Some));
-            self.hint_transcript_row_heights();
-            self.place_transcript().scroll_to(scroll);
-            if scroll.offset_in_item > gpui::Pixels::ZERO
-                && scroll.item_ix >= start
-                && scroll.item_ix < end
-            {
-                // Re-arm GPUI's `PendingScroll::Absolute` clamp so a shrinking
-                // translated anchor row never overshoots its new measured height.
-                self.transcript_list
-                    .remeasure_items(scroll.item_ix..scroll.item_ix + 1);
-            }
+        if translation_changed {
+            self.resplice_transcript_rows();
         }
         self.prune_hidden_line_clip(cx);
         // A job already running when the page opens: its end is a change too.
