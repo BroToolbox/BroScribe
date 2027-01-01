@@ -4478,16 +4478,26 @@ pub fn discard_session_checked(
                             return Ok(removal);
                         }
                         let store = ledger::Store::library(&root);
-                        if store.awaiting_repair(&store.file(&session)) {
-                            removal.doubt(store.file(&session), Doubt::RestoreLedger);
-                            return Ok(removal);
-                        }
-                        let Some(id) = store.read(&session)?.and_then(|ledger| ledger.meeting)
-                        else {
-                            removal.doubt(store.file(&session), Doubt::RestoreLedger);
+                        let file = store.file(&session);
+                        let pointer = match store.read(&session) {
+                            Ok(Some(ledger)) if !store.awaiting_repair(&file) => ledger.meeting,
+                            Ok(_) | Err(_) => None,
+                        };
+                        let Some(id) = pointer else {
+                            removal.doubt(file, Doubt::RestoreLedger);
+                            if journal_present {
+                                removal.doubt(&journal, retained);
+                            }
                             return Ok(removal);
                         };
-                        let meeting = lib.load_meeting(&id)?;
+                        let meeting = match lib.load_meeting(&id) {
+                            Ok(meeting) => meeting,
+                            Err(_) if journal_present => {
+                                removal.doubt(&journal, retained);
+                                return Ok(removal);
+                            }
+                            Err(error) => return Err(error),
+                        };
                         if meeting.id != id
                             || cleanup::recording_session(&meeting) != Some(session_id)
                             || meeting.processing.status != ProcessingStatus::Done

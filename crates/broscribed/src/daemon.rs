@@ -18792,19 +18792,31 @@ policy = "ask"
             );
             assert!(lifecycle::discard_fenced(lib.root(), &root, session));
             assert_eq!(proof(), before);
-            assert_eq!(
-                lib.load_meeting(&id)
-                    .unwrap()
-                    .processing
-                    .partial_rescue_token
-                    .as_deref(),
-                Some(saved_token.as_str())
-            );
         };
+        // Moving the meeting or damaging the session record after confirmation
+        // must still leave a pending discard that offers Keep recording.
+        let folder = audio.parent().unwrap();
+        let moved = tmp.path().join("moved");
+        fs::rename(folder, &moved).unwrap();
+        retained();
+        fs::rename(moved, folder).unwrap();
+        let ledger = broscribe_core::ledger::Store::library(lib.root())
+            .file(&broscribe_core::ledger::Owner::Session(session.into()));
+        let original = fs::read(&ledger).unwrap();
+        fs::write(&ledger, b"{").unwrap();
+        retained();
+        fs::write(ledger, original).unwrap();
         fs::remove_file(&audio).unwrap();
         retained();
         fs::write(&audio, vec![0; bytes.len()]).unwrap();
         retained();
+        assert_eq!(
+            lib.load_meeting(&id)
+                .unwrap()
+                .processing
+                .partial_rescue_token,
+            Some(saved_token)
+        );
         fs::write(&audio, &bytes).unwrap();
         assert!(discard_cleanup(&d.shared, session).unwrap());
         assert!(!dir.exists());
