@@ -142,8 +142,8 @@ fn plural(locale: Locale, key: PluralKey, words: &str) -> Option<String> {
         })
 }
 
-// publish_storage_receipt emits two totals, optional leftovers and retained
-// files, then StopReason::summary if the pass was interrupted.
+// publish_storage_receipt emits two required totals, optional visual and
+// leftover counts, pending notices and finally any StopReason::summary.
 fn scheduled(locale: Locale, stopped: bool, words: &str) -> Option<String> {
     // Split only the totals and the stop reason. The notice about retained
     // files is one message made up of two sentences.
@@ -163,19 +163,28 @@ fn scheduled(locale: Locale, stopped: bool, words: &str) -> Option<String> {
         counted(locale, Key::ActivityReceiptRecordings, recordings)?,
         counted(locale, Key::ActivityReceiptReadings, readings)?,
     ];
-    let (line, tail) = sentence(rest);
-    if let Some(text) = counted(locale, Key::ActivityReceiptLeftovers, line) {
-        parts.push(text);
-        rest = tail;
+    for key in [
+        Key::ActivityReceiptVisualRemoved,
+        Key::ActivityReceiptLeftovers,
+    ] {
+        let (line, tail) = sentence(rest);
+        if let Some(text) = counted(locale, key, line) {
+            parts.push(text);
+            rest = tail;
+        }
     }
-    let retained = Key::ActivityReceiptRetained;
-    if let Some(tail) = rest.strip_prefix(t_in(Locale::EnUs, retained)) {
-        parts.push(t_in(locale, retained).to_owned());
-        rest = if tail.is_empty() {
-            tail
-        } else {
-            tail.strip_prefix(' ')?
-        };
+    for key in [
+        Key::ActivityReceiptVisualPending,
+        Key::ActivityReceiptRetained,
+    ] {
+        if let Some(tail) = rest.strip_prefix(t_in(Locale::EnUs, key)) {
+            parts.push(t_in(locale, key).to_owned());
+            rest = if tail.is_empty() {
+                tail
+            } else {
+                tail.strip_prefix(' ')?
+            };
+        }
     }
     if stopped {
         let (reason, line) = sentence(rest);
@@ -223,7 +232,7 @@ mod tests {
     fn scheduled_totals_keep_the_interruption_and_reject_partial_matches() {
         let totals = "Recordings removed: 1234. Kept voice readings removed: 0.";
         let interrupted = format!(
-            "{totals} Leftover recording files removed: 2. Some files stayed in place. See Copy details. {}",
+            "{totals} Visual text files removed: 3. Leftover recording files removed: 2. Visual text cleanup is pending. Some files stayed in place. See Copy details. {}",
             StopReason::TargetChanged.summary(Some("readings:a"), ["readings:b", "meeting:c"])
         );
         for locale in Locale::ALL {
@@ -235,6 +244,12 @@ mod tests {
             let result = words_in(locale, Key::ActivityReceiptStopped, &interrupted);
             assert!(result.starts_with(&words_in(locale, Key::ActivityReceiptStorage, totals)));
             assert!(result.contains(&count_in(locale, 1234)));
+            assert!(result.contains(&fmt_in(
+                locale,
+                Key::ActivityReceiptVisualRemoved,
+                &[("n", "3")]
+            )));
+            assert!(result.contains(t_in(locale, Key::ActivityReceiptVisualPending)));
             assert!(result.contains(t_in(locale, Key::ActivityReceiptRetained)));
             assert!(result.contains(t_in(locale, Key::MaintenanceStopReadings)));
             assert!(result.ends_with(&i18n::plural_in(

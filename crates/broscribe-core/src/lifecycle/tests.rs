@@ -3438,6 +3438,7 @@ fn r41_invalid_ledgers_block_preview_commit_and_sharing() {
                 mark,
                 recording_sha256: None,
                 file_id: None,
+                visual_lifetime: None,
                 legacy: Some(false),
             });
             if invalid == "version" {

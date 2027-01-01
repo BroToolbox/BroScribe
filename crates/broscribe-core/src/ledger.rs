@@ -33,6 +33,7 @@ use crate::ids::MeetingId;
 mod migrate;
 pub mod older;
 mod plan;
+pub mod visual;
 pub use migrate::{migrate_library, migrate_profile, migrated_ledger};
 pub use plan::{
     JournalHold, RecordingReferences, ReferenceProtection, Scope, Stores, Taken, listed_jobs,
@@ -267,6 +268,10 @@ pub struct Entry {
     /// a matching full-content mark and this identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_id: Option<String>,
+    /// Only for selected visual text. Older readers ignore this field and
+    /// can still delete the meeting. Losing it never renews authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_lifetime: Option<visual::Lifetime>,
 }
 
 impl Entry {
@@ -278,6 +283,7 @@ impl Entry {
             recording_sha256: None,
             legacy: Some(false),
             file_id: None,
+            visual_lifetime: None,
         }
     }
 
