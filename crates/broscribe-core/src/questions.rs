@@ -79,7 +79,20 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
         ));
     }
     let folded = fold_search_text(question);
-    let mut terms: HashSet<_> = words(&folded).collect();
+    let mut terms = HashSet::new();
+    let mut previous = "";
+    for word in words(&folded) {
+        // Skip the verb in "quais são", but keep the name in "em São Paulo".
+        let verb = word == "sao"
+            && matches!(
+                previous,
+                "quais" | "quem" | "como" | "que" | "quando" | "onde" | "quantos" | "quantas"
+            );
+        if !verb {
+            terms.insert(word);
+        }
+        previous = word;
+    }
     // Portuguese "no contrato" is a preposition, English "who said no?" a negation.
     if terms.len() > 1
         && !EN_QUESTION.split_whitespace().any(|w| terms.contains(w))
@@ -167,11 +180,12 @@ mod tests {
         for (query, answer, noise, matches) in [
             ("What's the budget?", "Budget approved.", "It's fine.", 1),
             (
-                "When will the budget be approved?",
-                "Budget on Friday.",
-                "It'll be quick.",
+                "Quais são os riscos?",
+                "Riscos de atraso.",
+                "São dez horas.",
                 1,
             ),
+            ("São Paulo?", "Em São Paulo.", "Paulo chegou.", 6),
             (
                 "O prazo no contrato mudou?",
                 "Prazo até sexta.",
