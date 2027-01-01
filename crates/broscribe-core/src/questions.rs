@@ -43,10 +43,11 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|w| !w.is_empty())
 }
 
-// Ignore question scaffolding. Keep numbers and negations as search terms.
-const FILLER: &str = "who what which where when how why did does do is are was were will has have can we they i it a an the to of for on in at and about
-    quem quando como que qual onde foi de da o os as e para em um uma
-    qui quand comment quel quelle ou est le la les l un une des du pour sur";
+// Include fragments left by contractions such as "what's" and "qu'est-ce".
+// Keep numbers and negations as search terms.
+const FILLER: &str = "who what which where when how why did does do is are was were will has have had can could would should we they i it a an the to of for on in at and about with by from this that s t d m ll ve re
+    quem quando como que qual quais onde foi de da das do dos o os as e para em um uma na nas nos ao aos por com sobre dito
+    qui quand comment quel quelle quels quelles pourquoi ou est le la les l un une des du pour sur et avec dans qu ce j c n";
 
 pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<Answer> {
     let (from, to) = time(from)
@@ -121,6 +122,33 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
 mod tests {
     use super::*;
     use crate::schema::tests::sample_meeting;
+
+    #[test]
+    fn common_words_and_contractions_cannot_crowd_out_the_only_answer() {
+        let mut m = sample_meeting();
+        m.segments.resize(6, m.segments[0].clone());
+        for (i, s) in m.segments.iter_mut().enumerate() {
+            s.id = i as u32 + 1;
+            s.start = i as f64 * 8.;
+            s.end = s.start + 1.;
+            s.text = if i == 0 {
+                "Budget prazo délai"
+            } else {
+                "It's with us. Na mesa. C'est lundi et mardi."
+            }
+            .into();
+        }
+        for query in [
+            "What's the budget?",
+            "Qual é o prazo na entrega?",
+            "Quel est le délai et le coût ?",
+        ] {
+            let a = ask(&m, "0", "50", query).unwrap();
+            assert_eq!(a.matches, 1, "{query}");
+            assert_eq!(a.quotes[0].segment_id, 1);
+        }
+        assert_eq!(ask(&m, "0", "50", "What's the price?").unwrap().matches, 0);
+    }
 
     #[test]
     fn only_complete_segments_can_match_or_supply_a_reply() {
