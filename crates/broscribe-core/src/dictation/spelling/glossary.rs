@@ -58,23 +58,30 @@ fn parse_pair(line: &str) -> Option<Spelling> {
         heard: variant.trim().into(),
         written: preferred.trim().into(),
     };
-    // Explicit imports can also format a product version ("Cloud9" to
-    // "Cloud 9"). Never join numeric groups or change the version number.
+    // Check numeric groups before either approval path. Comparing just
+    // the digits would silently accept "Sync1.2" becoming "Sync12".
+    fn numbers(s: &str) -> impl Iterator<Item = &str> {
+        s.split(|c: char| !c.is_numeric() && c != '.' && c != '-')
+            .map(|w| w.trim_matches(['.', '-']))
+            .filter(|w| !w.is_empty())
+    }
+    // Explicit imports can also format a product version ("Cloud9" to "Cloud 9").
     fn version(s: &str) -> Option<(&str, &str)> {
         let (name, digits) = s.split_at(s.find(|c: char| c.is_ascii_digit())?);
         let name = name.strip_suffix([' ', '-']).unwrap_or(name);
-        (!name.is_empty()
-            && name.chars().all(char::is_alphabetic)
+        (name
+            .split(' ')
+            .all(|w| !w.is_empty() && w.chars().all(char::is_alphabetic))
             && digits.bytes().all(|c| c.is_ascii_digit()))
         .then_some((name, digits))
     }
-    if !pair.valid() {
+    if !pair.valid() || numbers(&pair.heard).ne(numbers(&pair.written)) {
         return None;
     }
     if Spelling::from_edit(&pair.heard, &pair.written).is_none() {
         let (a, before) = version(&pair.heard)?;
         let (b, after) = version(&pair.written)?;
-        if before != after || !a.eq_ignore_ascii_case(b) {
+        if before != after || a.to_lowercase() != b.to_lowercase() {
             return None;
         }
     }
@@ -213,9 +220,11 @@ mod tests {
     fn glossary_discloses_conflicts_and_rechecks_selected_rows_without_partial_writes() {
         use GlossaryStatus::*;
         assert!(parse_pair("Cloud 9\tcloud9").is_some());
+        assert!(parse_pair("Café Cloud 9\tCAFÉ Cloud9").is_some());
         assert!(parse_pair("Test 4\tTest-4").is_some());
         assert!(parse_pair("Test 4\tTest-5").is_none());
         assert!(parse_pair("Test 4 2\tTest42").is_none());
+        assert!(parse_pair("Sync12\tSync1.2").is_none());
         let dir = tempfile::tempdir().unwrap();
         let store = DictationStore::new(dir.path());
         let path = dir.path().join("glossary.tsv");
