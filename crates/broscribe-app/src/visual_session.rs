@@ -13,7 +13,7 @@ mod policy;
 pub(crate) use policy::VisualPolicy;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{Arc, Weak},
 };
@@ -24,7 +24,6 @@ use broscribe_ipc::protocol::CaptureInterval;
 use broscribe_platform::visual_context::{
     ContextReader, DictationRead, DocumentProbe, Live, Preview, Purpose, Scope, SessionId, Target,
 };
-use gpui::base::ElementExt as _;
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, Role, Styled as _, Subscription, Window,
@@ -185,11 +184,49 @@ fn purpose_label(purpose: Purpose, cx: &App) -> &'static str {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Layout {
-    Waiting,
-    Visible,
-    Clipped,
+/// Evidence for one draw, including GPUI layers in the same native window.
+/// A normal hitbox observes the stack without blocking the controls below it.
+#[derive(Default)]
+struct PanelFrame {
+    controls: RefCell<Vec<gpui::Hitbox>>,
+    clipped: Cell<bool>,
+    painted: Cell<bool>,
+}
+
+impl PanelFrame {
+    fn check(&self, bounds: Bounds<Pixels>, window: &Window) {
+        // Compare edges directly. Reconstructing widths from the intersection
+        // loses precision at fractional scales.
+        let visible = window
+            .fully_visible_bounds()
+            .intersect(&window.content_mask().bounds);
+        let fits = !bounds.is_empty()
+            && bounds.left() >= visible.left()
+            && bounds.right() <= visible.right()
+            && bounds.top() >= visible.top()
+            && bounds.bottom() <= visible.bottom();
+        if !fits {
+            self.clipped.set(true);
+        }
+    }
+
+    fn observe(&self, bounds: Vec<Bounds<Pixels>>, window: &mut Window) {
+        for b in bounds {
+            self.check(b, window);
+            self.controls
+                .borrow_mut()
+                .push(window.insert_hitbox(b, gpui::HitboxBehavior::Normal));
+        }
+    }
+
+    fn shown(&self, window: &Window, actions: usize) -> bool {
+        let controls = self.controls.borrow();
+        self.painted.get()
+            && !self.clipped.get()
+            // Status, purpose, source and method, then each button.
+            && controls.len() == 4 + actions
+            && controls.iter().all(|hit| hit.is_hovered_at(hit.bounds.center(), window))
+    }
 }
 
 struct Panel {
@@ -202,7 +239,7 @@ struct Panel {
     safe: FocusHandle,
     action: FocusHandle,
     opener: Option<gpui::WeakFocusHandle>,
-    layout: Rc<Cell<Layout>>,
+    frame: Option<Rc<PanelFrame>>,
 }
 
 impl Panel {
@@ -213,7 +250,10 @@ impl Panel {
     fn shown(&self, window: &Window) -> bool {
         window.is_window_active()
             && window.is_visible()
-            && self.layout.get() == Layout::Visible
+            && self
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.shown(window, if self.one_shot() { 1 } else { 2 }))
             && self.safe.is_rendered(window)
             && (self.one_shot() || self.action.is_rendered(window))
     }
@@ -395,7 +435,7 @@ impl VisualSession {
             safe,
             action: cx.focus_handle().tab_stop(true),
             opener,
-            layout: Rc::new(Cell::new(Layout::Waiting)),
+            frame: None,
         });
         cx.notify();
     }
@@ -488,12 +528,12 @@ impl VisualSession {
             || !window.is_visible()
             || panel.requests.as_ref() != live.requests
             || !live.may_offer(&panel.scope)
-            || (panel.layout.get() != Layout::Waiting && !panel.shown(window))
+            || (panel.frame.is_some() && !panel.shown(window))
         {
             self.revoke(window, cx);
             return Preview::Inactive;
         }
-        if panel.layout.get() == Layout::Waiting || panel.phase != Phase::Allowed {
+        if panel.frame.is_none() || panel.phase != Phase::Allowed {
             return Preview::Inactive;
         }
         let Some(reader) = self.reader.as_mut() else {
@@ -520,23 +560,7 @@ impl VisualSession {
     fn dictation_line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         let host = self.dictation.clone()?;
         let panel = self.panel.as_ref().filter(|panel| panel.one_shot())?;
-        if panel.layout.get() == Layout::Waiting {
-            // Only request the first sample after the controls have painted.
-            let id = panel.safe.clone();
-            let view = cx.weak_entity();
-            window.defer(cx, move |window, cx| {
-                let _ = view.update(cx, |this, cx| {
-                    if this
-                        .panel
-                        .as_ref()
-                        .is_some_and(|p| p.safe == id && p.shown(window))
-                    {
-                        cx.notify();
-                    }
-                });
-            });
-            return None;
-        }
+        panel.frame.as_ref()?;
         let Some(live) = host.live(window, cx) else {
             self.revoke(window, cx);
             return None;
@@ -583,7 +607,7 @@ impl Render for VisualSession {
             return chooser.clone().into_any_element();
         }
         let terms = self.dictation_line(window, cx);
-        let Some(panel) = &self.panel else {
+        let Some(panel) = &mut self.panel else {
             return div().into_any_element();
         };
         let scope = &panel.scope;
@@ -645,42 +669,33 @@ impl Render for VisualSession {
                     cx.stop_propagation();
                 }),
             );
-        let layout = panel.layout.clone();
+        let frame = Rc::new(PanelFrame::default());
+        let first = panel.frame.replace(frame.clone()).is_none();
         let weak = cx.weak_entity();
         let id = panel.safe.clone();
-        // Compare edges directly. Reconstructing widths from the intersection
-        // loses precision at fractional scales. Latch even transient clipping.
-        let check = move |bounds: &[Bounds<Pixels>], window: &Window, cx: &mut App| {
-            if layout.get() == Layout::Clipped {
-                return;
-            }
-            let visible = window
-                .fully_visible_bounds()
-                .intersect(&window.content_mask().bounds);
-            if bounds.iter().all(|b| {
-                !b.is_empty()
-                    && b.left() >= visible.left()
-                    && b.right() <= visible.right()
-                    && b.top() >= visible.top()
-                    && b.bottom() <= visible.bottom()
-            }) {
-                layout.set(Layout::Visible);
-                return;
-            }
-            layout.set(Layout::Clipped);
-            let weak = weak.clone();
-            let id = id.clone();
-            window.defer(cx, move |window, cx| {
-                let _ = weak.update(cx, |this, cx| this.dismiss(&id, window, cx));
+        let drawn = frame.clone();
+        // Hit testing during paint sees the previous frame. Recheck after
+        // GPUI swaps frames, even if the host never asks for another sample.
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                let Some(panel) = this.panel.as_ref().filter(|p| p.safe == id) else {
+                    return;
+                };
+                if drawn.clipped.get() || !panel.shown(window) {
+                    this.revoke(window, cx);
+                } else if first && panel.one_shot() {
+                    // Only request the first sample after Revoke has painted.
+                    cx.notify();
+                }
             });
-        };
-        let buttons = check.clone();
+        });
+        let buttons = frame.clone();
         let actions = if panel.one_shot() {
             div().flex().justify_end().child(cancel)
         } else {
             kit::confirm_actions(cancel, change, cx)
         };
-        let lines = check.clone();
+        let lines = frame.clone();
         let disclosure = div()
             .flex()
             .flex_col()
@@ -711,7 +726,7 @@ impl Render for VisualSession {
                     .min_w_0()
                     .text_role(TextRole::Body),
             )
-            .on_children_prepainted(move |bounds, window, cx| lines(&bounds, window, cx));
+            .on_children_prepainted(move |bounds, window, _| lines.observe(bounds, window));
         let escape_id = panel.safe.clone();
         let cancel_id = panel.safe.clone();
         kit::card(&panel.safe, cx)
@@ -735,8 +750,9 @@ impl Render for VisualSession {
             )
             .child(disclosure)
             .child(
-                actions
-                    .on_children_prepainted(move |bounds, window, cx| buttons(&bounds, window, cx)),
+                actions.on_children_prepainted(move |bounds, window, _| {
+                    buttons.observe(bounds, window)
+                }),
             )
             // Keep the revoke control in place while rechecking. A label
             // is accessible without queuing a live announcement of terms.
@@ -745,7 +761,21 @@ impl Render for VisualSession {
                     .min_w_0()
                     .text_role(TextRole::Body)
             }))
-            .on_prepaint(move |bounds, window, cx| check(&[bounds], window, cx))
+            // The final child is outside the flex flow. A hidden ancestor
+            // can still run prepaint but skip the paint pass.
+            .child(
+                gpui::canvas(
+                    move |bounds, window, _| {
+                        frame.check(bounds, window);
+                        frame
+                    },
+                    |_, frame, _, _| frame.painted.set(true),
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .into_any_element()
     }
 }
