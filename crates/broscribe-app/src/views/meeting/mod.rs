@@ -38,6 +38,7 @@ mod header;
 mod history;
 mod overview;
 mod passages;
+mod questions;
 pub(crate) mod recording_actions;
 use recording_actions::RecordingResult;
 mod render;
@@ -3295,6 +3296,7 @@ pub struct MeetingView {
     translation: translation::Reading,
     follow_up_open: bool,
     passages: passages::Review,
+    question: Option<questions::Panel>,
     created_reminders: Vec<follow_up::CreatedReminder>,
     bookmark_dialog: Option<gpui::component::dialog::DialogId>,
     notes: document::Notes,
@@ -3688,6 +3690,7 @@ impl MeetingView {
             translation: translation::Reading::default(),
             follow_up_open: false,
             passages: passages::Review::default(),
+            question: None,
             created_reminders: Vec::new(),
             bookmark_dialog: None,
             rail_scroll: ScrollHandle::new(),
@@ -3790,6 +3793,7 @@ impl MeetingView {
     pub(crate) fn dialog_open(&self) -> bool {
         self.follow_up_open
             || self.passages.dialog.is_some()
+            || self.question.is_some()
             || self.bookmark_dialog.is_some()
             || self.export.is_some()
             || self.delete.is_some()
@@ -4324,6 +4328,11 @@ impl MeetingView {
         }
         self.full_reload_pending = false;
         self.translation.loaded();
+        if result.is_err() {
+            self.close_question(window, cx);
+        } else if let Some(panel) = &mut self.question {
+            panel.invalidate();
+        }
         if self.passages.active()
             && self.data.as_ref().is_some_and(|old| {
                 result.as_ref().ok().is_none_or(|new| {
@@ -5054,7 +5063,15 @@ impl MeetingView {
     fn state_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         let left = !matches!(state.route(), Route::Meeting { id } if *id == self.meeting_id);
-        if left || self.passages.root != state.library().root() {
+        if left
+            || self
+                .question
+                .as_ref()
+                .is_some_and(|p| p.root != state.library().root())
+        {
+            self.close_question(window, cx);
+        }
+        if left || self.passages.root != self.state.read(cx).library().root() {
             self.clear_passages(window, cx);
         }
         if left {

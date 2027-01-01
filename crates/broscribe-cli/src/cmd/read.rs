@@ -698,6 +698,66 @@ pub(crate) fn attach_word_fields(
     }
 }
 
+pub(super) fn ask(ctx: &mut Ctx<'_>, id: &str, from: &str, to: &str) -> Result<()> {
+    let question = String::from_utf8(ctx.input_bytes("question", 1026)?)
+        .map_err(|_| Error::InvalidInput("Expected a UTF-8 question on stdin.".into()))?;
+    let lib = ctx.library_existing(&ctx.config()?)?;
+    let m = lib.load_meeting_without_words(&meeting_id(id)?)?;
+    let answer = broscribe_core::questions::ask(&m, from, to, &question)?;
+    let people = lib.people_lookup_for_meeting(&m)?;
+    let segments = transcript::transcript(&m, &people, &TranscriptFilter::default());
+    let quotes: Vec<_> = answer
+        .quotes
+        .iter()
+        .filter_map(|q| {
+            let s = segments.iter().find(|s| s.segment_id == q.segment_id)?;
+            Some((s, q.context))
+        })
+        .collect();
+    ctx.emit_lazy(
+        || {
+            json!({
+                "meeting_id": m.id, "from": answer.from, "to": answer.to,
+                "included": answer.included, "excluded": answer.excluded,
+                "matches": answer.matches, "condensed": 0,
+                "quotes": quotes.iter().map(|(s, context)| {
+                    let mut v = segment_value(s, &m, &people, None);
+                    v["track"] = json!(s.track);
+                    v["context"] = json!(context);
+                    v
+                }).collect::<Vec<_>>(),
+            })
+        },
+        |out| {
+            writeln!(
+                out,
+                "{} complete segments searched, 0 condensed, {} excluded, {} matches.",
+                answer.included, answer.excluded, answer.matches
+            )?;
+            if quotes.is_empty() {
+                writeln!(out, "No matching evidence in this interval.")?;
+            }
+            for (s, context) in &quotes {
+                let prefix = if *context { "Context " } else { "" };
+                let mut label = s.label.clone();
+                if let (Some(id), Some(name)) = (&s.person_id, &s.person_name)
+                    && people
+                        .iter()
+                        .any(|p| &p.id != id && people.display_name(&p.id) == Some(name))
+                {
+                    label.push_str(&format!(" (profile {})", id.short_hex()));
+                }
+                writeln!(
+                    out,
+                    "{prefix}[{}–{} s, {}, #{}] {}  {}",
+                    s.start, s.end, s.track, s.segment_id, label, s.text
+                )?;
+            }
+            Ok(())
+        },
+    )
+}
+
 /// One transcript segment as `transcript --json` shows it: the core
 /// projection's values raw (names as stored), with the provenance
 /// ([`provenance`]) MCP `get_transcript` reports.

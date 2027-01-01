@@ -3518,16 +3518,27 @@ impl MeetingView {
                 ))
             })
             .when(meeting.is_some() && !self.translation.active(), |tools| {
-                tools.child(
-                    button(
-                        "review-passages",
-                        i18n::t_in(locale, Key::MeetingPassagesTitle),
-                        true,
-                        cx,
-                        Self::present_passages,
+                tools
+                    .child(
+                        button(
+                            "review-passages",
+                            i18n::t_in(locale, Key::MeetingPassagesTitle),
+                            true,
+                            cx,
+                            Self::present_passages,
+                        )
+                        .small(),
                     )
-                    .small(),
-                )
+                    .child(
+                        button(
+                            "ask-interval",
+                            i18n::t_in(locale, Key::MeetingAskOpen),
+                            true,
+                            cx,
+                            Self::present_question,
+                        )
+                        .small(),
+                    )
             })
             .when(meeting.is_some(), |tools| {
                 tools.child(

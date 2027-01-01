@@ -2529,6 +2529,16 @@ pub(crate) enum MeetingCmd {
     },
     /// List the bookmarks and recording notes, in recording-time order.
     Timeline { meeting: String },
+    /// Answer with local quotes wholly within an interval. Read the question on stdin.
+    Ask {
+        meeting: String,
+        /// Inclusive start in seconds or HH:MM:SS.
+        #[arg(long)]
+        from: String,
+        /// Exclusive end in seconds or HH:MM:SS.
+        #[arg(long)]
+        to: String,
+    },
     /// Suggest up to five passages to listen to, without editing the meeting.
     ReviewPassages {
         meeting: String,

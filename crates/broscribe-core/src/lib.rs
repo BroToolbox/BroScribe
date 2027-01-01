@@ -38,6 +38,7 @@ pub mod paths;
 pub mod process;
 pub mod provider_address;
 pub mod publication;
+pub mod questions;
 pub mod queue;
 pub mod render;
 pub mod retention;

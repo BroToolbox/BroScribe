@@ -306,6 +306,61 @@ impl MeetingView {
         }
     }
 
+    pub(super) fn source_link(
+        &self,
+        data: &MeetingData,
+        key: SharedString,
+        id: u32,
+        cx: &Context<Self>,
+    ) -> Button {
+        let segment = &data.meeting.segments[data.segment_indices[&id]];
+        let track = passages::track(&data.meeting, &segment.track, cx);
+        let shown = data.meeting.clone();
+        button(
+            key,
+            format_clock(segment.start),
+            true,
+            cx,
+            move |view, window, cx| {
+                // A reload can reuse a segment ID for different words.
+                if !view
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| std::sync::Arc::ptr_eq(&d.meeting, &shown))
+                {
+                    return;
+                }
+                view.close_question(window, cx);
+                if !view.translation.language().is_empty() {
+                    view.select_translation("", window, cx);
+                    if !view.translation.language().is_empty() {
+                        return;
+                    }
+                }
+                view.set_tab(MeetingTab::Transcript, cx);
+                view.reveal_transcript_segment(id, true, window, cx);
+                if let Some(row) = view.transcript_cursor {
+                    let blur = cx.on_blur(&view.transcript_rows[row], window, |view, _, cx| {
+                        view.overview.focused_source = None;
+                        cx.notify();
+                    });
+                    view.overview.focused_source = Some((id, blur));
+                }
+            },
+        )
+        .link()
+        .small()
+        .map(tabular)
+        .accessibility_label(i18n::fmt(
+            Key::SummarySourceOpen,
+            &[
+                ("time", &spoken_position_in(i18n::locale(cx), segment.start)),
+                ("track", track),
+            ],
+            cx,
+        ))
+    }
+
     fn summary_source(
         &self,
         data: &MeetingData,
@@ -368,49 +423,8 @@ impl MeetingView {
         for (i, &id) in ids.iter().enumerate() {
             let segment = &data.meeting.segments[data.segment_indices[&id]];
             let track = passages::track(&data.meeting, &segment.track, cx);
-            let shown = data.meeting.clone();
-            let link = button(
-                SharedString::from(format!("{key}-link-{i}")),
-                format_clock(segment.start),
-                true,
-                cx,
-                move |view, window, cx| {
-                    // A reload can reuse a segment ID for different words.
-                    if !view
-                        .data
-                        .as_ref()
-                        .is_some_and(|d| std::sync::Arc::ptr_eq(&d.meeting, &shown))
-                    {
-                        return;
-                    }
-                    if !view.translation.language().is_empty() {
-                        view.select_translation("", window, cx);
-                        if !view.translation.language().is_empty() {
-                            return;
-                        }
-                    }
-                    view.set_tab(MeetingTab::Transcript, cx);
-                    view.reveal_transcript_segment(id, true, window, cx);
-                    if let Some(row) = view.transcript_cursor {
-                        let blur = cx.on_blur(&view.transcript_rows[row], window, |view, _, cx| {
-                            view.overview.focused_source = None;
-                            cx.notify();
-                        });
-                        view.overview.focused_source = Some((id, blur));
-                    }
-                },
-            )
-            .link()
-            .small()
-            .map(tabular)
-            .accessibility_label(i18n::fmt(
-                Key::SummarySourceOpen,
-                &[
-                    ("time", &spoken_position_in(i18n::locale(cx), segment.start)),
-                    ("track", track),
-                ],
-                cx,
-            ));
+            let link =
+                self.source_link(data, SharedString::from(format!("{key}-link-{i}")), id, cx);
             group = group
                 .child(
                     div()
