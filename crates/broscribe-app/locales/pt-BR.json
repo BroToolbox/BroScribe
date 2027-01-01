@@ -4363,6 +4363,8 @@
   "activity.receipt.templates": "Arquivos de modelo mantidos",
   "activity.receipt.templates_kept": "O BroScribe salvou a reunião e manteve os arquivos de modelo existentes.",
   "activity.receipt.unverified": "O BroScribe salvou a gravação sem o áudio que não pôde verificar.",
+  "activity.receipt.visual_pending": "A limpeza do texto da tela está pendente.",
+  "activity.receipt.visual_removed": "Arquivos de texto da tela removidos: {n}.",
   "activity.result.discarded": "Descartada",
   "activity.result.kept": "Gravação mantida",
   "activity.result.left": {

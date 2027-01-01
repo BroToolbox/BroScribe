@@ -4570,6 +4570,8 @@
   "activity.receipt.templates": "Template files kept",
   "activity.receipt.templates_kept": "Saved meeting; kept existing template files.",
   "activity.receipt.unverified": "Saved the recording without audio that could not be verified.",
+  "activity.receipt.visual_pending": "Visual text cleanup is pending.",
+  "activity.receipt.visual_removed": "Visual text files removed: {n}.",
   "activity.result.discarded": "Discarded",
   "activity.result.kept": "Recording left in place",
   "activity.result.left": {

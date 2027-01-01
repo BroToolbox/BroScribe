@@ -103,6 +103,9 @@ pub struct RetentionReport {
     pub interruption: Option<Interruption>,
     /// Enrollment WAVs removed (or due under `dry_run`).
     pub enrollment_files_removed: usize,
+    /// Scheduled expiry is independent of audio deletion and its confirmations.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub visual_text_removed: Vec<MeetingId>,
     /// Folders whose `meeting.json` could not be read and whose name gives
     /// no meeting ID (one that does is pending instead).
     pub unreadable: usize,
@@ -275,6 +278,12 @@ fn publish_storage_receipt(lib: &Library, report: &RetentionReport) {
         "Recordings removed: {deleted}. Kept voice readings removed: {}.",
         report.enrollment_files_removed
     );
+    if !report.visual_text_removed.is_empty() {
+        words.push_str(&format!(
+            " Visual text files removed: {}.",
+            report.visual_text_removed.len()
+        ));
+    }
     if report.leftovers_removed > 0 {
         words.push_str(&format!(
             " Leftover recording files removed: {}.",
@@ -288,6 +297,12 @@ fn publish_storage_receipt(lib: &Library, report: &RetentionReport) {
         .chain(report.left_in_place.iter().cloned())
         .collect();
     let mut details = vec![cleanup::LeftItem::details(&retained)];
+    let visual_pending = retained
+        .iter()
+        .any(|item| item.path.ends_with(cleanup::VISUAL_CONTEXT));
+    if visual_pending {
+        words.push_str(" Visual text cleanup is pending.");
+    }
     if !retained.is_empty() {
         words.push_str(" Some files stayed in place. See Copy details.");
     }
@@ -758,6 +773,12 @@ fn apply_with(
         &mut report.unreadable,
     )?
     .into_iter();
+    // An interrupted recording removal must not strand later visual deadlines.
+    if matches!(source, PolicySource::Scheduled(_)) && !opts.delete_now {
+        for (candidate, _) in candidates.as_slice() {
+            report.expire_visual_text(writer, candidate, now);
+        }
+    }
     while let Some((candidate, accepted)) = candidates.next() {
         let target = candidate.target();
         let confirmed = source.expects(&target);
@@ -990,6 +1011,55 @@ fn auto_resumes_after_record_repair(entry: &PendingEntry) -> bool {
 }
 
 impl RetentionReport {
+    /// Reuse the scheduled meeting scan. Keep explicit audio removals, policy
+    /// previews and saves out of this path, even if a deadline has passed.
+    fn expire_visual_text(
+        &mut self,
+        writer: &mut Writer<'_, '_>,
+        candidate: &Candidate,
+        now: DateTime<FixedOffset>,
+    ) {
+        use ledger::visual::{self, Outcome, Request};
+        let (dir, meeting) = match candidate {
+            Candidate::Meeting(dir, meeting) => (dir, meeting),
+            Candidate::Blocked(removal) => {
+                for item in removal
+                    .pending()
+                    .into_iter()
+                    .flat_map(|pending| pending.items)
+                {
+                    let path = item.path.join(cleanup::VISUAL_CONTEXT);
+                    if cleanup::present_or_unknown(&path) {
+                        self.left_in_place.push(cleanup::LeftItem {
+                            path,
+                            reason: cleanup::Left::Unreadable,
+                        });
+                    }
+                }
+                return;
+            }
+        };
+        let path = dir.join(cleanup::VISUAL_CONTEXT);
+        if !cleanup::present_or_unknown(&path) {
+            return;
+        }
+        let id = &meeting.id;
+        match writer.write(|tx| visual::retire(tx, id, Request::Expire(now))) {
+            Ok(Outcome::Absent | Outcome::NotDue) => {}
+            Ok(Outcome::Removed) => self.visual_text_removed.push(id.clone()),
+            Ok(Outcome::Retained(reason)) => {
+                self.left_in_place.push(cleanup::LeftItem { path, reason })
+            }
+            Err(error) => {
+                tracing::warn!(code = error.code(), "visual text cleanup is pending");
+                self.left_in_place.push(cleanup::LeftItem {
+                    path,
+                    reason: cleanup::Left::Unreadable,
+                });
+            }
+        }
+    }
+
     pub fn recording_count(&self, outcome: RecordingOutcome) -> usize {
         self.deleted
             .iter()
@@ -1097,6 +1167,7 @@ impl RetentionReport {
     pub fn has_deletions(&self) -> bool {
         !self.dry_run
             && (self.leftovers_removed > 0
+                || !self.visual_text_removed.is_empty()
                 || self.enrollment_files_removed > 0
                 || self.deleted.iter().any(|deletion| deletion.files > 0))
     }
@@ -5673,6 +5744,181 @@ mod tests {
         };
         fx.config.save(&data).unwrap();
         (fx, data, id)
+    }
+
+    // Stand in for a future writer. No production path saves visual content.
+    fn visual_text_fixture(end: DateTime<FixedOffset>) -> (Fixture, PathBuf, MeetingId, PathBuf) {
+        let (mut fx, data, id) = immediate_retention_fixture();
+        fx.config.retention = Retention::KeepForever;
+        fx.config.save(&data).unwrap();
+        let path = add_visual_text(&fx, &id, end);
+        (fx, data, id, path)
+    }
+
+    fn add_visual_text(fx: &Fixture, id: &MeetingId, end: DateTime<FixedOffset>) -> PathBuf {
+        let path = fx
+            .lib
+            .meeting_dir(id)
+            .unwrap()
+            .join(cleanup::VISUAL_CONTEXT);
+        fs::write(&path, b"synthetic text").unwrap();
+        let store = ledger::Store::library(fx.lib.root());
+        let owner = ledger::Owner::Meeting(id.clone());
+        store
+            .record_owned_mark(
+                &owner,
+                &path,
+                ledger::Kind::Sidecar,
+                ledger::full_file_mark(&path).unwrap(),
+                cleanup::FileIdentity::from_file(&fs::File::open(&path).unwrap()).unwrap(),
+            )
+            .unwrap();
+        store
+            .update(&owner, |ledger| {
+                let entry = ledger
+                    .entries
+                    .iter_mut()
+                    .find(|e| store.resolve(e) == path)
+                    .unwrap();
+                entry.visual_lifetime = Some(ledger::visual::Lifetime::Until(end));
+            })
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn visual_text_expires_only_on_schedule_independently_of_audio() {
+        let end = schema::now();
+        let (fx, data, id, path) = visual_text_fixture(end);
+        let apply = |options| apply_current(&fx.lib, &data, &fx.probe, &options).unwrap();
+        let due = RetentionOptions {
+            now: Some(end),
+            ..Default::default()
+        };
+        for options in [
+            RetentionOptions {
+                now: Some(end - TimeDelta::seconds(1)),
+                ..due.clone()
+            },
+            RetentionOptions {
+                dry_run: true,
+                ..due.clone()
+            },
+            RetentionOptions {
+                meetings: Some(vec![id.clone()]),
+                ..due.clone()
+            },
+        ] {
+            let report = apply(options);
+            assert!(report.visual_text_removed.is_empty() && report.left_in_place.is_empty());
+            assert!(path.is_file());
+        }
+        let report = apply(due.clone());
+        assert_eq!(report.visual_text_removed, std::slice::from_ref(&id));
+        assert!(report.has_deletions() && !path.exists());
+        assert_eq!(state(&fx, &id), RecordingState::Available);
+        assert!(!apply(due).has_deletions());
+    }
+
+    #[test]
+    fn visual_text_expiry_reaches_both_meetings_even_if_audio_cleanup_stops_at_the_first() {
+        let end = schema::now();
+        let (mut fx, data, first, path) = visual_text_fixture(end);
+        let second = import(&fx, "second.wav", 1, Handling::Copy, None);
+        let other = add_visual_text(&fx, &second, end);
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        fx.config.save(&data).unwrap();
+        // Simulate a bad settings edit at the first audio commit.
+        let config = Config::path(&data);
+        IN_MEETING_COMMIT.set(Some(Box::new(move || fs::write(config, b"[").unwrap())));
+        let report =
+            apply_current(&fx.lib, &data, &fx.probe, &RetentionOptions::default()).unwrap();
+        assert!(report.interruption.is_some());
+        assert_eq!(report.visual_text_removed.len(), 2);
+        assert!(!path.exists() && !other.exists());
+        for id in [first, second] {
+            assert_eq!(state(&fx, &id), RecordingState::Available);
+        }
+    }
+
+    #[test]
+    fn visual_text_revocation_retries_only_the_original_file_after_interruption() {
+        use ledger::visual::{self, Lifetime, Outcome, Request};
+        let now = schema::now();
+        let (fx, data, id, path) = visual_text_fixture(now + TimeDelta::days(1));
+        let mark = ledger::full_file_mark(&path).unwrap();
+        let other = ledger::full_bytes_mark(b"other revision");
+        let revoke = |mark| {
+            fx.lib
+                .write(|tx| visual::retire(tx, &id, Request::Revoke(mark)))
+                .unwrap()
+        };
+        assert_eq!(revoke(&other), Outcome::Retained(cleanup::Left::Changed));
+        let original = fx.input.join("original");
+        fs::rename(&path, &original).unwrap();
+        fs::copy(&original, &path).unwrap();
+        assert_eq!(revoke(&mark), Outcome::Retained(cleanup::Left::Changed));
+        let store = ledger::Store::library(fx.lib.root());
+        let owner = ledger::Owner::Meeting(id.clone());
+        let entry = store
+            .read(&owner)
+            .unwrap()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| store.resolve(e) == path)
+            .unwrap();
+        assert_eq!(entry.visual_lifetime, Some(Lifetime::Revoked));
+        let sweep =
+            || apply_current(&fx.lib, &data, &fx.probe, &RetentionOptions::default()).unwrap();
+        assert!(sweep().left_in_place.iter().any(|item| item.path == path));
+        assert_eq!(fs::read(&path).unwrap(), b"synthetic text");
+        fs::remove_file(&path).unwrap();
+        fs::rename(original, &path).unwrap();
+        fs::write(&path, b"synthetic edit").unwrap();
+        assert_eq!(revoke(&mark), Outcome::Retained(cleanup::Left::Changed));
+        assert_eq!(fs::read(&path).unwrap(), b"synthetic edit");
+        fs::write(&path, b"synthetic text").unwrap();
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(ledger::LIBRARY_DIR));
+        assert!(sweep().left_in_place.iter().any(|item| item.path == path));
+        assert!(path.is_file());
+        assert_eq!(sweep().visual_text_removed, [id]);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn visual_text_with_lifetime_lost_to_an_older_writer_stays_for_review() {
+        use broscribe_core::activity;
+        let (fx, data, id, path) = visual_text_fixture(schema::now());
+        let store = ledger::Store::library(fx.lib.root());
+        let owner = ledger::Owner::Meeting(id);
+        // A pre-expiry version can read Entry but drops fields it doesn't know
+        // when it rewrites the ledger.
+        store
+            .update(&owner, |ledger| {
+                for entry in &mut ledger.entries {
+                    entry.visual_lifetime = None;
+                }
+            })
+            .unwrap();
+        let report =
+            apply_current(&fx.lib, &data, &fx.probe, &RetentionOptions::default()).unwrap();
+        assert!(report.left_in_place.iter().any(|item| item.path == path));
+        assert!(path.is_file() && report.visual_text_removed.is_empty());
+        let feed = activity::snapshot(&fx.lib, &fx.probe, schema::now()).unwrap();
+        let row = feed
+            .items
+            .iter()
+            .find(|row| row.id == activity::SCHEDULED_STORAGE_ROW)
+            .unwrap();
+        assert_eq!(row.state, activity::ActivityState::DoneWithProblems);
+        assert!(
+            row.progress
+                .words
+                .contains("Visual text cleanup is pending")
+        );
     }
 
     #[test]

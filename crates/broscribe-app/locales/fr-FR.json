@@ -4363,6 +4363,8 @@
   "activity.receipt.templates": "Fichiers de modèle conservés",
   "activity.receipt.templates_kept": "BroScribe a enregistré la réunion et conservé les fichiers de modèle existants.",
   "activity.receipt.unverified": "BroScribe a sauvegardé l’enregistrement sans les données audio qui n’ont pas pu être vérifiées.",
+  "activity.receipt.visual_pending": "Le nettoyage du texte de l’écran est en attente.",
+  "activity.receipt.visual_removed": "Fichiers de texte de l’écran supprimés : {n}.",
   "activity.result.discarded": "Enregistrement supprimé",
   "activity.result.kept": "Enregistrement conservé",
   "activity.result.left": {

@@ -3682,6 +3682,32 @@ impl StoreRoot {
         }
     }
 
+    /// Pin only the original single-link sidecar with all its bytes intact.
+    /// A mismatch is a changed file, not a read error. The unlink rechecks
+    /// the same stamp through the parent used for the hash.
+    pub(crate) fn pin_matching_sidecar(
+        &self,
+        path: &Path,
+        expected: &crate::ledger::Mark,
+        identity: FileIdentity,
+    ) -> Result<Option<PinnedRemoval>> {
+        let Some((parent, name, version)) = self.regular_file_entry(path)? else {
+            return Ok(None);
+        };
+        let store = self.identity().map_err(|e| Error::io_at(path, e))?;
+        if !version.identity().matches_persisted(identity, store)
+            || hash_file_for(&parent, path, version, true)? != *expected
+        {
+            return Ok(None);
+        }
+        Ok(Some(PinnedRemoval {
+            path: path.to_owned(),
+            parent,
+            name,
+            version,
+        }))
+    }
+
     /// Verifies `path` is a regular, non-symlink, single-link file inside this
     /// store and returns its live `(`[`FileIdentity`]`, byte_len)` (`Ok(None)`
     /// when absent).
