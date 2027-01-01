@@ -20,6 +20,7 @@ pub(super) struct Review {
     capture_observer: Option<gpui::Subscription>,
     pending: Option<Pending>,
     report: Option<Arc<PassageReport>>,
+    voices: Vec<Vec<VoiceSample>>,
     comparison: Option<(usize, Comparison)>,
     reading_focus: Vec<gpui::FocusHandle>,
     checked: Vec<(Passage, Assessment)>,
@@ -71,7 +72,7 @@ enum Request<'a> {
 }
 
 enum Reply {
-    Report(PassageReport),
+    Report(PassageReport, Vec<Vec<VoiceSample>>),
     Reading(PassageReading),
 }
 
@@ -145,7 +146,97 @@ pub(super) fn track<'a>(meeting: &Meeting, id: &'a str, cx: &App) -> &'a str {
     }
 }
 
-fn context(data: &MeetingData, passage: &Passage) -> String {
+#[derive(Clone, Copy)]
+struct VoiceSample {
+    speaker: SpeakerId,
+    start: f64,
+    end: f64,
+}
+
+/// Nearby speakers are listening references, never proposed identities.
+/// Build the index once off the UI thread, only for an open review.
+fn voice_samples(meeting: &Meeting, report: &PassageReport) -> Vec<Vec<VoiceSample>> {
+    let mut index = None;
+    report
+        .passages
+        .iter()
+        .take(5)
+        .map(|p| {
+            let mut samples = Vec::new();
+            if !report.audio_available
+                || !matches!(p.reason, PassageReason::Overlap | PassageReason::ShortReply)
+            {
+                return samples;
+            }
+            let clips = index.get_or_insert_with(|| ops::MeetingSampleClips::new(meeting));
+            for speaker in clips.nearby_speakers(&p.track, p.start, p.end, 2.) {
+                if let Some((start, end)) = clips.comparison_sample(speaker, (p.start, p.end)) {
+                    samples.push(VoiceSample {
+                        speaker,
+                        start,
+                        end,
+                    });
+                    if samples.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            samples
+        })
+        .collect()
+}
+
+/// The existing line picker changes the entire displayed line. Don't offer
+/// that shortcut for a fragment of a merged turn or for ambiguous IDs.
+fn correction_line(data: &MeetingData, p: &Passage) -> Option<usize> {
+    let [id] = p.segment_ids.as_slice() else {
+        return None;
+    };
+    let s = data.meeting.segments.get(*data.segment_indices.get(id)?)?;
+    if data.meeting.processing.status != ProcessingStatus::Done
+        || data.duplicate_segment_ids.contains(id)
+        || s.track != p.track
+        || !match p.reason {
+            PassageReason::Overlap => !s.speech_overlap.is_empty(),
+            PassageReason::ShortReply => {
+                s.start == p.start && s.end == p.end && s.end - s.start < ops::MIN_CLEAN_S
+            }
+            _ => false,
+        }
+    {
+        return None;
+    }
+    let at = data.lines.partition_point(|line| line.start < s.start);
+    data.lines[at..]
+        .iter()
+        .take_while(|line| line.start == s.start)
+        .position(|line| line.segment_ids == p.segment_ids)
+        .map(|offset| at + offset)
+}
+
+/// Distinguish profiles that would otherwise read as the same person.
+pub(super) fn review_label(
+    data: &MeetingData,
+    locale: Locale,
+    person: Option<&PersonId>,
+    label: String,
+) -> String {
+    if let Some(id) = person
+        && let Some(name) = person_name_in(locale, &data.people, id)
+        && data.people.iter().any(|other| {
+            &other.id != id && person_name_in(locale, &data.people, &other.id) == Some(name)
+        })
+    {
+        return i18n::fmt_in(
+            locale,
+            Key::ReviewProfile,
+            &[("name", &label), ("id", id.short_hex())],
+        );
+    }
+    label
+}
+
+fn context(data: &MeetingData, passage: &Passage, locale: Locale) -> String {
     // One displayed line may contain minutes of speech. Find the adjacent
     // segments within the merged turn, even for an omission without an ID.
     let at = data
@@ -165,12 +256,19 @@ fn context(data: &MeetingData, passage: &Passage) -> String {
             line.segment_ids[i.saturating_sub(1)..]
                 .iter()
                 .filter_map(segment)
+                .map(move |s| (line, s))
         })
         .take(3)
-        .map(|s| {
+        .map(|(line, s)| {
+            let label = review_label(
+                data,
+                locale,
+                line.person_id.as_ref(),
+                saved_transcript::qualified_label_in(locale, data, line),
+            );
             let text = s.text.trim();
             if text.chars().nth(100).is_none() {
-                return format!("{}  {text}", format_clock(s.start));
+                return format!("{}  {label} · {text}", format_clock(s.start));
             }
             if !s.words.is_empty() && s.start < passage.start && passage.start < s.end {
                 let i = s.words.partition_point(|w| w.start < passage.start);
@@ -180,13 +278,13 @@ fn context(data: &MeetingData, passage: &Passage) -> String {
                     .map(|w| w.text.trim())
                     .collect::<Vec<_>>()
                     .join(" ");
-                format!("{}  …{excerpt}…", format_clock(words[0].start))
+                format!("{}  {label} · …{excerpt}…", format_clock(words[0].start))
             } else if s.end <= passage.start {
                 let (from, _) = text.char_indices().rev().nth(99).unwrap();
-                format!("{}  …{}", format_clock(s.end), &text[from..])
+                format!("{}  {label} · …{}", format_clock(s.end), &text[from..])
             } else {
                 format!(
-                    "{}  {}…",
+                    "{}  {label} · {}…",
                     format_clock(s.start),
                     text.chars().take(100).collect::<String>()
                 )
@@ -251,6 +349,7 @@ impl MeetingView {
         self.passages.capture_observer = None;
         self.passages.pending = None;
         self.passages.report = None;
+        self.passages.voices.clear();
         self.passages.comparison = None;
         self.stop_passage_audio(cx);
         cx.notify();
@@ -389,7 +488,10 @@ impl MeetingView {
             let report: PassageReport = serde_json::from_value(json).map_err(|_| failed)?;
             (report.library_key == broscribe_core::ledger::library_key(&root)
                 && report.matches(&meeting))
-            .then_some(Reply::Report(report))
+            .then(|| {
+                let voices = voice_samples(&meeting, &report);
+                Reply::Report(report, voices)
+            })
             .ok_or(Key::MeetingPassagesChanged)
         });
         cx.spawn(async move |this, cx| {
@@ -418,7 +520,8 @@ impl MeetingView {
                                 comparison.accept(r);
                             }
                         }
-                        Ok(Reply::Report(r)) => {
+                        Ok(Reply::Report(r, voices)) => {
+                            this.passages.voices = voices;
                             // Reading the saved metadata alone cannot clear a known mismatch.
                             if r.speech_checked {
                                 this.passages.audio_changed = false;
@@ -698,17 +801,63 @@ impl MeetingView {
                 .selected(selected)
                 .when(selected, |b| b.icon(IconName::Check))
         };
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .w_full()
-            .gap(kit::SPACE_2)
-            .when(
-                available
-                    && !self.passages.audio_changed
-                    && (p.start - 2.).max(0.) < (p.end + 2.).min(self.duration()),
-                |a| a.child(control(Action::Play, listen)),
-            )
+        let mut actions = div().flex().flex_wrap().w_full().gap(kit::SPACE_2).when(
+            available
+                && !self.passages.audio_changed
+                && (p.start - 2.).max(0.) < (p.end + 2.).min(self.duration()),
+            |a| a.child(control(Action::Play, listen)),
+        );
+        if available && !self.passages.audio_changed {
+            for (slot, &sample) in self.passages.voices[ix].iter().enumerate() {
+                let sample_key = format!("passage-voice-{ix}-{slot}");
+                let playing =
+                    self.samples.is_playing(&sample_key) || self.samples.is_pending(&sample_key);
+                let locale = i18n::locale(cx);
+                let voice = review_label(
+                    data,
+                    locale,
+                    data.meeting
+                        .speaker(sample.speaker)
+                        .and_then(|s| s.named_person()),
+                    speaker_label_in(locale, &data.meeting, sample.speaker, &data.people),
+                );
+                let label = if playing {
+                    i18n::fmt(Key::ReviewStopHelp, &[("speaker", &voice)], cx)
+                } else {
+                    i18n::fmt(Key::MeetingVoicePlayNamed, &[("voice", &voice)], cx)
+                };
+                let shown = report.clone();
+                let status = playback_status_line(
+                    ("passage-voice-status", ix * 2 + slot),
+                    &sample_key,
+                    &self.samples,
+                    cx,
+                );
+                actions = actions
+                    .child(
+                        button(
+                            SharedString::from(sample_key.clone()),
+                            format!("{label} · {}", format_clock(sample.start)),
+                            true,
+                            cx,
+                            move |this, _, cx| {
+                                if this.passages.current(&shown) && !this.passages.audio_changed {
+                                    this.toggle_line_preview(
+                                        sample_key.clone(),
+                                        sample.start,
+                                        sample.end,
+                                        cx,
+                                    );
+                                }
+                            },
+                        )
+                        .ghost()
+                        .small(),
+                    )
+                    .children(status);
+            }
+        }
+        let actions = actions
             .when(
                 available && self.passages.may_compare(&p.track) && can_reread(&data.meeting, p),
                 |a| {
@@ -725,12 +874,15 @@ impl MeetingView {
             .when(!data.lines.is_empty(), |a| {
                 a.child(control(Action::Show, Key::MeetingVoiceShowTranscript).ghost())
             })
+            .when(correction_line(data, p).is_some(), |a| {
+                a.child(control(Action::NameLine, Key::MeetingLineNameOnly))
+            })
             .child(assessment(Assessment::Correct, Key::MeetingPassagesCorrect))
             .child(assessment(
                 Assessment::NeedsEdit,
                 Key::MeetingPassagesNeedsEdit,
             ));
-        let nearby = context(data, p);
+        let nearby = context(data, p, i18n::locale(cx));
         kit::stack()
             .w_full()
             .min_w_0()
@@ -870,6 +1022,15 @@ impl MeetingView {
                 (p.end + 2.).min(self.duration()),
                 cx,
             ),
+            Action::NameLine => {
+                if let Some(dialog) = self.passages.dialog
+                    && let Some(line) = self.data.as_ref().and_then(|d| correction_line(d, p))
+                {
+                    window.close_dialog_by_id(dialog, cx);
+                    self.finish_passages(cx);
+                    self.open_line_naming(line, Some(NamingScope::ThisLine), window, cx);
+                }
+            }
             Action::Show => {
                 if let Some(dialog) = self.passages.dialog {
                     window.close_dialog_by_id(dialog, cx);
@@ -997,6 +1158,7 @@ enum Action {
     CancelReading,
     Play,
     Show,
+    NameLine,
     Mark(Assessment),
 }
 
@@ -1006,6 +1168,7 @@ impl Action {
             Self::CancelReading => "passage-cancel-reading",
             Self::Play => "passage-play",
             Self::Show => "passage-show",
+            Self::NameLine => "passage-name",
             Self::Mark(Assessment::Correct) => "passage-correct",
             Self::Mark(Assessment::NeedsEdit) => "passage-edit",
         }
@@ -1019,6 +1182,84 @@ mod tests {
     };
     use super::*;
     use crate::ui::a11y_tree::draw_and_read;
+
+    #[gpui::test]
+    fn compare_nearby_voices_and_open_only_the_disputed_line(cx: &mut gpui::TestAppContext) {
+        let audio = tempfile::tempdir().unwrap();
+        let path = audio.path().join("test.m4a");
+        std::fs::write(&path, b"synthetic").unwrap();
+        let (view, visual, app, lib, _, dir) = open_edited_rooted(cx, |m, s| {
+            reference_audio(&path, m, s);
+            m.speakers[0].assignment = Assignment::Confirmed;
+            m.speakers[0].person_id = Some(s.ana.clone());
+            m.speakers[0].clean_speech = vec![[5., 8.]];
+            m.speakers[2].clean_speech = vec![[9., 12.]];
+            m.segments[1].start = 8.25;
+            m.segments[1].end = 8.75;
+            m.segments[1].speaker = None;
+            m.segments[1].speech_overlap = vec![[8.25, 8.75]];
+            m.segments[2].start = 9.;
+            m.segments[2].end = 12.;
+        });
+        app.update(visual, |app, _| {
+            app.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
+                60.,
+            )))
+        });
+        let m = view.read_with(visual, |v, _| v.data().unwrap().meeting.clone());
+        let mut report = PassageReport::new(lib.root(), &m, true).unwrap();
+        report.passages.push(Passage {
+            track: "t0".into(),
+            start: 8.25,
+            end: 8.75,
+            segment_ids: vec![2],
+            reason: PassageReason::Overlap,
+            source: PassageSource::SavedOverlap,
+        });
+        reply(dir.path(), json!(report));
+        click_meeting_control(visual, "review-passages");
+        let tree = visual.update(draw_and_read);
+        let nearby = tree.read(tree.find("passage-nearby-0")).1;
+        assert!(nearby.contains("Ana") && nearby.contains("Overlapping speech"));
+        for (id, position_s) in [("passage-voice-0-0", 5.), ("passage-voice-0-1", 9.)] {
+            click_meeting_control(visual, id);
+            assert_eq!(
+                app.update(visual, |app, _| app.player_mut().unwrap().poll()),
+                PlayerState::Playing { position_s }
+            );
+        }
+        click_meeting_control(visual, "passage-name-0");
+        view.read_with(visual, |v, _| {
+            assert!(v.samples.active().is_none());
+            assert_eq!(v.naming_scope(), Some(NamingScope::ThisLine));
+            assert_eq!(v.transcript_cursor, Some(1));
+            assert_eq!(v.data().unwrap().meeting, m);
+        });
+    }
+
+    #[gpui::test]
+    fn short_reply_shortcut_never_names_a_larger_turn(cx: &mut gpui::TestAppContext) {
+        let (view, visual, _, lib, _, dir) = open_edited_rooted(cx, |m, _| {
+            m.segments[1].start = 8.25;
+            m.segments[1].end = 8.75;
+            m.segments[2].speaker = m.segments[1].speaker;
+        });
+        let m = view.read_with(visual, |v, _| v.data().unwrap().meeting.clone());
+        let mut report = PassageReport::new(lib.root(), &m, false).unwrap();
+        report.passages.push(Passage {
+            track: "t0".into(),
+            start: 8.25,
+            end: 8.75,
+            segment_ids: vec![2],
+            reason: PassageReason::ShortReply,
+            source: PassageSource::SpeakerChange,
+        });
+        reply(dir.path(), json!(report));
+        click_meeting_control(visual, "review-passages");
+        let tree = visual.update(draw_and_read);
+        assert!(tree.all("passage-name-0").is_empty());
+        assert!(!tree.all("passage-show-0").is_empty());
+    }
 
     #[gpui::test]
     fn compare_one_track_with_two_installed_models_only_while_open(cx: &mut gpui::TestAppContext) {

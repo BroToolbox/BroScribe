@@ -550,7 +550,11 @@ fn line_label_in(locale: Locale, data: &MeetingData, line: &TranscriptLine) -> S
 }
 
 /// The line's label where no badge beside it marks a corrected overlap.
-fn qualified_label_in(locale: Locale, data: &MeetingData, line: &TranscriptLine) -> String {
+pub(super) fn qualified_label_in(
+    locale: Locale,
+    data: &MeetingData,
+    line: &TranscriptLine,
+) -> String {
     let label = line_label_in(locale, data, line);
     let overlap = i18n::t_in(locale, Key::MeetingVoiceOverlap);
     if line.overlapping_speech && label != overlap {

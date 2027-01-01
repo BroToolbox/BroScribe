@@ -187,6 +187,58 @@ impl<'a> MeetingSampleClips<'a> {
         self.clips_inner(shown, true)
     }
 
+    /// Voices heard around a passage, closest first. Use the same ownership
+    /// rule as samples so a corrected line cannot nominate its old speaker.
+    pub fn nearby_speakers(
+        &self,
+        track: &str,
+        start: f64,
+        end: f64,
+        context: f64,
+    ) -> Vec<SpeakerId> {
+        let mut voices = Vec::new();
+        for (&speaker, lines) in &self.own_segments {
+            let distance = lines
+                .iter()
+                .filter(|s| {
+                    s.track == track && s.speech_overlap.is_empty() && !s.text.trim().is_empty()
+                })
+                .map(|s| (start - s.end).max(s.start - end).max(0.))
+                .fold(f64::INFINITY, f64::min);
+            if distance < context {
+                voices.push((distance, speaker));
+            }
+        }
+        voices.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        voices.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// An independent listening reference for a disputed passage. Playback
+    /// mixes tracks, so require a clean diarized interval and no competing
+    /// speech on any track. Never fall back to the passage itself.
+    pub fn comparison_sample(&self, shown: SpeakerId, exclude: (f64, f64)) -> Option<(f64, f64)> {
+        let shown = self.effective(shown);
+        self.own_segments
+            .get(&shown)?
+            .iter()
+            .filter_map(|s| {
+                if !s.speech_overlap.is_empty() || s.text.trim().is_empty() {
+                    return None;
+                }
+                let speaker = self.meeting.speaker(s.speaker?)?;
+                let clean = &speaker.clean_speech;
+                let &[from, to] = clean.get(clean.partition_point(|&[_, b]| b <= s.start))?;
+                let start = s.start.max(from);
+                let end = s.end.min(to).min(start + MAX_SAMPLE_S);
+                (speaker.track == s.track
+                    && end - start >= super::MIN_CLEAN_S
+                    && (end <= exclude.0 || start >= exclude.1)
+                    && self.covered_others(shown, start, end) == 0.)
+                    .then_some((start, end))
+            })
+            .min_by(|&a, &b| rank_samples(a, b))
+    }
+
     fn clips_inner(&self, shown: SpeakerId, clean_only: bool) -> Vec<SampleClip> {
         let shown = self.effective(shown);
         if self.meeting.speaker(shown).is_none() {
@@ -583,6 +635,40 @@ mod tests {
         Assignment, GroupOrigin, Meeting, Segment, Source, Speaker, SpeakerGroup, UtterancePerson,
         now, sha256_hex,
     };
+
+    #[test]
+    fn comparison_sample_skips_short_overlapping_and_disputed_speech() {
+        let id = SpeakerId::new(1).unwrap();
+        let mut m = Meeting::new(crate::MeetingId::random(), Source::Recording, now());
+        let mut speaker = Speaker::new(id, "system");
+        speaker.clean_speech = vec![[1., 9.], [10., 11.], [12., 20.]];
+        m.speakers.push(speaker);
+        m.segments = vec![
+            Segment::new(1, "system", Some(id), 1., 9., "Other track interrupts"),
+            Segment::new(2, "mic", None, 4., 4.1, "No"),
+            Segment::new(3, "system", Some(id), 10., 11., "Short"),
+            Segment::new(4, "system", Some(id), 12., 15., "Disputed"),
+            Segment::new(5, "system", Some(id), 16., 21., "Clear"),
+        ];
+        let reference = |m: &Meeting| MeetingSampleClips::new(m).comparison_sample(id, (12., 15.));
+        assert_eq!(reference(&m), Some((16., 20.)));
+        m.segments[4].speech_overlap = vec![[17., 18.]];
+        assert_eq!(reference(&m), None);
+        m.utterance_people.push(UtterancePerson {
+            track: "system".into(),
+            start: 12.,
+            end: 15.,
+            text_sha256: sha256_hex(b"Disputed"),
+            person_id: crate::PersonId::random(),
+            at: now(),
+            live_decision: None,
+        });
+        assert!(
+            MeetingSampleClips::new(&m)
+                .nearby_speakers("system", 12., 15., 1.)
+                .is_empty()
+        );
+    }
 
     #[test]
     fn meeting_sample_clips_matches_first_group_and_first_speaker_semantics() {

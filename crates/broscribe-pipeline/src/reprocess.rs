@@ -772,16 +772,18 @@ fn reprocess_published(
                     .copied()
                     .filter(|t| cur.speaker(t.speaker).is_some_and(|s| s.track == track))
                     .collect();
-                let saved_overlap: Vec<_> = if speaker_model.is_some() {
-                    cur.segments
-                        .iter()
-                        .filter(|s| s.track == track)
-                        .flat_map(|s| s.speech_overlap.iter().map(|&[a, b]| (a, b)))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let mut transcribed = segments_with_overlap(regions, &track_turns, &saved_overlap);
+                let mut saved_overlap = Vec::new();
+                let mut unassigned = Vec::new();
+                if speaker_model.is_some() {
+                    for s in cur.segments.iter().filter(|s| s.track == track) {
+                        saved_overlap.extend(s.speech_overlap.iter().map(|&[a, b]| (a, b)));
+                        if s.speaker.is_none() && s.speech_overlap.is_empty() {
+                            unassigned.push((s.start, s.end));
+                        }
+                    }
+                }
+                let mut transcribed =
+                    segments_with_overlap(regions, &track_turns, &saved_overlap, &unassigned);
                 for segment in &mut transcribed {
                     segment.track = track.clone();
                 }

@@ -333,24 +333,34 @@ pub(crate) fn split_at_languages(
 
 /// Transcript segments from ASR regions and diarization on one track.
 pub fn segments_from(asr_regions: Vec<AsrRegion>, turns: &[Turn]) -> Vec<Segment> {
-    segments_with_overlap(asr_regions, turns, &[])
+    segments_with_overlap(asr_regions, turns, &[], &[])
 }
 
-/// Reuse saved overlap evidence when re-running ASR without the diarizer.
+/// Reuse saved overlap and unassigned speech when re-running ASR without the
+/// diarizer. Reconstructed turns alone can lose one side of a tie.
 pub(crate) fn segments_with_overlap(
     asr_regions: Vec<AsrRegion>,
     turns: &[Turn],
     saved_overlap: &[Range],
+    saved_unassigned: &[Range],
 ) -> Vec<Segment> {
     let overlap = ranges::union(
         overlapping_turns(turns)
             .into_iter()
             .chain(saved_overlap.iter().copied()),
     );
+    let unassigned = ranges::union(saved_unassigned.iter().copied());
     let turns = TurnIndex::new(turns);
     let attribute = |start, end| {
         if overlap_in(&overlap, start, end).next().is_some() {
             Attribution::Overlap
+        } else if unassigned
+            .get(unassigned.partition_point(|&(_, b)| b <= start))
+            .is_some_and(|&(a, b)| a <= start && end <= b)
+        {
+            // Containment prevents a short tie spreading to an entire
+            // untimed ASR region or growing with every reprocessing pass.
+            Attribution::Speaker(None)
         } else {
             Attribution::Speaker(turns.speaker(start, end))
         }
@@ -581,8 +591,7 @@ pub fn label_turns(diar: &[DiarSegment]) -> Vec<Turn> {
 
 /// Speaker turns indexed by start with a max-tree of their ends, so the
 /// speaker of each word is found among the turns near it instead of by a
-/// scan of every turn per word. Turns may come in any order; the answer is
-/// the one a scan in input order gives.
+/// scan of every turn per word. Turns may come in any order.
 struct TurnIndex<'t> {
     turns: &'t [Turn],
     /// Positions of the turns with finite times and `start <= end`, by
@@ -599,6 +608,25 @@ struct TurnIndex<'t> {
 /// How far beyond [`NEAREST_TURN_S`] the nearest-turn query reaches, so
 /// rounding never leaves out a turn the exact gap test accepts.
 const NEAREST_MARGIN_S: f64 = 1.0;
+
+/// Positive scores are shared seconds, nonpositive scores are negated gaps.
+/// Keep a tie between different voices unresolved until a better turn wins.
+#[derive(Default)]
+struct BestTurn(Option<(f64, Option<SpeakerId>)>);
+
+impl BestTurn {
+    fn consider(&mut self, score: f64, speaker: SpeakerId) {
+        match self.0 {
+            Some((best, _)) if best > score => {}
+            Some((best, owner)) if best == score => {
+                if owner != Some(speaker) {
+                    self.0 = Some((best, None));
+                }
+            }
+            _ => self.0 = Some((score, Some(speaker))),
+        }
+    }
+}
 
 impl<'t> TurnIndex<'t> {
     fn new(turns: &'t [Turn]) -> Self {
@@ -626,16 +654,16 @@ impl<'t> TurnIndex<'t> {
 
     /// The speaker of a word or region: the turn with the most overlap, else
     /// the nearest turn within [`NEAREST_TURN_S`], else `None` (unknown
-    /// speaker). Ties go to the turn given first.
+    /// speaker). Equal evidence for different speakers never decides a name.
     fn speaker(&self, start: f64, end: f64) -> Option<SpeakerId> {
         // Other ranges are compared with every turn.
         let regular = start.is_finite() && end.is_finite() && start <= end;
-        let mut best: Option<(f64, usize)> = None;
+        let mut best = BestTurn::default();
         let mut overlap = |i: usize| {
             let t = &self.turns[i];
             let o = ranges::overlap1((start, end), (t.start, t.end));
-            if o > 0.0 && best.is_none_or(|(b, j)| o > b || (o == b && i < j)) {
-                best = Some((o, i));
+            if o > 0.0 {
+                best.consider(o, t.speaker);
             }
         };
         if regular {
@@ -646,10 +674,9 @@ impl<'t> TurnIndex<'t> {
         } else {
             (0..self.turns.len()).for_each(&mut overlap);
         }
-        if let Some((_, i)) = best {
-            return Some(self.turns[i].speaker);
+        if let Some((_, speaker)) = best.0 {
+            return speaker;
         }
-        let mut nearest: Option<(f64, usize)> = None;
         let mut near = |i: usize| {
             let t = &self.turns[i];
             let gap = if end <= t.start {
@@ -659,9 +686,8 @@ impl<'t> TurnIndex<'t> {
             } else {
                 0.0
             };
-            if gap <= NEAREST_TURN_S && nearest.is_none_or(|(b, j)| gap < b || (gap == b && i < j))
-            {
-                nearest = Some((gap, i));
+            if gap <= NEAREST_TURN_S {
+                best.consider(-gap, t.speaker);
             }
         };
         if regular {
@@ -673,7 +699,7 @@ impl<'t> TurnIndex<'t> {
         } else {
             (0..self.turns.len()).for_each(&mut near);
         }
-        nearest.map(|(_, i)| self.turns[i].speaker)
+        best.0.and_then(|(_, speaker)| speaker)
     }
 
     /// Calls `f` with each of the first `hi` sorted turns whose end `keeps`;
@@ -1058,22 +1084,45 @@ mod tests {
         assert_eq!(TurnIndex::new(&[]).speaker(0.0, 1.0), None);
     }
 
-    /// The fallback attribution rule, by a scan of every turn in input
-    /// order: the most overlap, else the nearest within `NEAREST_TURN_S`;
-    /// the turn given first wins ties.
+    #[test]
+    fn tied_answers_keep_their_words_without_guessing_a_speaker_or_an_overlap() {
+        let mut turns = [turn(0., 2., 1), turn(3., 6., 2), turn(6., 9., 3)];
+        let words = [
+            ("Yes", 2.25, 2.75), // Equal gaps.
+            ("Later", 4., 4.5),
+            ("No", 5.75, 6.25), // Equal shares of adjacent, non-overlapping turns.
+        ]
+        .map(|(text, start, end)| Word {
+            text: text.into(),
+            start,
+            end,
+        });
+        for _ in 0..2 {
+            let segments = segments_from(vec![((2., 7.), words.to_vec(), String::new())], &turns);
+            assert_eq!(segments.len(), 3);
+            assert_eq!(segments[1].speaker, Some(turns[1].speaker));
+            for i in [0, 2] {
+                assert_eq!(segments[i].speaker, None);
+                assert!(segments[i].speech_overlap.is_empty());
+                assert_eq!(segments[i].words, words[i..=i]);
+            }
+            turns.reverse();
+        }
+        let single = [turn(0., 2., 1), turn(3., 6., 1), turn(6., 9., 1)];
+        let index = TurnIndex::new(&single);
+        assert_eq!(index.speaker(2.25, 2.75), Some(single[0].speaker));
+        assert_eq!(index.speaker(5.75, 6.25), Some(single[0].speaker));
+    }
+
+    /// Full scan: all equally good candidates must name the same speaker.
     fn scanned(start: f64, end: f64, turns: &[Turn]) -> Option<SpeakerId> {
-        let mut best: Option<(f64, SpeakerId)> = None;
+        let mut scores = Vec::new();
         for t in turns {
             let o = ranges::overlap1((start, end), (t.start, t.end));
-            if o > 0.0 && best.is_none_or(|(b, _)| o > b) {
-                best = Some((o, t.speaker));
+            if o > 0.0 {
+                scores.push((o, t.speaker));
+                continue;
             }
-        }
-        if let Some((_, s)) = best {
-            return Some(s);
-        }
-        let mut nearest: Option<(f64, SpeakerId)> = None;
-        for t in turns {
             let gap = if end <= t.start {
                 t.start - end
             } else if start >= t.end {
@@ -1081,11 +1130,15 @@ mod tests {
             } else {
                 0.0
             };
-            if gap <= NEAREST_TURN_S && nearest.is_none_or(|(b, _)| gap < b) {
-                nearest = Some((gap, t.speaker));
+            if gap <= NEAREST_TURN_S {
+                scores.push((-gap, t.speaker));
             }
         }
-        nearest.map(|(_, s)| s)
+        let &(best, speaker) = scores.iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
+        scores
+            .iter()
+            .all(|&(score, id)| score < best || id == speaker)
+            .then_some(speaker)
     }
 
     /// A fixed xorshift sequence: the same synthetic cases on every run.
@@ -1198,7 +1251,8 @@ mod tests {
             [
                 "before",
                 "both voices",
-                "after next",
+                "after",
+                "next",
                 "Text without word times."
             ]
         );
@@ -1208,11 +1262,13 @@ mod tests {
         assert_eq!(segments[1].speech_overlap, ranges);
         assert_eq!(segments[2].speaker, Some(turns[0].speaker));
         assert_eq!(segments[3].speaker, None);
-        assert_eq!(segments[3].speech_overlap, ranges);
+        assert!(segments[3].speech_overlap.is_empty());
+        assert_eq!(segments[4].speaker, None);
+        assert_eq!(segments[4].speech_overlap, ranges);
 
-        let stored_turns = [turn(1.0, 2.0, 1), turn(5.0, 8.5, 2)];
+        let stored_turns = [turn(1.0, 2.0, 1), turn(5.0, 6.0, 2)];
         assert_eq!(
-            segments_with_overlap(regions, &stored_turns, &[(3.0, 5.0)]),
+            segments_with_overlap(regions, &stored_turns, &[(3.0, 5.0)], &[(7.5, 8.5)]),
             segments
         );
     }
