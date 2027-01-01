@@ -566,8 +566,8 @@ fn showing_a_dictation_preview_again_checks_for_missed_edits_without_another_rea
     // Both acquisition and verification must wake the panel on their
     // own. Neither notification is an approval to display anything.
     let wait = |reader: &mut ContextReader| {
-        let (mut ready, remaining) = reader.take_dictation_update().unwrap();
-        assert!(reader.take_dictation_update().is_none());
+        let (mut ready, remaining) = reader.take_preview_update().unwrap();
+        assert!(reader.take_preview_update().is_none());
         let end = Instant::now() + remaining;
         while ready.try_recv().unwrap().is_none() {
             assert!(Instant::now() < end);
@@ -580,7 +580,7 @@ fn showing_a_dictation_preview_again_checks_for_missed_edits_without_another_rea
     assert!(
         matches!(reader.preview(live(&scope)), Preview::Terms(Accessibility, [term]) if term == "GPUI")
     );
-    assert!(reader.take_dictation_update().is_none());
+    assert!(reader.take_preview_update().is_none());
     expect_preview(&mut reader, &scope, Some((Accessibility, "GPUI")));
     let sample = || DictationSample {
         session: &scope.session,
@@ -600,7 +600,7 @@ fn showing_a_dictation_preview_again_checks_for_missed_edits_without_another_rea
         reader.preview_spelling(live(&scope), stale()),
         SpellingPreview::Inactive
     ));
-    assert!(reader.take_dictation_update().is_none());
+    assert!(reader.take_preview_update().is_none());
     for denied in [
         DictationSample {
             literal: true,
@@ -788,7 +788,9 @@ fn slide_runs_follow_acquisitions_not_paints_and_end_on_empty_or_new_consent() {
             panic!("expected an approved sample")
         };
         *first -= MIN_INTERVAL;
+        assert_eq!(reader.meeting_refresh_in(), Some(Duration::ZERO));
         assert!(reader.refresh(live(&scope)));
+        assert_eq!(reader.meeting_refresh_in(), None);
     };
     assert!(reader.start(&scope, live(&scope), probe(&scope)));
     let first = observe(&mut reader, Some("BUG-42"), true).unwrap();

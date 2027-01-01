@@ -11,6 +11,7 @@ mod picker;
 pub use picker::{Area, VisualSelection, WindowList};
 mod policy;
 pub(crate) use policy::VisualPolicy;
+mod presentation;
 mod spelling;
 
 use std::{
@@ -276,6 +277,10 @@ struct Panel {
 }
 
 impl Panel {
+    fn may_offer(&self, live: Live<'_>) -> bool {
+        self.requests.as_ref() == live.requests && live.may_offer(&self.scope)
+    }
+
     fn one_shot(&self) -> bool {
         self.phase == Phase::Allowed && self.scope.purpose == Purpose::Dictation
     }
@@ -303,12 +308,15 @@ impl Panel {
     }
 }
 
-/// Supply newly checked evidence for the original editor on each draw.
+/// Supply fresh evidence for the original editor or shared presentation.
+/// A meeting host must also verify that sharing is still active.
 /// Verify visibility and the indicator independently. Return None on
 /// uncertainty and revoke synchronously on loss, even between frames.
-pub trait DictationHost {
+pub trait PreviewHost {
     fn live(&self, window: &Window, cx: &App) -> Option<Live<'_>>;
 }
+
+pub use PreviewHost as DictationHost;
 
 /// Keep one reader across requests. The host must revoke synchronously on
 /// unmount, session, focus, permission, document or policy changes, even if
@@ -323,7 +331,7 @@ pub struct VisualSession {
     panel: Option<Panel>,
     ends: Option<([Subscription; 2], Rc<Subscription>)>,
     started: bool,
-    dictation: Option<Rc<dyn DictationHost>>,
+    preview_host: Option<Rc<dyn PreviewHost>>,
     spelling: Option<spelling::Controls>,
     redraw: Option<gpui::Task<()>>,
     _activation: Subscription,
@@ -345,7 +353,7 @@ impl VisualSession {
             panel: None,
             ends: None,
             started: false,
-            dictation: None,
+            preview_host: None,
             spelling: None,
             redraw: None,
             _activation: cx.observe_window_activation(window, |this, window, cx| {
@@ -379,9 +387,20 @@ impl VisualSession {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(live) = host
-            .live(window, cx)
-            .filter(|_| selection.scope().purpose == Purpose::Dictation)
+        self.offer_with_host(selection, Purpose::Dictation, host, window, cx)
+    }
+
+    fn offer_with_host(
+        &mut self,
+        selection: &VisualSelection,
+        purpose: Purpose,
+        host: Rc<dyn PreviewHost>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(live) = (selection.scope().purpose == purpose)
+            .then(|| host.live(window, cx))
+            .flatten()
         else {
             self.revoke(window, cx);
             return false;
@@ -389,7 +408,7 @@ impl VisualSession {
         if !self.offer(selection, live, window, cx) {
             return false;
         }
-        self.dictation = Some(host);
+        self.preview_host = Some(host);
         true
     }
 
@@ -495,7 +514,7 @@ impl VisualSession {
         if let Some(reader) = self.reader.as_mut() {
             reader.revoke();
         }
-        self.dictation = None;
+        self.preview_host = None;
         self.spelling = None;
         self.redraw = None;
         self.ends = None;
@@ -531,6 +550,18 @@ impl VisualSession {
             self.revoke(window, cx);
             return;
         }
+        // The share or permission can disappear while someone considers
+        // the prompt. Don't announce access before checking it again.
+        // Pausing always drops the grant without waiting on the host.
+        if panel.phase != Phase::Allowed
+            && let Some(host) = &self.preview_host
+            && !host
+                .live(window, cx)
+                .is_some_and(|live| panel.may_offer(live))
+        {
+            self.revoke(window, cx);
+            return;
+        }
         let next = match panel.phase {
             Phase::Asking => Phase::Allowed,
             Phase::Allowed => Phase::Paused,
@@ -540,6 +571,7 @@ impl VisualSession {
             reader.revoke();
         }
         self.started = false;
+        self.redraw = None;
         self.show(
             panel.scope.clone(),
             panel.requests.clone(),
@@ -567,8 +599,7 @@ impl VisualSession {
         if window.window_handle().window_id() != self.owner
             || !window.is_window_active()
             || !window.is_visible()
-            || panel.requests.as_ref() != live.requests
-            || !live.may_offer(&panel.scope)
+            || !panel.may_offer(live)
             || (panel.frame.is_some() && !panel.shown(window))
         {
             self.revoke(window, cx);
@@ -591,7 +622,7 @@ impl VisualSession {
             self.started = false;
             self.panel = None;
             self.ends = None;
-            self.dictation = None;
+            self.preview_host = None;
             self.spelling = None;
             self.redraw = None;
             cx.notify();
@@ -599,8 +630,22 @@ impl VisualSession {
         preview
     }
 
+    fn wake_on_check(&mut self, cx: &mut Context<Self>) {
+        if let Some((ready, remaining)) = self
+            .reader
+            .as_mut()
+            .and_then(ContextReader::take_preview_update)
+        {
+            let timeout = cx.background_executor().timer(remaining);
+            self.redraw = Some(cx.spawn(async move |view, cx| {
+                let _ = futures::future::select(ready, timeout).await;
+                let _ = view.update(cx, |_, cx| cx.notify());
+            }));
+        }
+    }
+
     fn dictation_line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
-        let host = self.dictation.clone()?;
+        let host = self.preview_host.clone()?;
         let panel = self.panel.as_ref().filter(|panel| panel.one_shot())?;
         panel.frame.as_ref()?;
         let Some(live) = host.live(window, cx) else {
@@ -655,6 +700,7 @@ impl Render for VisualSession {
             return chooser.clone().into_any_element();
         }
         let terms = self.dictation_line(window, cx);
+        let slide = self.presentation(window, cx);
         let Some(panel) = &mut self.panel else {
             return div().into_any_element();
         };
@@ -746,7 +792,7 @@ impl Render for VisualSession {
                 };
                 if drawn.clipped.get() || !panel.shown(window) {
                     this.revoke(window, cx);
-                } else if first && panel.one_shot() {
+                } else if first && panel.phase == Phase::Allowed && this.preview_host.is_some() {
                     // Only request the first sample after Revoke has painted.
                     cx.notify();
                 }
@@ -840,6 +886,7 @@ impl Render for VisualSession {
                     label.into_any_element()
                 }
             }))
+            .children(slide)
             // The final child is outside the flex flow. A hidden ancestor
             // can still run prepaint but skip the paint pass.
             .child(

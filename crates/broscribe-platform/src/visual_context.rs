@@ -567,7 +567,7 @@ impl Request {
 struct Job {
     request: Request,
     work: Work,
-    done: Option<futures::channel::oneshot::Sender<()>>,
+    done: futures::channel::oneshot::Sender<()>,
 }
 
 enum Work {
@@ -659,9 +659,7 @@ impl ContextReader {
                     }
                     // Wake only after the reply was sent or disconnected.
                     // Neither the notification nor a timeout authorizes use.
-                    if let Some(done) = done {
-                        let _ = done.send(());
-                    }
+                    let _ = done.send(());
                 }
             })?;
         Ok(Self {
@@ -723,11 +721,8 @@ impl ContextReader {
             grant: Arc::downgrade(generation),
             deadline,
         };
-        let done = (scope.purpose == Purpose::Dictation).then(|| {
-            let (done, ready) = futures::channel::oneshot::channel();
-            self.update = Some((ready, deadline));
-            done
-        });
+        let (done, ready) = futures::channel::oneshot::channel();
+        self.update = Some((ready, deadline));
         *self.next.upgrade()?.lock().unwrap() = Some(Job {
             request,
             work,
@@ -749,14 +744,26 @@ impl ContextReader {
         }
     }
 
-    /// After a pending dictation preview, request one redraw on completion,
+    /// After a pending preview, request one redraw on completion,
     /// disconnection or the original deadline, whichever comes first.
     /// A redraw must supply fresh evidence and call preview again.
-    pub fn take_dictation_update(
+    pub fn take_preview_update(
         &mut self,
     ) -> Option<(futures::channel::oneshot::Receiver<()>, Duration)> {
         let (ready, deadline) = self.update.take()?;
         Some((ready, deadline.saturating_duration_since(Instant::now())))
+    }
+
+    /// Schedule the next sample from the first presentation, so unrelated
+    /// redraws can't indefinitely postpone it. This never authorizes a read.
+    pub fn meeting_refresh_in(&self) -> Option<Duration> {
+        let grant = self.active.as_ref()?;
+        match grant.read {
+            Read::Complete(_, at) if grant.scope.purpose == Purpose::Meeting => {
+                Some(MIN_INTERVAL.saturating_sub(at.elapsed()))
+            }
+            _ => None,
+        }
     }
 
     fn take_authorized(&mut self, live: Live<'_>) -> Option<Grant> {

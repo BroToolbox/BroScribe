@@ -68,20 +68,6 @@ impl Controls {
 }
 
 impl VisualSession {
-    pub(super) fn wake_on_check(&mut self, cx: &mut Context<Self>) {
-        if let Some((ready, remaining)) = self
-            .reader
-            .as_mut()
-            .and_then(ContextReader::take_dictation_update)
-        {
-            let timeout = cx.background_executor().timer(remaining);
-            self.redraw = Some(cx.spawn(async move |view, cx| {
-                let _ = futures::future::select(ready, timeout).await;
-                let _ = view.update(cx, |_, cx| cx.notify());
-            }));
-        }
-    }
-
     pub(super) fn spelling_action(
         &mut self,
         id: &FocusHandle,

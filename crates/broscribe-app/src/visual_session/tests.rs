@@ -176,12 +176,13 @@ fn live(scope: &Scope) -> Live<'_> {
 }
 
 fn controls(cx: &mut TestAppContext) -> (Entity<VisualSession>, &mut VisualTestContext) {
-    controls_with_text(cx, "Use BroScribe with the API. BroScribe")
+    controls_with_text(cx, "Example text", Method::Accessibility)
 }
 
 fn controls_with_text<'a>(
     cx: &'a mut TestAppContext,
     text: &'static str,
+    via: Method,
 ) -> (Entity<VisualSession>, &'a mut VisualTestContext) {
     let reader = ContextReader::new(FakeLocalTextReader {
         inspect: |request: &Request, _: Method| {
@@ -193,15 +194,7 @@ fn controls_with_text<'a>(
                 protected: false,
             })
         },
-        read: move |request: &Request, _: Method| {
-            Some(
-                match request.scope().purpose {
-                    Purpose::Meeting => "Example text",
-                    Purpose::Dictation => text,
-                }
-                .into(),
-            )
-        },
+        read: move |_: &Request, method: Method| Some(if method == via { text } else { "" }.into()),
     })
     .unwrap();
     focus_harness::root_window(cx, 520., 420., |window, cx| {
@@ -393,14 +386,94 @@ fn keyboard_consent_pause_and_revoke_show_the_exact_selection(cx: &mut TestAppCo
     assert_inactive(&view, live(scope), visual);
 }
 
-struct EditorHost {
+struct TestHost {
     scope: Scope,
     focused: Cell<bool>,
 }
 
-impl DictationHost for EditorHost {
+impl PreviewHost for TestHost {
     fn live(&self, _: &Window, _: &App) -> Option<Live<'_>> {
         self.focused.get().then(|| live(&self.scope))
+    }
+}
+
+#[gpui::test]
+fn slide_cues_follow_consent_and_disappear_on_pause_or_lost_sharing(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    for (via, source) in [
+        (Method::Accessibility, "Accessibility"),
+        (Method::LocalOcr, "Local OCR"),
+    ] {
+        let (view, visual) = controls_with_text(
+            cx,
+            "Roadmap\rprivate notes\nBUG-42\nUnits | 8\nreturn 8;",
+            via,
+        );
+        let owner = capture(&view, Purpose::Meeting, visual);
+        let selected = selection(&owner, &owner);
+        let host = Rc::new(TestHost {
+            scope: selected.scope().clone(),
+            focused: Cell::new(true),
+        });
+        let labels = |visual: &mut VisualTestContext| {
+            visual.update(|window, _| window.debug_a11y_tree_json().unwrap())
+        };
+        visual.update(|window, cx| {
+            assert!(view.update(cx, |this, cx| this.offer_meeting(
+                &selected,
+                host.clone(),
+                window,
+                cx
+            )));
+            window.activate_a11y_for_tests();
+            window.draw(cx).clear(cx);
+        });
+        assert!(!labels(visual).contains("BUG-42"));
+        assert!(!view.read_with(visual, |v, _| v.started));
+        dialog_gate::click(visual, "visual-change", Role::Button);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            visual.run_until_parked();
+            let shown = labels(visual);
+            assert!(!shown.contains("private notes"));
+            if shown.contains("BUG-42") {
+                assert!(shown.contains("Example.Slides · Window 17 · Area 400 by 300 px"));
+                assert!(shown.contains(&format!("Possible slide content · {source} · About 0:1")));
+                for label in [
+                    "Title · Roadmap",
+                    "Tickets · BUG-42",
+                    "Table · Units | 8",
+                    "Code · return 8;",
+                    "Pause access",
+                    "Revoke access",
+                ] {
+                    assert!(shown.contains(label), "missing {label}");
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing slide preview");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if via == Method::LocalOcr {
+            dialog_gate::click(visual, "visual-change", Role::Button);
+            assert!(labels(visual).contains("On-screen text access is paused"));
+            assert!(!labels(visual).contains("BUG-42"));
+            assert!(view.read_with(visual, |v, _| !v.started && v.redraw.is_none()));
+            // Sharing ends while paused. Review must not offer that source again.
+            host.focused.set(false);
+            dialog_gate::click(visual, "visual-change", Role::Button);
+        } else {
+            // Even without user interaction, a scheduled refresh must ask
+            // the host for new evidence before showing anything again.
+            host.focused.set(false);
+            let clock = visual.update(|_, cx| cx.background_executor().clone());
+            clock.advance_clock(Duration::from_secs(3));
+            visual.run_until_parked();
+        }
+        assert!(!labels(visual).contains("BUG-42"));
+        assert!(view.read_with(visual, |v, _| v.panel.is_none()
+            && !v.started
+            && v.redraw.is_none()));
     }
 }
 
@@ -415,7 +488,7 @@ fn dictation_displays_only_terms_until_revoked_or_focus_changes(cx: &mut TestApp
         ),
         ("Backup codes ABCXYZ", "No terms to preview."),
     ] {
-        let (view, visual) = controls_with_text(cx, input);
+        let (view, visual) = controls_with_text(cx, input, Method::Accessibility);
         let editor = crate::test_support::fake_target();
         let choose = |owner: &CaptureOwner| {
             VisualPicker::new(
@@ -445,7 +518,7 @@ fn dictation_displays_only_terms_until_revoked_or_focus_changes(cx: &mut TestApp
             let selection = choose(&owner);
             let waiting = choose(&owner);
             let scope = selection.scope();
-            let host = Rc::new(EditorHost {
+            let host = Rc::new(TestHost {
                 scope: scope.clone(),
                 focused: Cell::new(true),
             });
