@@ -193,6 +193,7 @@ fn controls_with_text<'a>(
         inspect: |request: &Request, _: Method| {
             Some(Observation {
                 target: request.scope().target.clone(),
+                range_changed: false,
                 unobscured: true,
                 permitted: true,
                 isolated: true,

@@ -156,6 +156,7 @@ fn live(scope: &Scope) -> Live<'_> {
 fn visible(request: &Request, _: Method) -> Option<Observation> {
     Some(Observation {
         target: request.scope().target.clone(),
+        range_changed: false,
         unobscured: true,
         permitted: true,
         isolated: true,
@@ -355,6 +356,7 @@ fn recheck_before_and_after_each_method_never_widen_or_overread() {
         |s| s.permitted = false,
         |s| s.isolated = false,
         |s| s.protected = true,
+        |s| s.range_changed = true,
         |s| s.target.incarnation += 1,
         |s| s.target.editor = Some(crate::FocusedControl::new(2u32)),
         |s| s.target.app_id.make_ascii_lowercase(),
@@ -744,6 +746,8 @@ fn stalled_reader_cannot_reuse_a_grant_or_accumulate_observations() {
 
 #[test]
 fn slide_runs_follow_acquisitions_not_paints_and_end_on_empty_or_new_consent() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let owner = Arc::new(());
     let scope = selection(&owner);
     let same = "Sprint  plan\n(BUG-42) BUG-42\n10:01";
@@ -756,10 +760,20 @@ fn slide_runs_follow_acquisitions_not_paints_and_end_on_empty_or_new_consent() {
         "Sprint plan\nBUG-43",
     ]
     .into_iter();
+    let mut previous = None;
+    let moved = Arc::new(AtomicBool::new(false));
+    let range = moved.clone();
     let mut reader = ContextReader::new(FakeLocalTextReader {
-        inspect: visible,
-        read: move |_: &Request, method| {
+        inspect: move |request: &Request, method| {
+            let mut seen = visible(request, method)?;
+            seen.range_changed = range.load(Ordering::SeqCst);
+            Some(seen)
+        },
+        read: move |request: &Request, method| {
             assert_eq!(method, Accessibility);
+            let id = request.grant_id();
+            assert!(previous.as_ref() != Some(&id));
+            previous = Some(id);
             Some(samples.next().unwrap().to_owned())
         },
     })
@@ -801,6 +815,13 @@ fn slide_runs_follow_acquisitions_not_paints_and_end_on_empty_or_new_consent() {
     let repeated = observe(&mut reader, Some("BUG-42"), false).unwrap();
     assert_eq!(first.0, repeated.0);
     assert!(repeated.1 >= first.1);
+    // The presenter advances between samples. A repaint must hide the
+    // old cue, even if the new slide later has the same bounds again.
+    moved.store(true, Ordering::SeqCst);
+    assert_eq!(observe(&mut reader, None, false), None);
+    moved.store(false, Ordering::SeqCst);
+    assert_eq!(observe(&mut reader, None, false), None);
+    assert!(!reader.refresh(live(&scope)));
     refresh(&mut reader);
     let next = observe(&mut reader, Some("BUG-43"), true).unwrap();
     assert_eq!(next.0, next.1);
@@ -894,12 +915,18 @@ fn a_timely_read_does_not_extend_the_deadline_or_make_a_late_approval_valid() {
         let (approval, checked) = mpsc::sync_channel(1);
         p.checked = checked;
         let now = Instant::now();
-        if late_approval {
-            approval.send(now - MAX_HANDOFF).unwrap();
+        let started = if late_approval {
+            now - MAX_HANDOFF
         } else {
             p.deadline = now;
-            approval.send(now).unwrap();
-        }
+            now
+        };
+        approval
+            .send(DisplayCheck {
+                started,
+                range_changed: false,
+            })
+            .unwrap();
         assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
     }
 }

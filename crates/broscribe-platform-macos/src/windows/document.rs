@@ -5,7 +5,7 @@
 mod controls;
 mod focus;
 mod text;
-pub use text::MacDictationTextReader;
+pub use text::MacTextReader;
 
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,14 +41,13 @@ impl Geometry {
 }
 
 // Text input can create hidden AppKit surfaces outside AXWindows. For
-// dictation we also have the shortcut's window and control references.
-// A hidden surface with the same frame could still be the AX window.
+// meetings, require separation from the entire chosen window. Dictation
+// also has the shortcut's window and control references.
 fn allows_hidden(purpose: Purpose, frame: AxRect, hidden: &[AxRect]) -> bool {
-    hidden.is_empty()
-        || (purpose == Purpose::Dictation
-            && hidden
-                .iter()
-                .all(|other| other.is_valid() && *other != frame))
+    hidden.iter().all(|other| match purpose {
+        Purpose::Meeting => frame.disjoint(*other),
+        Purpose::Dictation => other.is_valid() && *other != frame,
+    })
 }
 
 fn geometry(purpose: Purpose, row: &WindowCandidate) -> Option<Geometry> {
@@ -441,7 +440,15 @@ mod tests {
     fn hidden_input_surfaces_must_be_distinguishable_from_the_editor() {
         let frame = sample().geometry.frame;
         let other = AxRect { x: 10., ..frame };
+        let away = AxRect { x: 130., ..frame };
         assert!(allows_hidden(Purpose::Meeting, frame, &[]));
+        assert!(allows_hidden(Purpose::Meeting, frame, &[away]));
+        assert!(!allows_hidden(Purpose::Meeting, frame, &[away, frame]));
+        assert!(!allows_hidden(
+            Purpose::Meeting,
+            frame,
+            &[AxRect::default()]
+        ));
         assert!(!allows_hidden(Purpose::Meeting, frame, &[other]));
         assert!(allows_hidden(Purpose::Dictation, frame, &[other]));
         assert!(!allows_hidden(Purpose::Dictation, frame, &[other, frame]));

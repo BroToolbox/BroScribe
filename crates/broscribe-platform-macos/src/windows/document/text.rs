@@ -1,4 +1,4 @@
-//! Read only an explicitly selected editor's visible text range. No
+//! Read only the focused text area's visible range in the selected document. No
 //! AXValue attribute, clipboard, pixels or whole-document fallback.
 
 use super::*;
@@ -10,12 +10,22 @@ use objc2_core_foundation::CFRange;
 
 mod lines;
 
-/// Worker adapter for dictation only. The shipping host does not install it.
-#[derive(Default)]
-pub struct MacDictationTextReader {
-    // Keep only geometry and offsets. A later draw must not show an
-    // earlier spelling after scrolling the same editor in the same file.
+/// One purpose per worker. A dictation host cannot submit a meeting read
+/// or use a presentation reader to bypass the shortcut's editor checks.
+pub struct MacTextReader {
+    purpose: Purpose,
+    // Pin geometry and offsets from acquisition through the last display
+    // check. A new slide may have a different range on the next refresh.
     selection: Option<(GrantId, Span)>,
+}
+
+impl MacTextReader {
+    pub fn new(purpose: Purpose) -> Self {
+        Self {
+            purpose,
+            selection: None,
+        }
+    }
 }
 
 // AX uses signed UTF-16 offsets. Apply the limit to the entire reported
@@ -165,8 +175,8 @@ fn layout(field: &AXUIElement, window: &Element, pid: u32) -> Option<(Element, S
     Some((parent, lines::span(field, editor, viewport, reported)?))
 }
 
-fn sample(request: &Request, method: Method) -> Option<Sample> {
-    if method != Method::Accessibility || request.scope().purpose != Purpose::Dictation {
+fn sample(request: &Request, method: Method, purpose: Purpose) -> Option<Sample> {
+    if method != Method::Accessibility || request.scope().purpose != purpose {
         return None;
     }
     let current = || (request.current() && permitted()).then_some(());
@@ -178,7 +188,7 @@ fn sample(request: &Request, method: Method) -> Option<Sample> {
         app_id: target.app_id.clone(),
     };
     current()?;
-    let screen = geometry(Purpose::Dictation, &row)?;
+    let screen = geometry(purpose, &row)?;
     let area = target.area()?.project(screen.frame, screen.scale)?;
     current()?;
     let app = application(row.pid)?;
@@ -199,25 +209,31 @@ fn sample(request: &Request, method: Method) -> Option<Sample> {
     if !span.inside(area) {
         return None;
     }
+    let mut path = vec![Element::from(field.clone()), parent.clone()];
+    if parent != window_key {
+        path.push(window_key.clone());
+    }
+    let check = || current().ok_or(Stop::Cancelled);
     if let Some(bounds) = span.bounds {
-        let mut path = vec![Element::from(field.clone()), parent.clone()];
-        if parent != window_key {
-            path.push(window_key.clone());
-        }
-        controls::inspect(&window, row.pid, &path, Some(bounds), &|| {
-            current().ok_or(Stop::Cancelled)
-        })
-        .ok()?;
+        controls::inspect(&window, row.pid, &path, Some(bounds), &check).ok()?;
     }
     // The range queries can block. Repeat the bound file, hierarchy and
     // window stack checks before relying on this sample.
     let target = request.confirmed_target()?;
     current()?;
-    // Repeat the shortcut's protection and writability checks after the
-    // range queries. The field is the very handle used for the content call.
-    let identity = document_editor(&app, row.pid, &window_key, &Element::from(field.clone()))?;
-    if target.editor.as_ref() != Some(&identity) {
-        return None;
+    match purpose {
+        Purpose::Dictation => {
+            // Require the writable field pinned by the original shortcut.
+            let identity = document_editor(&app, row.pid, &window_key, &path[0])?;
+            if target.editor.as_ref() != Some(&identity) {
+                return None;
+            }
+        }
+        Purpose::Meeting => {
+            // A read-only slide has no shortcut editor. Recheck the exact
+            // field used for the range and its path to the selected window.
+            focus::path(&app, &window_key, row.pid, Some(&path), &check).ok()?;
+        }
     }
     current()?;
     // Scrolling can move the same text without moving the window.
@@ -234,20 +250,21 @@ fn sample(request: &Request, method: Method) -> Option<Sample> {
     })
 }
 
-impl LocalTextReader for MacDictationTextReader {
+impl LocalTextReader for MacTextReader {
     fn inspect(&mut self, request: &Request, method: Method) -> Option<Observation> {
         autoreleasepool(|_| {
-            let seen = sample(request, method)?;
+            let seen = sample(request, method, self.purpose)?;
             let id = request.grant_id();
-            if let Some((previous, span)) = &self.selection
-                && *previous == id
-                && *span != seen.span
-            {
-                return None;
-            }
-            self.selection = Some((id, seen.span));
+            let range_changed = match &self.selection {
+                Some((previous, span)) if *previous == id => *span != seen.span,
+                _ => {
+                    self.selection = Some((id, seen.span));
+                    false
+                }
+            };
             Some(Observation {
                 target: seen.target,
+                range_changed,
                 unobscured: true,
                 permitted: true,
                 isolated: true,
@@ -260,7 +277,7 @@ impl LocalTextReader for MacDictationTextReader {
         autoreleasepool(|_| {
             // Sample after the potentially blocking settings check.
             request.settings_current().then_some(())?;
-            let before = sample(request, method)?;
+            let before = sample(request, method, self.purpose)?;
             let (id, span) = self.selection.as_ref()?;
             if *id != request.grant_id() || *span != before.span {
                 return None;
@@ -270,8 +287,9 @@ impl LocalTextReader for MacDictationTextReader {
                 return Some(String::new());
             }
             let value = for_range(&before.field, "AXStringForRange", range)?;
-            let after = sample(request, method)?;
+            let after = sample(request, method, self.purpose)?;
             if before.span != after.span
+                || Element::from(before.field) != Element::from(after.field)
                 || before.parent != after.parent
                 || before.target != after.target
             {
