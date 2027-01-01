@@ -14,6 +14,7 @@ use super::*;
 pub(super) enum WordCheck {
     Checking(Arc<AtomicBool>),
     Ready(WordUsage, u64),
+    Interrupted,
     Failed,
 }
 
@@ -268,6 +269,16 @@ impl SettingsView {
             return;
         }
         let state = self.state.read(cx);
+        // A running session allows a partial preview without loading a model.
+        // While startup is pending the CLI may still observe an idle agent.
+        if state
+            .daemon()
+            .is_some_and(|d| d.read(cx).record_start_pending())
+        {
+            self.word_check = Some(WordCheck::Interrupted);
+            cx.notify();
+            return;
+        }
         let cli = state.cli().clone();
         let people = state.people_revision();
         let mut command = args(["settings", "word-usage"]);
@@ -323,6 +334,13 @@ impl SettingsView {
                     "settings-words-checking",
                     StatusKind::Pending,
                     t(Key::VocabChecking),
+                    cx,
+                ));
+            }
+            Some(WordCheck::Interrupted) => {
+                return card.child(muted(
+                    "settings-words-interrupted",
+                    t(Key::VocabInterrupted),
                     cx,
                 ));
             }

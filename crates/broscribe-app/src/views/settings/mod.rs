@@ -3108,17 +3108,24 @@ impl SettingsView {
         self.daemon_entity_id = next_id;
         self.daemon_subscriptions.clear();
         if let Some(daemon) = daemon {
+            let recording = |d: &crate::daemon::DaemonClient| {
+                d.record_start_pending() || d.panel.recording.is_some()
+            };
+            let mut was_recording = recording(daemon.read(cx));
             self.daemon_subscriptions
-                .push(cx.observe(&daemon, |this, daemon, cx| {
-                    if this
-                        .word_check
-                        .as_ref()
-                        .is_some_and(|check| check.pending())
-                        && daemon.read(cx).panel.recording.is_some()
+                .push(cx.observe(&daemon, move |this, daemon, cx| {
+                    let active = recording(daemon.read(cx));
+                    if active
+                        && !was_recording
+                        && this
+                            .word_check
+                            .as_ref()
+                            .is_some_and(|check| check.pending())
                     {
-                        this.word_check = Some(speech_and_voices::WordCheck::Failed);
+                        this.word_check = Some(speech_and_voices::WordCheck::Interrupted);
                         cx.notify();
                     }
+                    was_recording = active;
                     this.maybe_switch_library(cx);
                     if this.active && this.window_page == SettingsPage::About {
                         cx.notify();
@@ -9481,8 +9488,35 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn word_check_stops_at_recording_start_but_not_on_every_update(cx: &mut TestAppContext) {
+        use speech_and_voices::WordCheck;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = TestCli::fake(|_, _| Ok(serde_json::Value::Null));
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let library = state.read_with(visual, |s, _| s.library().root().to_owned());
+        let daemon = agent_on(visual, &state, &library);
+        for starting in [true, false] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            view.update(visual, |view, _| {
+                view.word_check = Some(WordCheck::Checking(cancel.clone()))
+            });
+            daemon.update(visual, |d, cx| {
+                if starting {
+                    d.panel.recording = Some(serde_json::from_value(serde_json::json!({
+                        "session_id":"live", "status":"recording", "started_at":"2026-11-02T10:00:00Z",
+                        "elapsed_s":0.0, "health":{"tracks":[]}
+                    })).unwrap());
+                }
+                cx.notify();
+            });
+            assert_eq!(cancel.load(Ordering::Acquire), starting);
+        }
+    }
+
     #[test]
-    fn hotword_note_follows_the_models_list() {
+    fn hotword_note_follows_the_model_for_this_section() {
         let v = |plain_hints: Value| {
             parse_models_list(&serde_json::json!({
                 "models": [
@@ -9497,8 +9531,13 @@ mod tests {
                 ]
             }))
         };
-        let note =
-            hotword_note(crate::i18n::Locale::EnUs, &v(Value::Bool(false)), "ignored").unwrap();
+        let configured = "synthetic-asr-plain";
+        let note = hotword_note(
+            crate::i18n::Locale::EnUs,
+            &v(Value::Bool(false)),
+            configured,
+        )
+        .unwrap();
         assert_eq!(note.model, "Acorn Voice");
         assert_eq!(note.profiles, ["Clover Voice"]);
         assert_eq!(
@@ -9507,20 +9546,20 @@ mod tests {
         );
         // Takes hints, or the list does not say: no note.
         assert_eq!(
-            hotword_note(crate::i18n::Locale::EnUs, &v(Value::Bool(true)), "ignored"),
+            hotword_note(crate::i18n::Locale::EnUs, &v(Value::Bool(true)), configured),
             None
         );
         assert_eq!(
-            hotword_note(crate::i18n::Locale::EnUs, &v(Value::Null), "ignored"),
+            hotword_note(crate::i18n::Locale::EnUs, &v(Value::Null), configured),
             None
         );
-        // No model marked active: the configured one.
+        // Dictation can use a model other than the one active for meetings.
         let mut list = v(Value::Bool(false));
-        list.rows[0].active_for.clear();
         assert_eq!(
             hotword_note(crate::i18n::Locale::EnUs, &list, "synthetic-asr-hints"),
             None
         );
+        list.rows[0].active_for.clear();
         let note = hotword_note(crate::i18n::Locale::EnUs, &list, "synthetic-asr-plain").unwrap();
         assert_eq!(note.model, "Acorn Voice");
         list.rows[0].display_name = None;
