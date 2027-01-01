@@ -8,6 +8,7 @@ use broscribe_platform::{
     },
 };
 use gpui::{TestAppContext, VisualTestContext, WindowVisibility};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 fn target() -> Target {
@@ -69,8 +70,10 @@ fn picker(owner: &CaptureOwner, policy: &CaptureOwner) -> VisualPicker {
     )
 }
 
+#[derive(Default)]
 struct Watch {
     lifetime: Arc<()>,
+    changed: Arc<AtomicBool>,
 }
 
 impl DesktopSubscription for Watch {}
@@ -78,7 +81,7 @@ impl DesktopSubscription for Watch {}
 struct Windows {
     inspect: std::sync::Mutex<Option<(InspectDocument, Scenario, Watch)>>,
     rows: std::sync::Mutex<Vec<WindowCandidate>>,
-    cover_left_edge: bool,
+    cover_left_edge: Arc<AtomicBool>,
 }
 
 impl VisualPicker {
@@ -86,7 +89,7 @@ impl VisualPicker {
         self.test_windows(Arc::new(Windows {
             rows: rows.into(),
             inspect: Default::default(),
-            cover_left_edge: false,
+            cover_left_edge: Default::default(),
         }))
     }
 }
@@ -110,9 +113,10 @@ impl broscribe_platform::WindowInspector for Windows {
         assert!(purpose == Purpose::Meeting);
         assert!(current() && row.window_id == 18);
         let (inspect, scenario, watch) = self.inspect.lock().unwrap().take()?;
+        let changed = watch.changed.clone();
         Some(DocumentInspection {
             inspect,
-            watch_editor: None,
+            watch_document: Box::new(move |current| current() && !changed.load(Ordering::SeqCst)),
             attach: Box::new(move || {
                 match scenario {
                     Scenario::FocusUnavailable => return None,
@@ -134,7 +138,7 @@ impl broscribe_platform::WindowInspector for Windows {
             ..Default::default()
         };
         let projected = area.project(frame, 1).unwrap();
-        !self.cover_left_edge
+        !self.cover_left_edge.load(Ordering::SeqCst)
             || projected.disjoint(broscribe_platform::AxRect { width: 2., ..frame })
     }
 }
@@ -268,7 +272,7 @@ fn window_choice_is_an_exact_unexpired_row_and_never_widens_a_crop(cx: &mut Test
         let pid = target().pid;
         let inspector = Windows {
             inspect: Default::default(),
-            cover_left_edge: false,
+            cover_left_edge: Default::default(),
             rows: vec![
                 candidate("Example.Slides", pid, 18),
                 candidate("Example.Slides", pid, 17),
@@ -458,6 +462,8 @@ fn presentation_tracks_one_share_from_opening_through_consent(cx: &mut TestAppCo
     let (view, visual) = controls(cx);
     visual.update(|window, _| window.activate_a11y_for_tests());
     let shared = candidate("Example.Slides", target().pid, 18);
+    let covered = Arc::new(AtomicBool::new(false));
+    let changed = Arc::new(AtomicBool::new(false));
     let open = |share: &mut PresentationShare, visual: &mut VisualTestContext| {
         let windows = Windows {
             rows: vec![
@@ -475,11 +481,12 @@ fn presentation_tracks_one_share_from_opening_through_consent(cx: &mut TestAppCo
                 }) as InspectDocument,
                 Scenario::Stable,
                 Watch {
-                    lifetime: Arc::new(()),
+                    changed: changed.clone(),
+                    ..Default::default()
                 },
             ))
             .into(),
-            cover_left_edge: false,
+            cover_left_edge: covered.clone(),
         };
         visual.update(|window, cx| {
             view.update(cx, |this, cx| {
@@ -517,28 +524,39 @@ fn presentation_tracks_one_share_from_opening_through_consent(cx: &mut TestAppCo
     assert!(desktop.callback().is_none());
     assert!(!labels(visual).contains("Example.Slides"));
 
-    open(&mut next, visual);
-    assert!(!labels(visual).contains("Window 17"));
-    assert!(kit::tab_to(visual, "Window 18 · Example.Slides"));
-    focus_harness::press(visual, "enter");
-    dialog_gate::draw(visual);
-    assert!(kit::tab_to(visual, "Custom area"));
-    visual.simulate_keystrokes("right");
-    assert!(kit::tab_to(visual, "Review request"));
-    focus_harness::press(visual, "enter");
-    dialog_gate::draw(visual);
-    let session = view.read_with(visual, |v, _| {
-        assert!(!v.started);
-        v.panel.as_ref().unwrap().scope.session.clone()
-    });
-    dialog_gate::click(visual, "visual-change", Role::Button);
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while !labels(visual).contains("Example text") {
-        assert!(Instant::now() < deadline);
-        visual.run_until_parked();
-        std::thread::yield_now();
-    }
+    let review = |share: &mut PresentationShare, visual: &mut VisualTestContext| {
+        open(share, visual);
+        assert!(!labels(visual).contains("Window 17"));
+        assert!(kit::tab_to(visual, "Window 18 · Example.Slides"));
+        focus_harness::press(visual, "enter");
+        dialog_gate::draw(visual);
+        assert!(kit::tab_to(visual, "Custom area"));
+        visual.simulate_keystrokes("right");
+        assert!(kit::tab_to(visual, "Review request"));
+        focus_harness::press(visual, "enter");
+        dialog_gate::draw(visual);
+        view.read_with(visual, |v, _| {
+            assert!(!v.started);
+            v.panel.as_ref().unwrap().scope.session.clone()
+        })
+    };
+    let allow = |visual: &mut VisualTestContext| {
+        dialog_gate::click(visual, "visual-change", Role::Button);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !labels(visual).contains("Example text") {
+            assert!(Instant::now() < deadline);
+            visual.run_until_parked();
+            std::thread::yield_now();
+        }
+    };
+    let assert_dismissed = |visual: &mut VisualTestContext| {
+        assert!(!labels(visual).contains("Example text"));
+        assert!(view.read_with(visual, |v, _| v.panel.is_none() && !v.started));
+        assert!(daemon.read_with(visual, |d, _| d.visual_capture().unwrap().active()));
+    };
 
+    let session = review(&mut next, visual);
+    allow(visual);
     std::thread::spawn(move || {
         drop(next);
         assert!(!session.active(), "invalidate before the next GPUI turn");
@@ -546,9 +564,31 @@ fn presentation_tracks_one_share_from_opening_through_consent(cx: &mut TestAppCo
     .join()
     .unwrap();
     visual.run_until_parked();
-    assert!(!labels(visual).contains("Example text"));
-    assert!(view.read_with(visual, |v, _| v.panel.is_none() && !v.started));
-    assert!(daemon.read_with(visual, |d, _| d.visual_capture().unwrap().active()));
+    assert_dismissed(visual);
+
+    // Keep the share and controls intact. No focus event, redraw or
+    // scheduled text refresh tells the panel that the slide is covered.
+    let clock = visual.update(|_, cx| cx.background_executor().clone());
+    let mut share = PresentationShare::new(shared.clone());
+    let session = review(&mut share, visual);
+    allow(visual);
+    clock.advance_clock(Duration::from_millis(250));
+    visual.run_until_parked();
+    assert!(session.active() && labels(visual).contains("Example text"));
+    covered.store(true, Ordering::SeqCst);
+    clock.advance_clock(Duration::from_millis(250));
+    visual.run_until_parked();
+    assert!(!session.active());
+    assert_dismissed(visual);
+
+    // The same window can switch files even before the user grants access.
+    covered.store(false, Ordering::SeqCst);
+    let session = review(&mut share, visual);
+    changed.store(true, Ordering::SeqCst);
+    clock.advance_clock(Duration::from_millis(250));
+    visual.run_until_parked();
+    assert!(!session.active());
+    assert_dismissed(visual);
 }
 
 #[gpui::test]
@@ -1008,7 +1048,7 @@ fn desktop_interruption_expires_a_live_preview_and_stale_probes(cx: &mut TestApp
     let rows = Windows {
         rows: vec![candidate("Example.Slides", target().pid, 17)].into(),
         inspect: Default::default(),
-        cover_left_edge: false,
+        cover_left_edge: Default::default(),
     };
     let delayed = visual.update(|_, cx| next.windows(Box::new(rows), cx));
     while clock.tick() {}
@@ -1169,9 +1209,7 @@ fn chooser(cx: &mut TestAppContext, scenario: Scenario) -> ChooserFixture<'_> {
             cx,
         )
     });
-    let watch = Watch {
-        lifetime: Arc::new(()),
-    };
+    let watch = Watch::default();
     let watching = Arc::downgrade(&watch.lifetime);
     let (opener, view) = visual.update(|window, cx| {
         let opener = host.read(cx).0.clone();
@@ -1197,7 +1235,7 @@ fn chooser(cx: &mut TestAppContext, scenario: Scenario) -> ChooserFixture<'_> {
         );
         let source = Arc::new(Windows {
             inspect: Default::default(),
-            cover_left_edge: scenario == Scenario::CoveredEdge,
+            cover_left_edge: Arc::new(AtomicBool::new(scenario == Scenario::CoveredEdge)),
             rows: vec![
                 candidate("Example.Slides", target().pid, 17),
                 candidate("Example.Slides", target().pid, 18),

@@ -15,6 +15,7 @@ pub use policy::VisualSource;
 mod presentation;
 pub use presentation::PresentationShare;
 mod spelling;
+mod visibility;
 
 use std::{
     cell::{Cell, RefCell},
@@ -324,6 +325,13 @@ pub trait PreviewHost {
 
 pub use PreviewHost as DictationHost;
 
+/// The same watch spans consent, the preview and a possible pause. Dropping
+/// the host cancels it, including when a reader reports an inactive preview.
+struct MonitoredPreview {
+    host: Rc<dyn PreviewHost>,
+    _visibility: gpui::Task<()>,
+}
+
 /// Keep one reader across requests. The host must revoke synchronously on
 /// unmount, session, focus, permission, document or policy changes, even if
 /// the original target returns before the next poll.
@@ -337,7 +345,7 @@ pub struct VisualSession {
     panel: Option<Panel>,
     ends: Option<([Subscription; 2], Rc<Subscription>)>,
     started: bool,
-    preview_host: Option<Rc<dyn PreviewHost>>,
+    preview: Option<MonitoredPreview>,
     spelling: Option<spelling::Controls>,
     redraw: Option<gpui::Task<()>>,
     _activation: Subscription,
@@ -359,7 +367,7 @@ impl VisualSession {
             panel: None,
             ends: None,
             started: false,
-            preview_host: None,
+            preview: None,
             spelling: None,
             redraw: None,
             _activation: cx.observe_window_activation(window, |this, window, cx| {
@@ -442,7 +450,10 @@ impl VisualSession {
         if !self.offer(selection, live, window, cx) {
             return false;
         }
-        self.preview_host = Some(host);
+        self.preview = Some(MonitoredPreview {
+            host,
+            _visibility: Self::watch_visibility(selection, window, cx),
+        });
         true
     }
 
@@ -548,7 +559,7 @@ impl VisualSession {
         if let Some(reader) = self.reader.as_mut() {
             reader.revoke();
         }
-        self.preview_host = None;
+        self.preview = None;
         self.spelling = None;
         self.redraw = None;
         self.ends = None;
@@ -588,8 +599,9 @@ impl VisualSession {
         // the prompt. Don't announce access before checking it again.
         // Pausing always drops the grant without waiting on the host.
         if panel.phase != Phase::Allowed
-            && let Some(host) = &self.preview_host
-            && !host
+            && let Some(preview) = &self.preview
+            && !preview
+                .host
                 .live(window, cx)
                 .is_some_and(|live| panel.may_offer(live))
         {
@@ -656,7 +668,7 @@ impl VisualSession {
             self.started = false;
             self.panel = None;
             self.ends = None;
-            self.preview_host = None;
+            self.preview = None;
             self.spelling = None;
             self.redraw = None;
             cx.notify();
@@ -679,7 +691,7 @@ impl VisualSession {
     }
 
     fn dictation_line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
-        let host = self.preview_host.clone()?;
+        let host = self.preview.as_ref()?.host.clone();
         let panel = self.panel.as_ref().filter(|panel| panel.one_shot())?;
         panel.frame.as_ref()?;
         let Some(live) = host.live(window, cx) else {
@@ -826,7 +838,7 @@ impl Render for VisualSession {
                 };
                 if drawn.clipped.get() || !panel.shown(window) {
                     this.revoke(window, cx);
-                } else if first && panel.phase == Phase::Allowed && this.preview_host.is_some() {
+                } else if first && panel.phase == Phase::Allowed && this.preview.is_some() {
                     // Only request the first sample after Revoke has painted.
                     cx.notify();
                 }

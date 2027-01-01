@@ -73,9 +73,7 @@ impl WindowInspector for Notes {
         assert!(purpose == Purpose::Dictation && row.window_id == 7);
         let changed = self.changed.clone();
         Some(DocumentInspection {
-            watch_editor: Some(Box::new(move |current| {
-                current() && !changed.load(Ordering::SeqCst)
-            })),
+            watch_document: Box::new(move |current| current() && !changed.load(Ordering::SeqCst)),
             inspect: Box::new(|row, _| {
                 Some(Target {
                     app_id: row.app_id.clone(),

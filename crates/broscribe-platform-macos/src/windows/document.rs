@@ -11,9 +11,7 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use broscribe_platform::visual_context::{
-    DocumentFingerprint, InspectDocument, Target, WatchEditor,
-};
+use broscribe_platform::visual_context::{DocumentFingerprint, InspectDocument, Target};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 
 use super::*;
@@ -322,19 +320,16 @@ pub(super) fn inspector(
         }
         autoreleasepool(|_| observe(purpose, row, launch, current, previous))
     });
-    let watch_editor = (purpose == Purpose::Dictation).then(|| -> WatchEditor {
-        Box::new(move |current| {
+    Some(DocumentInspection {
+        inspect,
+        attach,
+        watch_document: Box::new(move |current| {
             let Some((row, original, _)) = first.get() else {
                 return false;
             };
             autoreleasepool(|_| observe(purpose, row, launch, current, Some(original)))
                 .is_ok_and(|seen| &seen == original)
-        })
-    });
-    Some(DocumentInspection {
-        inspect,
-        attach,
-        watch_editor,
+        }),
     })
 }
 

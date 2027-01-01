@@ -132,7 +132,7 @@ fn clear_for(scope: &Scope, checks: usize) -> Arc<DocumentProbe> {
         row,
         Arc::new(windows),
         Box::new(move |_, _| Some(target.clone())),
-        None,
+        Box::new(|current| current()),
     )
 }
 
