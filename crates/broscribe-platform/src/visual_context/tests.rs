@@ -587,11 +587,17 @@ fn showing_a_dictation_preview_again_checks_for_missed_edits_without_another_rea
     };
     let other = Arc::new(());
     let other_scope = selection(&other);
+    let stale = || DictationSample {
+        session: &other_scope.session,
+        ..sample()
+    };
+    // A late sample must neither start a check nor consume one that's ready.
+    assert!(matches!(
+        reader.preview_spelling(live(&scope), stale()),
+        SpellingPreview::Inactive
+    ));
+    assert!(reader.take_dictation_update().is_none());
     for denied in [
-        DictationSample {
-            session: &other_scope.session,
-            ..sample()
-        },
         DictationSample {
             literal: true,
             ..sample()
@@ -601,16 +607,39 @@ fn showing_a_dictation_preview_again_checks_for_missed_edits_without_another_rea
             ..sample()
         },
     ] {
-        assert!(reader.preview_spelling(live(&scope), sample()).is_none());
+        assert!(matches!(
+            reader.preview_spelling(live(&scope), sample()),
+            SpellingPreview::Pending
+        ));
         wait(&mut reader);
-        assert!(reader.preview_spelling(live(&scope), denied).is_none());
+        assert!(matches!(
+            reader.preview_spelling(live(&scope), denied),
+            SpellingPreview::NoChange
+        ));
     }
-    assert!(reader.preview_spelling(live(&scope), sample()).is_none());
+    assert!(matches!(
+        reader.preview_spelling(live(&scope), sample()),
+        SpellingPreview::Pending
+    ));
     wait(&mut reader);
-    let change = reader.preview_spelling(live(&scope), sample()).unwrap();
+    assert!(matches!(
+        reader.preview_spelling(live(&scope), stale()),
+        SpellingPreview::Inactive
+    ));
+    let SpellingPreview::Change(change) = reader.preview_spelling(live(&scope), sample()) else {
+        panic!("expected a verified spelling change");
+    };
     assert_eq!((change.before, change.after), ("G P U I", "GPUI"));
     valid.store(false, Ordering::SeqCst);
-    expect_preview(&mut reader, &scope, None);
+    assert!(matches!(
+        reader.preview_spelling(live(&scope), sample()),
+        SpellingPreview::Pending
+    ));
+    wait(&mut reader);
+    assert!(matches!(
+        reader.preview_spelling(live(&scope), sample()),
+        SpellingPreview::Inactive
+    ));
     valid.store(true, Ordering::SeqCst);
     assert!(matches!(reader.preview(live(&scope)), Preview::Inactive));
     assert_eq!(reads.try_iter().collect::<Vec<_>>(), [Accessibility]);
