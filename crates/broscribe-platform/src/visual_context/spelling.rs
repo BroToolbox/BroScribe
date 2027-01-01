@@ -24,7 +24,7 @@ pub struct SpellingChange<'a> {
 }
 
 /// Clear any previous diff on every update. Only Pending needs a wake
-/// from take_dictation_update. Inactive ends this review.
+/// from take_preview_update. Inactive ends this review.
 pub enum SpellingPreview<'a> {
     Inactive,
     Pending,

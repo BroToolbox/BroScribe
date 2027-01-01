@@ -111,7 +111,7 @@ impl VisualSession {
                     if !panel.shown(window) {
                         return None;
                     }
-                    let live = view.dictation.as_ref()?.live(window, cx)?;
+                    let live = view.preview_host.as_ref()?.live(window, cx)?;
                     (!panel.one_shot() || live.indicator == Some(&panel.scope))
                         .then(|| view.spelling.as_ref().is_some_and(|s| s.copy_requested()))
                 });

@@ -36,7 +36,9 @@ impl Slide {
         }
         let mut cues = SlideCues::default();
         for (index, line) in text
-            .lines()
+            // Some presentation apps use a lone CR or a soft line break.
+            // Never fold a following note into the candidate title.
+            .split(['\r', '\n', '\x0b', '\x0c', '\u{85}', '\u{2028}', '\u{2029}'])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .enumerate()
@@ -106,6 +108,19 @@ fn looks_like_code(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_and_page_breaks_keep_notes_out_of_excerpts() {
+        let slide = Slide::extract(
+            "\r\nSummary\rnotes\x0bCost\t35\x0cnotes\u{85}BUG-42\u{2028}return 3;\u{2029}notes",
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(slide.cues.title.as_deref(), Some("Summary"));
+        assert_eq!(slide.cues.rows, ["Cost\t35"]);
+        assert_eq!(slide.cues.tickets, ["BUG-42"]);
+        assert_eq!(slide.cues.code, ["return 3;"]);
+    }
 
     #[test]
     fn excerpts_are_bounded_and_late_sensitive_text_suppresses_the_entire_slide() {
