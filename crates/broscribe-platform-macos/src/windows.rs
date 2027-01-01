@@ -62,7 +62,7 @@ impl WindowInspector for MacWindowInspector {
         &mut self,
         window: &dyn raw_window_handle::HasWindowHandle,
         editor_pid: u32,
-    ) -> Option<Box<dyn Fn() -> bool>> {
+    ) -> Option<Box<dyn broscribe_platform::DictationPanelProbe>> {
         let (panel, current) = preview::Panel::bind(window, editor_pid)?;
         self.preview = Some(panel);
         Some(current)
@@ -184,6 +184,22 @@ fn appkit_rect(r: AxRect, primary_height: f64) -> AxRect {
         y: primary_height - r.max_y(),
         ..r
     }
+}
+
+/// One positioning hint for the hidden popup. Never inspect a title or
+/// follow a different window of the same app. Review checks visibility anew.
+pub(crate) fn editor_frame(pid: u32, id: u64, mtm: MainThreadMarker) -> Option<AxRect> {
+    let id = u32::try_from(id).ok()?;
+    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, id)?;
+    // SAFETY: as in enumerate, these are immutable window dictionaries
+    // keyed by the Core Graphics window constants.
+    let list: CFRetained<CFArray<WindowDict>> = unsafe { CFRetained::cast_unchecked(list) };
+    let (key, owner) = unsafe { (kCGWindowNumber, kCGWindowOwnerPID) };
+    let window = list.iter().find(|dict| {
+        number(dict, key) == Some(i64::from(id)) && number(dict, owner) == Some(i64::from(pid))
+    })?;
+    let height = NSScreen::screens(mtm).firstObject()?.frame().size.height;
+    Some(appkit_rect(bounds(&window)?, height))
 }
 
 fn in_work_area(frame: AxRect, visible: AxRect, crop: AxRect) -> bool {

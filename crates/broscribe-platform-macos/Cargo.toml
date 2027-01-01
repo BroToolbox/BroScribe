@@ -66,6 +66,8 @@ objc2-foundation = { workspace = true, features = [
 objc2-app-kit = { workspace = true, features = [
     # Status item spoken name for VoiceOver (NSAccessibility::setAccessibilityLabel).
     "NSAccessibilityProtocols",
+    # Inspect the preview's own AccessKit elements before reading.
+    "NSAccessibilityElement",
     # The accent colour focus and selection follow.
     "block2",
     "NSAppearance",

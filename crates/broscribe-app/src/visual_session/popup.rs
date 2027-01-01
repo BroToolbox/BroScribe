@@ -69,7 +69,7 @@ impl DictationPanel {
         let controller = app.dictation()?.read(cx);
         let capture = controller.session()?.visual_capture()?;
         let end = capture.end.upgrade()?;
-        let pid = capture.editor_pid()?;
+        let (pid, editor_window) = capture.editor_window()?;
         let overlay = controller.overlay().clone();
         let choice = dictation::Choice::pin(&state, (self.inspector)(), observe, cx);
         let escape = choice.escape.clone()?;
@@ -134,7 +134,7 @@ impl DictationPanel {
         let handle: AnyWindowHandle = handle.into();
         handle
             .update(cx, |_, window, cx| {
-                match overlay.present_dictation_preview(&*window, pid) {
+                match overlay.present_dictation_preview(&*window, pid, editor_window) {
                     Ok(presence) => {
                         cx.observe_release(&root, move |_, _| drop(presence))
                             .detach();
@@ -188,7 +188,7 @@ impl VisualSession {
             // technology is connected yet.
             if window.is_a11y_enabled()
                 && opening.capture.active()
-                && let Some(pid) = opening.capture.editor_pid()
+                && let Some((pid, _)) = opening.capture.editor_window()
                 && let Some(choice) = opening.choice.bind_panel(window, pid)
             {
                 self.mount_dictation(choice, window, cx);

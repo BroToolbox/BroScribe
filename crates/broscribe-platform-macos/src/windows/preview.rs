@@ -5,12 +5,16 @@ use super::{
     WindowDict, appkit_rect, bounds, display_for, number, on_screen, opacity, rect, unobscured,
 };
 use crate::overlay::{editor_in_front, ns_window};
-use broscribe_platform::AxRect;
-use objc2::MainThreadMarker;
+use broscribe_platform::{AxRect, DictationPanelProbe};
 use objc2::rc::Weak;
-use objc2_app_kit::{NSFloatingWindowLevel, NSScreen, NSWindow, NSWindowStyleMask};
+use objc2::{MainThreadMarker, sel};
+use objc2_app_kit::{
+    NSAccessibility, NSAccessibilityElement, NSFloatingWindowLevel, NSScreen, NSWindow,
+    NSWindowStyleMask,
+};
 use objc2_core_foundation::CFArray;
 use objc2_core_graphics::{kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID};
+use objc2_foundation::{NSString, ns_string};
 use raw_window_handle::HasWindowHandle;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -21,19 +25,86 @@ pub(super) struct Panel {
     scale: f64,
 }
 
+struct Presentation {
+    expected: Panel,
+    window: Weak<NSWindow>,
+    mtm: MainThreadMarker,
+}
+
+impl DictationPanelProbe for Presentation {
+    fn present(&self) -> bool {
+        self.window
+            .load()
+            .and_then(|panel| Panel::sample(&panel, self.expected.editor_pid, self.mtm))
+            == Some(self.expected)
+    }
+
+    fn has_indicator(&self, status: &str, revoke: &str) -> bool {
+        let Some(view) = self.window.load().and_then(|panel| panel.contentView()) else {
+            return false;
+        };
+        let Some(root) = view.accessibilityChildren() else {
+            return false;
+        };
+        let status = NSString::from_str(status);
+        let revoke = NSString::from_str(revoke);
+        let mut active = false;
+        let mut actionable = false;
+        // Only walk our own small AccessKit tree. Never ask for values,
+        // including the label containing extracted terms.
+        let mut pending = vec![root];
+        let mut remaining = 64;
+        while let Some(children) = pending.pop() {
+            if children.len() > remaining {
+                return false;
+            }
+            remaining -= children.len();
+            for child in children.iter() {
+                let Some(node) = child.downcast_ref::<NSAccessibilityElement>() else {
+                    return false;
+                };
+                if node.isAccessibilityElement() {
+                    if node.accessibilitySubrole().as_deref()
+                        == Some(ns_string!("AXApplicationStatus"))
+                    {
+                        active |= node.accessibilityTitle().as_deref() == Some(&status);
+                    } else if node.accessibilityRole().as_deref() == Some(ns_string!("AXButton"))
+                        && node.accessibilityTitle().as_deref() == Some(&revoke)
+                        && node.isAccessibilityEnabled()
+                    {
+                        // SAFETY: this is the valid, no-argument AppKit
+                        // press selector. Query support without invoking it.
+                        actionable |= unsafe {
+                            node.isAccessibilitySelectorAllowed(sel!(accessibilityPerformPress))
+                        };
+                    }
+                }
+                if let Some(items) = node.accessibilityChildren() {
+                    pending.push(items);
+                }
+            }
+        }
+        active && actionable
+    }
+}
+
 impl Panel {
     pub(super) fn bind(
         window: &dyn HasWindowHandle,
         pid: u32,
-    ) -> Option<(Self, Box<dyn Fn() -> bool>)> {
+    ) -> Option<(Self, Box<dyn DictationPanelProbe>)> {
         let mtm = MainThreadMarker::new()?;
         let panel = ns_window(window, mtm).ok()?;
         let expected = Self::sample(&panel, pid, mtm)?;
-        let weak = Weak::from_retained(&panel);
+        // The first query activates GPUI's lazy accessibility tree. Do it
+        // before mounting the chooser so Allow doesn't see a placeholder.
+        panel.contentView()?.accessibilityChildren()?;
         Some((
             expected,
-            Box::new(move || {
-                weak.load().and_then(|panel| Self::sample(&panel, pid, mtm)) == Some(expected)
+            Box::new(Presentation {
+                expected,
+                window: Weak::from_retained(&panel),
+                mtm,
             }),
         ))
     }

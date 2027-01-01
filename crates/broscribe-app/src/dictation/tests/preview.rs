@@ -4,7 +4,7 @@ use crate::ui::a11y_tree;
 use crate::ui::kit::{self, dialog_gate, focus_harness};
 use crate::visual_session::{DictationPanel, DictationSurface, VisualSession};
 use broscribe_platform::{
-    WindowInspector,
+    DictationPanelProbe, WindowInspector,
     fakes::{FakeDesktopInterruptions, FakeLocalTextReader},
     visual_context::{
         ContextReader, DesktopSubscription, DocumentArea, DocumentInspection, Method, Observation,
@@ -22,18 +22,30 @@ use std::sync::{
 struct Notes {
     hidden: Arc<AtomicBool>,
     covered: Arc<AtomicBool>,
+    inaccessible: Arc<AtomicBool>,
 }
 impl DesktopSubscription for Notes {}
+
+impl DictationPanelProbe for Notes {
+    fn present(&self) -> bool {
+        !self.hidden.load(Ordering::SeqCst)
+    }
+
+    fn has_indicator(&self, status: &str, revoke: &str) -> bool {
+        assert_eq!(status, "On-screen text access is on");
+        assert_eq!(revoke, "Revoke access");
+        !self.inaccessible.load(Ordering::SeqCst)
+    }
+}
 
 impl WindowInspector for Notes {
     fn bind_dictation_panel(
         &mut self,
         _: &dyn broscribe_platform::overlay::HasWindowHandle,
         pid: u32,
-    ) -> Option<Box<dyn Fn() -> bool>> {
+    ) -> Option<Box<dyn DictationPanelProbe>> {
         assert_eq!(pid, fake_target().pid);
-        let hidden = self.hidden.clone();
-        Some(Box::new(move || !hidden.load(Ordering::SeqCst)))
+        Some(Box::new(self.clone()))
     }
 
     fn windows(&self) -> broscribe_platform::Result<Vec<broscribe_platform::WindowInfo>> {
@@ -375,6 +387,7 @@ enum EndPreview {
     Revoke,
     LostEditor,
     LostPanel,
+    LostIndicator,
     CoveredWhileIdle,
     CoveredByDialog,
     FailedRead,
@@ -407,6 +420,11 @@ fn popup_closes_when_native_panel_is_lost_despite_visible_layout(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn popup_requires_an_accessible_indicator_before_and_after_reading(cx: &mut TestAppContext) {
+    check_dismissal(cx, EndPreview::LostIndicator);
+}
+
+#[gpui::test]
 fn popup_revokes_when_covered_after_terms_appear_without_another_draw(cx: &mut TestAppContext) {
     check_dismissal(cx, EndPreview::CoveredWhileIdle);
 }
@@ -429,15 +447,31 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
     let surface = Rc::new(Cell::new(DictationSurface::EditorWithIndicator));
     let hidden = Arc::new(AtomicBool::new(false));
     let covered = Arc::new(AtomicBool::new(false));
+    let inaccessible = Arc::new(AtomicBool::new(false));
     let notes = Notes {
         hidden: hidden.clone(),
         covered: covered.clone(),
+        inaccessible: inaccessible.clone(),
     };
     let panel = DictationPanel::with_adapters(&state, reader, move || Box::new(notes.clone()));
     let open = |cx: &mut TestAppContext| {
         let surface = surface.clone();
         cx.update(|cx| panel.open(move |_, _, _| surface.get(), cx))
     };
+    if matches!(end, EndPreview::LostIndicator) {
+        // The layout and the supplied host observation both look good.
+        // Missing native controls must still block Allow without spending
+        // the one attempt for this shortcut.
+        inaccessible.store(true, Ordering::SeqCst);
+        let handle = open(cx).unwrap();
+        let mut visual = review_popup(handle, cx);
+        let allow = dialog_gate::center(&mut visual, "visual-change", Role::Button);
+        visual.simulate_click(allow, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(!cx.windows().contains(&handle));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        inaccessible.store(false, Ordering::SeqCst);
+    }
     if matches!(end, EndPreview::Revoke) {
         let handle = open(cx).unwrap();
         let mut visual = review_popup(handle, cx);
@@ -468,6 +502,12 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
             stop_popup(&mut visual);
         } else if matches!(end, EndPreview::CoveredByDialog) {
             cover_with_dialog(handle, &mut visual, cx);
+        } else if matches!(end, EndPreview::LostIndicator) {
+            inaccessible.store(true, Ordering::SeqCst);
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+            assert!(!cx.windows().contains(&handle));
+            inaccessible.store(false, Ordering::SeqCst);
         } else if matches!(end, EndPreview::CoveredWhileIdle) {
             // GPUI and AppKit still consider the window visible. Only the
             // stack check can see the new click-through obstruction.

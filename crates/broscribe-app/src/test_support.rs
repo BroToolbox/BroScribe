@@ -627,8 +627,10 @@ impl broscribe_platform::overlay::RecordingOverlay for FakeOverlay {
         &self,
         _: &dyn broscribe_platform::overlay::HasWindowHandle,
         editor_pid: u32,
+        editor_window: u64,
     ) -> broscribe_platform::Result<Box<dyn broscribe_platform::overlay::OverlayPresence>> {
         assert_eq!(editor_pid, fake_target().pid);
+        assert_eq!(Some(editor_window), fake_target().window_id);
         Ok(Box::new(FakePresence))
     }
 

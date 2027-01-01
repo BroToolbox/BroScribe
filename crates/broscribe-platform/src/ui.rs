@@ -158,6 +158,16 @@ pub struct WindowInfo {
     pub title: Option<String>,
 }
 
+/// Checks on the UI thread for the exact window bound to one request.
+pub trait DictationPanelProbe {
+    fn present(&self) -> bool;
+
+    /// Check the panel's own accessibility tree for the localized active
+    /// status and an enabled Revoke button that supports a press. Never
+    /// invoke the button or inspect the editor here.
+    fn has_indicator(&self, status: &str, revoke: &str) -> bool;
+}
+
 pub trait WindowInspector: Send + Sync {
     fn windows(&self) -> Result<Vec<WindowInfo>>;
 
@@ -169,7 +179,7 @@ pub trait WindowInspector: Send + Sync {
         &mut self,
         _window: &dyn crate::overlay::HasWindowHandle,
         _editor_pid: u32,
-    ) -> Option<Box<dyn Fn() -> bool>> {
+    ) -> Option<Box<dyn DictationPanelProbe>> {
         None
     }
 

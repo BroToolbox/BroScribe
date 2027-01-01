@@ -5,6 +5,7 @@ use super::{
     ChooserEvent, DictationHost, Live, Purpose, Scope, VisualChooser, VisualContextRequests,
     VisualPicker, VisualSelection, VisualSession,
 };
+use crate::i18n::{self, Key};
 use crate::state::AppState;
 use broscribe_platform::WindowInspector;
 use futures::future::{Either, select};
@@ -215,10 +216,21 @@ impl Choice {
         let current = self.inspector.bind_dictation_panel(window, editor_pid)?;
         let observe = self.observe;
         self.observe = Rc::new(move |scope, window, cx| {
-            if current() {
-                observe(scope, window, cx)
-            } else {
-                DictationSurface::Unavailable
+            if !current.present() {
+                return DictationSurface::Unavailable;
+            }
+            // Consent can be offered before the active indicator exists.
+            // Once authorized, both observations must agree on every sample.
+            match observe(scope, window, cx) {
+                DictationSurface::EditorWithIndicator
+                    if !current.has_indicator(
+                        i18n::t(Key::VisualAllowed, cx),
+                        i18n::t(Key::VisualRevoke, cx),
+                    ) =>
+                {
+                    DictationSurface::Editor
+                }
+                other => other,
             }
         });
         Some(self)
