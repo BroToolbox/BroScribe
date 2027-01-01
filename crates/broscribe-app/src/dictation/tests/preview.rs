@@ -20,6 +20,7 @@ use std::sync::{
 #[derive(Default)]
 struct Notes {
     hidden: Arc<AtomicBool>,
+    covered: Arc<AtomicBool>,
 }
 impl DesktopSubscription for Notes {}
 
@@ -73,8 +74,9 @@ impl WindowInspector for Notes {
         })
     }
 
-    fn document_area_clear(&self, _: &WindowCandidate, _: DocumentArea) -> bool {
-        true
+    fn document_area_clear(&self, row: &WindowCandidate, _: DocumentArea) -> bool {
+        assert_eq!(row.window_id, 7);
+        !self.covered.load(Ordering::SeqCst)
     }
 }
 
@@ -267,10 +269,14 @@ fn popup_waits_for_focus_and_returns_escape_without_stopping_the_mic(cx: &mut Te
     cx.update(crate::ui::theme::init);
     let (reader, count) = counting_reader(true);
     let panel = DictationPanel::new(&state, reader);
+    let hidden = Arc::new(AtomicBool::new(false));
     let open = |cx: &mut TestAppContext| {
         cx.update(|cx| {
             panel.open(
-                Box::<Notes>::default(),
+                Box::new(Notes {
+                    hidden: hidden.clone(),
+                    ..Default::default()
+                }),
                 |_, _, _| DictationSurface::EditorWithIndicator,
                 cx,
             )
@@ -294,6 +300,16 @@ fn popup_waits_for_focus_and_returns_escape_without_stopping_the_mic(cx: &mut Te
     cx.simulate_keystrokes(second, "escape");
     assert!(!cx.windows().contains(&second));
     assert_eq!(phase(&fakes, cx), Some(Phase::Listening));
+
+    // Losing the panel at consent must close it without spending the
+    // attempt. The same shortcut can still request a fresh chooser.
+    let waiting = open(cx).unwrap();
+    let _visual = review_popup(waiting, cx);
+    hidden.store(true, Ordering::SeqCst);
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    assert!(!cx.windows().contains(&waiting));
+    hidden.store(false, Ordering::SeqCst);
 
     let third = open(cx).unwrap();
     assert!(fakes.monitor.emit(HotkeyAction::Toggle));
@@ -335,6 +351,7 @@ enum EndPreview {
     Escape,
     LostEditor,
     LostPanel,
+    CoveredWhileIdle,
     FailedRead,
 }
 
@@ -354,6 +371,11 @@ fn popup_closes_when_native_panel_is_lost_despite_visible_layout(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn popup_revokes_when_covered_after_terms_appear_without_another_draw(cx: &mut TestAppContext) {
+    check_dismissal(cx, EndPreview::CoveredWhileIdle);
+}
+
+#[gpui::test]
 fn popup_closes_on_failed_read_during_draw(cx: &mut TestAppContext) {
     check_dismissal(cx, EndPreview::FailedRead);
 }
@@ -366,10 +388,12 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
     let panel = DictationPanel::new(&state, reader);
     let surface = Rc::new(Cell::new(DictationSurface::EditorWithIndicator));
     let hidden = Arc::new(AtomicBool::new(false));
+    let covered = Arc::new(AtomicBool::new(false));
     let open = |cx: &mut TestAppContext| {
         let surface = surface.clone();
         let notes = Notes {
             hidden: hidden.clone(),
+            covered: covered.clone(),
         };
         cx.update(|cx| panel.open(Box::new(notes), move |_, _, _| surface.get(), cx))
     };
@@ -382,6 +406,20 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
         wait_for_terms(&mut visual);
         if matches!(end, EndPreview::Escape) {
             cx.simulate_keystrokes(handle, "escape");
+        } else if matches!(end, EndPreview::CoveredWhileIdle) {
+            // GPUI and AppKit still consider the window visible. Only the
+            // stack check can see the new click-through obstruction.
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+            assert!(cx.windows().contains(&handle));
+            covered.store(true, Ordering::SeqCst);
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+            assert!(
+                !cx.windows().contains(&handle),
+                "covered panel kept the terms"
+            );
+            covered.store(false, Ordering::SeqCst);
         } else {
             if matches!(end, EndPreview::LostPanel) {
                 hidden.store(true, Ordering::SeqCst);
