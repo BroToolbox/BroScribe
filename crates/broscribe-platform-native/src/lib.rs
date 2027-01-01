@@ -469,6 +469,18 @@ impl NativePlatform {
         std::sync::Arc::new(cue::CpalCuePlayer)
     }
 
+    /// One worker per profile for the opt-in dictation preview. Creating
+    /// the worker neither requests permission nor reads a document.
+    pub fn dictation_context_reader() -> Option<broscribe_platform::visual_context::ContextReader> {
+        #[cfg(target_os = "macos")]
+        return broscribe_platform::visual_context::ContextReader::new(
+            imp::MacDictationTextReader::default(),
+        )
+        .ok();
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
     pub fn dictation_output() -> Box<dyn broscribe_platform::DictationOutput> {
         #[cfg(target_os = "macos")]
         return Box::new(imp::MacDictationOutput);

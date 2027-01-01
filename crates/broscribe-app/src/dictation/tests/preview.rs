@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::fake_target;
+use crate::ui::a11y_tree;
 use crate::ui::kit::{self, dialog_gate, focus_harness};
 use crate::visual_session::{DictationPanel, DictationSurface, VisualSession};
 use broscribe_platform::{
@@ -17,7 +18,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Notes {
     hidden: Arc<AtomicBool>,
     covered: Arc<AtomicBool>,
@@ -268,19 +269,14 @@ fn popup_waits_for_focus_and_returns_escape_without_stopping_the_mic(cx: &mut Te
     let (state, fakes, _) = listening(cx, dir.path(), Default::default());
     cx.update(crate::ui::theme::init);
     let (reader, count) = counting_reader(true);
-    let panel = DictationPanel::new(&state, reader);
     let hidden = Arc::new(AtomicBool::new(false));
+    let notes = Notes {
+        hidden: hidden.clone(),
+        ..Default::default()
+    };
+    let panel = DictationPanel::with_adapters(&state, reader, move || Box::new(notes.clone()));
     let open = |cx: &mut TestAppContext| {
-        cx.update(|cx| {
-            panel.open(
-                Box::new(Notes {
-                    hidden: hidden.clone(),
-                    ..Default::default()
-                }),
-                |_, _, _| DictationSurface::EditorWithIndicator,
-                cx,
-            )
-        })
+        cx.update(|cx| panel.open(|_, _, _| DictationSurface::EditorWithIndicator, cx))
     };
     let first = open(cx).unwrap();
     cx.run_until_parked();
@@ -376,6 +372,7 @@ fn cover_with_dialog(
 
 enum EndPreview {
     Escape,
+    Revoke,
     LostEditor,
     LostPanel,
     CoveredWhileIdle,
@@ -386,6 +383,17 @@ enum EndPreview {
 #[gpui::test]
 fn popup_closes_after_one_authorized_preview(cx: &mut TestAppContext) {
     check_dismissal(cx, EndPreview::Escape);
+}
+
+#[gpui::test]
+fn popup_exposes_cancel_and_allow_then_only_revoke(cx: &mut TestAppContext) {
+    check_dismissal(cx, EndPreview::Revoke);
+}
+
+fn stop_popup(visual: &mut VisualTestContext) {
+    // Both Cancel and Revoke destroy the window before another draw.
+    let stop = dialog_gate::center(visual, "visual-stop", Role::Button);
+    visual.simulate_click(stop, gpui::Modifiers::none());
 }
 
 #[gpui::test]
@@ -418,18 +426,31 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
     let (state, fakes, active) = listening(cx, dir.path(), Default::default());
     cx.update(crate::ui::theme::init);
     let (reader, count) = counting_reader(!matches!(end, EndPreview::FailedRead));
-    let panel = DictationPanel::new(&state, reader);
     let surface = Rc::new(Cell::new(DictationSurface::EditorWithIndicator));
     let hidden = Arc::new(AtomicBool::new(false));
     let covered = Arc::new(AtomicBool::new(false));
+    let notes = Notes {
+        hidden: hidden.clone(),
+        covered: covered.clone(),
+    };
+    let panel = DictationPanel::with_adapters(&state, reader, move || Box::new(notes.clone()));
     let open = |cx: &mut TestAppContext| {
         let surface = surface.clone();
-        let notes = Notes {
-            hidden: hidden.clone(),
-            covered: covered.clone(),
-        };
-        cx.update(|cx| panel.open(Box::new(notes), move |_, _, _| surface.get(), cx))
+        cx.update(|cx| panel.open(move |_, _, _| surface.get(), cx))
     };
+    if matches!(end, EndPreview::Revoke) {
+        let handle = open(cx).unwrap();
+        let mut visual = review_popup(handle, cx);
+        let tree = visual.update(a11y_tree::draw_and_read);
+        for (id, label) in [("visual-stop", "Cancel"), ("visual-change", "Allow access")] {
+            let button = tree.assert_button_label(id, label);
+            assert!(button.actions.iter().any(|a| a == "Click"));
+        }
+        stop_popup(&mut visual);
+        cx.run_until_parked();
+        assert!(!cx.windows().contains(&handle));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
     let handle = open(cx).unwrap();
     let mut visual = review_popup(handle, cx);
     assert_eq!(count.load(Ordering::SeqCst), 0);
@@ -439,6 +460,12 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
         wait_for_terms(&mut visual);
         if matches!(end, EndPreview::Escape) {
             cx.simulate_keystrokes(handle, "escape");
+        } else if matches!(end, EndPreview::Revoke) {
+            let tree = visual.update(a11y_tree::draw_and_read);
+            assert!(tree.all("visual-change").is_empty());
+            let button = tree.assert_button_label("visual-stop", "Revoke access");
+            assert!(button.actions.iter().any(|a| a == "Click"));
+            stop_popup(&mut visual);
         } else if matches!(end, EndPreview::CoveredByDialog) {
             cover_with_dialog(handle, &mut visual, cx);
         } else if matches!(end, EndPreview::CoveredWhileIdle) {
