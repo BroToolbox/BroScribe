@@ -47,6 +47,7 @@ pub fn review_passages(
     };
     let mut candidates = Vec::new();
     for (track, mut indices) in tracks {
+        let track_start = candidates.len();
         indices.sort_by(|&a, &b| {
             meeting.segments[a]
                 .start
@@ -180,9 +181,136 @@ pub fn review_passages(
             };
             report.unchecked_tracks.insert(track.to_owned(), reason);
         }
+        if role != TrackRole::Participant && !super::possible_echo(meeting, role) {
+            // A punctuation cue is weaker than any of the evidence above.
+            // Keep the original warning if it already covers this exchange.
+            let mut stronger = None;
+            let track_end = candidates.len();
+            let mut previous: Option<&Segment> = None;
+            for i in spoken {
+                let line = &meeting.segments[i];
+                if line.speaker.is_none() || attribution[i].line || line.original_text.is_some() {
+                    previous = None;
+                    continue;
+                }
+                // Raw IDs matter: two different voices merged by the user
+                // or shown under one name are not a missed diarizer turn.
+                let before = previous
+                    .filter(|s| s.speaker == line.speaker && s.end <= line.start + SAMPLE_S);
+                reply_cues(line, before, |(from, end), (start, to)| {
+                    if !(-SAMPLE_S..=1.0 + SAMPLE_S).contains(&(start - end)) || to - start > 1.5 {
+                        return;
+                    }
+                    // A sub-sample overlap with the preceding segment would
+                    // otherwise give its ID to this reply as well.
+                    let start = before.map_or(start, |s| start.max(s.end));
+                    if start >= to {
+                        return;
+                    }
+                    let evidence = stronger.get_or_insert_with(|| {
+                        IntervalIndex::new(
+                            candidates[track_start..track_end]
+                                .iter()
+                                .map(|p| (p.start, p.end, ()))
+                                .chain(mask.iter().map(|&(a, b)| (a, b, ())))
+                                .collect(),
+                        )
+                    });
+                    if evidence
+                        .touching(from, to)
+                        .any(|&(a, b, _)| a < to && (b > from || a == from))
+                    {
+                        return;
+                    }
+                    candidates.push(Passage {
+                        track: track.to_owned(),
+                        start,
+                        end: to,
+                        reason: PassageReason::PossibleSpeakerChange,
+                        source: PassageSource::ReplyCue,
+                        segment_ids: Vec::new(),
+                    });
+                });
+                previous = Some(line);
+            }
+        }
     }
     report.speech_checked = !report.checked_tracks.is_empty();
     select_passages(report, meeting, candidates)
+}
+
+// Token times can disagree by fractions of a sample after f32 conversion.
+const SAMPLE_S: f64 = 1.0 / super::TARGET_RATE as f64;
+
+/// After a statement require an explicitly punctuated affirmative. Reserve
+/// negatives and bare replies for questions. "No further changes" is neither.
+fn reply_length<'a>(before: &str, words: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let before = before.trim_end();
+    if !before.ends_with(['?', '.', '!']) || !before.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let mut words = words.peekable();
+    let first = words.next()?;
+    let head = first.strip_suffix([',', '.', '!']).unwrap_or(first);
+    let yes = ["yes", "yeah", "yep"]
+        .iter()
+        .any(|w| head.eq_ignore_ascii_case(w));
+    let no = head.eq_ignore_ascii_case("no") || head.eq_ignore_ascii_case("nope");
+    if !(yes || no && before.ends_with('?')) {
+        return None;
+    }
+    if !first.ends_with(',') {
+        return (first.ends_with(['.', '!']) || before.ends_with('?') && words.peek().is_none())
+            .then_some(1);
+    }
+    // Include a brief qualification ("No, Monday, not Friday."). In a longer sentence
+    // take only the timed affirmative interjection.
+    for n in 2..=4 {
+        let Some(word) = words.next() else { break };
+        if word.contains('?') || !word.chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        if word.ends_with(['.', '!']) || (words.peek().is_none() && !word.ends_with(',')) {
+            return Some(n);
+        }
+    }
+    yes.then_some(1)
+}
+
+/// One diarizer turn can contain both sides of an exchange. Only localize
+/// a fragment when the saved words match the text and have ordered times.
+fn reply_cues(line: &Segment, before: Option<&Segment>, mut emit: impl FnMut(Range, Range)) {
+    if line.words.is_empty() {
+        if let Some(q) = before
+            && let Some(n) = reply_length(&q.text, line.text.split_whitespace())
+            && line.text.split_whitespace().count() == n
+        {
+            emit((q.start, q.end), (line.start, line.end));
+        }
+        return;
+    }
+    let mut last = line.start;
+    if !line.words.iter().all(|w| {
+        let ordered = last <= w.start + SAMPLE_S && w.start < w.end && w.end <= line.end;
+        last = w.end;
+        ordered
+    }) || !line
+        .words
+        .iter()
+        .map(|w| w.text.as_str())
+        .eq(line.text.split_whitespace())
+    {
+        return;
+    }
+    let mut previous = before.map(|s| (s.text.as_str(), (s.start, s.end)));
+    for (i, word) in line.words.iter().enumerate() {
+        if let Some((text, span)) = previous
+            && let Some(n) = reply_length(text, line.words[i..].iter().map(|w| w.text.as_str()))
+        {
+            emit(span, (word.start, line.words[i + n - 1].end));
+        }
+        previous = Some((&word.text, (word.start, word.end)));
+    }
 }
 
 fn select_passages(
@@ -303,6 +431,173 @@ mod tests {
             m,
             Some(&BTreeMap::from([("remote".to_string(), observed.to_vec())])),
         )
+    }
+
+    fn exchange() -> Meeting {
+        let mut m = meeting();
+        let voice = Some(SpeakerId::new(1).unwrap());
+        m.segments = vec![
+            Segment::new(1, "remote", voice, 1., 3., "Can you start on Friday?"),
+            Segment::new(2, "remote", voice, 3.25, 4., "No, Monday."),
+        ];
+        m
+    }
+
+    #[test]
+    fn a_question_and_answer_under_one_speaker_suggest_only_the_answer() {
+        let mut m = exchange();
+        m.segments.reverse();
+        let before = m.clone();
+        let report = PassageReport::new(std::path::Path::new("."), &m, false).unwrap();
+        let report = review_passages(report, &m, None);
+        assert_eq!(m, before);
+        assert!(!report.speech_checked);
+        assert_eq!(
+            report.counts["remote"][&PassageReason::PossibleSpeakerChange],
+            1
+        );
+        assert_eq!(
+            report.passages,
+            [Passage {
+                track: "remote".into(),
+                start: 3.25,
+                end: 4.,
+                reason: PassageReason::PossibleSpeakerChange,
+                source: PassageSource::ReplyCue,
+                segment_ids: vec![2],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_merged_exchange_requires_matching_unedited_word_times() {
+        let mut m = meeting();
+        let text = "Ready? YES! Good. Yeah, we are on time.";
+        let mut line = Segment::new(7, "remote", Some(SpeakerId::new(1).unwrap()), 1., 9., text);
+        line.words = text
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, text)| {
+                let start = 1. + i as f64;
+                schema::Word {
+                    text: text.into(),
+                    start,
+                    end: start + 1.,
+                }
+            })
+            .collect();
+        line.words[2].end += 0.000_000_3;
+        m.segments.push(line);
+        let report = review(&m, &[]);
+        assert_eq!(report.passages.len(), 2);
+        for (answer, span) in report.passages.iter().zip([(2., 3.), (4., 5.)]) {
+            assert_eq!(answer.reason, PassageReason::PossibleSpeakerChange);
+            assert_eq!(answer.segment_ids, [7]);
+            assert_eq!((answer.start, answer.end), span);
+        }
+        m.segments[0].original_text = Some("Ready? Next item.".into());
+        assert!(review(&m, &[]).passages.is_empty());
+        m.segments[0].original_text = None;
+        m.segments[0].words[1].start = 1.99;
+        assert!(review(&m, &[]).passages.is_empty());
+        m.segments[0].words[1].start = 2.;
+        m.segments[0].words[1].text = "No.".into();
+        assert!(review(&m, &[]).passages.is_empty());
+        m.segments[0].words.clear();
+        assert!(review(&m, &[]).passages.is_empty());
+    }
+
+    #[test]
+    fn same_speaker_hints_require_a_brief_complete_exchange_on_a_shared_track() {
+        let mut m = exchange();
+        for reply in [
+            "No?",
+            "No further changes.",
+            "Yes, that was the plan.",
+            "Yes. Next.",
+            "Maybe.",
+        ] {
+            m.segments[1].text = reply.into();
+            assert!(review(&m, &[]).passages.is_empty(), "{reply}");
+        }
+        m.segments[1].text = "No, Monday, not Friday.".into();
+        assert_eq!(review(&m, &[]).passages.len(), 1);
+        m.segments[1].text = "Yeah".into();
+        m.segments[1].start = 4.;
+        m.segments[1].end = 5.5;
+        assert_eq!(review(&m, &[]).passages.len(), 1);
+        m.segments[1].end = 5.51;
+        assert!(review(&m, &[]).passages.is_empty());
+        m.segments[1].start = 4.01;
+        assert!(review(&m, &[]).passages.is_empty());
+        m.segments[1].start = 4.;
+        m.segments[1].end = 5.;
+        m.segments[1].track = "local".into();
+        assert!(review(&m, &[]).passages.is_empty());
+        m.segments[0].track = "local".into();
+        assert!(review(&m, &[]).passages.is_empty());
+        m.tracks[0].role = TrackRole::Participant;
+        assert!(review(&m, &[]).passages.is_empty());
+        m.tracks[0].role = TrackRole::Mixed;
+        assert_eq!(review(&m, &[]).passages.len(), 1);
+        m.segments[0].text = "Start on Friday.".into();
+        assert!(review(&m, &[]).passages.is_empty());
+        m.segments[1].text = "Yeah.".into();
+        m.segments[1].start = 3. - 0.000_000_3;
+        m.segments[1].end = 3.5;
+        let report = review(&m, &[]);
+        assert_eq!(report.passages.len(), 1);
+        assert_eq!(report.passages[0].segment_ids, [2]);
+        assert_eq!(report.passages[0].start, 3.);
+        m.segments[1].text = "No.".into();
+        assert!(review(&m, &[]).passages.is_empty());
+    }
+
+    #[test]
+    fn stronger_evidence_takes_precedence_over_a_same_speaker_hint() {
+        let mut m = exchange();
+        let only = |m: &Meeting, speech: &[[f64; 2]], reason| {
+            let report = review(m, speech);
+            assert_eq!(report.passages.len(), 1);
+            assert_eq!(report.passages[0].reason, reason);
+        };
+        only(&m, &[[3., 3.25]], PassageReason::PossibleOmission);
+        m.segments[1].speech_overlap.push([3.5, 3.8]);
+        only(&m, &[], PassageReason::Overlap);
+        m.segments[1].speech_overlap.clear();
+        m.processing.missing_audio_gaps.push(MissingAudioGap {
+            track: TrackRole::System,
+            seq: 2,
+            at_s: 3.1,
+            at_end: false,
+            known_min_duration_s: None,
+        });
+        only(&m, &[], PassageReason::Unavailable);
+        m.processing.missing_audio_gaps.clear();
+        m.segments[1].speaker = Some(SpeakerId::new(2).unwrap());
+        only(&m, &[], PassageReason::ShortReply);
+        m.speaker_groups.push(SpeakerGroup::new(
+            SpeakerId::new(1).unwrap(),
+            [SpeakerId::new(2).unwrap()],
+            GroupOrigin::User,
+        ));
+        assert!(review(&m, &[]).passages.is_empty());
+        m.segments[1].speaker = None;
+        assert!(review(&m, &[]).passages.is_empty());
+        m.segments[1].speaker = m.segments[0].speaker;
+        let person_id = broscribe_core::PersonId::random();
+        for line in &m.segments {
+            m.utterance_people.push(schema::UtterancePerson {
+                track: line.track.clone(),
+                start: line.start,
+                end: line.end,
+                text_sha256: schema::sha256_hex(line.text.as_bytes()),
+                person_id: person_id.clone(),
+                at: schema::now(),
+                live_decision: None,
+            });
+        }
+        assert!(review(&m, &[]).passages.is_empty());
     }
 
     #[test]

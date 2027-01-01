@@ -23,6 +23,7 @@
   "meeting.passages.omission": "Parole détectée sans texte",
   "meeting.passages.overlap": "Voix simultanées",
   "meeting.passages.short": "Réponse brève au changement de voix",
+  "meeting.passages.same_speaker": "Vérifiez qui a répondu",
   "meeting.passages.gap": "Audio manquant",
   "meeting.passages.pause": "Périphérique indisponible",
   "meeting.passages.unchecked": "Les omissions possibles n’ont pas encore été vérifiées.",

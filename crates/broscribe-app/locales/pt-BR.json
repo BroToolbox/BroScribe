@@ -23,6 +23,7 @@
   "meeting.passages.omission": "Fala detectada sem texto",
   "meeting.passages.overlap": "Vozes simultâneas",
   "meeting.passages.short": "Resposta curta na troca de voz",
+  "meeting.passages.same_speaker": "Confira quem deu esta resposta",
   "meeting.passages.gap": "Lacuna na gravação",
   "meeting.passages.pause": "Dispositivo indisponível",
   "meeting.passages.unchecked": "Possíveis omissões ainda não avaliadas.",

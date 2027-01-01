@@ -23,6 +23,7 @@
   "meeting.passages.omission": "Speech without matching text",
   "meeting.passages.overlap": "Overlapping voices",
   "meeting.passages.short": "Short reply at a speaker change",
+  "meeting.passages.same_speaker": "Check who gave this reply",
   "meeting.passages.gap": "Missing audio",
   "meeting.passages.pause": "Device unavailable",
   "meeting.passages.unchecked": "Possible omissions haven’t been checked.",

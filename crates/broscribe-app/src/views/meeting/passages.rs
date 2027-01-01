@@ -120,6 +120,7 @@ fn reason(reason: PassageReason) -> Key {
         PassageReason::PossibleOmission => Key::MeetingPassagesOmission,
         PassageReason::Overlap => Key::MeetingPassagesOverlap,
         PassageReason::ShortReply => Key::MeetingPassagesShort,
+        PassageReason::PossibleSpeakerChange => Key::MeetingPassagesSameSpeaker,
         PassageReason::Unavailable => Key::MeetingPassagesGap,
     }
 }
@@ -164,7 +165,12 @@ fn voice_samples(meeting: &Meeting, report: &PassageReport) -> Vec<Vec<VoiceSamp
         .map(|p| {
             let mut samples = Vec::new();
             if !report.audio_available
-                || !matches!(p.reason, PassageReason::Overlap | PassageReason::ShortReply)
+                || !matches!(
+                    p.reason,
+                    PassageReason::Overlap
+                        | PassageReason::ShortReply
+                        | PassageReason::PossibleSpeakerChange
+                )
             {
                 return samples;
             }
@@ -198,7 +204,7 @@ fn correction_line(data: &MeetingData, p: &Passage) -> Option<usize> {
         || s.track != p.track
         || !match p.reason {
             PassageReason::Overlap => !s.speech_overlap.is_empty(),
-            PassageReason::ShortReply => {
+            PassageReason::ShortReply | PassageReason::PossibleSpeakerChange => {
                 // At the clean-sample threshold a line correction could teach a voice.
                 s.start == p.start && s.end == p.end && s.end - s.start < ops::MIN_CLEAN_S
             }
@@ -1264,11 +1270,26 @@ mod tests {
             reason: PassageReason::ShortReply,
             source: PassageSource::SpeakerChange,
         });
+        // A reply inside a single segment cannot rename the entire line either.
+        report.passages.push(Passage {
+            track: "t0".into(),
+            start: 7.8,
+            end: 8.,
+            segment_ids: vec![1],
+            reason: PassageReason::PossibleSpeakerChange,
+            source: PassageSource::ReplyCue,
+        });
         reply(dir.path(), json!(report));
         click_meeting_control(visual, "review-passages");
         let tree = visual.update(draw_and_read);
         assert!(tree.all("passage-name-1").is_empty());
         assert!(!tree.all("passage-show-1").is_empty());
+        assert!(tree.all("passage-name-2").is_empty());
+        assert!(
+            tree.read(tree.find("passage-heading-2"))
+                .1
+                .contains("Check who gave this reply")
+        );
         click_meeting_control(visual, "passage-name-0");
         view.update(visual, |v, cx| {
             v.set_naming_scope(NamingScope::SpeakerLines, cx);
