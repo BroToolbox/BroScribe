@@ -340,7 +340,7 @@ impl MeetingView {
         self.lookup_translation_providers(cx);
         self.update_find(cx);
         self.resplice_transcript_rows();
-        if self.playback.playing
+        if (self.playback.playing || (compare && self.playback.loaded))
             && self.following_transcript
             && let Some(ix) = self.playback.current_line
         {
@@ -777,6 +777,35 @@ mod tests {
             assert!(!view.translation.comparing());
             assert_eq!(view.data.as_ref().unwrap().lines.len(), 1);
             assert_eq!(view.playback.position_s, 6.);
+        });
+    }
+
+    #[gpui::test]
+    fn comparing_a_paused_monologue_reveals_the_current_segment(cx: &mut gpui::TestAppContext) {
+        let (meeting, visual, _, _, _, _dir) =
+            super::super::tests::open_edited_rooted(cx, |m, _| {
+                let speaker = m.segments[0].speaker;
+                m.segments = (0..50)
+                    .map(|id| {
+                        let t = f64::from(id);
+                        Segment::new(id + 1, "t0", speaker, t, t + 1., "One line")
+                    })
+                    .collect();
+                m.translations.insert(
+                    "fr".into(),
+                    make_translation(m, "fr", |_| "Une ligne".into()),
+                );
+            });
+        meeting.update_in(visual, |v, w, cx| {
+            v.playback.loaded = true;
+            v.following_transcript = true;
+            v.set_position(36., false, w, cx);
+            v.toggle_comparison(w, cx);
+        });
+        kit::dialog_gate::draw(visual);
+        meeting.read_with(visual, |v, _| {
+            assert_eq!(v.playback.current_line, Some(36));
+            assert!(!v.transcript_row_outside(v.transcript_row(36).unwrap()));
         });
     }
 
