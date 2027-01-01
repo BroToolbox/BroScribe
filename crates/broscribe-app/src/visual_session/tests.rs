@@ -63,6 +63,7 @@ fn picker(owner: &CaptureOwner, policy: &CaptureOwner) -> VisualPicker {
     VisualPicker::new(
         owner.handle(),
         binding(policy, &policy.lifetime),
+        Some(candidate("Example.Slides", target().pid, 17)),
         ENABLED.clone(),
         || true,
     )
@@ -257,8 +258,9 @@ fn window_choice_is_an_exact_unexpired_row_and_never_widens_a_crop(cx: &mut Test
     let (view, visual) = controls(cx);
     let owner = capture(&view, Purpose::Meeting, visual);
     let policy = capture(&view, Purpose::Meeting, visual);
-    let list = |visual: &mut VisualTestContext| {
+    let listed = |visual: &mut VisualTestContext, shared| {
         let mut picker = picker(&owner, &policy);
+        picker.shared_window = shared;
         picker
             .requests
             .excluded_apps
@@ -284,6 +286,21 @@ fn window_choice_is_an_exact_unexpired_row_and_never_widens_a_crop(cx: &mut Test
         while clock.tick() {}
         futures::executor::block_on(task).unwrap()
     };
+    let pid = target().pid;
+    for rejected in [
+        None,
+        Some(candidate("Example.Slides", pid + 1, 17)),
+        Some(candidate("Example.Other", pid, 17)),
+        Some(candidate("Example.Private", 37, 19)),
+        Some(candidate("Example.Slides", pid, 20)),
+        Some(candidate("Example.Other", std::process::id(), 21)),
+        Some(candidate("bad/id", 81, 22)),
+        Some(candidate("Example.Other", 0, 23)),
+    ] {
+        assert!(listed(visual, rejected).entries().is_empty());
+    }
+    let list =
+        |visual: &mut VisualTestContext| listed(visual, Some(candidate("Example.Slides", pid, 17)));
     let choices = list(visual);
     let mut window = target();
     let region = window.region.take().unwrap();
@@ -293,11 +310,19 @@ fn window_choice_is_an_exact_unexpired_row_and_never_widens_a_crop(cx: &mut Test
             .iter()
             .map(|w| w.window_id)
             .collect::<Vec<_>>(),
-        [17, 18]
+        [17]
     );
     assert!(
         choices
-            .select(1, window.clone(), Area::WholeWindow, false)
+            .select(
+                0,
+                Target {
+                    window_id: 18,
+                    ..window.clone()
+                },
+                Area::WholeWindow,
+                false
+            )
             .is_none()
     );
     assert!(
@@ -398,6 +423,135 @@ impl PreviewHost for TestHost {
 }
 
 #[gpui::test]
+fn presentation_tracks_one_share_from_opening_through_consent(cx: &mut TestAppContext) {
+    use crate::daemon::{DaemonClient, recording_state};
+    use crate::test_support::{FakeTransport, activity_state};
+    use broscribe_ipc::protocol::{Call, Event};
+    use broscribe_platform::fakes::{FakeDesktopInterruptions, FakeLibraryWatcher};
+
+    cx.executor().allow_parking();
+    let (dir, state) = activity_state(cx);
+    let transport = FakeTransport::with_handler(|call| {
+        Ok(if matches!(call, Call::CaptureInterval) {
+            serde_json::json!(CaptureInterval::Meeting(std::num::NonZeroU64::MIN))
+        } else {
+            serde_json::Value::Null
+        })
+    });
+    let daemon = cx.update(|cx| DaemonClient::detached(transport, cx));
+    let Event::State(mut snapshot) = recording_state("a") else {
+        unreachable!()
+    };
+    snapshot.library = dir.path().join("lib").to_string_lossy().into_owned();
+    let watcher = FakeLibraryWatcher::default();
+    let desktop = FakeDesktopInterruptions::default();
+    state.update(cx, |s, cx| {
+        let mut config = broscribe_core::config::Config::default();
+        config.visual_context = ENABLED.clone();
+        config.save(&dir.path().join("data")).unwrap();
+        s.set_config(config, cx);
+        s.attach_daemon(daemon.clone(), cx);
+        s.attach_watcher(&watcher, cx).unwrap();
+        s.visual_policy.set_desktop(Some(Box::new(desktop.clone())));
+    });
+    daemon.update(cx, |d, cx| d.received(Event::State(snapshot), cx));
+    let (view, visual) = controls(cx);
+    visual.update(|window, _| window.activate_a11y_for_tests());
+    let shared = candidate("Example.Slides", target().pid, 18);
+    let open = |share: &mut PresentationShare, visual: &mut VisualTestContext| {
+        let windows = Windows {
+            rows: vec![
+                candidate("Example.Slides", target().pid, 17),
+                shared.clone(),
+            ]
+            .into(),
+            inspect: Some((
+                Box::new(|row: &WindowCandidate, _: &dyn Fn() -> bool| {
+                    Some(Target {
+                        window_id: row.window_id,
+                        region: None,
+                        ..target()
+                    })
+                }) as InspectDocument,
+                Scenario::Stable,
+                Watch {
+                    lifetime: Arc::new(()),
+                },
+            ))
+            .into(),
+            cover_left_edge: false,
+        };
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.choose_presentation(
+                    &state,
+                    share,
+                    Box::new(windows),
+                    |scope| {
+                        Rc::new(TestHost {
+                            scope: scope.clone(),
+                            focused: Cell::new(true),
+                        })
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        visual.run_until_parked();
+        dialog_gate::draw(visual);
+    };
+    let labels = |visual: &mut VisualTestContext| {
+        visual.update(|window, _| window.debug_a11y_tree_json().unwrap())
+    };
+
+    // Sharing ends before the desktop subscription is ready. An identical
+    // new window share cannot supply the old click with authority.
+    let mut ready = desktop.defer_next();
+    let mut first = PresentationShare::new(shared.clone());
+    open(&mut first, visual);
+    drop(first);
+    let mut next = PresentationShare::new(shared.clone());
+    let _ = ready.try_recv().unwrap().unwrap().send(());
+    visual.run_until_parked();
+    assert!(desktop.callback().is_none());
+    assert!(!labels(visual).contains("Example.Slides"));
+
+    open(&mut next, visual);
+    assert!(!labels(visual).contains("Window 17"));
+    assert!(kit::tab_to(visual, "Window 18 · Example.Slides"));
+    focus_harness::press(visual, "enter");
+    dialog_gate::draw(visual);
+    assert!(kit::tab_to(visual, "Custom area"));
+    visual.simulate_keystrokes("right");
+    assert!(kit::tab_to(visual, "Review request"));
+    focus_harness::press(visual, "enter");
+    dialog_gate::draw(visual);
+    let session = view.read_with(visual, |v, _| {
+        assert!(!v.started);
+        v.panel.as_ref().unwrap().scope.session.clone()
+    });
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !labels(visual).contains("Example text") {
+        assert!(Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    std::thread::spawn(move || {
+        drop(next);
+        assert!(!session.active(), "invalidate before the next GPUI turn");
+    })
+    .join()
+    .unwrap();
+    visual.run_until_parked();
+    assert!(!labels(visual).contains("Example text"));
+    assert!(view.read_with(visual, |v, _| v.panel.is_none() && !v.started));
+    assert!(daemon.read_with(visual, |d, _| d.visual_capture().unwrap().active()));
+}
+
+#[gpui::test]
 fn slide_cues_follow_consent_and_disappear_on_pause_or_lost_sharing(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     for (via, source) in [
@@ -494,6 +648,7 @@ fn dictation_displays_only_terms_until_revoked_or_focus_changes(cx: &mut TestApp
             VisualPicker::new(
                 owner.handle().for_editor(&editor).unwrap(),
                 binding(owner, &owner.lifetime),
+                None,
                 ENABLED.clone(),
                 || true,
             )
@@ -585,6 +740,7 @@ fn stale_actions_and_changed_evidence_cannot_reauthorize_a_selection(cx: &mut Te
         VisualPicker::new(
             owner.handle().for_editor(&editor).unwrap(),
             binding(&owner, &owner.lifetime),
+            None,
             ENABLED.clone(),
             || true,
         )
@@ -802,7 +958,13 @@ fn desktop_interruption_expires_a_live_preview_and_stale_probes(cx: &mut TestApp
         let (binding, mut listening) =
             state.update(visual, |s, cx| s.visual_policy.arm(&handle, cx).unwrap());
         assert_eq!(listening.try_recv(), Ok(Some(())));
-        VisualPicker::new(handle, binding, ENABLED.clone(), || true)
+        VisualPicker::new(
+            handle,
+            binding,
+            Some(candidate("Example.Slides", target().pid, 17)),
+            ENABLED.clone(),
+            || true,
+        )
     };
     let choice = select_region(request(visual));
     let scope = choice.scope().clone();
@@ -869,6 +1031,7 @@ fn desktop_interruption_expires_a_live_preview_and_stale_probes(cx: &mut TestApp
     let held = select_region(VisualPicker::new(
         handle,
         binding,
+        Some(candidate("Example.Slides", target().pid, 17)),
         ENABLED.clone(),
         move || check.load(std::sync::atomic::Ordering::SeqCst),
     ));
@@ -1025,7 +1188,13 @@ fn chooser(cx: &mut TestAppContext, scenario: Scenario) -> ChooserFixture<'_> {
             let token = std::sync::Mutex::new(expiry.take());
             policy.expire = Arc::new(move || drop(token.lock().unwrap().take()));
         }
-        let picker = VisualPicker::new(session.handle(), policy, ENABLED.clone(), || true);
+        let picker = VisualPicker::new(
+            session.handle(),
+            policy,
+            Some(candidate("Example.Slides", target().pid, 18)),
+            ENABLED.clone(),
+            || true,
+        );
         let source = Arc::new(Windows {
             inspect: Default::default(),
             cover_left_edge: scenario == Scenario::CoveredEdge,

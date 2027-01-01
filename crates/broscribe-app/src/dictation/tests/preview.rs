@@ -202,7 +202,9 @@ fn dictation_preview_reads_once_after_shortcut_selection_and_consent(cx: &mut Te
     };
 
     // A denied replacement also invalidates a picker in another view.
-    let prior = state.update(visual, |s, cx| s.visual_picker(Purpose::Dictation, cx));
+    let prior = state.update(visual, |s, cx| {
+        s.visual_picker(crate::visual_session::VisualSource::Dictation, cx)
+    });
     visual.run_until_parked();
     let prior = futures::FutureExt::now_or_never(prior).unwrap().unwrap();
     assert!(prior.active());

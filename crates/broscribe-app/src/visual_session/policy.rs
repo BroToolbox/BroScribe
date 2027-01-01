@@ -14,7 +14,7 @@ use futures::{
 };
 use gpui::{AppContext as _, Context, Entity, Subscription, Task};
 
-use super::{Purpose, VisualCapture, VisualPicker};
+use super::{PresentationShare, Purpose, VisualCapture, VisualPicker};
 use crate::state::AppState;
 
 #[derive(Default)]
@@ -149,6 +149,12 @@ impl VisualPolicy {
     }
 }
 
+/// A meeting needs an uninterrupted window share in addition to audio.
+pub enum VisualSource<'a> {
+    Dictation,
+    Presentation(&'a mut PresentationShare),
+}
+
 impl AppState {
     fn visual_source(&self, purpose: Purpose, cx: &Context<Self>) -> Option<VisualCapture> {
         if !self.data_dir_watched()
@@ -172,10 +178,14 @@ impl AppState {
     /// Confirm both with the sources on a worker under the same deadline.
     pub fn visual_picker(
         &mut self,
-        purpose: Purpose,
+        source: VisualSource<'_>,
         cx: &mut Context<Self>,
     ) -> Task<Option<VisualPicker>> {
         self.visual_policy.revoke();
+        let purpose = match source {
+            VisualSource::Dictation => Purpose::Dictation,
+            VisualSource::Presentation(_) => Purpose::Meeting,
+        };
         let Some(capture) = self.visual_source(purpose, cx) else {
             return Task::ready(None);
         };
@@ -189,6 +199,12 @@ impl AppState {
         let limit = clock.timer(timeout);
         let Some((binding, listening)) = self.visual_policy.arm(&capture, cx) else {
             return Task::ready(None);
+        };
+        // Bind before the first await. Reusing the same window for a later
+        // share cannot satisfy a pending request.
+        let shared_window = match source {
+            VisualSource::Dictation => None,
+            VisualSource::Presentation(share) => Some(share.bind(binding.expire.clone())),
         };
         let data_dir = self.paths().data_dir.clone();
         cx.spawn(async move |this, cx| {
@@ -236,6 +252,7 @@ impl AppState {
                 Some(VisualPicker::new(
                     capture,
                     binding,
+                    shared_window,
                     config.visual_context,
                     move || {
                         snapshot.current()

@@ -191,6 +191,7 @@ impl VisualPicker {
     fn filter(&self) -> Filter {
         Filter {
             purpose: self.purpose,
+            shared_window: self.shared_window.clone(),
             requests: self.requests.clone(),
             editor: self.editor.as_ref().map(|editor| editor.window.clone()),
         }
@@ -210,6 +211,7 @@ impl VisualPicker {
 // Keep the lease on the UI loop. A hung inspector must never retain it.
 struct Filter {
     purpose: Purpose,
+    shared_window: Option<WindowCandidate>,
     requests: VisualContextRequests,
     editor: Option<EditorWindow>,
 }
@@ -224,9 +226,9 @@ impl Filter {
         {
             return false;
         }
-        match (self.purpose, &self.editor) {
-            (Purpose::Meeting, None) => self.requests.meetings,
-            (Purpose::Dictation, Some(field)) => {
+        match (self.purpose, &self.editor, &self.shared_window) {
+            (Purpose::Meeting, None, Some(row)) => self.requests.meetings && row == window,
+            (Purpose::Dictation, Some(field), None) => {
                 self.requests.dictation
                     && field.pid == window.pid
                     && field.window_id == window.window_id
