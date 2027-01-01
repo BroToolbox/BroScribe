@@ -1143,7 +1143,9 @@ impl DictationController {
                     session.send(LinkCommand::Translate(None));
                 }
                 if session.finish_requested {
-                    session.send(LinkCommand::Finish);
+                    session.send(LinkCommand::Finish {
+                        check_speech: false,
+                    });
                 }
                 self.remember_translate(remember, cx);
                 self.sync_cancel_hotkey();
@@ -1396,7 +1398,12 @@ impl DictationController {
         }
         session.finish_requested = true;
         if session.started.is_some() {
-            session.send(LinkCommand::Finish);
+            session.send(LinkCommand::Finish {
+                check_speech: session
+                    .visual_capture
+                    .as_ref()
+                    .is_some_and(CaptureOwner::requested_terms),
+            });
         } else if session.embedded || session.commands.is_none() {
             // Nothing has started during the chime. In embedded views also withdraw a
             // pending start so the microphone cannot open after leaving the view.

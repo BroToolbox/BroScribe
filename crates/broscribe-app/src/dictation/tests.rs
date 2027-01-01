@@ -189,12 +189,18 @@ fn literal_shortcuts_keep_their_start_mode_through_delivery(cx: &mut TestAppCont
     });
     fakes.monitor.emit(HotkeyAction::HoldUp);
     cx.run_until_parked();
-    assert_eq!(commands(&fakes), [LinkCommand::Finish]);
+    assert_eq!(
+        commands(&fakes),
+        [LinkCommand::Finish {
+            check_speech: false
+        }]
+    );
     let raw = "um, the the answer";
     let saved = entry(dir.path(), raw);
     send(
         &fakes,
         LinkEvent::Dictation(DictationEvent::Completed {
+            speech_detected: false,
             dictation_id: saved.id.clone(),
             entry: Box::new(saved),
         }),
@@ -264,7 +270,12 @@ fn a_shortcut_dictation_captures_the_target_first_and_pastes_with_the_settings(
 
     assert!(fakes.monitor.emit(HotkeyAction::Toggle));
     cx.run_until_parked();
-    assert_eq!(commands(&fakes), [LinkCommand::Finish]);
+    assert_eq!(
+        commands(&fakes),
+        [LinkCommand::Finish {
+            check_speech: false
+        }]
+    );
     send(
         &fakes,
         LinkEvent::Dictation(DictationEvent::Processing {
@@ -278,6 +289,7 @@ fn a_shortcut_dictation_captures_the_target_first_and_pastes_with_the_settings(
     send(
         &fakes,
         LinkEvent::Dictation(DictationEvent::Completed {
+            speech_detected: false,
             dictation_id: saved.id.clone(),
             entry: Box::new(saved.clone()),
         }),
@@ -325,11 +337,17 @@ fn try_it_saves_to_recent_and_never_pastes_into_broscribe(cx: &mut TestAppContex
     started(&fakes, cx);
     // Try it again finishes the test.
     fakes.controller.update(cx, |ctl, cx| ctl.try_it(cx));
-    assert_eq!(commands(&fakes), [LinkCommand::Finish]);
+    assert_eq!(
+        commands(&fakes),
+        [LinkCommand::Finish {
+            check_speech: false
+        }]
+    );
     let saved = save_recent(&data_dir, "Synthetic test.", Some(TEST_TARGET), None);
     send(
         &fakes,
         LinkEvent::Dictation(DictationEvent::Completed {
+            speech_detected: false,
             dictation_id: saved.id.clone(),
             entry: Box::new(saved),
         }),
@@ -404,6 +422,7 @@ fn copy_only_and_our_own_window_never_paste_or_press_enter(cx: &mut TestAppConte
         send(
             &fakes,
             LinkEvent::Dictation(DictationEvent::Completed {
+                speech_detected: false,
                 dictation_id: saved.id.clone(),
                 entry: Box::new(saved),
             }),
@@ -473,12 +492,18 @@ fn portal_interruption_finishes_once_without_delivering_or_recreating_text(
         }
         events
             .unbounded_send(LinkEvent::Dictation(DictationEvent::Completed {
+                speech_detected: false,
                 dictation_id: id.clone(),
                 entry: Box::new(saved),
             }))
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(commands(&fakes), [LinkCommand::Finish]);
+        assert_eq!(
+            commands(&fakes),
+            [LinkCommand::Finish {
+                check_speech: false
+            }]
+        );
         assert!(fakes.output.take_deliveries().is_empty());
         if removed {
             assert!(store.get(&id).unwrap().is_none());
@@ -694,6 +719,7 @@ fn failures_say_what_happened_and_keep_text_in_recent(cx: &mut TestAppContext) {
     let cases: Vec<(LinkEvent, Failure)> = vec![
         (
             LinkEvent::Dictation(DictationEvent::Completed {
+                speech_detected: false,
                 dictation_id: held.id.clone(),
                 entry: Box::new(held),
             }),
@@ -701,6 +727,7 @@ fn failures_say_what_happened_and_keep_text_in_recent(cx: &mut TestAppContext) {
         ),
         (
             LinkEvent::Dictation(DictationEvent::Completed {
+                speech_detected: false,
                 dictation_id: kept.id.clone(),
                 entry: Box::new(kept),
             }),
@@ -784,11 +811,17 @@ fn the_start_chime_plays_before_capture_and_the_stop_chime_after(cx: &mut TestAp
     started(&fakes, cx);
     fakes.monitor.emit(HotkeyAction::HoldUp);
     cx.run_until_parked();
-    assert_eq!(commands(&fakes), [LinkCommand::Finish]);
+    assert_eq!(
+        commands(&fakes),
+        [LinkCommand::Finish {
+            check_speech: false
+        }]
+    );
     let saved = entry(&data_dir, "Synthetic hold.");
     send(
         &fakes,
         LinkEvent::Dictation(DictationEvent::Completed {
+            speech_detected: false,
             dictation_id: saved.id.clone(),
             entry: Box::new(saved),
         }),
@@ -861,7 +894,12 @@ fn mic_readiness_is_bound_to_the_open_session_and_stops_at_release(cx: &mut Test
     fakes.monitor.emit(HotkeyAction::HoldUp);
     send(&fakes, evidence(id, Some(10)), cx);
     assert_eq!(phase(&fakes, cx), Some(Phase::Writing));
-    assert_eq!(commands(&fakes), [LinkCommand::Finish]);
+    assert_eq!(
+        commands(&fakes),
+        [LinkCommand::Finish {
+            check_speech: false
+        }]
+    );
 }
 
 mod preview;
@@ -1100,6 +1138,7 @@ fn completed(fakes: &DictationFakes, data_dir: &std::path::Path, cx: &mut TestAp
     send(
         fakes,
         LinkEvent::Dictation(DictationEvent::Completed {
+            speech_detected: false,
             dictation_id: saved.id.clone(),
             entry: Box::new(saved),
         }),
@@ -1160,6 +1199,7 @@ fn escape_before_a_queued_completion_pastes_nothing_and_stays_quiet(cx: &mut Tes
     let saved = entry(&data_dir, "Synthetic words said before Esc.");
     events
         .unbounded_send(LinkEvent::Dictation(DictationEvent::Completed {
+            speech_detected: false,
             dictation_id: saved.id.clone(),
             entry: Box::new(saved.clone()),
         }))

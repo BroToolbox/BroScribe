@@ -13,7 +13,9 @@ use broscribe_core::dictation::{
 use broscribe_core::{Error, Result};
 use broscribe_ipc::dictation::{DictationText, MAX_CAPTURE_SECONDS, WorkerReply, WorkerRequest};
 use broscribe_models::llm::{LlmProvider, ProviderRegistry, SearchPaths};
-use broscribe_models::{Asr, AsrLanguage, ExecutionContext, SherpaProvider};
+use broscribe_models::{
+    Asr, AsrLanguage, ExecutionContext, Health, ModelStore, Registry, Role, SherpaProvider, Vad,
+};
 use broscribe_pipeline::audio::{TARGET_RATE, decode_16k};
 use broscribe_pipeline::dictation::{TRANSLATE, rewrite_instruction, transform};
 use broscribe_platform::SecretStore;
@@ -214,11 +216,21 @@ impl Worker<'_> {
             .ok_or_else(|| Error::NotConfigured("dictation ASR needs warmup".into()))?;
         apply_hotwords(asr, &config.hotwords)?;
         let literal = matches!(request, WorkerRequest::FinishLiteral { .. });
+        let check_speech = matches!(
+            request,
+            WorkerRequest::Finish {
+                check_speech: true,
+                verify_target: true,
+                ..
+            }
+        ) && fresh_err.is_none()
+            && config.visual_context.dictation;
         let (fence, wav, transforms) = match request {
             WorkerRequest::Warmup => return Ok(WorkerReply::Ready),
             WorkerRequest::TranscribeChunk { fence, wav }
             | WorkerRequest::FinishLiteral { fence, wav } => (fence, wav, None),
             WorkerRequest::Finish {
+                check_speech: _,
                 fence,
                 wav,
                 ai_rewrite,
@@ -244,11 +256,19 @@ impl Worker<'_> {
         check_cancelled(cancelled)?;
         let audio = decode_16k(&self.decoders, &wav)?;
         let language = config.dictation.language.as_deref();
-        let (raw, cleanup_language) = recognize(asr, &audio.samples, language, cancelled)?;
+        check_cancelled(cancelled)?;
+        let detector = if check_speech {
+            speech_detector(self.data_dir, &config.profile.vad)
+        } else {
+            None
+        };
+        let (raw, cleanup_language, speech_detected) =
+            recognize(asr, &audio.samples, language, detector, cancelled)?;
         // Literal requests have no path to cleanup, translation or providers.
         if literal {
             return Ok(WorkerReply::Finished {
                 fence,
+                speech_detected: false,
                 result: DictationText {
                     asr_model: self.loaded_model.clone(),
                     text: raw,
@@ -370,10 +390,34 @@ impl Worker<'_> {
                 return Ok(WorkerReply::ReviewRewrite { fence, review });
             }
         }
+        // A missing oversized original must not look like the processed text
+        // also came directly from recognition.
+        let speech_detected = speech_detected && raw.len() <= MAX_TEXT_BYTES;
         result.original_text = (result.text != raw && raw.len() <= MAX_TEXT_BYTES).then_some(raw);
         check_cancelled(cancelled)?;
-        Ok(WorkerReply::Finished { fence, result })
+        Ok(WorkerReply::Finished {
+            fence,
+            result,
+            speech_detected,
+        })
     }
+}
+
+// Restrict this optional check to a verified local model from the shipped
+// registry. The built-in WebRTC detector also triggered on loud noise.
+fn speech_detector(data_dir: &Path, id: &str) -> Option<Box<dyn Vad + Send>> {
+    let provider = SherpaProvider::from_data_dir(data_dir).ok()?;
+    let entry = provider.registry().require_as(id, Role::Vad).ok()?;
+    if entry.is_built_in()
+        || Registry::builtin().ok()?.get(id)? != entry
+        || !matches!(
+            ModelStore::new(data_dir).doctor(entry, true),
+            Ok(Health::Installed)
+        )
+    {
+        return None;
+    }
+    provider.load_vad(id).ok()
 }
 
 fn apply_hotwords(asr: &mut dyn Asr, hotwords: &[String]) -> Result<()> {
@@ -404,8 +448,9 @@ fn recognize(
     asr: &dyn Asr,
     samples: &[f32],
     language: Option<&str>,
+    mut detector: Option<Box<dyn Vad + Send>>,
     cancelled: &AtomicBool,
-) -> Result<(String, Option<String>)> {
+) -> Result<(String, Option<String>, bool)> {
     let mut text = Vec::new();
     let mut consensus = None;
     let mut remaining = &samples[..samples
@@ -430,6 +475,14 @@ fn recognize(
         {
             let (result, reported) = asr.transcribe_with_language(window, language)?;
             if !result.text.trim().is_empty() {
+                // Speech elsewhere in a long dictation cannot vouch for a
+                // noisy window. Losing evidence never loses the transcript.
+                if let Some(vad) = detector.as_mut() {
+                    check_cancelled(cancelled)?;
+                    if !vad.segments(window).is_ok_and(|spans| !spans.is_empty()) {
+                        detector = None;
+                    }
+                }
                 // Cleanup runs on the joined text. A single unknown or
                 // conflicting window must disable language-specific rules
                 // for the whole utterance, even if later windows agree.
@@ -447,7 +500,8 @@ fn recognize(
         Some(AsrLanguage::Accepted(code) | AsrLanguage::Detected(code)) => Some(code),
         Some(AsrLanguage::Skipped | AsrLanguage::Unreported) | None => None,
     };
-    Ok((text.join(" "), cleanup_language))
+    let speech_detected = detector.is_some() && !text.is_empty();
+    Ok((text.join(" "), cleanup_language, speech_detected))
 }
 
 fn rms(samples: &[f32]) -> f32 {
@@ -568,12 +622,41 @@ mod tests {
     }
 
     #[test]
+    fn speech_is_required_in_every_window_that_contributes_words() {
+        let cancelled = AtomicBool::new(false);
+        let asr = TestAsr::default();
+        let decode = |samples: &[f32]| {
+            let vad = Box::new(broscribe_models::fakes::EnergyVad::default());
+            recognize(&asr, samples, None, Some(vad), &cancelled).unwrap()
+        };
+        let mut samples = vec![0.25; MAX_WINDOW + TARGET_RATE as usize];
+        let (words, _, detected) = decode(&samples);
+        assert!(detected);
+        let (ordinary, _, detected) = recognize(&asr, &samples, None, None, &cancelled).unwrap();
+        assert!(!detected);
+        assert_eq!(ordinary, words);
+
+        // Above the ASR floor, below the fake detector's speech threshold.
+        // The ASR still produces exactly the same words in both windows.
+        for quiet in [0..MAX_WINDOW, MAX_WINDOW..samples.len()] {
+            samples.fill(0.25);
+            samples[quiet].fill(0.005);
+            let (mixed, _, detected) = decode(&samples);
+            assert_eq!(mixed, ordinary);
+            assert!(!detected);
+        }
+        samples.fill(0.);
+        assert_eq!(decode(&samples), (String::new(), None, false));
+    }
+
+    #[test]
     fn audio_is_split_at_quiet_boundaries_and_hard_capped_per_decode() {
         let asr = TestAsr::default();
         let mut speech = vec![0.25; TARGET_RATE as usize * 60];
         let quiet = MAX_WINDOW - TARGET_RATE as usize;
         speech[quiet - ENERGY_FRAME..quiet].fill(0.);
-        let (output, language) = recognize(&asr, &speech, None, &AtomicBool::new(false)).unwrap();
+        let (output, language, _) =
+            recognize(&asr, &speech, None, None, &AtomicBool::new(false)).unwrap();
         assert_eq!(output, ["quero um café. the the answer"; 3].join(" "));
         assert_eq!(language, None);
         let calls = asr.calls.lock().unwrap();
@@ -643,8 +726,8 @@ mod tests {
             ),
         ] {
             let asr = Script(Mutex::new(windows.into()));
-            let (raw, language) =
-                recognize(&asr, &speech, requested, &AtomicBool::new(false)).unwrap();
+            let (raw, language, _) =
+                recognize(&asr, &speech, requested, None, &AtomicBool::new(false)).unwrap();
             assert_eq!(clean_dictation_text(&raw, language.as_deref()), expected);
         }
     }
@@ -889,7 +972,9 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let speech = vec![0.5; TARGET_RATE as usize];
         assert_eq!(
-            recognize(&asr, &speech, None, &cancel).unwrap_err().code(),
+            recognize(&asr, &speech, None, None, &cancel)
+                .unwrap_err()
+                .code(),
             "interrupted"
         );
         assert!(asr.calls.lock().unwrap().is_empty());
@@ -985,6 +1070,7 @@ mod tests {
                 seq: 1,
             };
             let mut wire = serde_json::to_value(WorkerRequest::Finish {
+                check_speech: false,
                 fence: fence.clone(),
                 wav: wav.clone(),
                 verify_target,
@@ -1086,7 +1172,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             reply,
-            WorkerReply::Finished { fence, result }
+            WorkerReply::Finished { fence, result, speech_detected: false }
             if fence == literal && result.text == "quero um café. the the answer"
                 && result.asr_model.as_deref() == Some("synthetic-warm")
                 && result.original_text.is_none() && !result.ai_rewritten
@@ -1101,6 +1187,7 @@ mod tests {
         let reply = worker
             .handle(
                 WorkerRequest::Finish {
+                    check_speech: false,
                     fence: plain.clone(),
                     wav: wav.clone(),
                     ai_rewrite: false,
@@ -1114,7 +1201,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             reply,
-            WorkerReply::Finished { fence, result }
+            WorkerReply::Finished { fence, result, speech_detected: false }
             if fence == plain && result.text == "Quero um Café. The the answer"
                 && result.original_text.as_deref() == Some("quero um café. the the answer")
                 && result.source_language.as_deref() == Some("en")
@@ -1127,6 +1214,7 @@ mod tests {
         };
         for report_transform_inputs in [false, true] {
             let request = WorkerRequest::Finish {
+                check_speech: false,
                 fence: rewrite.clone(),
                 wav: wav.clone(),
                 ai_rewrite: true,

@@ -582,6 +582,7 @@ mod tests {
                     allowed: true,
                 },
                 Call::DictationFinish {
+                    check_speech: false,
                     dictation_id: id.clone(),
                 },
                 Call::DictationCancel {
