@@ -402,7 +402,7 @@ fn popup_closes_after_one_authorized_preview(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn popup_exposes_cancel_and_allow_then_only_revoke(cx: &mut TestAppContext) {
+fn popup_replaces_allow_with_revoke_after_consent(cx: &mut TestAppContext) {
     check_dismissal(cx, EndPreview::Revoke);
 }
 
@@ -554,4 +554,194 @@ fn check_dismissal(cx: &mut TestAppContext, end: EndPreview) {
     cx.simulate_keystrokes(fresh, "escape");
     assert!(!cx.windows().contains(&fresh));
     assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn spelling_copies_only_on_request_and_keeps_the_saved_original(cx: &mut TestAppContext) {
+    spelling_review(cx, ReviewEnd::Copy);
+}
+
+#[gpui::test]
+fn dismissing_a_proposal_never_delivers(cx: &mut TestAppContext) {
+    spelling_review(cx, ReviewEnd::Escape);
+}
+
+#[gpui::test]
+fn idle_spelling_proposal_expires_without_delivery(cx: &mut TestAppContext) {
+    spelling_review(cx, ReviewEnd::Timeout);
+}
+
+#[gpui::test]
+fn changed_document_prevents_copy_when_accepting_a_proposal(cx: &mut TestAppContext) {
+    spelling_review(cx, ReviewEnd::Changed);
+}
+
+#[gpui::test]
+fn unconfirmed_speech_copies_the_original_without_pasting(cx: &mut TestAppContext) {
+    spelling_review(cx, ReviewEnd::Unconfirmed);
+}
+
+#[gpui::test]
+fn unrelated_words_are_copied_without_pasting(cx: &mut TestAppContext) {
+    spelling_review(cx, ReviewEnd::Unrelated);
+}
+
+#[gpui::test]
+fn recording_limit_preserves_copy_only(cx: &mut TestAppContext) {
+    spelling_review(cx, ReviewEnd::Limit);
+}
+
+#[gpui::test]
+fn recording_limit_preserves_copy_only_even_if_processing_is_dropped(cx: &mut TestAppContext) {
+    spelling_review(cx, ReviewEnd::LimitWithoutProcessing);
+}
+
+#[gpui::test]
+fn keyboard_escape_after_opting_in_restores_ordinary_dictation_before_stop(
+    cx: &mut TestAppContext,
+) {
+    spelling_review(cx, ReviewEnd::Withdraw);
+}
+
+enum ReviewEnd {
+    Withdraw,
+    Limit,
+    LimitWithoutProcessing,
+    Copy,
+    Escape,
+    Timeout,
+    Changed,
+    Unconfirmed,
+    Unrelated,
+}
+
+fn spelling_review(cx: &mut TestAppContext, end: ReviewEnd) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes, active) = listening(cx, dir.path(), Default::default());
+    cx.update(crate::ui::theme::init);
+    let (reader, count) = counting_reader(true);
+    let notes = Notes::default();
+    let changed = notes.changed.clone();
+    let panel = DictationPanel::with_adapters(&state, reader, move || Box::new(notes.clone()));
+    let handle = cx.update(|cx| panel.open(cx)).unwrap();
+    let mut visual = review_popup(handle, cx);
+    let click = |visual: &mut VisualTestContext, id: &'static str| {
+        let point = dialog_gate::center(visual, id, Role::Button);
+        visual.simulate_click(point, gpui::Modifiers::none());
+    };
+    click(&mut visual, "visual-change");
+    wait_for_terms(&mut visual);
+    let withdraw = matches!(end, ReviewEnd::Withdraw);
+    if withdraw {
+        assert!(kit::tab_to(&mut visual, "Review when I stop"));
+        focus_harness::press(&mut visual, "enter");
+        dialog_gate::draw(&mut visual);
+        assert!(labels(&mut visual).contains("Review on"));
+        cx.simulate_keystrokes(handle, "escape");
+        cx.run_until_parked();
+        assert!(!cx.windows().contains(&handle));
+    } else {
+        click(&mut visual, "visual-spelling");
+        dialog_gate::draw(&mut visual);
+        assert!(labels(&mut visual).contains("Review on"));
+    }
+    let automatic = matches!(end, ReviewEnd::Limit | ReviewEnd::LimitWithoutProcessing);
+    if !automatic {
+        assert!(fakes.monitor.emit(HotkeyAction::Toggle));
+        cx.run_until_parked();
+        assert_eq!(
+            commands(&fakes),
+            [LinkCommand::Finish {
+                check_speech: !withdraw
+            }]
+        );
+    }
+    let id = active.lock().unwrap().take().unwrap();
+    if !matches!(end, ReviewEnd::LimitWithoutProcessing) {
+        send(
+            &fakes,
+            LinkEvent::Dictation(DictationEvent::Processing {
+                dictation_id: id.clone(),
+            }),
+            cx,
+        );
+    }
+    let text = if matches!(end, ReviewEnd::Unrelated) {
+        "Take notes."
+    } else {
+        "Use bro scribe."
+    };
+    let mut saved = crate::test_support::recent_entry(text, Some("Example Notes"), None);
+    saved.stage = Some(broscribe_core::dictation::DictationStage::Finished);
+    saved.id = id.clone();
+    let store = DictationStore::new(dir.path());
+    let saved = store
+        .append(saved, None, chrono::Local::now().fixed_offset())
+        .unwrap();
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Completed {
+            speech_detected: !automatic && !matches!(end, ReviewEnd::Unconfirmed),
+            dictation_id: id.clone(),
+            entry: Box::new(saved),
+        }),
+        cx,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    if matches!(
+        end,
+        ReviewEnd::Copy | ReviewEnd::Escape | ReviewEnd::Timeout | ReviewEnd::Changed
+    ) {
+        while !labels(&mut visual).contains("“bro scribe” becomes “BroScribe”") {
+            assert!(Instant::now() < deadline, "no spelling proposal");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(fakes.output.take_deliveries().is_empty());
+        match end {
+            ReviewEnd::Timeout => cx.executor().advance_clock(Duration::from_secs(61)),
+            ReviewEnd::Escape => cx.simulate_keystrokes(handle, "escape"),
+            _ => {
+                let button = dialog_gate::center(&mut visual, "visual-spelling", Role::Button);
+                changed.store(matches!(end, ReviewEnd::Changed), Ordering::SeqCst);
+                visual.simulate_click(button, gpui::Modifiers::none());
+                assert!(fakes.output.take_deliveries().is_empty());
+                cx.executor().advance_clock(Duration::from_millis(250));
+            }
+        }
+    }
+    while cx.windows().contains(&handle) {
+        cx.run_until_parked();
+        assert!(Instant::now() < deadline, "review still open");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    cx.run_until_parked();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let deliveries = fakes.output.take_deliveries();
+    match end {
+        ReviewEnd::Copy => {
+            assert_eq!(deliveries.len(), 1);
+            let d = &deliveries[0];
+            assert_eq!(d.text, "Use BroScribe.");
+            assert!(!d.options.keep_clipboard);
+            assert!(!d.options.paste && !d.options.press_enter && !d.options.trailing_space);
+        }
+        ReviewEnd::Escape | ReviewEnd::Timeout | ReviewEnd::Changed => {
+            assert!(deliveries.is_empty());
+            assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Saved)));
+        }
+        _ => {
+            assert_eq!(deliveries.len(), 1);
+            assert_eq!(deliveries[0].text, text);
+            assert_eq!(deliveries[0].options.paste, withdraw);
+            assert!(!deliveries[0].options.press_enter);
+        }
+    }
+    assert!(
+        fakes
+            .controller
+            .read_with(cx, |c, _| c.fresh() == Some(&id))
+    );
+    assert_eq!(store.get(&id).unwrap().unwrap().text, text);
 }
