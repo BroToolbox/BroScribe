@@ -3931,16 +3931,9 @@ impl MeetingView {
                     })
                     .when_some(name_label, |menu, label| {
                         menu.item(
-                            command(label.into(), |this, ix, window, cx| {
-                                this.open_line_naming(
-                                    ix,
-                                    Some(NamingScope::SpeakerLines),
-                                    window,
-                                    cx,
-                                )
-                            })
-                            .icon(IconName::User)
-                            .shortcut_for(NameTranscriptLine),
+                            command(label.into(), Self::start_line_naming)
+                                .icon(IconName::User)
+                                .shortcut_for(NameTranscriptLine),
                         )
                     })
                     .when(has_speakers, |menu| {
@@ -4907,7 +4900,7 @@ impl MeetingView {
             },
             cx,
             move |this, window, cx| {
-                this.open_line_naming(ix, None, window, cx);
+                this.start_line_naming(ix, window, cx);
             },
         )
         .tab_index(-1)

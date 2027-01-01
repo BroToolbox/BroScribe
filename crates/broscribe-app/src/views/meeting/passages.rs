@@ -199,6 +199,7 @@ fn correction_line(data: &MeetingData, p: &Passage) -> Option<usize> {
         || !match p.reason {
             PassageReason::Overlap => !s.speech_overlap.is_empty(),
             PassageReason::ShortReply => {
+                // At the clean-sample threshold a line correction could teach a voice.
                 s.start == p.start && s.end == p.end && s.end - s.start < ops::MIN_CLEAN_S
             }
             _ => false,
@@ -1028,7 +1029,7 @@ impl MeetingView {
                 {
                     window.close_dialog_by_id(dialog, cx);
                     self.finish_passages(cx);
-                    self.open_line_naming(line, Some(NamingScope::ThisLine), window, cx);
+                    self.open_line_naming(line, None, window, cx);
                 }
             }
             Action::Show => {
@@ -1240,12 +1241,21 @@ mod tests {
     #[gpui::test]
     fn short_reply_shortcut_never_names_a_larger_turn(cx: &mut gpui::TestAppContext) {
         let (view, visual, _, lib, _, dir) = open_edited_rooted(cx, |m, _| {
+            m.segments[0].start = 7.5;
             m.segments[1].start = 8.25;
             m.segments[1].end = 8.75;
             m.segments[2].speaker = m.segments[1].speaker;
         });
         let m = view.read_with(visual, |v, _| v.data().unwrap().meeting.clone());
         let mut report = PassageReport::new(lib.root(), &m, false).unwrap();
+        report.passages.push(Passage {
+            track: "t0".into(),
+            start: 7.5,
+            end: 8.,
+            segment_ids: vec![1],
+            reason: PassageReason::ShortReply,
+            source: PassageSource::SpeakerChange,
+        });
         report.passages.push(Passage {
             track: "t0".into(),
             start: 8.25,
@@ -1257,8 +1267,14 @@ mod tests {
         reply(dir.path(), json!(report));
         click_meeting_control(visual, "review-passages");
         let tree = visual.update(draw_and_read);
-        assert!(tree.all("passage-name-0").is_empty());
-        assert!(!tree.all("passage-show-0").is_empty());
+        assert!(tree.all("passage-name-1").is_empty());
+        assert!(!tree.all("passage-show-1").is_empty());
+        click_meeting_control(visual, "passage-name-0");
+        view.update(visual, |v, cx| {
+            v.set_naming_scope(NamingScope::SpeakerLines, cx);
+            assert_eq!(v.naming_scope(), Some(NamingScope::ThisLine));
+            assert_eq!(v.naming.as_ref().unwrap().speaker(), None);
+        });
     }
 
     #[gpui::test]

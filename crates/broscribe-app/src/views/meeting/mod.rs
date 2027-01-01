@@ -7503,9 +7503,10 @@ impl MeetingView {
     /// fingerprints taken now. The scope starts at "All of Voice N's lines"
     /// (only "Only this line" when the line has no speaker).
     pub fn start_line_naming(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_line_naming(ix, None, window, cx);
+        self.open_line_naming(ix, Some(NamingScope::SpeakerLines), window, cx);
     }
 
+    /// With no scope choice, the picker may only attribute this line.
     fn open_line_naming(
         &mut self,
         ix: usize,
@@ -7526,11 +7527,11 @@ impl MeetingView {
             return;
         };
         let target = NamingTarget::Line {
-            speaker: line.speaker,
+            speaker: scope.and(line.speaker),
             segment_ids: line.segment_ids.clone(),
             fingerprints,
             scope: if line.speaker.is_some() {
-                scope.unwrap_or(NamingScope::SpeakerLines)
+                scope.unwrap_or(NamingScope::ThisLine)
             } else {
                 NamingScope::ThisLine
             },

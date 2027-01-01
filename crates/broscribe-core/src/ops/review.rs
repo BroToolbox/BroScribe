@@ -227,14 +227,20 @@ impl<'a> MeetingSampleClips<'a> {
                 }
                 let speaker = self.meeting.speaker(s.speaker?)?;
                 let clean = &speaker.clean_speech;
-                let &[from, to] = clean.get(clean.partition_point(|&[_, b]| b <= s.start))?;
-                let start = s.start.max(from);
-                let end = s.end.min(to).min(start + MAX_SAMPLE_S);
-                (speaker.track == s.track
-                    && end - start >= super::MIN_CLEAN_S
-                    && (end <= exclude.0 || start >= exclude.1)
-                    && self.covered_others(shown, start, end) == 0.)
-                    .then_some((start, end))
+                let first = clean.partition_point(|&[_, b]| b <= s.start);
+                clean[first..]
+                    .iter()
+                    .take_while(|[a, _]| *a < s.end)
+                    .filter_map(|&[from, to]| {
+                        let start = s.start.max(from);
+                        let end = s.end.min(to).min(start + MAX_SAMPLE_S);
+                        (speaker.track == s.track
+                            && end - start >= super::MIN_CLEAN_S
+                            && (end <= exclude.0 || start >= exclude.1)
+                            && self.covered_others(shown, start, end) == 0.)
+                            .then_some((start, end))
+                    })
+                    .min_by(|&a, &b| rank_samples(a, b))
             })
             .min_by(|&a, &b| rank_samples(a, b))
     }
@@ -641,7 +647,7 @@ mod tests {
         let id = SpeakerId::new(1).unwrap();
         let mut m = Meeting::new(crate::MeetingId::random(), Source::Recording, now());
         let mut speaker = Speaker::new(id, "system");
-        speaker.clean_speech = vec![[1., 9.], [10., 11.], [12., 20.]];
+        speaker.clean_speech = vec![[1., 9.], [10., 11.], [12., 16.5], [17., 20.]];
         m.speakers.push(speaker);
         m.segments = vec![
             Segment::new(1, "system", Some(id), 1., 9., "Other track interrupts"),
@@ -651,7 +657,7 @@ mod tests {
             Segment::new(5, "system", Some(id), 16., 21., "Clear"),
         ];
         let reference = |m: &Meeting| MeetingSampleClips::new(m).comparison_sample(id, (12., 15.));
-        assert_eq!(reference(&m), Some((16., 20.)));
+        assert_eq!(reference(&m), Some((17., 20.)));
         m.segments[4].speech_overlap = vec![[17., 18.]];
         assert_eq!(reference(&m), None);
         m.utterance_people.push(UtterancePerson {
