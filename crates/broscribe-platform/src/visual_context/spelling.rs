@@ -1,7 +1,7 @@
 //! A local comparison for a single authorized presentation. The input
 //! comes from ordinary dictation, before any use of visual terms.
 
-use super::{ContextReader, Live, MAX_TEXT_BYTES, Preview, SessionId};
+use super::{ContextReader, Live, MAX_TEXT_BYTES, Preview, Purpose, SessionId};
 use std::ops::Range;
 
 /// The host must bind both versions to the same shortcut and provide
@@ -23,26 +23,43 @@ pub struct SpellingChange<'a> {
     pub suffix: &'a str,
 }
 
+/// Clear any previous diff on every update. Only Pending needs a wake
+/// from take_dictation_update. Inactive ends this review.
+pub enum SpellingPreview<'a> {
+    Inactive,
+    Pending,
+    NoChange,
+    Change(SpellingChange<'a>),
+}
+
 impl ContextReader {
-    /// An alternative to preview for this frame. Clear any earlier diff
-    /// on None and use take_dictation_update for pending checks as usual.
+    /// An alternative to preview for this frame, with the same checks.
     pub fn preview_spelling<'a>(
         &'a mut self,
         live: Live<'_>,
         sample: DictationSample<'a>,
-    ) -> Option<SpellingChange<'a>> {
-        let Preview::Terms(_, terms) = self.preview(live) else {
-            return None;
+    ) -> SpellingPreview<'a> {
+        let Some(grant) = self.take_authorized(live) else {
+            return SpellingPreview::Inactive;
         };
-        if &live.current?.session != sample.session
-            || !sample.speech_confirmed
-            || sample.literal
-            || !sample.session.active()
-        {
-            return None;
+        // A late sample cannot start or consume a different review's check.
+        if grant.scope.purpose != Purpose::Dictation || &grant.scope.session != sample.session {
+            self.active = Some(grant);
+            return SpellingPreview::Inactive;
         }
-        let change = compare(terms, sample.recognized, sample.processed)?;
-        sample.session.active().then_some(change)
+        let change = match self.present(grant) {
+            Preview::Inactive | Preview::Ready(..) => return SpellingPreview::Inactive,
+            Preview::Pending => return SpellingPreview::Pending,
+            Preview::Empty => None,
+            Preview::Terms(_, terms) if sample.speech_confirmed && !sample.literal => {
+                compare(terms, sample.recognized, sample.processed)
+            }
+            Preview::Terms(..) => None,
+        };
+        if !sample.session.active() {
+            return SpellingPreview::Inactive;
+        }
+        change.map_or(SpellingPreview::NoChange, SpellingPreview::Change)
     }
 }
 
@@ -66,7 +83,10 @@ fn compare<'a>(
         let mut output = matches(processed, term, &spoken);
         let Some(at) = output.next() else { continue };
         let before = &processed[at.clone()];
-        if before == term || !recognized[source].eq_ignore_ascii_case(before) {
+        // A joined name can itself be another visible spelling.
+        if terms.iter().any(|other| other == before)
+            || !recognized[source].eq_ignore_ascii_case(before)
+        {
             continue;
         }
         // Never pick an occurrence or spelling by screen order.
@@ -92,6 +112,10 @@ fn compare<'a>(
 // The term extractor has already restricted these to ASCII identifiers.
 // Keep digits exact. Allow "Open API", "DEV 27", or spelled-out initials.
 fn spoken_form(term: &str) -> String {
+    // Keep the hyphen for short project keys. "de 10" is ordinary prose.
+    if term.split_once('-').is_some_and(|(key, _)| key.len() == 2) {
+        return term.to_owned();
+    }
     let initials = super::terms::acronym(term);
     let mut out = String::new();
     let mut lower = false;
@@ -122,6 +146,12 @@ fn matches<'a>(
     // Headings and code comments such as TODO are also uppercase.
     // Only the spaced form counts as evidence for initials.
     let allow_joined = !super::terms::acronym(term);
+    let name = spoken.split_once(' ').filter(|(head, tail)| {
+        head.len() >= 3
+            && tail.len() >= 5
+            && tail.bytes().all(|c| c.is_ascii_alphabetic())
+            && tail.bytes().any(|c| c.is_ascii_lowercase())
+    });
     // At most six initials. Decline longer multi-part field names.
     let mut starts = [0; 6];
     let mut count = 0;
@@ -141,7 +171,20 @@ fn matches<'a>(
             starts.rotate_right(1);
             starts[0] = start;
             count += 1;
-            if allow_joined && text.get(start..end)?.eq_ignore_ascii_case(term) {
+            let word = text.get(start..end)?;
+            if allow_joined && word.eq_ignore_ascii_case(term) {
+                return Some(start..end);
+            }
+            // A recognizer can join the two components with a vowel
+            // ("broescribe"). Keep both components otherwise exact.
+            if let Some((head, tail)) = name
+                && word.len() == head.len() + 1 + tail.len()
+                && let Some((first, rest)) = word.split_at_checked(head.len())
+                && first.eq_ignore_ascii_case(head)
+                && let Some((vowel, last)) = rest.as_bytes().split_first()
+                && b"aeiouAEIOU".contains(vowel)
+                && last.eq_ignore_ascii_case(tail.as_bytes())
+            {
                 return Some(start..end);
             }
             if count < parts || parts > starts.len() {
@@ -149,29 +192,20 @@ fn matches<'a>(
             }
             let start = starts[parts - 1];
             let phrase = text.get(start..end)?;
-            (phrase.eq_ignore_ascii_case(spoken) || extra_vowels(phrase, spoken))
-                .then_some(start..end)
+            (phrase.eq_ignore_ascii_case(spoken)
+                || name.is_some_and(|(head, tail)| extra_vowels(phrase, head, tail)))
+            .then_some(start..end)
         })
 }
 
 // A recognizer can add vowels to a borrowed name ("bro escraibe").
 // Require an exact first component and every original letter in order.
 // No approximate matching for initials, numbers or custom field names.
-fn extra_vowels(phrase: &str, spoken: &str) -> bool {
-    if !(spoken.len() + 1..=spoken.len() + 2).contains(&phrase.len()) {
-        return false;
-    }
-    let Some((head, tail)) = spoken.split_once(' ') else {
-        return false;
-    };
+fn extra_vowels(phrase: &str, head: &str, tail: &str) -> bool {
     let Some((first, rest)) = phrase.split_once(' ') else {
         return false;
     };
-    if head.len() < 3
-        || tail.len() < 5
-        || !first.eq_ignore_ascii_case(head)
-        || !tail.bytes().all(|c| c.is_ascii_alphabetic())
-        || !tail.bytes().any(|c| c.is_ascii_lowercase())
+    if !(tail.len() + 1..=tail.len() + 2).contains(&rest.len()) || !first.eq_ignore_ascii_case(head)
     {
         return false;
     }
@@ -205,6 +239,7 @@ mod tests {
         );
         for (spoken, written) in [
             ("bro scribe", "BroScribe"),
+            ("broescribe", "BroScribe"),
             ("dev 27", "DEV-27"),
             ("open api", "OpenAPI"),
             ("g p u i", "GPUI"),
@@ -217,7 +252,7 @@ mod tests {
 
     #[test]
     fn no_insertions_ambiguous_edits_or_matches_inside_other_tokens() {
-        let terms = extract("BroScribe DEV-27 TODO EA");
+        let terms = extract("BroScribe DEV-27 DE-10 TODO EA");
         for (recognized, processed) in [
             ("", "bro scribe"),
             ("hello", "hello bro scribe"),
@@ -236,6 +271,10 @@ mod tests {
             "bro scribes",
             "bro, scribe",
             "bro describe",
+            "broxscribe",
+            "broescribes",
+            "broéscribe",
+            "mais de 10 pessoas",
             "bro scribe's",
             "bro scribe\u{301}",
             "https://broscribe.test",
@@ -246,6 +285,7 @@ mod tests {
         ] {
             assert!(compare(&terms, word, word).is_none(), "{word}");
         }
+        assert!(compare(&extract("BroScribe BroEscribe"), "BroEscribe", "BroEscribe").is_none());
         for word in ["bro scribe", "BroScribe", "broScribe"] {
             assert!(
                 compare(&extract("BroScribe broScribe"), word, word).is_none(),

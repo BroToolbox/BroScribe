@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 mod spelling;
 mod terms;
-pub use spelling::{DictationSample, SpellingChange};
+pub use spelling::{DictationSample, SpellingChange, SpellingPreview};
 
 const MAX_AGE: Duration = Duration::from_secs(3);
 const MIN_INTERVAL: Duration = Duration::from_secs(2);
@@ -828,6 +828,10 @@ impl ContextReader {
         let Some(grant) = self.take_authorized(live) else {
             return Preview::Inactive;
         };
+        self.present(grant)
+    }
+
+    fn present(&mut self, grant: Grant) -> Preview<'_> {
         let Some(next) = self.advance(grant).filter(|g| g.scope.session.active()) else {
             self.revoke();
             return Preview::Inactive;
