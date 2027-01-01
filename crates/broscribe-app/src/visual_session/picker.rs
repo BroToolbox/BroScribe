@@ -253,7 +253,6 @@ impl Filter {
                 unique.push(window.clone());
             }
         }
-        unique.sort_by(|a, b| a.app_id.cmp(&b.app_id));
         unique
     }
 }
@@ -280,7 +279,7 @@ impl WindowList {
             self.entries().get(index)?.clone(),
             self.inspector.clone(),
             Box::new(move |_, _| Some(target.clone())),
-            None,
+            Box::new(|current| current()),
         );
         self.bind(index, current, probe)?
             .select(area, allow_local_ocr)

@@ -100,7 +100,7 @@ impl VisualSession {
             return None;
         }
         panel.frame.as_ref()?;
-        let host = self.preview_host.clone()?;
+        let host = self.preview.as_ref()?.host.clone();
         let Some(live) = host.live(window, cx) else {
             self.revoke(window, cx);
             return None;
