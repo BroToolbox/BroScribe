@@ -11,11 +11,13 @@ mod picker;
 pub use picker::{Area, VisualSelection, WindowList};
 mod policy;
 pub(crate) use policy::VisualPolicy;
+mod spelling;
 
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
+    time::Instant,
 };
 
 use broscribe_core::config::VisualContextRequests;
@@ -40,6 +42,7 @@ use crate::ui::{kit, text_line};
 pub(crate) struct CaptureOwner {
     lifetime: Arc<()>,
     dictation_read: DictationRead,
+    review_until: Arc<OnceLock<Instant>>,
     end: Entity<()>,
     profile: gpui::EntityId,
     interval: CaptureInterval,
@@ -50,10 +53,23 @@ impl CaptureOwner {
         self.dictation_read.spent()
     }
 
+    // Called only after the user chose review on a presented, one-shot
+    // result. A pending acquisition must never cross the listening boundary.
+    pub(crate) fn begin_review(&self, deadline: Instant) -> bool {
+        self.requested_terms() && self.review_until.set(deadline).is_ok()
+    }
+
+    pub(crate) fn reviewing(&self) -> bool {
+        self.review_until
+            .get()
+            .is_some_and(|end| Instant::now() < *end)
+    }
+
     pub(crate) fn new<T: 'static>(interval: CaptureInterval, cx: &mut Context<T>) -> Self {
         Self {
             lifetime: Arc::new(()),
             dictation_read: DictationRead::default(),
+            review_until: Default::default(),
             end: cx.new(|_| ()),
             // Each controller is tied to one app profile. Do not send a
             // data directory or a recording ID to a document adapter.
@@ -66,6 +82,7 @@ impl CaptureOwner {
         VisualCapture {
             lifetime: Arc::downgrade(&self.lifetime),
             dictation_read: self.dictation_read.clone(),
+            review_until: self.review_until.clone(),
             end: self.end.downgrade(),
             profile: self.profile.to_string(),
             interval: self.interval.clone(),
@@ -78,6 +95,7 @@ impl CaptureOwner {
 pub(crate) struct VisualCapture {
     lifetime: Weak<()>,
     dictation_read: DictationRead,
+    review_until: Arc<OnceLock<Instant>>,
     end: gpui::WeakEntity<()>,
     profile: String,
     interval: CaptureInterval,
@@ -192,6 +210,8 @@ fn purpose_label(purpose: Purpose, cx: &App) -> &'static str {
 /// A normal hitbox observes the stack without blocking the controls below it.
 #[derive(Default)]
 struct PanelFrame {
+    single_button: bool,
+    proposal: bool,
     controls: RefCell<Vec<gpui::Hitbox>>,
     clipped: Cell<bool>,
     painted: Cell<bool>,
@@ -227,8 +247,8 @@ impl PanelFrame {
         let controls = self.controls.borrow();
         self.painted.get()
             && !self.clipped.get()
-            // Status, purpose, source and method, then each button.
-            && controls.len() == 4 + actions
+            // Status, purpose, source, method, buttons and any proposed edit.
+            && controls.len() == 4 + actions + usize::from(self.proposal)
             && controls.iter().all(|hit| hit.is_hovered_at(hit.bounds.center(), window))
     }
 }
@@ -254,12 +274,11 @@ impl Panel {
     fn shown(&self, window: &Window) -> bool {
         window.is_window_active()
             && window.is_visible()
-            && self
-                .frame
-                .as_ref()
-                .is_some_and(|frame| frame.shown(window, if self.one_shot() { 1 } else { 2 }))
+            && self.frame.as_ref().is_some_and(|frame| {
+                frame.shown(window, if frame.single_button { 1 } else { 2 })
+                    && (frame.single_button || self.action.is_rendered(window))
+            })
             && self.safe.is_rendered(window)
-            && (self.one_shot() || self.action.is_rendered(window))
     }
 
     fn restore(&self, window: &mut Window, cx: &mut App) {
@@ -296,6 +315,7 @@ pub struct VisualSession {
     ends: Option<([Subscription; 2], Rc<Subscription>)>,
     started: bool,
     dictation: Option<Rc<dyn DictationHost>>,
+    spelling: Option<spelling::Controls>,
     redraw: Option<gpui::Task<()>>,
     _activation: Subscription,
     _visibility: Subscription,
@@ -317,6 +337,7 @@ impl VisualSession {
             ends: None,
             started: false,
             dictation: None,
+            spelling: None,
             redraw: None,
             _activation: cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
@@ -466,6 +487,7 @@ impl VisualSession {
             reader.revoke();
         }
         self.dictation = None;
+        self.spelling = None;
         self.redraw = None;
         self.ends = None;
         self.started = false;
@@ -475,9 +497,15 @@ impl VisualSession {
     }
 
     fn dismiss(&mut self, presented: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panel.as_ref().is_some_and(|p| &p.safe == presented) {
-            self.revoke(window, cx);
+        let Some(panel) = self.panel.as_ref().filter(|p| &p.safe == presented) else {
+            return;
+        };
+        if let Some(controls) = &self.spelling
+            && let Some(controller) = controls.controller.upgrade()
+        {
+            controller.update(cx, |ctl, _| ctl.withdraw_spelling(&panel.scope.session));
         }
+        self.revoke(window, cx);
     }
 
     fn advance(&mut self, presented: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
@@ -555,6 +583,7 @@ impl VisualSession {
             self.panel = None;
             self.ends = None;
             self.dictation = None;
+            self.spelling = None;
             self.redraw = None;
             cx.notify();
         }
@@ -569,23 +598,29 @@ impl VisualSession {
             self.revoke(window, cx);
             return None;
         };
+        if let Some(controls) = &self.spelling
+            && let Some(controller) = controls.controller.upgrade()
+            && controller
+                .read(cx)
+                .spelling_entry(&panel.scope.session)
+                .is_some()
+        {
+            return self.spelling_line(&controller, live, window, cx);
+        }
         let line = match self.poll(live, window, cx) {
             Preview::Terms(_, terms) => {
                 i18n::fmt(Key::VisualTerms, &[("terms", &terms.join(" · "))], cx)
             }
-            Preview::Empty => i18n::t(Key::VisualNoTerms, cx).to_owned(),
+            Preview::Empty => return Some(i18n::t(Key::VisualNoTerms, cx).to_owned()),
             Preview::Pending => {
-                if let Some((ready, remaining)) = self.reader.as_mut()?.take_dictation_update() {
-                    let timeout = cx.background_executor().timer(remaining);
-                    self.redraw = Some(cx.spawn(async move |view, cx| {
-                        let _ = futures::future::select(ready, timeout).await;
-                        let _ = view.update(cx, |_, cx| cx.notify());
-                    }));
-                }
+                self.wake_on_check(cx);
                 return None;
             }
             Preview::Inactive | Preview::Ready(..) => return None,
         };
+        if let Some(controls) = &mut self.spelling {
+            controls.offer();
+        }
         self.redraw = None;
         Some(line)
     }
@@ -662,18 +697,33 @@ impl Render for VisualSession {
         .track_focus(&panel.safe);
         let presented = panel.safe.clone();
         let asking = panel.phase == Phase::Asking;
-        let change = kit::Button::new("visual-change")
-            .label(i18n::t(action, cx))
-            .track_focus(&panel.action)
-            .on_click(
-                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                    if !asking || single_activation(event) {
-                        this.advance(&presented, window, cx);
+        let spelling = self.spelling.as_ref().and_then(spelling::Controls::action);
+        let change = kit::Button::new(if spelling.is_some() {
+            "visual-spelling"
+        } else {
+            "visual-change"
+        })
+        .label(i18n::t(spelling.unwrap_or(action), cx))
+        .track_focus(&panel.action)
+        .on_click(
+            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                if let Some(action) = spelling {
+                    if single_activation(event) {
+                        this.spelling_action(&presented, action, window, cx);
                     }
-                    cx.stop_propagation();
-                }),
-            );
-        let frame = Rc::new(PanelFrame::default());
+                } else if !asking || single_activation(event) {
+                    this.advance(&presented, window, cx);
+                }
+                cx.stop_propagation();
+            }),
+        );
+        let single_button = panel.one_shot() && spelling.is_none();
+        let proposal = spelling == Some(Key::VisualCopySpelling) && terms.is_some();
+        let frame = Rc::new(PanelFrame {
+            single_button,
+            proposal,
+            ..Default::default()
+        });
         let first = panel.frame.replace(frame.clone()).is_none();
         let weak = cx.weak_entity();
         let id = panel.safe.clone();
@@ -694,12 +744,21 @@ impl Render for VisualSession {
             });
         });
         let buttons = frame.clone();
-        let actions = if panel.one_shot() {
+        let actions = if single_button {
             div().flex().justify_end().child(cancel)
         } else {
             kit::confirm_actions(cancel, change, cx)
         };
         let lines = frame.clone();
+        let purpose = if self
+            .spelling
+            .as_ref()
+            .is_some_and(spelling::Controls::requested)
+        {
+            i18n::t(Key::VisualSpellingRequested, cx)
+        } else {
+            purpose_label(scope.purpose, cx)
+        };
         let disclosure = div()
             .flex()
             .flex_col()
@@ -712,13 +771,9 @@ impl Render for VisualSession {
                     .text_role(TextRole::Label),
             )
             .child(
-                text_line(
-                    "visual-purpose",
-                    Role::Label,
-                    purpose_label(scope.purpose, cx),
-                )
-                .min_w_0()
-                .text_role(TextRole::Body),
+                text_line("visual-purpose", Role::Label, purpose)
+                    .min_w_0()
+                    .text_role(TextRole::Body),
             )
             .child(
                 text_line("visual-source", Role::Label, source)
@@ -761,9 +816,20 @@ impl Render for VisualSession {
             // Keep the revoke control in place while rechecking. A label
             // is accessible without queuing a live announcement of terms.
             .children(terms.map(|line| {
-                text_line("visual-terms", Role::Label, line)
+                let label = text_line("visual-terms", Role::Label, line)
                     .min_w_0()
-                    .text_role(TextRole::Body)
+                    .text_role(TextRole::Body);
+                if proposal {
+                    let diff = frame.clone();
+                    div()
+                        .child(label)
+                        .on_children_prepainted(move |bounds, window, _| {
+                            diff.observe(bounds, window)
+                        })
+                        .into_any_element()
+                } else {
+                    label.into_any_element()
+                }
             }))
             // The final child is outside the flex flow. A hidden ancestor
             // can still run prepaint but skip the paint pass.

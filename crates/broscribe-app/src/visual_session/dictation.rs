@@ -106,17 +106,18 @@ impl VisualSession {
                     // The timer can run between Allow and the first paint.
                     // The reader can't start until that paint completes.
                     if panel.frame.is_none() {
-                        return Some(());
+                        return Some(false);
                     }
                     if !panel.shown(window) {
                         return None;
                     }
                     let live = view.dictation.as_ref()?.live(window, cx)?;
-                    (!panel.one_shot() || live.indicator == Some(&panel.scope)).then_some(())
+                    (!panel.one_shot() || live.indicator == Some(&panel.scope))
+                        .then(|| view.spelling.as_ref().is_some_and(|s| s.copy_requested()))
                 });
-                if !matches!(shown, Ok(Some(()))) {
+                let Ok(Some(copy_requested)) = shown else {
                     break;
-                }
+                };
                 // A stuck call keeps the profile's slot, never the consent
                 // or the GPUI window. No second sample queues behind it.
                 let (Some(slot), Some(area)) = (slots.acquire(), area) else {
@@ -143,6 +144,21 @@ impl VisualSession {
                 match select(check, timeout).await {
                     Either::Left(_) if clock.now() < deadline => {}
                     _ => break,
+                }
+                // A check already in flight at click time cannot authorize
+                // copying. Require this sample as well as a checked presentation.
+                if copy_requested && session.active() {
+                    let _ = view.update(cx, |view, cx| {
+                        if view
+                            .panel
+                            .as_ref()
+                            .is_some_and(|p| p.scope.session == session)
+                            && let Some(controls) = &mut view.spelling
+                        {
+                            controls.confirm_copy();
+                            cx.notify();
+                        }
+                    });
                 }
             }
             interrupt();
@@ -205,7 +221,18 @@ impl VisualSession {
                     requests: selection.picker.requests.clone(),
                     observe: observe.clone(),
                 };
-                this.offer_dictation(selection, Rc::new(host), window, cx);
+                if this.offer_dictation(selection, Rc::new(host), window, cx)
+                    && let Some(controller) = state
+                        .upgrade()
+                        .and_then(|s| s.read(cx).dictation().cloned())
+                    && controller.read(cx).session().is_some_and(|s| !s.literal)
+                {
+                    this.spelling = Some(super::spelling::Controls::new(
+                        &controller,
+                        selection.scope().session.clone(),
+                        cx,
+                    ));
+                }
             }
         });
         self.chooser = Some((chooser, events));

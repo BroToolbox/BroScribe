@@ -230,11 +230,20 @@ impl AppState {
                     }
                     return None;
                 }
+                // Only an already presented one-shot result can enter
+                // review. No new picker or acquisition is allowed there.
+                let review_until = capture.review_until.clone();
                 Some(VisualPicker::new(
                     capture,
                     binding,
                     config.visual_context,
-                    move || snapshot.current() && same_capture(),
+                    move || {
+                        snapshot.current()
+                            && match review_until.get() {
+                                None => same_capture(),
+                                Some(end) => std::time::Instant::now() < *end,
+                            }
+                    },
                 ))
             })
             .ok()?

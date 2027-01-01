@@ -10,6 +10,7 @@ pub mod chime;
 pub mod link;
 mod practice;
 pub mod shortcuts;
+mod spelling;
 
 pub(crate) use practice::PracticeResult;
 
@@ -184,6 +185,10 @@ pub struct Session {
     /// microphone signal. Closing it must not re-enable this shortcut.
     visual_eligible: bool,
     visual_capture: Option<CaptureOwner>,
+    spelling: Option<spelling::Review>,
+    // A review panel can own the keyboard until after native close,
+    // even if recognition supplies no proposal.
+    review_copy_only: bool,
     visual_prompt: Option<Subscription>,
     pub first_signal_ms: Option<u64>,
     pub mic_fallback: bool,
@@ -533,9 +538,14 @@ impl DictationController {
     pub(crate) fn visual_prompt(&mut self, cx: &mut Context<Self>) -> Option<Entity<()>> {
         let session = self.session.as_mut().filter(|s| s.can_cancel())?;
         let owner = cx.new(|_| ());
-        session.visual_prompt = Some(cx.observe_release(&owner, |this, _, _| {
+        session.visual_prompt = Some(cx.observe_release(&owner, |this, _, cx| {
             if let Some(session) = &mut this.session {
                 session.visual_prompt = None;
+                let waiting = session.spelling.take().is_some_and(|r| r.entry.is_some());
+                if waiting {
+                    // Closing a proposal must never paste or copy anything.
+                    this.settle(Phase::Done(Done::Saved), cx);
+                }
                 this.sync_cancel_hotkey();
             }
         }));
@@ -548,7 +558,7 @@ impl DictationController {
     pub(crate) fn visual_access(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|s| s.visual_capture.is_some())
+            .is_some_and(|s| s.visual_capture.is_some() || s.reviewing_spelling())
             && self.platform.monitor.permissions().accessibility == PermissionState::Allowed
     }
 
@@ -749,6 +759,9 @@ impl DictationController {
             && let Some(session) = self.session.as_mut()
         {
             session.visual_capture = None;
+            if let Some(review) = &mut session.spelling {
+                review.capture = None;
+            }
         }
         permissions
     }
@@ -853,6 +866,9 @@ impl DictationController {
                     return;
                 };
                 self.shortcut_interrupted = true;
+                if let Some(review) = &mut session.spelling {
+                    review.capture = None;
+                }
                 if session.commands.is_none() {
                     // The start chime has not yet opened the microphone.
                     self.fail(Failure::ShortcutInterrupted, cx);
@@ -1000,6 +1016,8 @@ impl DictationController {
             ) && !embedded
                 && !literal,
             visual_capture: None,
+            spelling: None,
+            review_copy_only: false,
             visual_prompt: None,
             first_signal_ms: None,
             mic_fallback: false,
@@ -1241,11 +1259,23 @@ impl DictationController {
                 session.writing();
                 self.sync_cancel_hotkey();
             }
-            LinkEvent::Dictation(DictationEvent::Completed { entry, .. }) => {
+            LinkEvent::Dictation(DictationEvent::Completed {
+                dictation_id,
+                entry,
+                speech_detected,
+            }) => {
                 if matches!(session.origin, Origin::Temporary(_)) {
                     self.fail(Failure::Failed, cx);
+                } else if speech_detected
+                    && !self.shortcut_interrupted
+                    && session.can_review_spelling(&dictation_id, &entry)
+                    && let Some(review) = &mut session.spelling
+                {
+                    self.fresh = Some(entry.id.clone());
+                    review.entry = Some(entry);
+                    cx.notify();
                 } else {
-                    self.complete(serial, *entry, cx);
+                    self.complete(serial, *entry, None, cx);
                 }
                 return;
             }
@@ -1398,12 +1428,8 @@ impl DictationController {
         }
         session.finish_requested = true;
         if session.started.is_some() {
-            session.send(LinkCommand::Finish {
-                check_speech: session
-                    .visual_capture
-                    .as_ref()
-                    .is_some_and(CaptureOwner::requested_terms),
-            });
+            let check_speech = !self.shortcut_interrupted && session.begin_spelling_review(cx);
+            session.send(LinkCommand::Finish { check_speech });
         } else if session.embedded || session.commands.is_none() {
             // Nothing has started during the chime. In embedded views also withdraw a
             // pending start so the microphone cannot open after leaving the view.
@@ -1440,10 +1466,14 @@ impl DictationController {
             // A stop already queued for this take must not start another one.
             self.practice_boundary = Some(Instant::now());
         }
+        let saved = session.spelling.as_ref().is_some_and(|r| r.entry.is_some());
         if session.is_active() {
             session.send(LinkCommand::Cancel);
         }
         self.end(cx);
+        if saved {
+            self.refresh_recents(cx);
+        }
     }
 
     /// Opens or closes the popup's language list.
@@ -1530,7 +1560,13 @@ impl DictationController {
 
     /// The delivery commit point: from here Esc is disarmed and the result
     /// settles exactly once.
-    fn complete(&mut self, serial: u64, entry: DictationEntry, cx: &mut Context<Self>) {
+    fn complete(
+        &mut self,
+        serial: u64,
+        entry: DictationEntry,
+        corrected_copy: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let config = self.config(cx).clone();
         let Some(session) = self
             .session
@@ -1540,6 +1576,7 @@ impl DictationController {
             return;
         };
         self.fresh = Some(entry.id.clone());
+        session.spelling = None;
         if self.shortcut_interrupted {
             self.interrupted(serial, entry.id, true, cx);
             return;
@@ -1548,6 +1585,8 @@ impl DictationController {
         session.writing();
         let test = session.is_test();
         let literal = session.literal;
+        let copying_correction = corrected_copy.is_some();
+        let copy_only = session.review_copy_only || copying_correction;
         let target = session.target.take();
         self.sync_cancel_hotkey();
         if entry.rewrite_review.is_some() {
@@ -1571,17 +1610,17 @@ impl DictationController {
         let external = target
             .as_ref()
             .is_some_and(|target| target.pid != std::process::id());
-        let requested_paste = config.after_action == DictationAfterAction::Paste;
+        let requested_paste = !copy_only && config.after_action == DictationAfterAction::Paste;
         let paste = requested_paste && external;
         let options = DeliveryOptions {
             paste,
-            keep_clipboard: config.keep_clipboard,
-            trailing_space: !literal && config.trailing_space,
+            keep_clipboard: !copy_only && config.keep_clipboard,
+            trailing_space: !copy_only && !literal && config.trailing_space,
             press_enter: paste && config.press_enter,
             expected_target: target,
         };
         let output = self.platform.output.clone();
-        let text = entry.text;
+        let text = corrected_copy.unwrap_or(entry.text);
         let store = self.store();
         #[cfg(test)]
         let hold = self.delivery_hold.take();
@@ -1633,7 +1672,8 @@ impl DictationController {
                     )
                 }
             };
-            if let Err(error) = store.record_delivery(&entry.id, record) {
+            // The corrected copy is not the text in Recent.
+            if !copying_correction && let Err(error) = store.record_delivery(&entry.id, record) {
                 tracing::warn!(code = error.code(), "recording dictation delivery");
             }
             phase
@@ -1720,6 +1760,7 @@ impl DictationController {
         };
         session.phase = phase;
         session.visual_capture = None;
+        session.spelling = None;
         session.delivering = false;
         session.languages_open = false;
         session.picker_has_focus = false;
