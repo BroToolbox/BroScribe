@@ -81,3 +81,55 @@ pub fn confirmed_caption_sample(
     sample.source.set_speaker(meeting, id);
     sample
 }
+
+/// A completed recording with two saved screen excerpts and no audio or speech.
+pub fn saved_screen_text(lib: &Library) -> crate::MeetingId {
+    use crate::{cleanup, ledger};
+    let id = lib.new_meeting_id().unwrap();
+    let session = "s-20261116-100000-abcd";
+    let start = chrono::DateTime::parse_from_rfc3339("2026-11-16T10:00:00Z").unwrap();
+    let mut m = Meeting::new(id.clone(), schema::Source::Recording, start);
+    m.processing.status = schema::ProcessingStatus::Done;
+    m.duration_s = 60.0;
+    m.source_id = Some(format!("recording:{session}"));
+    let end = chrono::DateTime::parse_from_rfc3339("2099-12-01T10:00:00Z").unwrap();
+    let doc = serde_json::json!({
+        "version": 1, "profile": lib.job_profile().unwrap(), "meeting": id,
+        "session": session, "started_at": start, "capture_ms": 60000, "expires_at": end,
+        "excerpts": [{
+            "id": 1, "revision": 2, "app": "example.slides", "area": "region",
+            "method": "local_ocr", "kind": "ticket", "first_ms": 3200, "last_ms": 3800,
+            "text": "Status BUG-42"
+        }, {
+            "id": 2, "revision": 1, "app": "example.editor", "area": "window",
+            "method": "accessibility", "kind": "code", "first_ms": 12000, "last_ms": 12800,
+            "text": "Fix BUG-42"
+        }]
+    });
+    crate::ops::with_index(lib, |tx, index| {
+        let path = tx.create_meeting_dir(&m)?.join(cleanup::VISUAL_CONTEXT);
+        tx.save_meeting(&m)?;
+        index.upsert_meeting(tx, &m)?;
+        let store = ledger::Store::library(tx.root());
+        let owner = ledger::Owner::Meeting(id.clone());
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        store.record_owned_mark(
+            &owner,
+            &path,
+            ledger::Kind::Sidecar,
+            ledger::full_file_mark(&path)?,
+            cleanup::FileIdentity::from_file(&file).unwrap(),
+        )?;
+        store.update(&owner, |ledger| {
+            let entry = ledger
+                .entries
+                .iter_mut()
+                .find(|e| store.resolve(e) == path)
+                .unwrap();
+            entry.visual_lifetime = Some(ledger::visual::Lifetime::Until(end));
+        })
+    })
+    .unwrap();
+    id
+}

@@ -500,3 +500,36 @@ fn meetings_and_search_expose_summary_and_naming_filters() {
     assert!(ok, "{hits}");
     assert_eq!(hits["results"], serde_json::json!([]));
 }
+
+#[test]
+fn saved_screen_search_is_explicit_local_and_separate_from_speech() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let lease =
+        broscribe_core::maintenance::ModeLease::acquire(&data, std::time::Duration::ZERO).unwrap();
+    let lib = Library::open(tmp.path().join("lib"))
+        .unwrap()
+        .with_cleanup_profile(&data);
+    let id = broscribe_core::test_support::saved_screen_text(&lib);
+    drop(lease);
+    let run = |args: &[&str], phrase: &str| command(tmp.path(), "visual", args, phrase);
+    let (ok, v) = run(&["search", "--query-stdin", "--limit", "1"], "bug-42\n");
+    assert!(ok, "{v}");
+    assert_eq!(v["has_more"], true);
+    assert_eq!(v["results"].as_array().unwrap().len(), 1);
+    let hit = &v["results"][0];
+    assert_eq!(hit["meeting_id"], id.as_str());
+    assert_eq!(hit["origin"], "screen");
+    assert_eq!(hit["first_ms"], 3200);
+    assert_eq!(hit["app"], "example.slides");
+    assert_eq!(hit["text"], "Status BUG-42");
+    assert!(hit.get("speaker").is_none() && v.get("query").is_none());
+    assert!(!run(&["search"], "BUG-42").0);
+    assert!(!run(&["search", "--query-stdin"], &"x".repeat(4097)).0);
+    let (ok, v) = search(
+        tmp.path(),
+        &["--query-stdin", "--mode", "keyword"],
+        r#"{"query":"BUG"}"#,
+    );
+    assert!(ok && v["results"] == serde_json::json!([]), "{v}");
+}

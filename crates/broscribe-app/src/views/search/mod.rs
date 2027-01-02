@@ -2,6 +2,7 @@
 
 mod read;
 mod render;
+mod screen;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -205,6 +206,7 @@ fn revisions(state: &AppState, cx: &App) -> Revisions {
 
 pub(crate) struct SearchView {
     state: Entity<AppState>,
+    screen: Option<screen::Panel>,
     query: String,
     visible: bool,
     revisions: Revisions,
@@ -262,6 +264,15 @@ impl SearchView {
             if !matches!(state.read(cx).route(), Route::Search { .. }) {
                 view.hide();
             }
+            if let Some(panel) = &mut view.screen {
+                if !state.read(cx).config().visual_context.meetings {
+                    view.screen = None;
+                    cx.notify();
+                } else if next.0 != view.revisions.0 || next.2 != view.revisions.2 {
+                    panel.clear();
+                    cx.notify();
+                }
+            }
             let changed = view.revisions != next;
             view.revisions = next;
             view.dirty |= changed;
@@ -294,6 +305,7 @@ impl SearchView {
         Self {
             revisions: revisions(state.read(cx), cx),
             state,
+            screen: None,
             query: String::new(),
             visible: false,
             dirty: false,
@@ -323,6 +335,7 @@ impl SearchView {
     pub(crate) fn show(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = true;
         if query != self.query {
+            self.screen = None;
             self.query = query;
             self.results = Results::default();
             self.active = None;
@@ -349,6 +362,7 @@ impl SearchView {
     }
 
     pub(crate) fn hide(&mut self) {
+        self.screen = None;
         self.visible = false;
         self.focus_results = false;
         self.dirty |= self
@@ -595,7 +609,14 @@ impl SearchView {
         let index = self.active_row();
         let list_focused = self.focus.is_focused(window) || self.focus_handle().is_focused(window);
         match event.keystroke.key.as_str() {
-            "escape" => cx.emit(SearchEvent::FocusToolbar),
+            "enter" if self.screen.as_ref().is_some_and(|p| p.focused(window, cx)) => {
+                self.find_screen(cx);
+            }
+            "escape" => {
+                self.screen = None;
+                cx.notify();
+                cx.emit(SearchEvent::FocusToolbar);
+            }
             _ if !list_focused => return,
             "enter" | "space" => {
                 if let Some(active) = self.active.clone() {

@@ -113,6 +113,7 @@ fn check_command(command: &Command) -> Result<()> {
     let excluded = matches!(
         command,
         Command::Uninstall(_)
+            | Command::Visual { .. }
             | Command::Delete { .. }
             | Command::Record {
                 action: RecordCmd::Discard { .. } | RecordCmd::ResolveJournal { .. }
@@ -622,6 +623,7 @@ mod tests {
             &["settings", "visual-exclusions"],
             &["settings", "visual-exclusions", "--list-apps"],
             &["settings", "visual-exclusions", "--spec-stdin"],
+            &["visual", "search", "--query-stdin"],
             &["settings", "automatic-summaries", "--recorded", "on"],
             &[
                 "settings",

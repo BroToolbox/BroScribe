@@ -3164,6 +3164,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("version", &[]),
+    ("visual", &["search"]),
 ];
 
 /// The operation `args` run, for the log ("people edit", "templates new"):

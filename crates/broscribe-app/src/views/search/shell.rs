@@ -155,6 +155,11 @@ impl Surface {
         self.view.clone().into_any_element()
     }
 
+    pub fn open_screen(&self, window: &mut Window, cx: &mut App) {
+        self.view
+            .update(cx, |view, cx| view.toggle_screen(window, cx));
+    }
+
     fn attach_toolbar(shell: &mut MainWindow, window: &mut Window, cx: &mut Context<MainWindow>) {
         let input = shell.toolbar_search.clone();
         let focus = input.read(cx).focus_handle(cx);

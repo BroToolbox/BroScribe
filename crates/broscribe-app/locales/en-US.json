@@ -3875,6 +3875,11 @@
   "library.import_button": "Import meeting…",
   "library.import_tooltip": "Transcribe a meeting and save it to the library",
   "library.import_more_aria": "More import options",
+  "search.screen": "Seen on screen",
+  "search.screen_hint": "Search saved screen text on this device. These words stay out of your main search.",
+  "search.screen_phrase": "Enter a short phrase with a letter or number.",
+  "search.screen_unavailable": "Couldn’t open the saved text. Try searching again.",
+  "search.screen_more": "Showing the first 20 matches. Use a longer phrase to narrow the results.",
   "search.all_action_items": "All action items",
   "menu.file.export_meeting": {
     "mac": "Export Meeting…",
