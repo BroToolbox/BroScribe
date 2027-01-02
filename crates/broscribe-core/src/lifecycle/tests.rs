@@ -2299,6 +2299,92 @@ fn selected_visual_text_transfer_retries_only_the_approved_capture() {
 }
 
 #[test]
+fn selected_visual_text_search_rechecks_old_results_and_keeps_transcripts_separate() {
+    use ledger::visual::{self, Request, ScreenHit, ScreenIndex};
+    let mut fx = Fx::new();
+    let data = fx.data_dir();
+    let _lease = crate::maintenance::ModeLease::acquire(&data, Duration::ZERO).unwrap();
+    fx.lib = fx.lib.with_cleanup_profile(&data);
+    let end = at("2099-12-01T10:00:00Z");
+    let save = |id, session, start| {
+        let journal = fx.journal_in(session, "stopped", 4242, start);
+        let mut m = recording(id, ProcessingStatus::Done);
+        m.source_id = Some(format!("recording:{session}"));
+        m.started_at = at(start);
+        m.recording.as_mut().unwrap().state = RecordingState::Deleted;
+        let mut doc = selected_text_doc(&fx, &m, end);
+        doc["session"] = session.into();
+        let mut early = doc["excerpts"][0].clone();
+        early["id"] = 2.into();
+        early["first_ms"] = 3200.into();
+        early["last_ms"] = 3800.into();
+        early["text"] = "État\t BUG-42 / BUG-42".into();
+        doc["excerpts"].as_array_mut().unwrap().push(early);
+        let source = journal.join(cleanup::VISUAL_CONTEXT);
+        let approved = cleanup::write_journal_metadata_checked(&source, &doc, None).unwrap();
+        fx.save(&m);
+        fx.lib
+            .write(|tx| visual::transfer_selected_text(tx, &m.id, &journal, &approved))
+            .unwrap()
+            .unwrap();
+        m.id
+    };
+    let first = save("m-000001", SESSION, JOURNAL_START);
+    let second = save("m-000002", "s-20261103-100000-abce", "2026-11-03T10:00:00Z");
+    let rebuild = || fx.lib.write(|tx| ScreenIndex::rebuild(tx)).unwrap();
+    let find = |index: &ScreenIndex, query: &str, limit| {
+        fx.lib.write(|tx| index.search(tx, query, limit)).unwrap()
+    };
+    let open = |hit: &ScreenHit| {
+        fx.lib
+            .write(|tx| {
+                hit.with_excerpt(tx, |meeting, cue, expires| {
+                    assert_eq!(cue.app.as_str(), "example.slides");
+                    assert_eq!(expires, end);
+                    (meeting.clone(), cue.first_ms, cue.text.clone())
+                })
+            })
+            .unwrap()
+    };
+    let index = rebuild();
+    let hits = find(&index, "bug-42", 3);
+    let expected = vec![
+        (second.clone(), 3200, "État\t BUG-42 / BUG-42".to_owned()),
+        (second.clone(), 59820, "BUG-42".to_owned()),
+        (first.clone(), 3200, "État\t BUG-42 / BUG-42".to_owned()),
+    ];
+    assert_eq!(hits.iter().filter_map(open).collect::<Vec<_>>(), expected);
+    assert_eq!(find(&index, "etat bug-42", 10).len(), 2);
+    for query in ["", "---", "BUG 42", "BUG-4", "UG-42", "BUG-42 AND"] {
+        assert!(find(&index, query, 10).is_empty());
+    }
+    fx.lib.write(|tx| Index::rebuild(tx)).unwrap();
+    assert!(fx.search("BUG").is_empty());
+    assert_eq!(
+        find(&rebuild(), "BUG-42", 3)
+            .iter()
+            .filter_map(open)
+            .collect::<Vec<_>>(),
+        expected
+    );
+
+    // Neither a queued navigation nor the old postings authorize another read.
+    let outcome = fx
+        .lib
+        .write(|tx| visual::retire(tx, &second, Request::Expire(end)))
+        .unwrap();
+    assert!(matches!(outcome, visual::Outcome::Removed));
+    assert!(open(&hits[0]).is_none());
+    assert_eq!(find(&index, "BUG-42", 10).len(), 2);
+    assert_eq!(open(&hits[2]), Some(expected[2].clone()));
+    let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &first).unwrap();
+    assert_eq!(report.state, DeleteState::Deleted, "{report:?}");
+    assert!(open(&hits[2]).is_none());
+    assert!(find(&index, "BUG-42", 10).is_empty());
+    assert!(find(&rebuild(), "BUG-42", 10).is_empty());
+}
+
+#[test]
 fn selected_visual_text_checks_the_original_revision_on_each_use() {
     use ledger::visual::{self, Area, ExcerptKind, Lifetime, Method};
     let mut fx = Fx::new();
@@ -2353,6 +2439,13 @@ fn selected_visual_text_checks_the_original_revision_on_each_use() {
     let until = Some(Lifetime::Until(end));
     let mark = install(&doc, until);
     assert!(visible(&fx.lib, &mark));
+    let index = fx.lib.write(|tx| visual::ScreenIndex::rebuild(tx)).unwrap();
+    let hit = fx
+        .lib
+        .write(|tx| index.search(tx, "BUG-42", 1))
+        .unwrap()
+        .pop()
+        .unwrap();
     let mut updated = m.clone();
     updated.processing.status = ProcessingStatus::Queued;
     fx.save_unlinked(&updated);
@@ -2420,6 +2513,19 @@ fn selected_visual_text_checks_the_original_revision_on_each_use() {
     next["excerpts"][0]["revision"] = 3.into();
     install(&next, until);
     assert!(!visible(&fx.lib, &mark));
+    fx.lib
+        .write(|tx| {
+            assert!(hit.with_excerpt(tx, |_, _, _| ())?.is_none());
+            assert!(index.search(tx, "BUG-42", 1)?.is_empty());
+            assert_eq!(
+                visual::ScreenIndex::rebuild(tx)?
+                    .search(tx, "BUG-42", 1)?
+                    .len(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
     install(&doc, until);
     assert!(visible(&fx.lib, &mark));
     write_discard_intent(&fx.journal_root(), SESSION).unwrap();

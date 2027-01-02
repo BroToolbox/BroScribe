@@ -15,9 +15,11 @@ use std::path::{Path, PathBuf};
 
 mod consent;
 mod expiry;
+mod search;
 mod transfer;
 pub use consent::SelectionPreview;
 pub use expiry::expire_journal_text;
+pub use search::{ScreenHit, ScreenIndex};
 pub(crate) use transfer::transfer_selected_text;
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
