@@ -7,6 +7,7 @@ use crate::ledger::Mark;
 use crate::names::fold_search_text;
 use crate::{Error, MeetingId, Result, WriteTx, lifecycle, schema};
 use chrono::{DateTime, FixedOffset};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::BuildHasher;
 use std::num::NonZeroU64;
@@ -37,7 +38,67 @@ pub struct ScreenHit {
     id: NonZeroU64,
 }
 
+/// Local link for a note or task draft. It carries neither a transcript
+/// position nor a copy of the excerpt. A link alone never authorizes a read.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenReference {
+    meeting_id: MeetingId,
+    excerpt_id: NonZeroU64,
+    stamp: String,
+}
+
+impl ScreenReference {
+    fn new(root: &Path, meeting: &MeetingId, id: NonZeroU64, mark: &Mark) -> Result<Self> {
+        // Bind the chosen cue to the full selection (including profile,
+        // capture, revision and expiry) without exporting a filesystem path.
+        let stamp = schema::sha256_json(&(
+            "screen-reference-v1",
+            root.as_os_str().as_encoded_bytes(),
+            meeting,
+            id,
+            mark,
+        ))
+        .map_err(|_| Error::Internal("Could not identify the screen excerpt.".into()))?;
+        Ok(Self {
+            meeting_id: meeting.clone(),
+            excerpt_id: id,
+            stamp,
+        })
+    }
+
+    /// Resolve again for every preview, confirmation or jump. Even a valid
+    /// replacement selection may reuse the same excerpt ID and revision.
+    pub fn with_excerpt<T>(
+        &self,
+        tx: &WriteTx<'_>,
+        read: impl FnOnce(&MeetingId, &Excerpt, DateTime<FixedOffset>) -> T,
+    ) -> Result<Option<T>> {
+        let id = &self.meeting_id;
+        let Some(recording) = missing_is_stale(authorized_recording(tx, id))? else {
+            return Ok(None);
+        };
+        let Some((doc, mark)) = read_document(tx, id, &recording, None)? else {
+            return Ok(None);
+        };
+        if Self::new(tx.root(), id, self.excerpt_id, &mark)? != *self {
+            return Ok(None);
+        }
+        Ok(doc
+            .excerpts
+            .iter()
+            .find(|cue| cue.id == self.excerpt_id)
+            .filter(|_| doc.expires_at > schema::now())
+            .map(|cue| read(id, cue, doc.expires_at)))
+    }
+}
+
 impl ScreenHit {
+    pub fn reference(&self) -> Result<ScreenReference> {
+        let source = &self.source;
+        ScreenReference::new(&source.library, &source.meeting, self.id, &source.mark)
+    }
+
     /// Borrow the current excerpt and its original recording position even
     /// after audio removal. The deadline bounds any on-screen preview.
     pub fn with_excerpt<T>(

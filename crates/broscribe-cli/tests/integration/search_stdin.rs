@@ -501,17 +501,22 @@ fn meetings_and_search_expose_summary_and_naming_filters() {
     assert_eq!(hits["results"], serde_json::json!([]));
 }
 
-#[test]
-fn saved_screen_search_is_explicit_local_and_separate_from_speech() {
-    let tmp = tempfile::tempdir().unwrap();
-    let data = tmp.path().join("data");
+fn screen_recording(tmp: &Path) -> (Library, broscribe_core::MeetingId) {
+    let data = tmp.join("data");
     let lease =
         broscribe_core::maintenance::ModeLease::acquire(&data, std::time::Duration::ZERO).unwrap();
-    let lib = Library::open(tmp.path().join("lib"))
+    let lib = Library::open(tmp.join("lib"))
         .unwrap()
         .with_cleanup_profile(&data);
     let id = broscribe_core::test_support::saved_screen_text(&lib);
     drop(lease);
+    (lib, id)
+}
+
+#[test]
+fn saved_screen_search_is_explicit_local_and_separate_from_speech() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, id) = screen_recording(tmp.path());
     let run = |args: &[&str], phrase: &str| command(tmp.path(), "visual", args, phrase);
     let (ok, v) = run(&["search", "--query-stdin", "--limit", "1"], "bug-42\n");
     assert!(ok, "{v}");
@@ -532,4 +537,69 @@ fn saved_screen_search_is_explicit_local_and_separate_from_speech() {
         r#"{"query":"BUG"}"#,
     );
     assert!(ok && v["results"] == serde_json::json!([]), "{v}");
+}
+
+#[test]
+fn screen_drafts_recheck_the_selected_source_even_after_editing() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let (lib, id) = screen_recording(tmp.path());
+    let (ok, hits) = command(tmp.path(), "visual", &["search", "--query-stdin"], "BUG-42");
+    assert!(ok, "{hits}");
+    let source = &hits["results"][1]["source"];
+    assert!(!source.to_string().contains("BUG-42"));
+    let draft = |spec: &Value| {
+        command(
+            tmp.path(),
+            "visual",
+            &["draft", "--spec-stdin"],
+            &spec.to_string(),
+        )
+    };
+    let (ok, preview) = draft(&json!({"source": source, "destination": "note"}));
+    assert!(ok, "{preview}");
+    assert_eq!(preview["meeting_id"], id.as_str());
+    assert_eq!(preview["origin"], "screen");
+    assert_eq!(preview["app"], "example.editor");
+    assert_eq!(preview["first_ms"], 12000);
+    assert_eq!(preview["saved"], false);
+    assert_eq!(
+        preview["draft"],
+        json!({"source": source, "destination": "note", "text": "Fix BUG-42"})
+    );
+    assert!(preview.get("speaker").is_none() && preview.get("at_s").is_none());
+
+    let mut edit = preview["draft"].clone();
+    edit["text"] = "Follow up locally".into();
+    edit["destination"] = "task".into();
+    let (ok, reviewed) = draft(&edit);
+    assert!(ok, "{reviewed}");
+    assert_eq!(reviewed["draft"], edit);
+    assert!(!reviewed.to_string().contains("BUG-42"));
+    for text in [
+        Value::Null,
+        json!("   "),
+        json!("bad\u{202e}"),
+        json!("é".repeat(2049)),
+    ] {
+        let mut bad = edit.clone();
+        bad["text"] = text;
+        assert!(!draft(&bad).0);
+    }
+    let mut switched = edit.clone();
+    switched["source"]["excerpt_id"] = 1.into();
+    assert!(!draft(&switched).0);
+    let mut extra = edit.clone();
+    extra["speaker"] = "S1".into();
+    assert!(!draft(&extra).0);
+
+    std::fs::remove_file(
+        lib.meeting_dir(&id)
+            .unwrap()
+            .join(broscribe_core::cleanup::VISUAL_CONTEXT),
+    )
+    .unwrap();
+    let (ok, denied) = draft(&edit);
+    assert!(!ok && denied["error"]["code"] == "not_found", "{denied}");
+    assert!(!denied.to_string().contains("Follow up locally"));
 }

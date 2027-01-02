@@ -2369,12 +2369,19 @@ fn selected_visual_text_search_rechecks_old_results_and_keeps_transcripts_separa
     );
 
     // Neither a queued navigation nor the old postings authorize another read.
+    let pending = hits[0].reference().unwrap();
     let outcome = fx
         .lib
         .write(|tx| visual::retire(tx, &second, Request::Expire(end)))
         .unwrap();
     assert!(matches!(outcome, visual::Outcome::Removed));
     assert!(open(&hits[0]).is_none());
+    fx.lib
+        .write(|tx| {
+            assert!(pending.with_excerpt(tx, |_, _, _| ())?.is_none());
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(find(&index, "BUG-42", 10).len(), 2);
     assert_eq!(open(&hits[2]), Some(expected[2].clone()));
     let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &first).unwrap();
@@ -2446,6 +2453,11 @@ fn selected_visual_text_checks_the_original_revision_on_each_use() {
         .unwrap()
         .pop()
         .unwrap();
+    let link = hit.reference().unwrap();
+    let resolve = |lib: &Library| {
+        lib.write(|tx| link.with_excerpt(tx, |_, cue, _| cue.first_ms))
+            .unwrap()
+    };
     let mut updated = m.clone();
     updated.processing.status = ProcessingStatus::Queued;
     fx.save_unlinked(&updated);
@@ -2460,6 +2472,7 @@ fn selected_visual_text_checks_the_original_revision_on_each_use() {
         .unwrap()
         .with_cleanup_profile(&data);
     assert!(visible(&reopened, &mark));
+    assert_eq!(resolve(&reopened), Some(59_820));
     let other = fx.tmp.path().join("other");
     let _other_lease = crate::maintenance::ModeLease::acquire(&other, Duration::ZERO).unwrap();
     assert!(!visible(&reopened.with_cleanup_profile(&other), &mark));
@@ -2509,6 +2522,19 @@ fn selected_visual_text_checks_the_original_revision_on_each_use() {
         assert!(!visible(&fx.lib, &install(&bad, until)), "{field}");
     }
 
+    // A replacement may reuse both the cue ID and its revision. An edited
+    // draft must still refer only to the selection it started with.
+    let mut next = doc.clone();
+    next["excerpts"][0]["text"] = "Replacement BUG-42".into();
+    let replacement = install(&next, until);
+    assert!(!visible(&fx.lib, &mark));
+    assert!(
+        fx.lib
+            .write(|tx| visual::with_selected_text(tx, &m.id, &replacement, |_, _| ()))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(resolve(&fx.lib), None);
     let mut next = doc.clone();
     next["excerpts"][0]["revision"] = 3.into();
     install(&next, until);
