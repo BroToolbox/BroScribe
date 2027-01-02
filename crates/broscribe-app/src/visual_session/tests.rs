@@ -1560,3 +1560,173 @@ fn chooser_reveals_each_area_control_by_keyboard(cx: &mut TestAppContext) {
     assert!(events.try_recv().unwrap().is_none());
     assert!(visual.update(|window, _| opener.is_focused(window)));
 }
+
+#[gpui::test]
+fn presentation_saves_only_reviewed_cues_after_a_fresh_check(cx: &mut TestAppContext) {
+    use broscribe_core::{Library, cleanup, config::Config, ledger, lifecycle, maintenance};
+    use std::fs;
+
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let _lease = maintenance::ModeLease::acquire(&data, Duration::ZERO).unwrap();
+    let library = Library::open(tmp.path().join("library"))
+        .unwrap()
+        .with_cleanup_profile(&data);
+    fs::write(Config::path(&data), "[visual_context]\nmeetings = true\n").unwrap();
+    let session = "s-20261116-100000-abcd";
+    let start = "2026-11-16T10:00:00Z";
+    let journals = lifecycle::journal_root(&data);
+    let dir = journals.join(session);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(lifecycle::SESSION_MANIFEST),
+        serde_json::json!({
+            "version": lifecycle::SESSION_MANIFEST_VERSION,
+            "session_id": session, "started_at": start, "state": "recording", "owner_pid": 4242,
+            "meta": { "library_root": library.root().canonicalize().unwrap() },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    ledger::Store::journal(&journals, library.root())
+        .record(
+            &ledger::Owner::Session(session.into()),
+            &dir,
+            ledger::Kind::Journal,
+        )
+        .unwrap();
+    let path = dir.join(cleanup::VISUAL_CONTEXT);
+
+    // Every repaint starts a worker check and hides the text. Hit the
+    // actual control that just painted, without forcing a second redraw.
+    let wait = |visual: &mut VisualTestContext, expected: &str| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            visual.run_until_parked();
+            let labels = visual.update(|window, _| window.debug_a11y_tree_json().unwrap());
+            if labels.contains(expected) {
+                return labels;
+            }
+            assert!(Instant::now() < until, "missing {expected} in {labels}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let click = |visual: &mut VisualTestContext, id: &str| {
+        let center = visual.update(|window, _| {
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(Role::Button)
+                        && node.path().last().is_some_and(|p| p.to_string() == id)
+                })
+                .unwrap_or_else(|| panic!("missing {id}"))
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(center, gpui::Modifiers::none());
+    };
+    let (view, visual) = controls_with_text(
+        cx,
+        "Roadmap\nBUG-42\nUnits | 8\nreturn 8;",
+        Method::Accessibility,
+    );
+    let owner = capture(&view, Purpose::Meeting, visual);
+    let open = |visual: &mut VisualTestContext| {
+        let mut choice = picker(&owner, &owner);
+        choice.save = Some(review::Destination {
+            library: library.clone(),
+            session: session.into(),
+            start: start.parse().unwrap(),
+            expiry: "2099-12-01T10:00:00Z".parse().unwrap(),
+        });
+        let selected = select_region(choice);
+        let host = Rc::new(TestHost {
+            scope: selected.scope().clone(),
+            focused: Cell::new(true),
+        });
+        visual.update(|window, cx| {
+            assert!(view.update(cx, |v, cx| v.offer_meeting(
+                &selected,
+                host.clone(),
+                window,
+                cx
+            )));
+            window.activate_a11y_for_tests();
+            window.draw(cx).clear(cx);
+        });
+        dialog_gate::click(visual, "visual-change", Role::Button);
+        host
+    };
+    assert!(kit::tab_to(visual, focus_harness::OUTSIDE));
+    let opener = visual.update(|window, cx| window.focused(cx).unwrap());
+    open(visual);
+    wait(visual, "Title · Roadmap");
+    assert!(kit::tab_to(visual, "Include"));
+    focus_harness::press(visual, "space");
+    wait(visual, "Selected · 1");
+    visual.simulate_keystrokes("escape");
+    assert!(view.read_with(visual, |v, _| v.panel.is_none()));
+    assert!(visual.update(|window, _| opener.is_focused(window)));
+    assert!(!path.exists());
+
+    let host = open(visual);
+    wait(visual, "Title · Roadmap");
+    click(visual, "cue-next");
+    wait(visual, "Tickets · BUG-42");
+    click(visual, "cue-toggle");
+    wait(visual, "Selected · 1");
+    click(visual, "cue-review");
+    wait(visual, "Save selection locally");
+    assert!(!path.exists());
+    click(visual, "visual-change");
+    wait(visual, "On-screen text access is paused");
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    dialog_gate::click(visual, "visual-change", Role::Button);
+    assert!(wait(visual, "Title · Roadmap").contains("Selected · 0"));
+    click(visual, "cue-toggle");
+    wait(visual, "Selected · 1");
+    click(visual, "cue-review");
+    wait(visual, "Review 1 of 1");
+    // Sharing ends after the final page paints but before the save click.
+    host.focused.set(false);
+    click(visual, "cue-save");
+    visual.run_until_parked();
+    assert!(view.read_with(visual, |v, _| v.panel.is_none()));
+    assert!(!path.exists());
+
+    open(visual);
+    wait(visual, "Title · Roadmap");
+    click(visual, "cue-toggle");
+    wait(visual, "Selected · 1");
+    click(visual, "cue-next");
+    wait(visual, "Tickets · BUG-42");
+    click(visual, "cue-toggle");
+    wait(visual, "Selected · 2");
+    click(visual, "cue-review");
+    let first = wait(visual, "Review 1 of 2");
+    assert!(first.contains("Roadmap") && !first.contains("Save selection locally"));
+    click(visual, "cue-continue");
+    let last = wait(visual, "Review 2 of 2");
+    let deadline = visual.update(|_, cx| {
+        crate::ui::format::local_date_time_in(
+            i18n::locale(cx),
+            &"2099-12-01T10:00:00Z".parse().unwrap(),
+        )
+    });
+    assert!(last.contains("BUG-42") && last.contains(&deadline));
+    assert!(!path.exists());
+    click(visual, "cue-save");
+    wait(visual, "Selection saved locally.");
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let cues = doc["excerpts"].as_array().unwrap();
+    assert_eq!(cues.len(), 2);
+    assert_eq!(cues[0]["text"], "Roadmap");
+    assert_eq!(cues[1]["text"], "BUG-42");
+    assert_eq!(cues[1]["kind"], "ticket");
+    assert_eq!(cues[1]["app"], "example.slides");
+    assert_eq!(cues[1]["method"], "accessibility");
+    assert_eq!(cues[1]["area"], "region");
+    assert!(cues[1]["first_ms"].as_u64().unwrap() >= 12_000);
+    assert_eq!(cues[1]["last_ms"], doc["capture_ms"]);
+}

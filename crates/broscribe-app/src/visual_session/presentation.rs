@@ -233,22 +233,37 @@ impl VisualSession {
             self.revoke(window, cx);
             return None;
         };
+        // Take the controls out while poll lends us the current sample.
+        // Only a successful presentation may consume a queued action.
+        let scope = panel.scope.clone();
+        let mut review = self.preview.as_mut()?.review.take();
         let preview = match self.poll(live, window, cx) {
-            Preview::Slide(method, slide) => slide_lines(method, slide, cx),
-            Preview::Empty => div().min_w_0().flex_none().child(
-                text_line(
-                    "slide-empty",
-                    Role::Label,
-                    i18n::t(Key::VisualSlideEmpty, cx),
+            Preview::Slide(method, slide) => Some(match review.as_mut() {
+                Some(r) => r.present(&scope, method, slide, cx),
+                None => slide_lines(method, slide, cx),
+            }),
+            Preview::Empty => {
+                if let Some(r) = &mut review {
+                    r.clear();
+                }
+                Some(
+                    div().min_w_0().flex_none().child(
+                        text_line(
+                            "slide-empty",
+                            Role::Label,
+                            i18n::t(Key::VisualSlideEmpty, cx),
+                        )
+                        .min_w_0()
+                        .text_role(TextRole::Body),
+                    ),
                 )
-                .min_w_0()
-                .text_role(TextRole::Body),
-            ),
-            Preview::Pending => {
-                self.wake_on_check(cx);
-                return None;
             }
-            Preview::Inactive | Preview::Terms(..) => return None,
+            Preview::Pending | Preview::Inactive | Preview::Terms(..) => None,
+        };
+        self.preview.as_mut()?.review = review;
+        let Some(preview) = preview else {
+            self.wake_on_check(cx);
+            return self.preview.as_ref()?.review.as_ref()?.pending(cx);
         };
         let remaining = self.reader.as_ref()?.meeting_refresh_in()?;
         let next = cx.background_executor().timer(remaining);
@@ -261,18 +276,7 @@ impl VisualSession {
 }
 
 fn slide_lines(method: Method, slide: &Slide, cx: &App) -> Div {
-    let method = match method {
-        Method::Accessibility => Key::VisualSlideAccessibility,
-        Method::LocalOcr => Key::VisualSlideOcr,
-    };
-    let mut time = format_clock_seconds(slide.first_seen.as_secs());
-    if slide.last_seen.as_secs() != slide.first_seen.as_secs() {
-        time.push('–');
-        time.push_str(&format_clock_seconds(slide.last_seen.as_secs()));
-    }
-    let heading = i18n::fmt(method, &[("time", &time)], cx);
-    // Keep attribution and uncertainty visible. Excerpts may ellipsize,
-    // but their complete bounded text is available as non-live labels.
+    let heading = slide_heading(method, slide.first_seen, slide.last_seen, cx);
     let cues = &slide.cues;
     let mut lines = div().flex().flex_col().min_w_0().flex_none().child(
         text_line("slide-source", Role::Label, heading)
@@ -300,4 +304,17 @@ fn slide_lines(method: Method, slide: &Slide, cx: &App) -> Div {
         }
     }
     lines
+}
+
+pub(super) fn slide_heading(method: Method, first: Duration, last: Duration, cx: &App) -> String {
+    let method = match method {
+        Method::Accessibility => Key::VisualSlideAccessibility,
+        Method::LocalOcr => Key::VisualSlideOcr,
+    };
+    let mut time = format_clock_seconds(first.as_secs());
+    if last.as_secs() != first.as_secs() {
+        time.push('–');
+        time.push_str(&format_clock_seconds(last.as_secs()));
+    }
+    i18n::fmt(method, &[("time", &time)], cx)
 }

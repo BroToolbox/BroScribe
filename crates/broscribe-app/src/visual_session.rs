@@ -14,6 +14,7 @@ pub(crate) use policy::VisualPolicy;
 pub use policy::VisualSource;
 mod presentation;
 pub use presentation::PresentationShare;
+mod review;
 mod spelling;
 mod visibility;
 
@@ -131,6 +132,9 @@ impl VisualCapture {
 /// Keep this handle through native selection. A delayed picker result may
 /// not move to a new capture or use different preferences.
 pub struct VisualPicker {
+    // Bound by the synthetic recording host only. Never pass a journal
+    // identity to a document inspector or infer it from the active window.
+    save: Option<review::Destination>,
     session: SessionId,
     interrupt: Arc<dyn Fn() + Send + Sync>,
     ends: [gpui::WeakEntity<()>; 2],
@@ -169,6 +173,7 @@ impl VisualPicker {
             },
         );
         Self {
+            save: None,
             session,
             interrupt,
             ends: [capture.end, binding.end],
@@ -227,6 +232,7 @@ fn purpose_label(purpose: Purpose, cx: &App) -> &'static str {
 /// A normal hitbox observes the stack without blocking the controls below it.
 #[derive(Default)]
 struct PanelFrame {
+    selection: bool,
     single_button: bool,
     keyboard_option: bool,
     proposal: bool,
@@ -266,7 +272,7 @@ impl PanelFrame {
         self.painted.get()
             && !self.clipped.get()
             // Status, purpose, source, method, buttons and any proposed edit.
-            && controls.len() == 4 + actions + usize::from(self.proposal) + usize::from(self.keyboard_option)
+            && controls.len() == 4 + actions + usize::from(self.proposal) + usize::from(self.keyboard_option) + usize::from(self.selection)
             && controls.iter().all(|hit| hit.is_hovered_at(hit.bounds.center(), window))
     }
 }
@@ -281,6 +287,7 @@ struct Panel {
     handoff: Option<gpui::Task<()>>,
     // Each presentation gets its own focus handle and element namespace.
     // Replacing a request with an identical one invalidates old button events.
+    root: FocusHandle,
     safe: FocusHandle,
     action: FocusHandle,
     opener: Option<gpui::WeakFocusHandle>,
@@ -318,7 +325,7 @@ impl Panel {
     }
 
     fn restore(&self, window: &mut Window, cx: &mut App) {
-        if (self.safe.is_focused(window) || self.action.is_focused(window))
+        if (self.safe.is_focused(window) || self.root.contains_focused(window, cx))
             && let Some(opener) = self
                 .opener
                 .as_ref()
@@ -344,6 +351,7 @@ pub use PreviewHost as DictationHost;
 /// the host cancels it, including when a reader reports an inactive preview.
 struct MonitoredPreview {
     host: Rc<dyn PreviewHost>,
+    review: Option<review::Review>,
     slides: Option<Rc<dyn broscribe_platform::DocumentPanelProbe>>,
     _visibility: gpui::Task<()>,
 }
@@ -489,6 +497,12 @@ impl VisualSession {
         }
         self.preview = Some(MonitoredPreview {
             host,
+            review: selection
+                .picker
+                .save
+                .clone()
+                .filter(|_| purpose == Purpose::Meeting)
+                .map(review::Review::new),
             slides: None,
             _visibility: Self::watch_visibility(selection, window, cx),
         });
@@ -570,6 +584,7 @@ impl VisualSession {
             phase,
             slide_keyboard: false,
             handoff: None,
+            root: cx.focus_handle(),
             safe,
             action: cx.focus_handle().tab_stop(true),
             opener,
@@ -658,6 +673,9 @@ impl VisualSession {
         }
         self.started = false;
         self.redraw = None;
+        if let Some(review) = self.preview.as_mut().and_then(|p| p.review.as_mut()) {
+            review.clear();
+        }
         let slide_keyboard = panel.slide_keyboard && next != Phase::Asking;
         let move_keyboard = panel.slide_keyboard && next != Phase::Paused;
         if move_keyboard
@@ -881,7 +899,9 @@ impl Render for VisualSession {
         let single_button = panel.one_shot() && spelling.is_none();
         let keyboard_option = asking && self.preview.as_ref().is_some_and(|p| p.slides.is_some());
         let proposal = spelling == Some(Key::VisualCopySpelling) && terms.is_some();
+        let selectable = self.preview.as_ref().is_some_and(|p| p.review.is_some());
         let frame = Rc::new(PanelFrame {
+            selection: selectable && slide.is_some(),
             single_button,
             keyboard_option,
             proposal,
@@ -891,6 +911,12 @@ impl Render for VisualSession {
         let weak = cx.weak_entity();
         let id = panel.safe.clone();
         let drawn = frame.clone();
+        // Hold the old focus through the frame swap. Changing pages intentionally
+        // replaces the buttons. Keep Escape available without focusing an action
+        // that a repeated Space or Enter could activate.
+        let prior = window
+            .focused(cx)
+            .filter(|handle| selectable && panel.root.contains(handle, window));
         // Hit testing during paint sees the previous frame. Recheck after
         // GPUI swaps frames, even if the host never asks for another sample.
         window.defer(cx, move |window, cx| {
@@ -898,6 +924,11 @@ impl Render for VisualSession {
                 let Some(panel) = this.panel.as_ref().filter(|p| p.safe == id) else {
                     return;
                 };
+                if prior
+                    .is_some_and(|handle| handle.is_focused(window) && !handle.is_rendered(window))
+                {
+                    panel.root.focus(window, cx);
+                }
                 if drawn.clipped.get() || !panel.shown(window) {
                     this.revoke(window, cx);
                 } else if first && panel.phase == Phase::Allowed && this.preview.is_some() {
@@ -927,7 +958,9 @@ impl Render for VisualSession {
                     }
                 }))
         });
-        let purpose = if self
+        let purpose = if selectable {
+            i18n::t(Key::VisualSelectionPurpose, cx)
+        } else if self
             .spelling
             .as_ref()
             .is_some_and(spelling::Controls::requested)
@@ -967,6 +1000,7 @@ impl Render for VisualSession {
         let escape_id = panel.safe.clone();
         let cancel_id = panel.safe.clone();
         kit::card(&panel.safe, cx)
+            .track_focus(&panel.root)
             .key_context("VisualSession")
             .w_full()
             .min_w_0()
@@ -1009,7 +1043,19 @@ impl Render for VisualSession {
                     label.into_any_element()
                 }
             }))
-            .children(slide)
+            .children(slide.map(|content| {
+                if !selectable {
+                    return content;
+                }
+                let selection = frame.clone();
+                div()
+                    .min_w_0()
+                    .flex_none()
+                    .child(content)
+                    .on_children_prepainted(move |bounds, window, _| {
+                        selection.observe(bounds, window)
+                    })
+            }))
             // The final child is outside the flex flow. A hidden ancestor
             // can still run prepaint but skip the paint pass.
             .child(
