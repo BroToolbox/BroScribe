@@ -4,12 +4,14 @@
 use crate::Ctx;
 use crate::cli::VisualCmd;
 use broscribe_core::{
-    Error, Result,
-    ledger::visual::{ScreenIndex, ScreenReference},
+    Error, MeetingId, Result,
+    ledger::visual::{
+        self, ScreenCopy, ScreenDestination as Destination, ScreenIndex, ScreenReference,
+    },
     render::format_hms,
     schema,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: VisualCmd) -> Result<()> {
@@ -23,7 +25,11 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: VisualCmd) -> Result<()> {
             query_stdin: true,
             limit,
         } => search(ctx, limit as usize),
-        VisualCmd::Draft { spec_stdin: true } => draft(ctx),
+        VisualCmd::Draft {
+            spec_stdin: true,
+            confirm,
+        } => draft(ctx, confirm),
+        VisualCmd::Copies { meeting } => copies(ctx, &meeting),
         _ => Err(Error::InvalidInput(
             "Read screen requests from stdin.".into(),
         )),
@@ -87,11 +93,11 @@ fn search(ctx: &mut Ctx<'_>, limit: usize) -> Result<()> {
     )
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Destination {
-    Note,
-    Task,
+fn label(destination: Destination) -> &'static str {
+    match destination {
+        Destination::Note => "Note",
+        Destination::Task => "Task",
+    }
 }
 
 #[derive(Deserialize)]
@@ -109,24 +115,32 @@ fn edited_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Stri
     String::deserialize(input).map(Some)
 }
 
-fn draft(ctx: &mut Ctx<'_>) -> Result<()> {
+fn draft(ctx: &mut Ctx<'_>, confirm: bool) -> Result<()> {
     let bytes = ctx.input_bytes("screen draft", 32 * 1024)?;
     let spec: Draft = serde_json::from_slice(&bytes).map_err(|_| {
         Error::InvalidInput(
             "Expected a screen source, a note or task destination and optional text.".into(),
         )
     })?;
-    if let Some(text) = &spec.text
-        && (text.trim().is_empty()
-            || text.len() > 4096
-            || text.contains(|c| c != '\t' && broscribe_core::names::is_name_control(c)))
-    {
-        return Err(Error::InvalidInput(
-            "Enter a single line of up to 4096 UTF-8 bytes.".into(),
-        ));
-    }
-
     let lib = ctx.library_existing(&ctx.config()?)?;
+    let kind = label(spec.destination);
+    if confirm {
+        let copy = ScreenCopy {
+            source: spec.source,
+            destination: spec.destination,
+            text: spec.text.ok_or_else(|| {
+                Error::InvalidInput("Include the reviewed text to keep a local copy.".into())
+            })?,
+        };
+        let meeting = lib.write(|tx| visual::save_screen_copy(tx, copy))?;
+        return ctx.emit_lazy(
+            || json!({"saved": true, "origin": "screen", "meeting_id": meeting, "destination": spec.destination}),
+            |out| writeln!(out, "{kind} saved locally with {meeting}. It stays after the excerpt expires."),
+        );
+    }
+    if let Some(text) = &spec.text {
+        visual::validate_screen_edit(text)?;
+    }
     let (meeting, app, first_ms, end, text) = lib
         .write(|tx| {
             spec.source.with_excerpt(tx, |meeting, cue, end| {
@@ -151,17 +165,38 @@ fn draft(ctx: &mut Ctx<'_>) -> Result<()> {
             })
         },
         |out| {
-            let kind = match spec.destination {
-                Destination::Note => "Note",
-                Destination::Task => "Task",
-            };
             writeln!(out, "{kind} draft for {meeting} (not saved)")?;
             writeln!(
                 out,
                 "Seen on screen in {app} at {}. Source expires {end}.",
                 format_hms(first_ms as f64 / 1000.0)
             )?;
+            writeln!(
+                out,
+                "A confirmed copy stays with this meeting after the excerpt expires."
+            )?;
             writeln!(out, "{text}")
+        },
+    )
+}
+
+fn copies(ctx: &mut Ctx<'_>, meeting: &MeetingId) -> Result<()> {
+    let lib = ctx.library_existing(&ctx.config()?)?;
+    let saved = lib.write(|tx| visual::screen_copies(tx, meeting))?;
+    ctx.emit_lazy(
+        || json!({"origin": "screen", "meeting_id": meeting, "copies": saved.items, "unavailable": saved.unavailable}),
+        |out| {
+            writeln!(out, "Local screen copies for {meeting}")?;
+            if saved.items.is_empty() && saved.unavailable == 0 {
+                writeln!(out, "No saved copies.")?;
+            }
+            for item in &saved.items {
+                writeln!(out, "{}  {}", label(item.destination), item.text)?;
+            }
+            if saved.unavailable > 0 {
+                writeln!(out, "Unavailable copies: {}", saved.unavailable)?;
+            }
+            Ok(())
         },
     )
 }

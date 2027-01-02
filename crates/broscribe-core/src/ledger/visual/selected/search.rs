@@ -43,7 +43,7 @@ pub struct ScreenHit {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenReference {
-    meeting_id: MeetingId,
+    pub(super) meeting_id: MeetingId,
     excerpt_id: NonZeroU64,
     stamp: String,
 }
@@ -74,6 +74,15 @@ impl ScreenReference {
         tx: &WriteTx<'_>,
         read: impl FnOnce(&MeetingId, &Excerpt, DateTime<FixedOffset>) -> T,
     ) -> Result<Option<T>> {
+        Ok(self
+            .resolve(tx)?
+            .map(|(_, cue, end)| read(&self.meeting_id, &cue, end)))
+    }
+
+    pub(super) fn resolve(
+        &self,
+        tx: &WriteTx<'_>,
+    ) -> Result<Option<(super::Recording, Excerpt, DateTime<FixedOffset>)>> {
         let id = &self.meeting_id;
         let Some(recording) = missing_is_stale(authorized_recording(tx, id))? else {
             return Ok(None);
@@ -86,10 +95,10 @@ impl ScreenReference {
         }
         Ok(doc
             .excerpts
-            .iter()
+            .into_iter()
             .find(|cue| cue.id == self.excerpt_id)
             .filter(|_| doc.expires_at > schema::now())
-            .map(|cue| read(id, cue, doc.expires_at)))
+            .map(|cue| (recording, cue, doc.expires_at)))
     }
 }
 

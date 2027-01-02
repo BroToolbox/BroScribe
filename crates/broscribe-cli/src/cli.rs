@@ -2433,13 +2433,19 @@ pub(crate) enum VisualCmd {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
         limit: u32,
     },
-    /// Preview a local note or task from a saved excerpt. Does not save a copy.
+    /// Preview a note or task from a saved excerpt, or confirm the reviewed copy.
     Draft {
         /// Read JSON with source (from visual search --json), destination
         /// (note or task) and optional edited text. Omit text to start with the excerpt.
         #[arg(long, required = true)]
         spec_stdin: bool,
+        /// Keep the exact supplied text locally with this meeting, even after
+        /// the excerpt expires. Excluded from ordinary notes, tasks and exports.
+        #[arg(long)]
+        confirm: bool,
     },
+    /// Read this meeting’s confirmed screen notes and tasks locally.
+    Copies { meeting: broscribe_core::MeetingId },
 }
 
 #[derive(Debug, Args)]

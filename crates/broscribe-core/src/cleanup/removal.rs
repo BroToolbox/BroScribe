@@ -3469,17 +3469,16 @@ impl StoreRoot {
     /// writing any text. Readers require the full mark, even after a crash.
     pub(crate) fn create_visual_text(
         &self,
-        dir: &Path,
+        path: &Path,
         bytes: &[u8],
         reserve: impl FnOnce(FileIdentity, &crate::ledger::Mark) -> Result<()>,
     ) -> Result<crate::ledger::Mark> {
-        let path = dir.join(super::VISUAL_CONTEXT);
-        let at = self.bound_location(&path)?;
-        let io = |error| Error::io_at(&path, error);
+        let at = self.bound_location(path)?;
+        let io = |error| Error::io_at(path, error);
         let parent = Dir::open(at.parent().expect("contained parent")).map_err(io)?;
         let name = at.file_name().expect("visual text name");
         let mark = crate::ledger::full_bytes_mark(bytes);
-        let conflict = || crate::ledger::write_conflict(&path);
+        let conflict = || crate::ledger::write_conflict(path);
         let body = bytes.strip_prefix(b"{").ok_or_else(conflict)?;
         let mut file = parent.create_file(name).map_err(|error| {
             if error.kind() == ErrorKind::AlreadyExists {
@@ -3499,7 +3498,7 @@ impl StoreRoot {
             let prefix = crate::ledger::full_bytes_mark(&bytes[..len]);
             if FileIdentity::from_single_link(file).ok() == Some(Some(identity))
                 && self
-                    .remove_owned_file(&path, &prefix, identity)
+                    .remove_owned_file(path, &prefix, identity)
                     .unwrap_or(false)
             {
                 let _ = parent.sync();
@@ -3514,7 +3513,7 @@ impl StoreRoot {
             rollback(&file, 1);
             return Err(error);
         }
-        if self.regular_file_info(&path)? != Some((identity, 1)) {
+        if self.regular_file_info(path)? != Some((identity, 1)) {
             return Err(conflict());
         }
         let (written, result) = crate::ledger::write_all_counting(&mut file, body);
@@ -3525,12 +3524,12 @@ impl StoreRoot {
             return Err(io(error));
         }
         crate::fsutil::sync_file(&file).map_err(io)?;
-        if !mark.matches_handle(&path, &mut file)? {
+        if !mark.matches_handle(path, &mut file)? {
             return Err(conflict());
         }
         drop(file);
         parent.sync().map_err(io)?;
-        if self.regular_file_info(&path)? != Some((identity, bytes.len() as u64)) {
+        if self.regular_file_info(path)? != Some((identity, bytes.len() as u64)) {
             return Err(conflict());
         }
         Ok(mark)

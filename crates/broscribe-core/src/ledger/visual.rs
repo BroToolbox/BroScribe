@@ -6,6 +6,8 @@ use crate::cleanup::{FileIdentity, Left, StoreRoot, VISUAL_CONTEXT};
 use crate::{MeetingId, Result, WriteTx, lifecycle};
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 /// Absent on old entries, including entries rewritten by an older app.
 /// Neither absence nor a revoked entry authorizes reading a restored file.
@@ -33,8 +35,9 @@ pub enum Outcome {
 mod selected;
 pub(crate) use selected::transfer_selected_text;
 pub use selected::{
-    Area, Excerpt, ExcerptKind, Method, ScreenHit, ScreenIndex, ScreenReference, SelectionPreview,
-    expire_journal_text, selected_text_revision, with_selected_text,
+    Area, Excerpt, ExcerptKind, Method, ScreenCopies, ScreenCopy, ScreenDestination, ScreenHit,
+    ScreenIndex, ScreenReference, SelectionPreview, expire_journal_text, save_screen_copy,
+    screen_copies, selected_text_revision, validate_screen_edit, with_selected_text,
 };
 
 /// Both reading and retirement need one unambiguous entry for this exact
@@ -57,6 +60,93 @@ fn tracked_entry<'a>(
         return Err(Left::Unreadable);
     }
     Ok(entry)
+}
+
+fn copy_name(name: &str) -> bool {
+    name.strip_prefix("screen-copy-")
+        .and_then(|s| s.strip_suffix(".json"))
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Offline library removal can outlive the recording profile and the
+/// selection deadline. Neither the name nor a successful preview suffices.
+#[derive(Clone)]
+pub struct UninstallFile {
+    path: PathBuf,
+    mark: Mark,
+    identity: FileIdentity,
+}
+
+impl UninstallFile {
+    pub fn remove(self, library: &Path) -> Result<bool> {
+        let Some(root) = StoreRoot::open(library)? else {
+            return Ok(false);
+        };
+        let Some(file) = root.pin_matching_sidecar(&self.path, &self.mark, self.identity)? else {
+            return Ok(false);
+        };
+        file.unlink()
+    }
+}
+
+/// Plan only files with a unique matching ledger entry. Unverified files
+/// stay in the uninstaller's ordinary list of retained paths.
+pub fn uninstall_files(
+    library: &Path,
+    dir: &Path,
+    id: &MeetingId,
+) -> Result<BTreeMap<PathBuf, UninstallFile>> {
+    let mut files = BTreeMap::new();
+    let store = Store::library(library);
+    let owner = Owner::Meeting(id.clone());
+    if store.awaiting_repair(&store.file(&owner)) {
+        return Ok(files);
+    }
+    let Some(mut ledger) = store.read(&owner)? else {
+        return Ok(files);
+    };
+    store.rebase_meeting(&mut ledger, dir)?;
+    let Some(root) = StoreRoot::open(library)? else {
+        return Ok(files);
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &ledger.entries {
+        let path = store.resolve(entry);
+        if path.parent() != Some(dir)
+            || !path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name == VISUAL_CONTEXT || copy_name(name))
+        {
+            continue;
+        }
+        if !seen.insert(&entry.path) {
+            files.remove(&path);
+            continue;
+        }
+        if entry.kind == Kind::Sidecar
+            && entry.legacy == Some(false)
+            && entry.mark.is_full_file()
+            && let Some(identity) = entry
+                .file_id
+                .as_deref()
+                .and_then(FileIdentity::from_journal)
+            && matches!(
+                root.pin_matching_sidecar(&path, &entry.mark, identity),
+                Ok(Some(_))
+            )
+        {
+            files.insert(
+                path.clone(),
+                UninstallFile {
+                    path,
+                    mark: entry.mark.clone(),
+                    identity,
+                },
+            );
+        }
+    }
+    Ok(files)
 }
 
 /// Called under the library write lock. Invalidate before unlinking, including

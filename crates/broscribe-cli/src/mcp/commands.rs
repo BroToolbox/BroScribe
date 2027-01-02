@@ -625,6 +625,8 @@ mod tests {
             &["settings", "visual-exclusions", "--spec-stdin"],
             &["visual", "search", "--query-stdin"],
             &["visual", "draft", "--spec-stdin"],
+            &["visual", "draft", "--spec-stdin", "--confirm"],
+            &["visual", "copies", "m-000001"],
             &["settings", "automatic-summaries", "--recorded", "on"],
             &[
                 "settings",

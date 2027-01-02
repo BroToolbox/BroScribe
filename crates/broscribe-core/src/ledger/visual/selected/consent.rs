@@ -141,7 +141,7 @@ impl SelectionPreview {
             let Some(root) = cleanup::StoreRoot::open(data)? else {
                 return Ok(None);
             };
-            let mark = root.create_visual_text(&self.journal, &bytes, |_, expected| {
+            let mark = root.create_visual_text(&path, &bytes, |_, expected| {
                 cleanup::record_journal_metadata_mark_checked(&path, None, expected)?;
                 if !self.current(tx)? {
                     return Err(cleanup::unproven(

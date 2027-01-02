@@ -2370,6 +2370,21 @@ fn selected_visual_text_search_rechecks_old_results_and_keeps_transcripts_separa
 
     // Neither a queued navigation nor the old postings authorize another read.
     let pending = hits[0].reference().unwrap();
+    fx.lib
+        .write(|tx| {
+            visual::save_screen_copy(
+                tx,
+                visual::ScreenCopy {
+                    source: pending.clone(),
+                    destination: visual::ScreenDestination::Task,
+                    text: "Check estimate".into(),
+                },
+            )?;
+            Index::rebuild(tx)
+        })
+        .unwrap();
+    assert!(fx.search("estimate").is_empty());
+    assert!(find(&rebuild(), "estimate", 10).is_empty());
     let outcome = fx
         .lib
         .write(|tx| visual::retire(tx, &second, Request::Expire(end)))
@@ -2379,6 +2394,12 @@ fn selected_visual_text_search_rechecks_old_results_and_keeps_transcripts_separa
     fx.lib
         .write(|tx| {
             assert!(pending.with_excerpt(tx, |_, _, _| ())?.is_none());
+            let saved = visual::screen_copies(tx, &second)?;
+            assert_eq!(saved.items.len(), 1);
+            let task = &saved.items[0];
+            assert_eq!(task.text, "Check estimate");
+            assert!(task.destination == visual::ScreenDestination::Task);
+            assert!(task.source == pending);
             Ok(())
         })
         .unwrap();
@@ -2388,6 +2409,10 @@ fn selected_visual_text_search_rechecks_old_results_and_keeps_transcripts_separa
     assert_eq!(report.state, DeleteState::Deleted, "{report:?}");
     assert!(open(&hits[2]).is_none());
     assert!(find(&index, "BUG-42", 10).is_empty());
+    let dir = fx.dir(&second);
+    let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &second).unwrap();
+    assert_eq!(report.state, DeleteState::Deleted, "{report:?}");
+    assert!(!dir.exists());
     assert!(find(&rebuild(), "BUG-42", 10).is_empty());
 }
 

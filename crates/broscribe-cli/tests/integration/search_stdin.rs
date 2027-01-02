@@ -603,3 +603,106 @@ fn screen_drafts_recheck_the_selected_source_even_after_editing() {
     assert!(!ok && denied["error"]["code"] == "not_found", "{denied}");
     assert!(!denied.to_string().contains("Follow up locally"));
 }
+
+#[test]
+fn screen_copies_require_reviewed_text_and_stay_out_of_regular_meeting_output() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let (lib, id) = screen_recording(tmp.path());
+    let dir = lib.meeting_dir(&id).unwrap();
+    let visual = |args: &[&str], input: &str| command(tmp.path(), "visual", args, input);
+    let list = || {
+        let (ok, saved) = visual(&["copies", id.as_str()], "");
+        assert!(ok, "{saved}");
+        saved
+    };
+    let confirm = |spec: &Value| visual(&["draft", "--spec-stdin", "--confirm"], &spec.to_string());
+    let (ok, hits) = visual(&["search", "--query-stdin"], "BUG-42");
+    assert!(ok, "{hits}");
+    let source = &hits["results"][0]["source"];
+    let mut draft = json!({"source": source, "destination": "note"});
+    assert!(!confirm(&draft).0);
+    draft["text"] = "   ".into();
+    assert!(!confirm(&draft).0);
+    draft["text"] = "Private estimate".into();
+    assert!(visual(&["draft", "--spec-stdin"], &draft.to_string()).0);
+    assert_eq!(list()["copies"], json!([]));
+    let (ok, receipt) = confirm(&draft);
+    assert!(ok && receipt["saved"] == true, "{receipt}");
+    assert!(!receipt.to_string().contains("Private estimate"));
+    assert!(confirm(&draft).0);
+    let task = json!({"source": source, "destination": "task", "text": "Verify estimate"});
+    assert!(confirm(&task).0);
+    std::fs::remove_file(dir.join(broscribe_core::cleanup::VISUAL_CONTEXT)).unwrap();
+    let (ok, error) = confirm(&task);
+    assert!(!ok && error["error"]["code"] == "not_found", "{error}");
+    let saved = list();
+    assert_eq!(saved["copies"], json!([draft, task]));
+    assert_eq!(saved["unavailable"], 0);
+    assert!(!saved.to_string().contains("BUG-42"));
+    for (name, args) in [
+        ("show", vec![id.as_str()]),
+        ("export", vec![id.as_str(), "--format", "json"]),
+        ("actions", vec![]),
+    ] {
+        let (ok, value) = command(tmp.path(), name, &args, "");
+        assert!(ok && !value.is_null(), "{name}: {value}");
+        assert!(!value.to_string().contains("estimate"), "{name}");
+    }
+
+    // One damaged file cannot expose its replacement or hide the other copy.
+    let path = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .find(|f| f.file_name().to_string_lossy().starts_with("screen-copy-"))
+        .unwrap()
+        .path();
+    let content = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("estimate", "tampered");
+    std::fs::write(path, content).unwrap();
+    let saved = list();
+    assert_eq!(saved["unavailable"], 1);
+    assert_eq!(saved["copies"].as_array().unwrap().len(), 1);
+    assert!(!saved.to_string().contains("tampered"));
+}
+
+#[test]
+fn screen_copies_and_excerpts_need_ownership_for_offline_library_removal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (lib, id) = screen_recording(tmp.path());
+    let dir = lib.meeting_dir(&id).unwrap();
+    let (ok, hits) = command(tmp.path(), "visual", &["search", "--query-stdin"], "BUG-42");
+    assert!(ok, "{hits}");
+    for destination in ["note", "task"] {
+        let draft = serde_json::json!({
+            "source": hits["results"][0]["source"], "destination": destination, "text": "Check ticket"
+        });
+        let (ok, receipt) = command(
+            tmp.path(),
+            "visual",
+            &["draft", "--spec-stdin", "--confirm"],
+            &draft.to_string(),
+        );
+        assert!(ok, "{receipt}");
+    }
+    let [kept, owned]: [std::path::PathBuf; 2] = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|f| f.file_name().to_string_lossy().starts_with("screen-copy-"))
+        .map(|f| f.path())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    std::fs::write(&kept, "unrelated").unwrap();
+    let original = dir.join(broscribe_core::cleanup::VISUAL_CONTEXT);
+    for apply in [false, true] {
+        let result =
+            broscribe_platform::profile_cleanup::clean(lib.root(), "library", apply, &[], false)
+                .unwrap();
+        assert_eq!(result.kept, std::slice::from_ref(&kept));
+        assert_eq!(original.exists(), !apply);
+        assert_eq!(owned.exists(), !apply);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "unrelated");
+    }
+}

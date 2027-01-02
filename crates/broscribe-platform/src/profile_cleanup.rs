@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use broscribe_core::ledger::visual;
 use broscribe_core::{Error, Result, activity::CleanupReceipt, paths};
 use serde::Deserialize;
 
@@ -29,6 +30,8 @@ struct Shape {
     literal: bool,
     #[serde(skip)]
     meeting_media: Option<String>,
+    #[serde(skip)]
+    visual_files: BTreeMap<PathBuf, visual::UninstallFile>,
     #[serde(default)]
     library_root: bool,
     #[serde(default)]
@@ -570,6 +573,7 @@ fn model_shape(root: &Path) -> Result<Option<Shape>> {
         ],
         literal: true,
         meeting_media: None,
+        visual_files: BTreeMap::new(),
         library_root: false,
         profile_storage: None,
     };
@@ -617,8 +621,9 @@ fn model_shape(root: &Path) -> Result<Option<Shape>> {
     Ok(Some(shape))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Task {
+    Visual(visual::UninstallFile),
     File { socket: bool },
     EmptyDir,
     Tree,
@@ -948,6 +953,14 @@ fn finish_cleanup(root: &Path, (mut cleanup, tasks): CleanupPlan, apply: bool) -
                 continue;
             }
             let result = match task {
+                Task::Visual(file) if meta.is_file() => {
+                    if file.remove(root)? {
+                        cleanup.changed = true;
+                    } else {
+                        cleanup.kept.push(path);
+                    }
+                    continue;
+                }
                 Task::Tree if meta.is_dir() => {
                     scan_tree(&path)?;
                     crate::release_layout::ReleaseLayout::Macos.validate_partial_archive(&path)?;
@@ -1061,6 +1074,10 @@ fn plan(
             let socket = allow_sockets && key.ends_with(".sock");
             let regular_file = permitted_leaf(&meta, socket);
             if !is_reparse(&meta) {
+                if regular_file && let Some(file) = shape.visual_files.get(&path) {
+                    tasks.push((path, Task::Visual(file.clone())));
+                    continue;
+                }
                 if regular_file
                     && (shape.meeting_media.as_deref().is_some_and(|name| {
                         name == key || (ignore_case && name.eq_ignore_ascii_case(&key))
@@ -1081,6 +1098,14 @@ fn plan(
                     let record = meeting_record(&path);
                     if record.is_some() || markdown_identity(&path) {
                         let mut meeting_shape = SHAPES["meeting"].clone();
+                        // Screen text is never on the name-only allowlist.
+                        // A missing or unreadable ledger leaves it reported.
+                        if let Some(id) = broscribe_core::lifecycle::meeting_id_of_folder(&path)
+                            && record.as_ref().is_none_or(|m| m.id == id)
+                        {
+                            meeting_shape.visual_files =
+                                visual::uninstall_files(root, &path, &id).unwrap_or_default();
+                        }
                         meeting_shape.meeting_media =
                             record.as_ref().and_then(meeting_media).map(str::to_owned);
                         plan(
