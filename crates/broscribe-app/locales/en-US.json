@@ -4572,6 +4572,8 @@
   "activity.receipt.imported": "Finished importing a recording.",
   "activity.receipt.journal": "Recording folder removed",
   "activity.receipt.journal_cleared": "Cleared the discard request for the recording folder you removed.",
+  "activity.receipt.crops_pending": "Screen crop cleanup was incomplete.",
+  "activity.receipt.crops_removed": "Screen crop files removed: {n}.",
   "activity.receipt.leftovers": "Leftover recording files removed: {n}.",
   "activity.receipt.merged": "Profiles merged",
   "activity.receipt.moved": "Recovered an interrupted move.",

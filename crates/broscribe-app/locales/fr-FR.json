@@ -4365,6 +4365,8 @@
   "activity.receipt.imported": "Importation d’un enregistrement terminée.",
   "activity.receipt.journal": "Dossier de l’enregistrement supprimé",
   "activity.receipt.journal_cleared": "BroScribe a retiré la demande de suppression du dossier d’enregistrement que vous avez supprimé.",
+  "activity.receipt.crops_pending": "Le nettoyage des extraits d’image est resté incomplet.",
+  "activity.receipt.crops_removed": "Fichiers d’extraits d’image supprimés : {n}.",
   "activity.receipt.leftovers": "Fichiers d’enregistrement restants supprimés : {n}.",
   "activity.receipt.merged": "Profils fusionnés",
   "activity.receipt.moved": "Déplacement interrompu récupéré.",

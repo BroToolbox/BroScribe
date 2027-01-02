@@ -1,8 +1,8 @@
-//! The ledger binds the deadline to one published file of selected visual
-//! text. Retirement of the published file never needs to decode the text.
+//! Selected text and image crops have independent deadlines. Retirement
+//! of either file never needs to decode its contents.
 
 use super::{Kind, Mark, Owner, RecordingReferences, ReferenceProtection, Store};
-use crate::cleanup::{FileIdentity, Left, StoreRoot, VISUAL_CONTEXT};
+use crate::cleanup::{FileIdentity, Left, StoreRoot, VISUAL_CONTEXT, VISUAL_CROPS};
 use crate::{MeetingId, Result, WriteTx, lifecycle};
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,23 @@ use std::path::{Path, PathBuf};
 pub enum Lifetime {
     Until(DateTime<FixedOffset>),
     Revoked,
+}
+
+/// Only these meeting files carry a visual deadline. Confirmed notes and
+/// tasks have their own lifetime and are never part of a timed selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SelectionFile {
+    Text,
+    Crops,
+}
+
+impl SelectionFile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Text => VISUAL_CONTEXT,
+            Self::Crops => VISUAL_CROPS,
+        }
+    }
 }
 
 pub enum Request<'a> {
@@ -35,9 +52,10 @@ pub enum Outcome {
 mod selected;
 pub(crate) use selected::transfer_selected_text;
 pub use selected::{
-    Area, Excerpt, ExcerptKind, Method, ScreenCopies, ScreenCopy, ScreenDestination, ScreenHit,
-    ScreenIndex, ScreenReference, SelectionPreview, expire_journal_text, save_screen_copy,
-    screen_copies, selected_text_revision, validate_screen_edit, with_selected_text,
+    Area, Crop, Excerpt, ExcerptKind, Method, ScreenCopies, ScreenCopy, ScreenDestination,
+    ScreenHit, ScreenIndex, ScreenReference, SelectionPreview, expire_journal_text,
+    save_screen_copy, screen_copies, selected_crops_revision, selected_text_revision,
+    validate_screen_edit, with_selected_crops, with_selected_text,
 };
 
 /// Both reading and retirement need one unambiguous entry for this exact
@@ -116,7 +134,9 @@ pub fn uninstall_files(
             || !path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|name| name == VISUAL_CONTEXT || copy_name(name))
+                .is_some_and(|name| {
+                    matches!(name, VISUAL_CONTEXT | VISUAL_CROPS) || copy_name(name)
+                })
         {
             continue;
         }
@@ -149,12 +169,22 @@ pub fn uninstall_files(
     Ok(files)
 }
 
+/// Retire the meeting's selected text only.
+pub fn retire(tx: &WriteTx<'_>, id: &MeetingId, request: Request<'_>) -> Result<Outcome> {
+    retire_selection(tx, id, SelectionFile::Text, request)
+}
+
 /// Called under the library write lock. Invalidate before unlinking, including
 /// when the file has been restored or is currently unavailable. A retry of a
 /// revoked entry no longer depends on the clock.
-pub fn retire(tx: &WriteTx<'_>, id: &MeetingId, request: Request<'_>) -> Result<Outcome> {
+pub fn retire_selection(
+    tx: &WriteTx<'_>,
+    id: &MeetingId,
+    selection: SelectionFile,
+    request: Request<'_>,
+) -> Result<Outcome> {
     let (dir, meeting) = tx.find_meeting_without_segments(id)?;
-    let path = dir.join(VISUAL_CONTEXT);
+    let path = dir.join(selection.name());
     let store = Store::library(tx.root());
     let owner = Owner::Meeting(id.clone());
     if !meeting.ledger_tracked {
@@ -187,6 +217,11 @@ pub fn retire(tx: &WriteTx<'_>, id: &MeetingId, request: Request<'_>) -> Result<
         .file_id
         .as_deref()
         .and_then(FileIdentity::from_journal);
+    // A scheduled sweep need not hash every unexpired image in the library.
+    // Reads and actual removals always verify the whole file.
+    if !due && selection == SelectionFile::Crops {
+        return Ok(Outcome::NotDue);
+    }
     if due {
         if lifetime == Lifetime::Revoked {
             // A previous pass may have stopped between rename and directory sync.
