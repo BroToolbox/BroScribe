@@ -277,6 +277,10 @@ pub struct Entry {
     /// writer dropping the receipt cancels the handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_approval: Option<Mark>,
+    /// Retire the approval before removing journal text. A retry can only
+    /// remove these bytes, even if the clock has moved back since expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_expired: Option<Mark>,
 }
 
 impl Entry {
@@ -290,6 +294,7 @@ impl Entry {
             file_id: None,
             visual_lifetime: None,
             visual_approval: None,
+            visual_expired: None,
         }
     }
 

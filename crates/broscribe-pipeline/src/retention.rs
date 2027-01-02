@@ -106,6 +106,9 @@ pub struct RetentionReport {
     /// Scheduled expiry is independent of audio deletion and its confirmations.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub visual_text_removed: Vec<MeetingId>,
+    /// A journal need not have a meeting ID. Report only a count.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub journal_visual_text_removed: usize,
     /// Folders whose `meeting.json` could not be read and whose name gives
     /// no meeting ID (one that does is pending instead).
     pub unreadable: usize,
@@ -272,17 +275,19 @@ pub fn apply_current(
     Ok(report)
 }
 
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
 fn publish_storage_receipt(lib: &Library, report: &RetentionReport) {
     let deleted = report.recording_count(RecordingOutcome::Removed);
     let mut words = format!(
         "Recordings removed: {deleted}. Kept voice readings removed: {}.",
         report.enrollment_files_removed
     );
-    if !report.visual_text_removed.is_empty() {
-        words.push_str(&format!(
-            " Visual text files removed: {}.",
-            report.visual_text_removed.len()
-        ));
+    let visual_files = report.visual_text_removed.len() + report.journal_visual_text_removed;
+    if visual_files > 0 {
+        words.push_str(&format!(" Visual text files removed: {visual_files}."));
     }
     if report.leftovers_removed > 0 {
         words.push_str(&format!(
@@ -774,7 +779,20 @@ fn apply_with(
     )?
     .into_iter();
     // An interrupted recording removal must not strand later visual deadlines.
-    if matches!(source, PolicySource::Scheduled(_)) && !opts.delete_now {
+    if let PolicySource::Scheduled(data) = source
+        && !opts.delete_now
+    {
+        let data = broscribe_core::fsutil::stable_path(data);
+        if lib.cleanup_data_dir() == Some(data.as_path()) {
+            let root = lifecycle::journal_root(&data);
+            if opts
+                .journal_root
+                .as_deref()
+                .is_none_or(|path| broscribe_core::fsutil::stable_path(path) == root)
+            {
+                report.expire_journal_text(writer, &root, now);
+            }
+        }
         for (candidate, _) in candidates.as_slice() {
             report.expire_visual_text(writer, candidate, now);
         }
@@ -1011,6 +1029,60 @@ fn auto_resumes_after_record_repair(entry: &PendingEntry) -> bool {
 }
 
 impl RetentionReport {
+    // Enumerate the current profile once, outside the write lock. Open a
+    // transaction only for a journal containing selection data or its proof.
+    fn expire_journal_text(
+        &mut self,
+        writer: &mut Writer<'_, '_>,
+        root: &Path,
+        now: DateTime<FixedOffset>,
+    ) {
+        use ledger::visual::{self, Outcome};
+        if !cleanup::present_or_unknown(root) {
+            return;
+        }
+        let Ok(entries) = cleanup::entries(root) else {
+            self.left_in_place.push(cleanup::LeftItem {
+                path: root.to_owned(),
+                reason: cleanup::Left::Unreadable,
+            });
+            return;
+        };
+        for entry in entries {
+            let name = entry.file_name();
+            let Some(session) = name.to_str().filter(|s| lifecycle::is_session_id(s)) else {
+                continue;
+            };
+            let dir = entry.path();
+            let path = dir.join(cleanup::VISUAL_CONTEXT);
+            let reason = match entry.file_type() {
+                Err(_) => cleanup::Left::Unreadable,
+                Ok(kind) if !kind.is_dir() => continue,
+                _ if !cleanup::present_or_unknown(&path)
+                    && !cleanup::present_or_unknown(&cleanup::journal_proof_path(&path)) =>
+                {
+                    continue;
+                }
+                _ => match writer.write(|tx| visual::expire_journal_text(tx, session, now)) {
+                    Ok(Outcome::Absent | Outcome::NotDue) => continue,
+                    Ok(Outcome::Removed) => {
+                        self.journal_visual_text_removed += 1;
+                        continue;
+                    }
+                    Ok(Outcome::Retained(reason)) => reason,
+                    Err(error) => {
+                        tracing::warn!(
+                            code = error.code(),
+                            "journal visual text cleanup is pending"
+                        );
+                        cleanup::Left::Unreadable
+                    }
+                },
+            };
+            self.left_in_place.push(cleanup::LeftItem { path, reason });
+        }
+    }
+
     /// Reuse the scheduled meeting scan. Keep explicit audio removals, policy
     /// previews and saves out of this path, even if a deadline has passed.
     fn expire_visual_text(
@@ -1168,6 +1240,7 @@ impl RetentionReport {
         !self.dry_run
             && (self.leftovers_removed > 0
                 || !self.visual_text_removed.is_empty()
+                || self.journal_visual_text_removed > 0
                 || self.enrollment_files_removed > 0
                 || self.deleted.iter().any(|deletion| deletion.files > 0))
     }
@@ -5784,6 +5857,81 @@ mod tests {
             })
             .unwrap();
         path
+    }
+
+    #[test]
+    fn visual_text_expiry_reaches_a_proven_journal_without_approval_or_a_saved_recording() {
+        use broscribe_core::maintenance::{ModeLease, profile_id};
+        let (mut fx, data, id) = immediate_retention_fixture();
+        fx.config.retention = Retention::KeepForever;
+        fx.config.save(&data).unwrap();
+        let _lease = ModeLease::acquire(&data, std::time::Duration::ZERO).unwrap();
+        fx.lib = fx.lib.with_cleanup_profile(&data);
+        let root = lifecycle::journal_root(fx.lib.cleanup_data_dir().unwrap());
+        let session = "s-20261116-100000-abcd";
+        let dir = journal(&root, &fx.lib, &id, session, "stopped");
+        ledger::Store::journal(&root, fx.lib.root())
+            .record(
+                &ledger::Owner::Session(session.into()),
+                &dir,
+                ledger::Kind::Journal,
+            )
+            .unwrap();
+        let path = dir.join(cleanup::VISUAL_CONTEXT);
+        let proof = cleanup::journal_proof_path(&path);
+        let start = fx.lib.load_meeting(&id).unwrap().started_at;
+        let end = start + TimeDelta::days(1);
+        let doc = serde_json::json!({
+            "version": 1, "profile": schema::sha256_hex(profile_id(&data).unwrap().unwrap().as_bytes()),
+            "session": session, "started_at": start, "capture_ms": 60000, "expires_at": end,
+            "excerpts": [{
+                "id": 1, "revision": 1, "app": "example.slides", "area": "window",
+                "method": "accessibility", "kind": "title", "first_ms": 0, "last_ms": 1000,
+                "text": "Synthetic selection"
+            }]
+        });
+        cleanup::write_journal_metadata_checked(&path, &doc, None).unwrap();
+        let apply = |options| apply_current(&fx.lib, &data, &fx.probe, &options).unwrap();
+        let due = RetentionOptions {
+            now: Some(end),
+            ..Default::default()
+        };
+        for options in [
+            RetentionOptions {
+                dry_run: true,
+                ..due.clone()
+            },
+            RetentionOptions {
+                meetings: Some(vec![id]),
+                ..due.clone()
+            },
+            RetentionOptions {
+                delete_now: true,
+                ..due.clone()
+            },
+        ] {
+            assert_eq!(apply(options).journal_visual_text_removed, 0);
+            assert!(path.exists() && proof.exists());
+        }
+        let original = fs::read(&proof).unwrap();
+        fs::write(&proof, b"changed").unwrap();
+        let kept = apply(due.clone());
+        assert!(kept.left_in_place.iter().any(|item| item.path == path));
+        assert!(path.exists());
+        assert!(
+            !serde_json::to_string(&kept)
+                .unwrap()
+                .contains("Synthetic selection")
+        );
+        fs::write(&proof, original).unwrap();
+        let report = apply(due.clone());
+        assert_eq!(report.journal_visual_text_removed, 1);
+        assert!(report.has_deletions() && report.visual_text_removed.is_empty());
+        assert!(!path.exists() && !proof.exists());
+        assert!(
+            dir.join(lifecycle::SESSION_MANIFEST).is_file() && dir.join("mic/000000.f32").is_file()
+        );
+        assert!(!apply(due).has_deletions());
     }
 
     #[test]

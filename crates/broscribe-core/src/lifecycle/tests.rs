@@ -1955,6 +1955,108 @@ fn selected_text_doc(fx: &Fx, m: &Meeting, end: DateTime<FixedOffset>) -> serde_
 }
 
 #[test]
+fn selected_visual_text_expiry_retires_an_adopted_approval_before_unlink() {
+    use ledger::visual::{self, Outcome, SelectionPreview};
+
+    let mut fx = Fx::new();
+    let data = fx.data_dir();
+    let _lease = crate::maintenance::ModeLease::acquire(&data, Duration::ZERO).unwrap();
+    fx.lib = fx.lib.with_cleanup_profile(&data);
+    fs::write(
+        crate::config::Config::path(&data),
+        "[visual_context]\nmeetings = true\n",
+    )
+    .unwrap();
+    let dir = fx.journal_in(SESSION, "recording", 4242, JOURNAL_START);
+    let source = dir.join(cleanup::VISUAL_CONTEXT);
+    let proof = cleanup::journal_proof_path(&source);
+    let m = recording("m-000001", ProcessingStatus::Done);
+    let end = at("2099-12-01T10:00:00Z");
+    let doc = selected_text_doc(&fx, &m, end);
+    let preview = || {
+        fx.lib
+            .write(|tx| {
+                SelectionPreview::prepare(
+                    tx,
+                    SESSION,
+                    m.started_at,
+                    60_000u64.try_into().unwrap(),
+                    end,
+                    serde_json::from_value(doc["excerpts"].clone()).unwrap(),
+                )
+            })
+            .unwrap()
+    };
+    let pending = preview().unwrap();
+    let approved = fx.lib.write(|tx| pending.confirm(tx)).unwrap().unwrap();
+    let original = fs::read(&source).unwrap();
+    fx.adopt(SESSION, &m.id);
+    let expire = |now| {
+        fx.lib
+            .write(|tx| visual::expire_journal_text(tx, SESSION, now))
+    };
+    let before = end - chrono::TimeDelta::seconds(1);
+    assert_eq!(expire(before).unwrap(), Outcome::NotDue);
+    let mut changed = doc.clone();
+    changed["excerpts"][0]["text"] = "BUG-99".into();
+    let changed_mark =
+        cleanup::write_journal_metadata_checked(&source, &changed, Some(&approved)).unwrap();
+    assert!(matches!(
+        expire(end).unwrap(),
+        Outcome::Retained(cleanup::Left::Changed)
+    ));
+    assert!(source.exists() && proof.exists());
+    cleanup::write_journal_metadata_checked(&source, &doc, Some(&changed_mark)).unwrap();
+    assert_eq!(fs::read(&source).unwrap(), original);
+
+    // A confirmed discard expects the exact file set, including these two.
+    // Pending meeting deletion also takes precedence over scheduled expiry.
+    write_discard_intent(&fx.journal_root(), SESSION).unwrap();
+    assert_eq!(expire(before).unwrap(), Outcome::NotDue);
+    assert_eq!(
+        expire(end).unwrap(),
+        Outcome::Retained(cleanup::Left::Unreadable)
+    );
+    fs::remove_file(discard_intent_path(&fx.journal_root(), SESSION).unwrap()).unwrap();
+    fs::remove_file(discard_fence_path(&fx.journal_root(), SESSION).unwrap()).unwrap();
+    let marker = marker_path(fx.lib.root(), &m.id);
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, b"{}").unwrap();
+    assert_eq!(
+        expire(end).unwrap(),
+        Outcome::Retained(cleanup::Left::Unreadable)
+    );
+    fs::remove_file(marker).unwrap();
+    assert_eq!(expire(before).unwrap(), Outcome::NotDue);
+    assert!(source.exists() && proof.exists());
+
+    // Fail the sync between text and proof. Replaying a lost unlink must
+    // never bring the approval back, even if the deadline now looks future.
+    fsutil::fail_next_dir_sync_for(Some(SESSION));
+    assert!(expire(end).is_err());
+    assert!(!source.exists() && proof.exists());
+    let store = ledger::Store::journal(&fx.journal_root(), fx.lib.root());
+    let records = store.read(&ledger::Owner::Meeting(m.id)).unwrap().unwrap();
+    let entry = records
+        .entries
+        .iter()
+        .find(|e| e.kind == ledger::Kind::Journal)
+        .unwrap();
+    assert_eq!(entry.visual_approval, None);
+    assert_eq!(entry.visual_expired, Some(approved));
+    let proof_bytes = fs::read(&proof).unwrap();
+    assert_eq!(expire(before).unwrap(), Outcome::Absent);
+    assert!(!proof.exists());
+    // Replay the other crash outcome, where both files survived.
+    fs::write(&proof, proof_bytes).unwrap();
+    fs::write(&source, original).unwrap();
+    assert!(matches!(expire(before).unwrap(), Outcome::Removed));
+    assert!(!source.exists() && !proof.exists());
+    assert!(preview().is_none());
+    assert!(dir.join(SESSION_MANIFEST).is_file() && dir.join("mic/000000.f32").is_file());
+}
+
+#[test]
 fn selected_visual_text_requires_the_exact_confirmed_preview_across_restart() {
     use crate::config::Config;
     use ledger::visual::{self, SelectionPreview};
@@ -3841,6 +3943,7 @@ fn r41_invalid_ledgers_block_preview_commit_and_sharing() {
                 file_id: None,
                 visual_lifetime: None,
                 visual_approval: None,
+                visual_expired: None,
                 legacy: Some(false),
             });
             if invalid == "version" {

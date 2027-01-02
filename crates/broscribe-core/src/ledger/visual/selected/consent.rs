@@ -106,42 +106,18 @@ impl SelectionPreview {
         {
             return Ok(None);
         }
-        let doc = &self.doc;
         let root = self.journal.parent().expect("checked journal path");
         let store = Store::journal(root, tx.root());
-        let session = Owner::Session(doc.session.clone());
-        if store.awaiting_repair(&store.file(&session)) {
-            return Ok(None);
-        }
-        // A provisional publication may already own the active capture.
-        let Some(mut records) = store.read(&session)? else {
+        let Some((records, index)) = journal_entry(&store, &self.journal, &self.doc.session)?
+        else {
             return Ok(None);
         };
-        if let Some(id) = &records.meeting {
-            let owner = Owner::Meeting(id.clone());
-            if store.awaiting_repair(&store.file(&owner))
-                || lifecycle::deletion_pending(tx.library(), id)?
-            {
-                return Ok(None);
-            }
-            let Some(adopted) = store.read(&owner)? else {
-                return Ok(None);
-            };
-            records = adopted;
-        }
-        let mut matching = records
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| store.resolve(entry) == self.journal);
-        let Some((index, entry)) = matching.next() else {
+        let entry = &records.entries[index];
+        if entry.visual_approval.is_some() || entry.visual_expired.is_some() {
             return Ok(None);
-        };
-        if matching.next().is_some()
-            || entry.kind != Kind::Journal
-            || entry.legacy != Some(false)
-            || entry.visual_approval.is_some()
-            || !matches!(ledger::check(&store, entry), ledger::Check::Matches)
+        }
+        if let Owner::Meeting(id) = &records.owner
+            && lifecycle::deletion_pending(tx.library(), id)?
         {
             return Ok(None);
         }
@@ -169,6 +145,49 @@ impl SelectionPreview {
             Ok(Some(mark))
         })
     }
+}
+
+/// Check the same capture ledger for consent and expiry, including the
+/// transition to a meeting owner during provisional publication.
+pub(super) fn journal_entry(
+    store: &Store,
+    journal: &std::path::Path,
+    session: &str,
+) -> Result<Option<(ledger::Ledger, usize)>> {
+    let session = Owner::Session(session.to_owned());
+    if store.awaiting_repair(&store.file(&session)) {
+        return Ok(None);
+    }
+    // A provisional publication may already own the active capture.
+    let Some(mut records) = store.read(&session)? else {
+        return Ok(None);
+    };
+    if let Some(id) = &records.meeting {
+        let owner = Owner::Meeting(id.clone());
+        if store.awaiting_repair(&store.file(&owner)) {
+            return Ok(None);
+        }
+        let Some(adopted) = store.read(&owner)? else {
+            return Ok(None);
+        };
+        records = adopted;
+    }
+    let mut matching = records
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| store.resolve(entry) == journal);
+    let Some((index, entry)) = matching.next() else {
+        return Ok(None);
+    };
+    if matching.next().is_some()
+        || entry.kind != Kind::Journal
+        || entry.legacy != Some(false)
+        || !matches!(ledger::check(store, entry), ledger::Check::Matches)
+    {
+        return Ok(None);
+    }
+    Ok(Some((records, index)))
 }
 
 impl Document {
