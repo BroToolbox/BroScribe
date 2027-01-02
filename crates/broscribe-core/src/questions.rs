@@ -61,6 +61,8 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 const EN_QUESTION: &str = "who what which where when how why did does is are was were will has have had can could would should";
+const REPLY_VERBS: &str = "say says said saying vote votes voted voting
+    answer answers answered answering reply replies replied replying";
 const FILLER: &str = "do be been being we they i it you your he she our there a an the to of for on in at and about with by from this that these those me us my his her him their them
     quem quando como que qual quais onde porque quanto quantos quanta quantas foi de da das do dos o os as e para em um uma na nas nos ao aos por com sobre dito pelo pela pelos pelas esta estao ser vai vamos tem ter voce voces eu ele ela eles elas gente isso
     qui quand comment quel quelle quels quelles pourquoi ou est le la les un une des du pour sur et avec dans ce en au aux il elle se sont nous vous je tu ils elles";
@@ -125,11 +127,7 @@ pub fn ask(meeting: &Meeting, from: &str, to: &str, question: &str) -> Result<An
         // A vote or a spoken answer needs the literal reply. A question
         // about "no budget" can be answered without repeating "no".
         asks_for_reply |= word == "yes"
-            || word == "no"
-                && matches!(
-                    previous,
-                    "said" | "say" | "voted" | "vote" | "votes" | "voting" | "answered" | "replied"
-                )
+            || word == "no" && REPLY_VERBS.split_whitespace().any(|verb| verb == previous)
             || previous == "no" && matches!(word, "vote" | "votes");
         // Skip the verb in "quais são", but keep the name in "em São Paulo".
         let verb = word == "sao"
@@ -264,6 +262,12 @@ mod tests {
                 1,
             ),
             ("Who said no?", "No, Monday.", "I said yes.", 1),
+            (
+                "Did anyone answer no to the budget question?",
+                "No.",
+                "Yes, the budget passed.",
+                1,
+            ),
             ("Anyone voted no?", "I voted no.", "I voted yes.", 1),
             ("Anyone voted no?", "No.", "I voted yes.", 1),
             ("Any no votes?", "No votes.", "Yes votes.", 1),
