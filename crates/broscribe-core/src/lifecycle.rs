@@ -1713,6 +1713,19 @@ fn library_journal_start(
     Ok((recorded == root).then_some(manifest.started_at))
 }
 
+/// A selection may leave its original journal only after capture stops.
+pub(crate) fn stopped_capture_matches(
+    library: &Path,
+    dir: &Path,
+    session: &str,
+    started_at: DateTime<FixedOffset>,
+) -> Result<bool> {
+    Ok(
+        library_journal_start(library, dir, session)?.is_some_and(|start| start == started_at)
+            && journal_capture(dir, session) == JournalCapture::Stopped,
+    )
+}
+
 /// The start minute meeting folder names begin with (`%Y-%m-%d-%H%M`).
 fn start_minute(started: &DateTime<chrono::Utc>) -> String {
     started.format("%Y-%m-%d-%H%M").to_string()

@@ -11,7 +11,10 @@ use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+mod transfer;
+pub use transfer::transfer_selected_text;
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_EXCERPTS: usize = 1024;
@@ -60,7 +63,8 @@ pub struct Excerpt {
 #[serde(deny_unknown_fields)]
 struct Document {
     version: u32,
-    meeting: MeetingId,
+    // The final recording job assigns the meeting after capture.
+    meeting: Option<MeetingId>,
     profile: String,
     session: String,
     started_at: DateTime<FixedOffset>,
@@ -72,6 +76,17 @@ struct Document {
 }
 
 impl Document {
+    fn valid_for(&self, recording: &Recording, meeting: Option<&MeetingId>) -> bool {
+        self.version == 1
+            && self.meeting.as_ref() == meeting
+            && self.profile == recording.profile
+            && self.session == recording.session
+            && self.started_at == recording.started_at
+            && self.expires_at > self.started_at
+            && self.valid_excerpts()
+            && schema::now() < self.expires_at
+    }
+
     fn valid_excerpts(&self) -> bool {
         let mut ids = BTreeSet::new();
         (1..=MAX_EXCERPTS).contains(&self.excerpts.len())
@@ -98,6 +113,30 @@ pub fn with_selected_text<T>(
     expected: &Mark,
     read: impl FnOnce(&[Excerpt], DateTime<FixedOffset>) -> T,
 ) -> Result<Option<T>> {
+    let Some(recording) = authorized_recording(tx, id, expected)? else {
+        return Ok(None);
+    };
+    let Some(doc) = read_document(tx, id, &recording.dir, expected)? else {
+        return Ok(None);
+    };
+    Ok(doc
+        .valid_for(&recording, Some(id))
+        .then(|| read(&doc.excerpts, doc.expires_at)))
+}
+
+struct Recording {
+    dir: PathBuf,
+    profile: String,
+    journals: PathBuf,
+    session: String,
+    started_at: DateTime<FixedOffset>,
+}
+
+fn authorized_recording(
+    tx: &WriteTx<'_>,
+    id: &MeetingId,
+    expected: &Mark,
+) -> Result<Option<Recording>> {
     let lib = tx.library();
     let (Some(profile), Some(data), Some(journals)) = (
         lib.job_profile(),
@@ -128,21 +167,13 @@ pub fn with_selected_text<T>(
     {
         return Ok(None);
     }
-    let Some(doc) = read_document(tx, id, &dir, expected)? else {
-        return Ok(None);
-    };
-    if doc.version != 1
-        || &doc.meeting != id
-        || doc.profile != profile
-        || doc.session != session
-        || doc.started_at != meeting.started_at
-        || doc.expires_at <= doc.started_at
-        || !doc.valid_excerpts()
-        || schema::now() >= doc.expires_at
-    {
-        return Ok(None);
-    }
-    Ok(Some(read(&doc.excerpts, doc.expires_at)))
+    Ok(Some(Recording {
+        dir,
+        profile: profile.to_owned(),
+        journals: journals.to_owned(),
+        session: session.to_owned(),
+        started_at: meeting.started_at,
+    }))
 }
 
 fn read_document(

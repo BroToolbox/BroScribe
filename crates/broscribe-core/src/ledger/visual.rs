@@ -31,7 +31,9 @@ pub enum Outcome {
 }
 
 mod selected;
-pub use selected::{Area, Excerpt, ExcerptKind, Method, with_selected_text};
+pub use selected::{
+    Area, Excerpt, ExcerptKind, Method, transfer_selected_text, with_selected_text,
+};
 
 /// Both reading and retirement need one unambiguous entry for this exact
 /// path. A legacy or sampled mark never authorizes either operation.

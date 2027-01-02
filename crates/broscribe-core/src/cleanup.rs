@@ -43,7 +43,7 @@ pub(crate) use removal::copy_exclusive_tracked;
 #[cfg(test)]
 pub(crate) use removal::set_copy_exclusive_failpoint;
 pub const OPEN_CHUNK_PROOF: &str = ".open-checkpoint";
-/// Reserved for selected text staged in a capture. Cleanup only, no reader.
+/// Selected text staged in a capture, kept separate from speaker evidence.
 pub const VISUAL_CONTEXT: &str = "visual-context.json";
 pub use removal::{CAPTURE_METADATA, DiscardJournalFile, DiscardJournalProof};
 #[cfg(any(test, feature = "test-support"))]
@@ -1827,6 +1827,10 @@ mod tests {
             (
                 "broscribe-integrations/src/calendar.rs",
                 "pub fn save_private(",
+            ),
+            (
+                "broscribe-core/src/ledger/visual/selected/transfer.rs",
+                "fn publish_selection(",
             ),
             ("broscribe-pipeline/src/record.rs", "fn publish_pass("),
             (
