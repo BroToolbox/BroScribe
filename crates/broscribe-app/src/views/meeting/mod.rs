@@ -3201,7 +3201,8 @@ pub struct MeetingView {
     voice_chip_focus: HashMap<SpeakerId, gpui::FocusHandle>,
     participant_focus: HashMap<PersonId, gpui::FocusHandle>,
     about_width: gpui::Pixels,
-    about_section_focus: [gpui::FocusHandle; 8],
+    about_section_focus: [gpui::FocusHandle; about::Section::ALL.len()],
+    screen_copies: Option<about::Copies>,
     details_delete_focus: gpui::FocusHandle,
     about_expansion: about::Expansion,
     participants_expanded: bool,
@@ -3606,6 +3607,7 @@ impl MeetingView {
             participant_focus: HashMap::new(),
             about_width: px(0.),
             about_section_focus: std::array::from_fn(|_| cx.focus_handle()),
+            screen_copies: None,
             details_delete_focus: cx.focus_handle(),
             about_expansion: about::Expansion::default(),
             participants_expanded: false,
@@ -4228,6 +4230,9 @@ impl MeetingView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.screen_copies.take().is_some() {
+            cx.notify();
+        }
         self.load_generation += 1;
         let generation = self.load_generation;
         if probe.is_none() {
@@ -5075,6 +5080,7 @@ impl MeetingView {
             self.clear_passages(window, cx);
         }
         if left {
+            self.screen_copies = None;
             self.interrupt_note(cx);
             self.end_naming(cx);
         }

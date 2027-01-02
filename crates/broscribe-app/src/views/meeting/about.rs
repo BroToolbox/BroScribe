@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::i18n::PluralKey;
+use broscribe_core::ledger::visual::{self, ScreenCopies, ScreenDestination};
 use gpui::{Rems, SharedString, base::ElementExt as _, relative};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -14,10 +15,11 @@ pub(super) enum Section {
     Speakers,
     Timeline,
     Details,
+    Screen,
 }
 
 impl Section {
-    const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::Summary,
         Self::Decisions,
         Self::Actions,
@@ -26,6 +28,7 @@ impl Section {
         Self::Speakers,
         Self::Timeline,
         Self::Details,
+        Self::Screen,
     ];
 
     fn rail(self) -> bool {
@@ -42,6 +45,7 @@ impl Section {
             Self::Speakers => ("about-speakers", Key::MeetingAboutSpeakers),
             Self::Timeline => ("about-timeline", Key::MeetingAboutTimeline),
             Self::Details => ("about-details", Key::FeedbackImportDetails),
+            Self::Screen => ("about-screen", Key::ScreenCopies),
         }
     }
 }
@@ -56,6 +60,14 @@ impl Expansion {
     }
 }
 
+/// Only an explicit disclosure reads these copies. They never enter the
+/// shared meeting snapshot, the notes editor or the generation panels.
+pub(super) struct Copies {
+    _load: Task<()>,
+    result: Option<Result<ScreenCopies>>,
+    page: usize,
+}
+
 const ABOUT_MEASURE: Rems = rems(26.);
 
 impl Expansion {
@@ -64,7 +76,7 @@ impl Expansion {
             Section::Summary | Section::Speakers => true,
             Section::Decisions | Section::Actions => has_summary,
             Section::Timeline => !has_summary,
-            Section::Topics | Section::Templates | Section::Details => false,
+            Section::Topics | Section::Templates | Section::Details | Section::Screen => false,
         })
     }
 
@@ -92,11 +104,16 @@ impl MeetingView {
         }
     }
 
-    pub(super) fn sync_about_visibility(&self, cx: &mut Context<Self>) {
+    pub(super) fn sync_about_visibility(&mut self, cx: &mut Context<Self>) {
         let Some(data) = &self.data else { return };
         let has_summary = data.meeting.enrichment.is_some();
         let visible = self.primary_tab == MeetingTab::Overview
             && (!self.stacked || self.tab != MeetingTab::Speakers);
+        // Using the speakers rail can change the active tab while the
+        // summary and its local copies remain visible beside it.
+        if !visible {
+            self.screen_copies = None;
+        }
         let summary = visible && self.about_expansion.is_open(Section::Summary, has_summary);
         self.generate.update(cx, |panel, cx| {
             panel.set_visible(summary, cx);
@@ -114,6 +131,9 @@ impl MeetingView {
 
     /// Without a summary, linked manual actions still open their section.
     fn section_open(&self, section: Section, data: &MeetingData) -> bool {
+        if section == Section::Screen {
+            return self.screen_copies.is_some();
+        }
         let filled = data.meeting.enrichment.is_some()
             || (section == Section::Actions && data.linked_actions != Some(0));
         self.about_expansion.is_open(section, filled)
@@ -122,6 +142,13 @@ impl MeetingView {
     fn toggle_about(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         let Some(data) = &self.data else { return };
         let expanded = self.section_open(section, data);
+        if section == Section::Screen {
+            if self.screen_copies.take().is_none() {
+                self.load_screen_copies(cx);
+            }
+            cx.notify();
+            return;
+        }
         self.about_expansion.0[section as usize] = Some(!expanded);
         if expanded && matches!(section, Section::Speakers) {
             if self
@@ -246,6 +273,12 @@ impl MeetingView {
         let sections = Section::ALL
             .into_iter()
             .filter(move |s| s.rail() == rail)
+            .filter(|s| {
+                *s != Section::Screen
+                    || (data.meeting.ledger_tracked
+                        && data.meeting.processing.status == ProcessingStatus::Done
+                        && broscribe_core::cleanup::recording_session(&data.meeting).is_some())
+            })
             .enumerate()
             .map(|(index, section)| {
                 let (id, key) = section.labels();
@@ -323,6 +356,7 @@ impl MeetingView {
                             .overview_timeline(cx)
                             .map(IntoElement::into_any_element),
                         Section::Details => Some(self.meeting_details(data, cx).into_any_element()),
+                        Section::Screen => Some(self.screen_items(cx).into_any_element()),
                     };
                     content.unwrap_or_else(|| {
                         text_line(
@@ -466,6 +500,119 @@ impl MeetingView {
                     .filter(|_| rail)
                     .map(|open| open.popup.render()),
             )
+    }
+
+    fn load_screen_copies(&mut self, cx: &mut Context<Self>) {
+        let lib = self.state.read(cx).library().clone();
+        let id = self.meeting_id.clone();
+        let work =
+            cx.background_spawn(async move { lib.write(|tx| visual::screen_copies(tx, &id)) });
+        let load = cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |view, cx| {
+                if let Some(copies) = &mut view.screen_copies {
+                    copies.result = Some(result);
+                    cx.notify();
+                }
+            });
+        });
+        self.screen_copies = Some(Copies {
+            _load: load,
+            result: None,
+            page: 0,
+        });
+    }
+
+    fn screen_items(&self, cx: &Context<Self>) -> Div {
+        const PER_PAGE: usize = 5;
+        let mut rows = kit::stack().w_full().min_w_0();
+        let status = |key| {
+            text_line("screen-copies-status", Role::Status, i18n::t(key, cx)).whitespace_normal()
+        };
+        let Some(copies) = &self.screen_copies else {
+            return rows;
+        };
+        let saved = match &copies.result {
+            None => return rows.child(status(Key::CommonLoading)),
+            Some(Err(_)) => return rows.child(status(Key::ScreenReadFailed)),
+            Some(Ok(saved)) => saved,
+        };
+        if saved.unavailable > 0 {
+            rows = rows.child(
+                text_line(
+                    "screen-copies-missing",
+                    Role::Status,
+                    i18n::fmt(
+                        Key::ScreenMissing,
+                        &[("count", &saved.unavailable.to_string())],
+                        cx,
+                    ),
+                )
+                .whitespace_normal(),
+            );
+        } else if saved.items.is_empty() {
+            return rows.child(status(Key::ScreenEmpty));
+        }
+        let pages = saved.items.len().div_ceil(PER_PAGE);
+        if pages > 1 {
+            let mut controls = div().flex().flex_wrap().gap(kit::SPACE_2).child(text_line(
+                "screen-copies-page",
+                Role::Status,
+                format!("{} / {pages}", copies.page + 1),
+            ));
+            for (id, label, step) in [
+                ("screen-copies-prev", Key::MeetingTranscriptPrevious, -1),
+                ("screen-copies-next", Key::MeetingTranscriptNext, 1),
+            ] {
+                let page = copies.page;
+                let target = page.checked_add_signed(step).filter(|n| *n < pages);
+                controls = controls.child(
+                    button(
+                        id,
+                        i18n::t(label, cx),
+                        target.is_some(),
+                        cx,
+                        move |this, window, cx| {
+                            if let (Some(next), Some(copies)) = (target, &mut this.screen_copies)
+                                && copies.page == page
+                            {
+                                copies.page = next;
+                                this.about_section_focus[Section::Screen as usize]
+                                    .focus(window, cx);
+                                this.reveal_about(Section::Screen);
+                                cx.notify();
+                            }
+                        },
+                    )
+                    .small(),
+                );
+            }
+            rows = rows.child(controls);
+        }
+        rows.children(
+            saved
+                .items
+                .iter()
+                .enumerate()
+                .skip(copies.page * PER_PAGE)
+                .take(PER_PAGE)
+                .map(|(index, item)| {
+                    let label = i18n::t(
+                        match item.destination {
+                            ScreenDestination::Note => Key::ScreenNote,
+                            ScreenDestination::Task => Key::ScreenTask,
+                        },
+                        cx,
+                    );
+                    text_line(
+                        ("screen-copy", index),
+                        Role::Label,
+                        format!("{label} · {}", item.text),
+                    )
+                    .w_full()
+                    .whitespace_normal()
+                }),
+        )
     }
 
     fn meeting_details(&self, data: &MeetingData, cx: &Context<Self>) -> Div {
