@@ -268,8 +268,11 @@ impl SearchView {
                 if !state.read(cx).config().visual_context.meetings {
                     view.screen = None;
                     cx.notify();
-                } else if next.0 != view.revisions.0 || next.2 != view.revisions.2 {
-                    panel.clear();
+                } else if next.2 != view.revisions.2 {
+                    panel.invalidate(window, cx);
+                    cx.notify();
+                } else if next.0 != view.revisions.0 {
+                    panel.library_changed(window, cx);
                     cx.notify();
                 }
             }
@@ -610,8 +613,14 @@ impl SearchView {
         let list_focused = self.focus.is_focused(window) || self.focus_handle().is_focused(window);
         match event.keystroke.key.as_str() {
             "enter" if self.screen.as_ref().is_some_and(|p| p.focused(window, cx)) => {
-                self.find_screen(cx);
+                self.find_screen(window, cx);
             }
+            "escape" if self.screen.as_ref().is_some_and(|p| p.composing(cx)) => return,
+            "escape"
+                if self
+                    .screen
+                    .as_mut()
+                    .is_some_and(|p| p.cancel_edit(window, cx)) => {}
             "escape" => {
                 self.screen = None;
                 cx.notify();
