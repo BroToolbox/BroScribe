@@ -133,11 +133,35 @@ impl SelectionPreview {
                 return Ok(None);
             };
             let path = self.journal.join(VISUAL_CONTEXT);
-            let value = self.doc.journal_value();
-            if fsutil::json_bytes(&path, &value)?.len() > MAX_FILE_BYTES || !self.current(tx)? {
+            let bytes = fsutil::json_bytes(&path, &self.doc.journal_value())?;
+            if bytes.len() > MAX_FILE_BYTES || !self.current(tx)? {
                 return Ok(None);
             }
-            let mark = cleanup::write_journal_metadata_checked(&path, &value, None)?;
+            let data = tx.library().cleanup_data_dir().expect("checked profile");
+            let Some(root) = cleanup::StoreRoot::open(data)? else {
+                return Ok(None);
+            };
+            let mark = root.create_visual_text(&self.journal, &bytes, |_, expected| {
+                cleanup::record_journal_metadata_mark_checked(&path, None, expected)?;
+                if !self.current(tx)? {
+                    return Err(cleanup::unproven(
+                        &path,
+                        "the selection is no longer current",
+                    ));
+                }
+                Ok(())
+            })?;
+            let proof = cleanup::journal_proof_path(&path);
+            let expected = cleanup::journal_proof_mark(&proof, &mark)?;
+            if root
+                .read_versioned_file(&proof, 4096)?
+                .is_none_or(|(_, bytes)| !expected.matches_bytes(&bytes))
+            {
+                return Err(ledger::write_conflict(&proof));
+            }
+            if !self.current(tx)? {
+                return Ok(None);
+            }
             // The cleanup proof is not authorization. A crash before this
             // separate ledger write leaves only a discardable journal file.
             records.entries[index].visual_approval = Some(mark.clone());

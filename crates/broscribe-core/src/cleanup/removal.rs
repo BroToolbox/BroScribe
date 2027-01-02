@@ -3043,12 +3043,6 @@ pub struct PreparedFile {
 }
 
 impl PreparedFile {
-    /// Record the expected identity before publishing a sensitive sidecar.
-    /// A filesystem that needs a copy can return a different identity.
-    pub(crate) fn identity(&self) -> FileIdentity {
-        self.stamp.identity()
-    }
-
     /// Re-checks the scratch identity and mark, then publishes it at `path`
     /// without replacing an existing file. Returns `Ok(None)` when `path` is
     /// already taken, keeping this scratch file ready for another name.
@@ -3468,6 +3462,95 @@ impl StoreRoot {
             return Err(super::unproven(path, "changed while reading"));
         }
         Ok(Some((bytes, mark)))
+    }
+
+    /// Only the final name may hold selected screen text. Create the file
+    /// exclusively, then let the owner record its proof before
+    /// writing any text. Readers require the full mark, even after a crash.
+    pub(crate) fn create_visual_text(
+        &self,
+        dir: &Path,
+        bytes: &[u8],
+        reserve: impl FnOnce(FileIdentity, &crate::ledger::Mark) -> Result<()>,
+    ) -> Result<crate::ledger::Mark> {
+        let path = dir.join(super::VISUAL_CONTEXT);
+        let at = self.bound_location(&path)?;
+        let io = |error| Error::io_at(&path, error);
+        let parent = Dir::open(at.parent().expect("contained parent")).map_err(io)?;
+        let name = at.file_name().expect("visual text name");
+        let mark = crate::ledger::full_bytes_mark(bytes);
+        let conflict = || crate::ledger::write_conflict(&path);
+        let body = bytes.strip_prefix(b"{").ok_or_else(conflict)?;
+        let mut file = parent.create_file(name).map_err(|error| {
+            if error.kind() == ErrorKind::AlreadyExists {
+                conflict()
+            } else {
+                io(error)
+            }
+        })?;
+        // macOS exFAT and FAT32 assign a different inode on first cluster
+        // allocation. Write only the constant JSON opener before taking it.
+        let init = file.write_all(b"{");
+        let identity = FileIdentity::from_single_link(&file)
+            .map_err(io)?
+            .ok_or_else(conflict)?;
+        let rollback = |file: &fs::File, len: usize| {
+            // Only our exact prefix, never a replacement or a new link.
+            let prefix = crate::ledger::full_bytes_mark(&bytes[..len]);
+            if FileIdentity::from_single_link(file).ok() == Some(Some(identity))
+                && self
+                    .remove_owned_file(&path, &prefix, identity)
+                    .unwrap_or(false)
+            {
+                let _ = parent.sync();
+            }
+        };
+        if let Err(error) = init {
+            rollback(&file, 0);
+            return Err(io(error));
+        }
+        if let Err(error) = reserve(identity, &mark) {
+            // A failed sync can still leave the reservation visible.
+            rollback(&file, 1);
+            return Err(error);
+        }
+        if self.regular_file_info(&path)? != Some((identity, 1)) {
+            return Err(conflict());
+        }
+        let (written, result) = crate::ledger::write_all_counting(&mut file, body);
+        if let Err(error) = result {
+            // On a short write (for example a full disk) we still know
+            // exactly how much of this selection reached this handle.
+            rollback(&file, 1 + written);
+            return Err(io(error));
+        }
+        crate::fsutil::sync_file(&file).map_err(io)?;
+        if !mark.matches_handle(&path, &mut file)? {
+            return Err(conflict());
+        }
+        drop(file);
+        parent.sync().map_err(io)?;
+        if self.regular_file_info(&path)? != Some((identity, bytes.len() as u64)) {
+            return Err(conflict());
+        }
+        Ok(mark)
+    }
+
+    /// After an interrupted transfer all bytes might be visible in the
+    /// file cache even if the original writer never finished syncing them.
+    pub(crate) fn sync_visual_text(&self, dir: &Path, expected: FileIdentity) -> Result<()> {
+        let path = dir.join(super::VISUAL_CONTEXT);
+        let io = |error| Error::io_at(&path, error);
+        let Some((parent, name, stamp)) = self.regular_file_entry(&path)? else {
+            return Err(crate::ledger::write_conflict(&path));
+        };
+        if !stamp
+            .identity()
+            .matches_persisted(expected, self.identity().map_err(io)?)
+        {
+            return Err(crate::ledger::write_conflict(&path));
+        }
+        parent.sync_existing_file(&name, stamp).map_err(io)
     }
 
     /// Publish an enrollment copy, creating at most its immediate parent.

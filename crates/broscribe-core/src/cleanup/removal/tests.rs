@@ -14,6 +14,45 @@ fn target() -> Target {
 }
 
 #[test]
+fn selected_visual_text_only_reaches_the_reserved_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = StoreRoot::open(tmp.path()).unwrap().unwrap();
+    let dir = tmp.path().join("capture");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join(cleanup::VISUAL_CONTEXT);
+    let moved = dir.join("moved");
+    let text = br#"{"text":"synthetic title"}"#;
+    let create = || {
+        root.create_visual_text(&dir, text, |identity, mark| {
+            assert!(mark.matches_bytes(text));
+            assert_eq!(root.regular_file_info(&path)?, Some((identity, 1)));
+            assert_eq!(fs::read(&path).unwrap(), b"{");
+            for folder in [tmp.path(), dir.as_path()] {
+                for entry in fs::read_dir(folder).unwrap() {
+                    let name = entry.unwrap().file_name();
+                    let name = name.to_string_lossy();
+                    assert!(!name.starts_with(".broscribe-copy-"));
+                    assert!(crate::fsutil::atomic_temp_target(&name).is_none());
+                }
+            }
+            // Even an identical placeholder at the same name must not receive text.
+            fs::rename(&path, &moved).unwrap();
+            fs::write(&path, b"{").unwrap();
+            Ok(())
+        })
+    };
+    assert!(create().is_err());
+    assert_eq!(fs::read(&moved).unwrap(), b"{");
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+    fs::remove_file(&path).unwrap();
+    let mark = root.create_visual_text(&dir, text, |_, _| Ok(())).unwrap();
+    assert!(mark.matches_file(&path).unwrap());
+    let old = FileIdentity::from_file(&fs::File::open(&moved).unwrap()).unwrap();
+    assert!(root.sync_visual_text(&dir, old).is_err());
+    assert_eq!(fs::read(&path).unwrap(), text);
+}
+
+#[test]
 fn prepared_file_refuses_a_write_between_publication_attempts() {
     let tmp = tempfile::tempdir().unwrap();
     let store = StoreRoot::open(tmp.path()).unwrap().unwrap();

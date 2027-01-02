@@ -1703,6 +1703,7 @@ mod tests {
             "PreparedFile {",
             "cleanup::PreparedFile",
             "prepare_verified_file(",
+            "create_visual_text(",
             "publish_verified_file(",
             "save_private(",
         ];
@@ -1767,6 +1768,10 @@ mod tests {
             (
                 "broscribe-core/src/cleanup/removal.rs",
                 "impl Drop for PreparedFile {",
+            ),
+            (
+                "broscribe-core/src/cleanup/removal.rs",
+                "pub(crate) fn create_visual_text(",
             ),
             (
                 "broscribe-core/src/cleanup/removal.rs",

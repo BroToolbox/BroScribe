@@ -209,6 +209,15 @@ pub(super) fn read(dir: &File, name: &OsStr) -> io::Result<File> {
     open(dir, name, FILE_READ_DATA, 0)
 }
 
+pub(super) fn open_for_sync(dir: &File, name: &OsStr) -> io::Result<File> {
+    open(
+        dir,
+        name,
+        FILE_READ_DATA | FILE_WRITE_DATA,
+        FILE_NON_DIRECTORY_FILE,
+    )
+}
+
 pub(super) fn entry(dir: &File, name: &OsStr) -> io::Result<Stamp> {
     stamp(&open(dir, name, 0, 0)?)
 }
