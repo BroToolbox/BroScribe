@@ -1,5 +1,5 @@
-//! Retire selected visual text independently of recording retention. No text
-//! is decoded here. The ledger binds the deadline to one published file.
+//! The ledger binds the deadline to one published file of selected visual
+//! text. Retirement never needs to decode the text.
 
 use super::{Kind, Mark, Owner, RecordingReferences, ReferenceProtection, Store};
 use crate::cleanup::{FileIdentity, Left, StoreRoot, VISUAL_CONTEXT};
@@ -30,6 +30,31 @@ pub enum Outcome {
     Retained(Left),
 }
 
+mod selected;
+pub use selected::{Area, Excerpt, ExcerptKind, Method, with_selected_text};
+
+/// Both reading and retirement need one unambiguous entry for this exact
+/// path. A legacy or sampled mark never authorizes either operation.
+fn tracked_entry<'a>(
+    store: &Store,
+    ledger: &'a mut super::Ledger,
+    path: &std::path::Path,
+) -> std::result::Result<&'a mut super::Entry, Left> {
+    let mut entries = ledger
+        .entries
+        .iter_mut()
+        .filter(|entry| store.resolve(entry) == path);
+    let entry = entries.next().ok_or(Left::Unlisted)?;
+    if entries.next().is_some()
+        || entry.kind != Kind::Sidecar
+        || entry.legacy != Some(false)
+        || !entry.mark.is_full_file()
+    {
+        return Err(Left::Unreadable);
+    }
+    Ok(entry)
+}
+
 /// Called under the library write lock. Invalidate before unlinking, including
 /// when the file has been restored or is currently unavailable. A retry of a
 /// revoked entry no longer depends on the clock.
@@ -49,20 +74,10 @@ pub fn retire(tx: &WriteTx<'_>, id: &MeetingId, request: Request<'_>) -> Result<
         return Ok(Outcome::Retained(Left::Unlisted));
     };
     store.rebase_meeting(&mut ledger, &dir)?;
-    let mut entries = ledger
-        .entries
-        .iter_mut()
-        .filter(|entry| store.resolve(entry) == path);
-    let Some(entry) = entries.next() else {
-        return Ok(Outcome::Retained(Left::Unlisted));
+    let entry = match tracked_entry(&store, &mut ledger, &path) {
+        Ok(entry) => entry,
+        Err(reason) => return Ok(Outcome::Retained(reason)),
     };
-    if entries.next().is_some()
-        || entry.kind != Kind::Sidecar
-        || entry.legacy != Some(false)
-        || !entry.mark.is_full_file()
-    {
-        return Ok(Outcome::Retained(Left::Unreadable));
-    }
     let Some(lifetime) = entry.visual_lifetime else {
         return Ok(Outcome::Retained(Left::Unreadable));
     };
