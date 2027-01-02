@@ -1943,6 +1943,141 @@ fn visual_context_proof_cannot_be_swapped_with_speaker_evidence() {
 }
 
 #[test]
+fn selected_visual_text_checks_the_original_revision_on_each_use() {
+    use ledger::visual::{self, Area, ExcerptKind, Lifetime, Method};
+    let mut fx = Fx::new();
+    let data = fx.data_dir();
+    let _lease = crate::maintenance::ModeLease::acquire(&data, Duration::ZERO).unwrap();
+    fx.lib = fx.lib.with_cleanup_profile(&data);
+    let m = recording("m-000001", ProcessingStatus::Done);
+    fx.save(&m);
+    let path = fx.dir(&m.id).join(cleanup::VISUAL_CONTEXT);
+    let end = at("2099-12-01T10:00:00Z");
+    let doc = serde_json::json!({
+        "version": 1, "meeting": m.id, "profile": fx.lib.job_profile().unwrap(),
+        "session": SESSION, "started_at": m.started_at, "capture_ms": 60000, "expires_at": end,
+        "excerpts": [{
+            "id": 1, "revision": 2, "app": "example.slides", "area": "region",
+            "method": "local_ocr", "kind": "ticket", "first_ms": 59820, "last_ms": 59990,
+            "text": "BUG-42"
+        }]
+    });
+    let store = ledger::Store::library(fx.lib.root());
+    let owner = Owner::Meeting(m.id.clone());
+    let install = |doc: &serde_json::Value, lifetime| {
+        fs::write(&path, serde_json::to_vec(doc).unwrap()).unwrap();
+        let mark = ledger::full_file_mark(&path).unwrap();
+        let identity = cleanup::FileIdentity::from_file(&fs::File::open(&path).unwrap()).unwrap();
+        store
+            .record_owned_mark(&owner, &path, ledger::Kind::Sidecar, mark.clone(), identity)
+            .unwrap();
+        store
+            .update(&owner, |ledger| {
+                let entry = ledger
+                    .entries
+                    .iter_mut()
+                    .find(|e| store.resolve(e) == path)
+                    .unwrap();
+                entry.visual_lifetime = lifetime;
+            })
+            .unwrap();
+        mark
+    };
+    let visible = |lib: &Library, mark: &Mark| {
+        lib.write(|tx| {
+            visual::with_selected_text(tx, &m.id, mark, |excerpts, until| {
+                assert_eq!(until, end);
+                let [cue] = excerpts else {
+                    panic!("expected one selection")
+                };
+                assert_eq!((cue.id.get(), cue.revision.get()), (1, 2));
+                assert_eq!((cue.first_ms, cue.last_ms), (59_820, 59_990));
+                assert!(cue.area == Area::Region && cue.method == Method::LocalOcr);
+                assert!(cue.kind == ExcerptKind::Ticket);
+                assert_eq!(cue.app.as_str(), "example.slides");
+                assert_eq!(cue.text, "BUG-42");
+            })
+        })
+        .unwrap()
+        .is_some()
+    };
+    let until = Some(Lifetime::Until(end));
+    let mark = install(&doc, until);
+    assert!(visible(&fx.lib, &mark));
+    let mut updated = m.clone();
+    updated.processing.status = ProcessingStatus::Queued;
+    fx.save_unlinked(&updated);
+    assert!(!visible(&fx.lib, &mark));
+    updated.processing.status = ProcessingStatus::Done;
+    updated.duration_s = 59.9;
+    fx.save_unlinked(&updated);
+    assert!(visible(&fx.lib, &mark));
+    fx.lib.write(|tx| Index::rebuild(tx)).unwrap();
+    assert!(fx.search("BUG").is_empty());
+    let reopened = Library::open(fx.lib.root())
+        .unwrap()
+        .with_cleanup_profile(&data);
+    assert!(visible(&reopened, &mark));
+    let other = fx.tmp.path().join("other");
+    let _other_lease = crate::maintenance::ModeLease::acquire(&other, Duration::ZERO).unwrap();
+    assert!(!visible(&reopened.with_cleanup_profile(&other), &mark));
+
+    let original = fx.tmp.path().join("original");
+    fs::rename(&path, &original).unwrap();
+    fs::copy(&original, &path).unwrap();
+    assert!(!visible(&fx.lib, &mark));
+    assert!(!visible(&fx.lib, &install(&doc, None)));
+    assert!(!visible(&fx.lib, &install(&doc, Some(Lifetime::Revoked))));
+    let mut expired = doc.clone();
+    let past = at("2026-11-02T10:01:00Z");
+    expired["expires_at"] = serde_json::json!(past);
+    assert!(!visible(
+        &fx.lib,
+        &install(&expired, Some(Lifetime::Until(past)))
+    ));
+
+    // Even when the ledger describes these exact bytes, never return a
+    // partial document or confuse the selection with one from another capture.
+    for (field, value) in [
+        ("version", 2.into()),
+        ("meeting", "m-000002".into()),
+        ("session", "another-session".into()),
+        ("started_at", "2026-11-02T11:00:00Z".into()),
+        ("expires_at", "2099-12-01T11:00:00Z".into()),
+        ("thumbnail", "image".into()),
+    ] {
+        let mut bad = doc.clone();
+        bad[field] = value;
+        assert!(!visible(&fx.lib, &install(&bad, until)), "{field}");
+    }
+    let mut bad = doc.clone();
+    bad["excerpts"]
+        .as_array_mut()
+        .unwrap()
+        .push(doc["excerpts"][0].clone());
+    assert!(!visible(&fx.lib, &install(&bad, until)));
+    for (field, value) in [
+        ("first_ms", 59_991.into()),
+        ("last_ms", 60_001.into()),
+        ("text", "é".repeat(81).into()),
+        ("text", "bad\u{202e}".into()),
+    ] {
+        let mut bad = doc.clone();
+        bad["excerpts"][0][field] = value;
+        assert!(!visible(&fx.lib, &install(&bad, until)), "{field}");
+    }
+
+    let mut next = doc.clone();
+    next["excerpts"][0]["revision"] = 3.into();
+    install(&next, until);
+    assert!(!visible(&fx.lib, &mark));
+    install(&doc, until);
+    assert!(visible(&fx.lib, &mark));
+    write_discard_intent(&fx.journal_root(), SESSION).unwrap();
+    assert!(!visible(&fx.lib, &mark));
+}
+
+#[test]
 fn visual_context_in_a_meeting_is_separate_from_audio_and_speaker_evidence() {
     let fx = Fx::new();
     let m = meeting("m-000001", Handling::Copy, "audio.m4a");

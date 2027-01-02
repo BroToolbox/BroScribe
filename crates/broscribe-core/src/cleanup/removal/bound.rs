@@ -91,6 +91,10 @@ impl FileVersion {
         native::stamp(file).map(Self)
     }
 
+    pub(crate) fn identity(self) -> FileIdentity {
+        self.0.identity()
+    }
+
     pub(super) fn from_stamp(stamp: Stamp) -> Self {
         Self(stamp)
     }
