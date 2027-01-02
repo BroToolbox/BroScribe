@@ -132,6 +132,7 @@ pub enum PassageReason {
     Overlap,
     ShortReply,
     Unavailable,
+    PossibleSpeakerChange,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +143,7 @@ pub enum PassageSource {
     SpeakerChange,
     DevicePause,
     MissingChunk,
+    ReplyCue,
 }
 
 impl PassageReport {

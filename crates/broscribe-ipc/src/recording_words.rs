@@ -12,6 +12,7 @@ pub const JOURNAL_LIBRARY_MISMATCH: &str = "journal_library_mismatch";
 pub const JOURNAL_OPEN_CHUNK_MISSING: &str = "journal_open_chunk_missing";
 pub const RECORDING_UPGRADE_EDITS_AMBIGUOUS: &str = "recording_upgrade_edits_ambiguous";
 pub const PARTIAL_RESCUE_REGRESSION: &str = "partial_rescue_regression";
+pub const SAVED_AUDIO_UNVERIFIED: &str = "saved_audio_unverified";
 
 pub const RECORDING_FOLDER_CONFLICT: &str = "A meeting folder already uses this recording's ID. Move the conflicting folder out of the library, then try saving again.";
 pub const RECORDING_REFERENCE_UNMATCHED: &str =

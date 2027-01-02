@@ -791,6 +791,7 @@ pub(super) fn review_passages(
                 PassageReason::PossibleOmission => "Possible speech without text",
                 PassageReason::Overlap => "Overlapping voices",
                 PassageReason::ShortReply => "Short reply after a speaker change",
+                PassageReason::PossibleSpeakerChange => "Check who gave this reply",
                 PassageReason::Unavailable => "Recording interrupted",
             };
             write!(out, "{} {:.3}s", p.track, p.start)?;

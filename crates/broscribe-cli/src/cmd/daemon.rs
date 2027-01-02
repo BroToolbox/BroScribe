@@ -73,6 +73,7 @@ const SERVICE_CODES: &[&str] = &[
     broscribe_ipc::recording_words::JOURNAL_OPEN_CHUNK_MISSING,
     broscribe_ipc::recording_words::RECORDING_UPGRADE_EDITS_AMBIGUOUS,
     broscribe_ipc::recording_words::PARTIAL_RESCUE_REGRESSION,
+    broscribe_ipc::recording_words::SAVED_AUDIO_UNVERIFIED,
     "journal_not_missing_open_chunk",
     "no_recoverable_audio",
     "stale_binding",
