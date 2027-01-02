@@ -14,10 +14,15 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 mod consent;
+mod copies;
 mod expiry;
 mod search;
 mod transfer;
 pub use consent::SelectionPreview;
+pub use copies::{
+    ScreenCopies, ScreenCopy, ScreenDestination, save_screen_copy, screen_copies,
+    validate_screen_edit,
+};
 pub use expiry::expire_journal_text;
 pub use search::{ScreenHit, ScreenIndex, ScreenReference};
 pub(crate) use transfer::transfer_selected_text;
@@ -223,6 +228,24 @@ fn read_document(
     if expected.is_some_and(|mark| mark != &entry.mark) || schema::now() >= end {
         return Ok(None);
     }
+    let Some(root) = StoreRoot::open(tx.root())? else {
+        return Ok(None);
+    };
+    let Some(bytes) = verified_bytes(&root, &path, entry, MAX_FILE_BYTES)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice::<Document>(&bytes)
+        .ok()
+        .filter(|doc| doc.expires_at == end && doc.valid_for(recording, Some(id)))
+        .map(|doc| (doc, entry.mark.clone())))
+}
+
+fn verified_bytes(
+    root: &StoreRoot,
+    path: &Path,
+    entry: &crate::ledger::Entry,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
     let Some(identity) = entry
         .file_id
         .as_deref()
@@ -230,22 +253,14 @@ fn read_document(
     else {
         return Ok(None);
     };
-    let Some(root) = StoreRoot::open(tx.root())? else {
+    let Some((version, bytes)) = root.read_versioned_file(path, limit)? else {
         return Ok(None);
     };
-    let Some((version, bytes)) = root.read_versioned_file(&path, MAX_FILE_BYTES)? else {
-        return Ok(None);
-    };
-    let container = root
-        .identity()
-        .map_err(|e| crate::Error::io_at(tx.root(), e))?;
+    let container = root.identity().map_err(|e| crate::Error::io_at(path, e))?;
     if !version.identity().matches_persisted(identity, container)
         || !entry.mark.matches_bytes(&bytes)
     {
         return Ok(None);
     }
-    Ok(serde_json::from_slice::<Document>(&bytes)
-        .ok()
-        .filter(|doc| doc.expires_at == end && doc.valid_for(recording, Some(id)))
-        .map(|doc| (doc, entry.mark.clone())))
+    Ok(Some(bytes))
 }

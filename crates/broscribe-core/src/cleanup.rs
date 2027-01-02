@@ -1718,6 +1718,7 @@ mod tests {
             "\"captions.jsonl\"",
             "\"visual-context.json\"",
             "VISUAL_CONTEXT",
+            "screen-copy-",
             "\"calendar.json\"",
             "\"title.json\"",
             "\".broscribe-saved.json\"",
@@ -1836,6 +1837,10 @@ mod tests {
             (
                 "broscribe-core/src/ledger/visual/selected/consent.rs",
                 "pub fn confirm(",
+            ),
+            (
+                "broscribe-core/src/ledger/visual/selected/copies.rs",
+                "pub fn save_screen_copy(",
             ),
             (
                 "broscribe-core/src/ledger/visual/selected/transfer.rs",

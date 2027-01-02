@@ -208,7 +208,7 @@ fn publish_selection(
     }
     // Reserve the final identity, full mark and deadline before writing any
     // selection data. The journal remains authoritative until verified read-back.
-    root.create_visual_text(&recording.dir, bytes, |identity, expected| {
+    root.create_visual_text(&path, bytes, |identity, expected| {
         let mut entry = Entry::new(store.relative(&path)?, Kind::Sidecar, expected.clone());
         entry.file_id = Some(identity.to_journal());
         entry.visual_lifetime = Some(Lifetime::Until(end));
