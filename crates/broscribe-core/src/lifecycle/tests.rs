@@ -2600,6 +2600,143 @@ fn selected_visual_text_checks_the_original_revision_on_each_use() {
 }
 
 #[test]
+fn selected_visual_crops_only_publish_the_reviewed_bytes_to_the_final_recording() {
+    use crate::config::{Config, VisualAppId};
+    use ledger::visual::{self, Area, Crop, CropPreview};
+    use std::sync::Arc;
+
+    let mut fx = Fx::new();
+    let data = fx.data_dir();
+    let _lease = crate::maintenance::ModeLease::acquire(&data, Duration::ZERO).unwrap();
+    fx.lib = fx.lib.with_cleanup_profile(&data);
+    let journal = fx.journal_in(SESSION, "recording", 4242, JOURNAL_START);
+    let m = recording("m-000001", ProcessingStatus::Done);
+    let end = at("2099-12-01T10:00:00Z");
+    let config = Config::path(&data);
+    let enabled = "[visual_context]\nmeetings = true\n";
+    let grant = Arc::new(());
+    let prepare = |grant, pixels: &[u8], split, expiry| {
+        let (first, second) = pixels.split_at(split);
+        let crop = |id, height, rgb| Crop {
+            id: std::num::NonZeroU64::new(id).unwrap(),
+            app: VisualAppId::parse("example.slides").unwrap(),
+            area: Area::Region,
+            at_ms: 420,
+            width: 1,
+            height,
+            rgb,
+        };
+        fx.lib
+            .write(|tx| {
+                CropPreview::prepare(
+                    tx,
+                    SESSION,
+                    m.started_at,
+                    420u64.try_into().unwrap(),
+                    expiry,
+                    &[crop(1, 2, first), crop(2, 1, second)],
+                    grant,
+                )
+            })
+            .unwrap()
+    };
+    let original = [0, 10, 255, 4, 5, 6, 7, 8, 9];
+    let choice = || prepare(Arc::downgrade(&grant), &original, 6, end);
+    assert!(choice().is_none());
+    fs::write(&config, enabled).unwrap();
+    assert!(prepare(Arc::downgrade(&grant), &original, 5, end).is_none());
+    assert!(prepare(Arc::downgrade(&grant), &original, 6, schema::now()).is_none());
+    let verify = |crops: &[Crop<'_>], deadline| {
+        assert_eq!(deadline, end);
+        assert_eq!(crops.len(), 2);
+        assert_eq!(crops[0].rgb, &original[..6]);
+        assert_eq!(crops[1].rgb, &original[6..]);
+        assert_eq!(crops[1].at_ms, 420);
+    };
+    let review = |mut preview: CropPreview| {
+        assert!(
+            fx.lib
+                .write(|tx| preview.review(tx, |images, deadline| {
+                    verify(images, deadline);
+                    true
+                }))
+                .unwrap()
+        );
+        preview
+    };
+    let confirm = |preview: CropPreview| fx.lib.write(|tx| preview.confirm(tx)).unwrap();
+    assert!(confirm(choice().unwrap()).is_none());
+    let mut failed = review(choice().unwrap());
+    assert!(!fx.lib.write(|tx| failed.review(tx, |_, _| false)).unwrap());
+    assert!(confirm(failed).is_none());
+    let stale = review(choice().unwrap());
+    fs::write(
+        &config,
+        format!("{enabled}excluded_apps = ['example.slides']\n"),
+    )
+    .unwrap();
+    assert!(choice().is_none() && confirm(stale).is_none());
+    fs::write(&config, enabled).unwrap();
+    let cancelled = Arc::new(());
+    let pending = confirm(review(
+        prepare(Arc::downgrade(&cancelled), &original, 6, end).unwrap(),
+    ))
+    .unwrap();
+    drop(cancelled);
+    let mut source = original;
+    let preview = prepare(Arc::downgrade(&grant), &source, 6, end).unwrap();
+    source.fill(42);
+    let approved = confirm(review(preview)).unwrap();
+    assert_eq!(approved.expires_at(), end);
+    let approve = || confirm(review(choice().unwrap())).unwrap();
+    let no_job = approve();
+    let replay = approve();
+    let mut different = prepare(Arc::downgrade(&grant), &source, 6, end).unwrap();
+    assert!(
+        fx.lib
+            .write(|tx| different.review(tx, |images, _| images[0].rgb == [42; 6]))
+            .unwrap()
+    );
+    let different = confirm(different).unwrap();
+    let late = review(choice().unwrap());
+    assert!(!journal.join(cleanup::VISUAL_CROPS).exists());
+    assert!(!journal.join(cleanup::VISUAL_CONTEXT).exists());
+
+    fx.save(&m);
+    let path = fx.dir(&m.id).join(cleanup::VISUAL_CROPS);
+    assert!(fx.lib.write(|tx| no_job.publish(tx)).unwrap().is_none());
+    fx.reserve_recording(crate::queue::RECORD_FINAL_KIND, SESSION, &journal, &m.id);
+    fs::remove_dir_all(&journal).unwrap();
+    assert!(confirm(late).is_none());
+    assert!(fx.lib.write(|tx| pending.publish(tx)).unwrap().is_none());
+    assert!(!path.exists());
+    let (id, mark) = fx.lib.write(|tx| approved.publish(tx)).unwrap().unwrap();
+    assert_eq!(id, m.id);
+    assert_eq!(ledger::full_file_mark(&path).unwrap(), mark);
+    let reopened = Library::open(fx.lib.root())
+        .unwrap()
+        .with_cleanup_profile(&data);
+    reopened
+        .write(|tx| {
+            assert!(different.publish(tx)?.is_none());
+            visual::with_selected_crops(tx, &id, &mark, verify)?.unwrap();
+            assert_eq!(
+                visual::retire_selection(
+                    tx,
+                    &id,
+                    visual::SelectionFile::Crops,
+                    visual::Request::Revoke(&mark)
+                )?,
+                visual::Outcome::Removed,
+            );
+            assert!(replay.publish(tx)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
 fn selected_visual_crops_require_exact_pixels_and_independent_live_permission() {
     use ledger::visual::{self, Lifetime, Outcome, Request, SelectionFile};
     let mut fx = Fx::new();

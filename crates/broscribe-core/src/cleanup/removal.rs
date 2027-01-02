@@ -3464,10 +3464,10 @@ impl StoreRoot {
         Ok(Some((bytes, mark)))
     }
 
-    /// Only the final name may hold selected screen text. Create the file
+    /// Only the final name may hold selected text or image data. Create the file
     /// exclusively, then let the owner record its proof before
-    /// writing any text. Readers require the full mark, even after a crash.
-    pub(crate) fn create_visual_text(
+    /// writing the payload. Readers require the full mark, even after a crash.
+    pub(crate) fn create_visual_file(
         &self,
         path: &Path,
         bytes: &[u8],
@@ -3476,7 +3476,7 @@ impl StoreRoot {
         let at = self.bound_location(path)?;
         let io = |error| Error::io_at(path, error);
         let parent = Dir::open(at.parent().expect("contained parent")).map_err(io)?;
-        let name = at.file_name().expect("visual text name");
+        let name = at.file_name().expect("visual file name");
         let mark = crate::ledger::full_bytes_mark(bytes);
         let conflict = || crate::ledger::write_conflict(path);
         let body = bytes.strip_prefix(b"{").ok_or_else(conflict)?;
@@ -3537,17 +3537,16 @@ impl StoreRoot {
 
     /// After an interrupted transfer all bytes might be visible in the
     /// file cache even if the original writer never finished syncing them.
-    pub(crate) fn sync_visual_text(&self, dir: &Path, expected: FileIdentity) -> Result<()> {
-        let path = dir.join(super::VISUAL_CONTEXT);
-        let io = |error| Error::io_at(&path, error);
-        let Some((parent, name, stamp)) = self.regular_file_entry(&path)? else {
-            return Err(crate::ledger::write_conflict(&path));
+    pub(crate) fn sync_visual_file(&self, path: &Path, expected: FileIdentity) -> Result<()> {
+        let io = |error| Error::io_at(path, error);
+        let Some((parent, name, stamp)) = self.regular_file_entry(path)? else {
+            return Err(crate::ledger::write_conflict(path));
         };
         if !stamp
             .identity()
             .matches_persisted(expected, self.identity().map_err(io)?)
         {
-            return Err(crate::ledger::write_conflict(&path));
+            return Err(crate::ledger::write_conflict(path));
         }
         parent.sync_existing_file(&name, stamp).map_err(io)
     }

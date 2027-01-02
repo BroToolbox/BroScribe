@@ -24,7 +24,7 @@ pub use copies::{
     ScreenCopies, ScreenCopy, ScreenDestination, save_screen_copy, screen_copies,
     validate_screen_edit,
 };
-pub use crops::{Crop, selected_crops_revision, with_selected_crops};
+pub use crops::{ApprovedCrops, Crop, CropPreview, selected_crops_revision, with_selected_crops};
 pub use expiry::expire_journal_text;
 pub use search::{ScreenHit, ScreenIndex, ScreenReference};
 pub(crate) use transfer::transfer_selected_text;

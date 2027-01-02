@@ -23,7 +23,7 @@ fn selected_visual_text_only_reaches_the_reserved_file() {
     let moved = dir.join("moved");
     let text = br#"{"text":"synthetic title"}"#;
     let create = || {
-        root.create_visual_text(&path, text, |identity, mark| {
+        root.create_visual_file(&path, text, |identity, mark| {
             assert!(mark.matches_bytes(text));
             assert_eq!(root.regular_file_info(&path)?, Some((identity, 1)));
             assert_eq!(fs::read(&path).unwrap(), b"{");
@@ -45,10 +45,10 @@ fn selected_visual_text_only_reaches_the_reserved_file() {
     assert_eq!(fs::read(&moved).unwrap(), b"{");
     assert_eq!(fs::read(&path).unwrap(), b"{");
     fs::remove_file(&path).unwrap();
-    let mark = root.create_visual_text(&path, text, |_, _| Ok(())).unwrap();
+    let mark = root.create_visual_file(&path, text, |_, _| Ok(())).unwrap();
     assert!(mark.matches_file(&path).unwrap());
     let old = FileIdentity::from_file(&fs::File::open(&moved).unwrap()).unwrap();
-    assert!(root.sync_visual_text(&dir, old).is_err());
+    assert!(root.sync_visual_file(&path, old).is_err());
     assert_eq!(fs::read(&path).unwrap(), text);
 }
 
