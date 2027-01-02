@@ -267,6 +267,16 @@ impl Dir {
         native::create_file(&self.0, name)
     }
 
+    pub fn sync_existing_file(&self, name: &OsStr, expected: Stamp) -> io::Result<()> {
+        let file = native::open_for_sync(&self.0, name)?;
+        let (stamp, links) = native::stamp_with_links(&file)?;
+        verify(stamp, expected)?;
+        if links != 1 || stamp.kind != Kind::File {
+            return Err(io::Error::other("expected a single regular file"));
+        }
+        crate::fsutil::sync_file(&file)
+    }
+
     /// Copy an already-written file into a fresh name on filesystems without exclusive rename or links.
     pub fn copy_exclusive(&self, name: &OsStr, source: &mut File) -> io::Result<FileIdentity> {
         let mut destination_may_exist = false;
@@ -472,6 +482,11 @@ mod unix {
 
     pub(super) fn read(dir: &File, name: &OsStr) -> io::Result<File> {
         Ok(fs::openat(dir, name, OPEN | OFlags::NONBLOCK, Mode::empty())?.into())
+    }
+
+    pub(super) fn open_for_sync(dir: &File, name: &OsStr) -> io::Result<File> {
+        let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        Ok(fs::openat(dir, name, flags, Mode::empty())?.into())
     }
 
     pub(super) fn stamp(file: &File) -> io::Result<Stamp> {

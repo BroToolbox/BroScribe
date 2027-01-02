@@ -2,11 +2,10 @@
 //! infer a save request from the presence of a journal file or its proof.
 
 use super::{Document, MAX_FILE_BYTES, Recording, with_selected_text};
-use crate::cleanup::{self, StoreRoot, VISUAL_CONTEXT};
+use crate::cleanup::{self, FileIdentity, StoreRoot, VISUAL_CONTEXT};
 use crate::ledger::{self, Entry, Kind, Mark, Owner, Store, visual::Lifetime};
-use crate::{Error, MeetingId, Result, WriteTx, fsutil, lifecycle, schema};
+use crate::{MeetingId, Result, WriteTx, fsutil, lifecycle, schema};
 use chrono::{DateTime, FixedOffset};
-use std::io::Write;
 use std::path::Path;
 
 /// Called inside the cleanup fence after the final save is verified. Only
@@ -180,6 +179,12 @@ fn publish_selection(
     }
     store.rebase_meeting(&mut ledger, &recording.dir)?;
     let path = recording.dir.join(VISUAL_CONTEXT);
+    let Some(root) = StoreRoot::open(tx.root())? else {
+        return Err(cleanup::unproven(
+            tx.root(),
+            "cannot open the meeting library",
+        ));
+    };
     if let Some(entry) = ledger
         .entries
         .iter()
@@ -187,39 +192,35 @@ fn publish_selection(
     {
         // Never replace a reservation. Only a matching live one calls for
         // read-back. A revoked or superseded selection can be discarded.
-        return Ok(entry.mark == *mark && entry.visual_lifetime == Some(Lifetime::Until(end)));
+        if entry.mark != *mark || entry.visual_lifetime != Some(Lifetime::Until(end)) {
+            return Ok(false);
+        }
+        let identity = entry
+            .file_id
+            .as_deref()
+            .and_then(FileIdentity::from_journal)
+            .ok_or_else(|| ledger::write_conflict(&path))?;
+        root.sync_visual_text(&recording.dir, identity)?;
+        return Ok(true);
     }
-    let Some(root) = StoreRoot::open(tx.root())? else {
-        return Err(cleanup::unproven(
-            tx.root(),
-            "cannot open the meeting library",
-        ));
-    };
-    if root.regular_file_info(&path)?.is_some() {
-        return Err(ledger::write_conflict(&path));
-    }
-    let mut prepared = root.prepare_verified_file(&path, |file| {
-        file.write_all(bytes).map_err(|e| Error::io_at(&path, e))?;
-        Ok(mark.clone())
-    })?;
     if schema::now() >= end {
         return Ok(false);
     }
-    // Reserve the identity and deadline together before the exclusive
-    // rename. An interrupted or conflicting write never grants a replacement.
-    let mut entry = Entry::new(store.relative(&path)?, Kind::Sidecar, mark.clone());
-    entry.file_id = Some(prepared.identity().to_journal());
-    entry.visual_lifetime = Some(Lifetime::Until(end));
-    ledger.put(entry.clone());
-    store.write(&ledger)?;
-    let Some(identity) = prepared.publish(&root, &path)? else {
-        return Err(ledger::write_conflict(&path));
-    };
-    if identity != prepared.identity() {
-        // Exclusive copy fallback on filesystems without rename support.
+    // Reserve the final identity, full mark and deadline before writing any
+    // selection data. The journal remains authoritative until verified read-back.
+    root.create_visual_text(&recording.dir, bytes, |identity, expected| {
+        let mut entry = Entry::new(store.relative(&path)?, Kind::Sidecar, expected.clone());
         entry.file_id = Some(identity.to_journal());
+        entry.visual_lifetime = Some(Lifetime::Until(end));
         ledger.put(entry);
         store.write(&ledger)?;
-    }
+        if schema::now() >= end {
+            return Err(cleanup::unproven(
+                &path,
+                "the selection expired during reservation",
+            ));
+        }
+        Ok(())
+    })?;
     Ok(true)
 }
