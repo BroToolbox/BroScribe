@@ -624,6 +624,7 @@ mod tests {
             &["settings", "visual-exclusions", "--list-apps"],
             &["settings", "visual-exclusions", "--spec-stdin"],
             &["visual", "search", "--query-stdin"],
+            &["visual", "draft", "--spec-stdin"],
             &["settings", "automatic-summaries", "--recorded", "on"],
             &[
                 "settings",

@@ -19,7 +19,7 @@ mod search;
 mod transfer;
 pub use consent::SelectionPreview;
 pub use expiry::expire_journal_text;
-pub use search::{ScreenHit, ScreenIndex};
+pub use search::{ScreenHit, ScreenIndex, ScreenReference};
 pub(crate) use transfer::transfer_selected_text;
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;

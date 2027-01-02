@@ -2433,6 +2433,13 @@ pub(crate) enum VisualCmd {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
         limit: u32,
     },
+    /// Preview a local note or task from a saved excerpt. Does not save a copy.
+    Draft {
+        /// Read JSON with source (from visual search --json), destination
+        /// (note or task) and optional edited text. Omit text to start with the excerpt.
+        #[arg(long, required = true)]
+        spec_stdin: bool,
+    },
 }
 
 #[derive(Debug, Args)]

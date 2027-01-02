@@ -33,7 +33,7 @@ pub enum Outcome {
 mod selected;
 pub(crate) use selected::transfer_selected_text;
 pub use selected::{
-    Area, Excerpt, ExcerptKind, Method, ScreenHit, ScreenIndex, SelectionPreview,
+    Area, Excerpt, ExcerptKind, Method, ScreenHit, ScreenIndex, ScreenReference, SelectionPreview,
     expire_journal_text, selected_text_revision, with_selected_text,
 };
 
