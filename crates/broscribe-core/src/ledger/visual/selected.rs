@@ -6,35 +6,37 @@ use crate::cleanup::{FileIdentity, StoreRoot, VISUAL_CONTEXT};
 use crate::config::VisualAppId;
 use crate::ledger::{Mark, Owner, Store};
 use crate::schema::{self, ProcessingStatus};
-use crate::{MeetingId, Result, WriteTx, lifecycle, maintenance};
+use crate::{Library, MeetingId, Result, WriteTx, lifecycle, maintenance};
 use chrono::{DateTime, FixedOffset};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
+mod consent;
 mod transfer;
-pub use transfer::transfer_selected_text;
+pub use consent::SelectionPreview;
+pub(crate) use transfer::transfer_selected_text;
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_EXCERPTS: usize = 1024;
 const MAX_EXCERPT_BYTES: usize = 160;
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Area {
     Window,
     Region,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Method {
     Accessibility,
     LocalOcr,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExcerptKind {
     Title,
@@ -113,15 +115,22 @@ pub fn with_selected_text<T>(
     expected: &Mark,
     read: impl FnOnce(&[Excerpt], DateTime<FixedOffset>) -> T,
 ) -> Result<Option<T>> {
-    let Some(recording) = authorized_recording(tx, id, expected)? else {
+    let Some(recording) = authorized_recording(tx, id)? else {
         return Ok(None);
     };
-    let Some(doc) = read_document(tx, id, &recording.dir, expected)? else {
+    let Some((doc, _)) = read_document(tx, id, &recording, Some(expected))? else {
         return Ok(None);
     };
-    Ok(doc
-        .valid_for(&recording, Some(id))
-        .then(|| read(&doc.excerpts, doc.expires_at)))
+    Ok(Some(read(&doc.excerpts, doc.expires_at)))
+}
+
+/// Start a fresh operation, including after a crash between journal removal
+/// and confirmation. Never substitute this mark in a pending read or revoke.
+pub fn selected_text_revision(tx: &WriteTx<'_>, id: &MeetingId) -> Result<Option<Mark>> {
+    let Some(recording) = authorized_recording(tx, id)? else {
+        return Ok(None);
+    };
+    Ok(read_document(tx, id, &recording, None)?.map(|(_, mark)| mark))
 }
 
 struct Recording {
@@ -132,12 +141,7 @@ struct Recording {
     started_at: DateTime<FixedOffset>,
 }
 
-fn authorized_recording(
-    tx: &WriteTx<'_>,
-    id: &MeetingId,
-    expected: &Mark,
-) -> Result<Option<Recording>> {
-    let lib = tx.library();
+fn checked_profile(lib: &Library) -> Result<Option<(&str, &Path)>> {
     let (Some(profile), Some(data), Some(journals)) = (
         lib.job_profile(),
         lib.cleanup_data_dir(),
@@ -145,16 +149,30 @@ fn authorized_recording(
     ) else {
         return Ok(None);
     };
-    if !expected.is_full_file()
-        || expected
-            .byte_len()
-            .is_none_or(|n| n > MAX_FILE_BYTES as u64)
-        || !lib.profile_location_confirmed()
+    if !lib.profile_location_confirmed()
         || !maintenance::profile_binding(data)?.0
         || maintenance::profile_id(data)?
             .is_none_or(|id| schema::sha256_hex(id.as_bytes()) != profile)
-        || lifecycle::deletion_pending(lib, id)?
     {
+        return Ok(None);
+    }
+    Ok(Some((profile, journals)))
+}
+
+fn authorized_recording(tx: &WriteTx<'_>, id: &MeetingId) -> Result<Option<Recording>> {
+    let Some((profile, journals)) = checked_profile(tx.library())? else {
+        return Ok(None);
+    };
+    profile_recording(tx, id, profile, journals)
+}
+
+fn profile_recording(
+    tx: &WriteTx<'_>,
+    id: &MeetingId,
+    profile: &str,
+    journals: &Path,
+) -> Result<Option<Recording>> {
+    if lifecycle::deletion_pending(tx.library(), id)? {
         return Ok(None);
     }
     let (dir, meeting) = tx.find_meeting_without_segments(id)?;
@@ -179,9 +197,9 @@ fn authorized_recording(
 fn read_document(
     tx: &WriteTx<'_>,
     id: &MeetingId,
-    dir: &Path,
-    expected: &Mark,
-) -> Result<Option<Document>> {
+    recording: &Recording,
+    expected: Option<&Mark>,
+) -> Result<Option<(Document, Mark)>> {
     let store = Store::library(tx.root());
     let owner = Owner::Meeting(id.clone());
     if store.awaiting_repair(&store.file(&owner)) {
@@ -190,15 +208,15 @@ fn read_document(
     let Some(mut ledger) = store.read(&owner)? else {
         return Ok(None);
     };
-    store.rebase_meeting(&mut ledger, dir)?;
-    let path = dir.join(VISUAL_CONTEXT);
+    store.rebase_meeting(&mut ledger, &recording.dir)?;
+    let path = recording.dir.join(VISUAL_CONTEXT);
     let Ok(entry) = tracked_entry(&store, &mut ledger, &path) else {
         return Ok(None);
     };
     let Some(Lifetime::Until(end)) = entry.visual_lifetime else {
         return Ok(None);
     };
-    if expected != &entry.mark || schema::now() >= end {
+    if expected.is_some_and(|mark| mark != &entry.mark) || schema::now() >= end {
         return Ok(None);
     }
     let Some(identity) = entry
@@ -217,11 +235,13 @@ fn read_document(
     let container = root
         .identity()
         .map_err(|e| crate::Error::io_at(tx.root(), e))?;
-    if !version.identity().matches_persisted(identity, container) || !expected.matches_bytes(&bytes)
+    if !version.identity().matches_persisted(identity, container)
+        || !entry.mark.matches_bytes(&bytes)
     {
         return Ok(None);
     }
     Ok(serde_json::from_slice::<Document>(&bytes)
         .ok()
-        .filter(|doc| doc.expires_at == end))
+        .filter(|doc| doc.expires_at == end && doc.valid_for(recording, Some(id)))
+        .map(|doc| (doc, entry.mark.clone())))
 }

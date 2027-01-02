@@ -1,7 +1,7 @@
 //! Move one explicitly authorized revision out of the capture journal. Never
 //! infer a save request from the presence of a journal file or its proof.
 
-use super::{Document, MAX_FILE_BYTES, Recording, authorized_recording, with_selected_text};
+use super::{Document, MAX_FILE_BYTES, Recording, with_selected_text};
 use crate::cleanup::{self, StoreRoot, VISUAL_CONTEXT};
 use crate::ledger::{self, Entry, Kind, Mark, Owner, Store, visual::Lifetime};
 use crate::{Error, MeetingId, Result, WriteTx, fsutil, lifecycle, schema};
@@ -9,23 +9,57 @@ use chrono::{DateTime, FixedOffset};
 use std::io::Write;
 use std::path::Path;
 
-/// Call only after both ledgers have adopted the session and the final
-/// recording is saved. The caller supplies the original, approved journal
-/// mark. A missing or ineligible selection returns None. Never use a fresh
-/// mark taken from disk to repeat an earlier request.
-pub fn transfer_selected_text(
+/// Called inside the cleanup fence after the final save is verified. Only
+/// the adopted journal's receipt supplies the original approved mark.
+pub(crate) fn transfer_selected_text(
     tx: &WriteTx<'_>,
     id: &MeetingId,
+    dir: &Path,
     approved: &Mark,
 ) -> Result<Option<Mark>> {
     cleanup::fenced(tx.root(), || {
-        let Some(recording) = authorized_recording(tx, id, approved)? else {
+        if !approved.is_full_file()
+            || approved
+                .byte_len()
+                .is_none_or(|n| n > MAX_FILE_BYTES as u64)
+        {
+            return Ok(None);
+        }
+        let source = dir.join(VISUAL_CONTEXT);
+        if !cleanup::present(&source)? {
+            return Ok(None);
+        }
+        let Some((profile, journals)) = super::checked_profile(tx.library())? else {
+            return Err(cleanup::unproven(
+                &source,
+                "cannot verify the recording profile",
+            ));
+        };
+        let Some(recording) = super::profile_recording(tx, id, profile, journals)? else {
+            // A refused deletion preview blocks reading but does not mean
+            // the user chose to discard the only copy of the selection.
+            if cleanup::pending_entry(tx.root(), &cleanup::Target::Meeting(id.clone()))?
+                .is_some_and(|entry| entry.is_meeting_preview())
+            {
+                return Err(cleanup::unproven(&source, "a deletion preview is pending"));
+            }
             return Ok(None);
         };
         let journal = recording.journals.join(&recording.session);
+        if journal.file_name() != dir.file_name()
+            || !cleanup::journal_in_profile(dir, &recording.journals)
+        {
+            return Err(cleanup::unproven(
+                &source,
+                "the selection belongs to another journal",
+            ));
+        }
         let source = journal.join(VISUAL_CONTEXT);
         let Some(root) = StoreRoot::open(&recording.journals)? else {
-            return Ok(None);
+            return Err(cleanup::unproven(
+                &source,
+                "cannot open the recording journal",
+            ));
         };
         if !owns_journal(tx, id, &recording, &journal)? {
             return Ok(None);
@@ -57,7 +91,15 @@ pub fn transfer_selected_text(
         // before consuming the only journal copy. Normal cleanup retires the
         // remaining capture-bound proof, including after a crash here.
         if with_selected_text(tx, id, &mark, |_, _| ())?.is_none() {
-            return Ok(None);
+            // A live reservation may have survived a failed publication.
+            // Do not let retirement erase the only approved copy on retry.
+            if schema::now() >= end {
+                return Ok(None);
+            }
+            return Err(cleanup::unproven(
+                &recording.dir.join(VISUAL_CONTEXT),
+                "the saved selection could not be verified. The journal was kept",
+            ));
         }
         fsutil::sync_dir(&recording.dir)?;
         fsutil::sync_dir(&Store::library(tx.root()).dir)?;
@@ -119,27 +161,39 @@ fn publish_selection(
     let store = Store::library(tx.root());
     let owner = Owner::Meeting(id.clone());
     if store.awaiting_repair(&store.file(&owner)) {
-        return Ok(false);
+        return Err(cleanup::unproven(
+            &store.file(&owner),
+            "the meeting ledger needs repair",
+        ));
     }
     let Some(mut ledger) = store.read(&owner)? else {
-        return Ok(false);
+        return Err(cleanup::unproven(
+            &store.file(&owner),
+            "the meeting ledger is missing",
+        ));
     };
     if !ledger.sessions.contains(&recording.session) {
-        return Ok(false);
+        return Err(cleanup::unproven(
+            &store.file(&owner),
+            "the recording session has not been adopted",
+        ));
     }
     store.rebase_meeting(&mut ledger, &recording.dir)?;
     let path = recording.dir.join(VISUAL_CONTEXT);
-    if ledger
+    if let Some(entry) = ledger
         .entries
         .iter()
-        .any(|entry| store.resolve(entry) == path)
+        .find(|entry| store.resolve(entry) == path)
     {
-        // Never replace a reservation, even when the file is absent. Only
-        // the reader can confirm that a previous publication succeeded.
-        return Ok(true);
+        // Never replace a reservation. Only a matching live one calls for
+        // read-back. A revoked or superseded selection can be discarded.
+        return Ok(entry.mark == *mark && entry.visual_lifetime == Some(Lifetime::Until(end)));
     }
     let Some(root) = StoreRoot::open(tx.root())? else {
-        return Ok(false);
+        return Err(cleanup::unproven(
+            tx.root(),
+            "cannot open the meeting library",
+        ));
     };
     if root.regular_file_info(&path)?.is_some() {
         return Err(ledger::write_conflict(&path));

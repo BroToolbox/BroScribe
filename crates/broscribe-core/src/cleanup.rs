@@ -1829,6 +1829,10 @@ mod tests {
                 "pub fn save_private(",
             ),
             (
+                "broscribe-core/src/ledger/visual/selected/consent.rs",
+                "pub fn confirm(",
+            ),
+            (
                 "broscribe-core/src/ledger/visual/selected/transfer.rs",
                 "fn publish_selection(",
             ),

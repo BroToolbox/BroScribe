@@ -814,15 +814,22 @@ pub fn finish_saved_journal(
     let session_owner = Owner::Session(session.to_owned());
     cleanup::fenced(tx.root(), || {
         let mark = discard_capture_mark(dir)?;
-        let listed = store
-            .current_mark(&session_owner, dir, ledger::Kind::Journal)
-            .or_else(|| {
-                meeting.and_then(|id| {
-                    store.current_mark(&Owner::Meeting(id.clone()), dir, ledger::Kind::Journal)
-                })
-            });
+        let adopted = meeting.and_then(|id| {
+            store.current_entry(&Owner::Meeting(id.clone()), dir, ledger::Kind::Journal)
+        });
+        // Only the final meeting's own ledger can authorize the handoff.
+        // A session entry alone can still authorize ordinary journal cleanup.
+        let listed = adopted
+            .as_ref()
+            .map(|entry| entry.mark.clone())
+            .or_else(|| store.current_mark(&session_owner, dir, ledger::Kind::Journal));
         let mut left_reason = None;
         if listed.as_ref() == Some(&mark) {
+            if let (Some(id), Some(approved)) =
+                (meeting, adopted.and_then(|entry| entry.visual_approval))
+            {
+                ledger::visual::transfer_selected_text(tx, id, dir, &approved)?;
+            }
             let mut removal = Removal::new(Target::Session(session.to_owned()), None, dir);
             removal.capture_in(root, dir);
             removal.fence_capture(dir, Some(mark.clone()), None);
@@ -1678,6 +1685,15 @@ fn library_journal_start(
     dir: &Path,
     session_id: &str,
 ) -> Result<Option<DateTime<chrono::Utc>>> {
+    journal_start_in_state(library, dir, session_id, None)
+}
+
+fn journal_start_in_state(
+    library: &Path,
+    dir: &Path,
+    session_id: &str,
+    state: Option<&str>,
+) -> Result<Option<DateTime<chrono::Utc>>> {
     if let Some(parent) = dir.parent() {
         let Some(parent_store) = cleanup::StoreRoot::open(parent)? else {
             return Ok(None);
@@ -1697,6 +1713,12 @@ fn library_journal_start(
     };
     let manifest: ManifestStart =
         serde_json::from_slice(&bytes).map_err(|e| cleanup::unproven(&path, e))?;
+    // Both the state and the start must come from the same manifest.
+    if let Some(expected) = state
+        && !matches!(serde_json::from_slice::<ManifestOwner>(&bytes), Ok(m) if m.state == expected)
+    {
+        return Ok(None);
+    }
     let recorded = manifest
         .meta
         .library_root
@@ -1713,6 +1735,19 @@ fn library_journal_start(
     Ok((recorded == root).then_some(manifest.started_at))
 }
 
+/// The user must confirm a selection during the original recording.
+pub(crate) fn active_capture_matches(
+    library: &Path,
+    dir: &Path,
+    session: &str,
+    started_at: DateTime<FixedOffset>,
+) -> Result<bool> {
+    Ok(
+        journal_start_in_state(library, dir, session, Some("recording"))?
+            .is_some_and(|start| start == started_at),
+    )
+}
+
 /// A selection may leave its original journal only after capture stops.
 pub(crate) fn stopped_capture_matches(
     library: &Path,
@@ -1721,8 +1756,8 @@ pub(crate) fn stopped_capture_matches(
     started_at: DateTime<FixedOffset>,
 ) -> Result<bool> {
     Ok(
-        library_journal_start(library, dir, session)?.is_some_and(|start| start == started_at)
-            && journal_capture(dir, session) == JournalCapture::Stopped,
+        journal_start_in_state(library, dir, session, Some("stopped"))?
+            .is_some_and(|start| start == started_at),
     )
 }
 

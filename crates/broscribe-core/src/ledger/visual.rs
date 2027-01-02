@@ -31,8 +31,10 @@ pub enum Outcome {
 }
 
 mod selected;
+pub(crate) use selected::transfer_selected_text;
 pub use selected::{
-    Area, Excerpt, ExcerptKind, Method, transfer_selected_text, with_selected_text,
+    Area, Excerpt, ExcerptKind, Method, SelectionPreview, selected_text_revision,
+    with_selected_text,
 };
 
 /// Both reading and retirement need one unambiguous entry for this exact
