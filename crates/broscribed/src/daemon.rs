@@ -18753,7 +18753,13 @@ policy = "ask"
         use std::fs;
 
         let tmp = tempfile::tempdir().unwrap();
-        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        // Exercise an alias above the journal, as with /var on macOS.
+        let profile = tmp.path().join("profile");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(".", &profile).unwrap();
+        #[cfg(not(unix))]
+        fs::create_dir(&profile).unwrap();
+        let d = daemon(&profile, Arc::new(Engine::default()));
         let session = "s-20261229-190004-aabb";
         let (id, saved_token, _) = saved_partial_journal(&d, &tmp, session).await;
         let lib = &d.shared.lib;

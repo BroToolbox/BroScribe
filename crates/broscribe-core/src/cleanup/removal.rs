@@ -2276,16 +2276,21 @@ impl Removal {
                         .items
                         .iter()
                         .find(|item| item.path == check.journal)
-                        .and_then(|item| item.contents.as_ref())
-                        .is_some_and(|snapshot| {
-                            Dir::open(&check.journal)
-                                .is_ok_and(|dir| snapshot.capture_unchanged(&dir))
+                        .and_then(|item| {
+                            // An ancestor may be an alias (e.g. /var on macOS).
+                            // Revalidate the root and use the exact no-follow
+                            // path that unlink_items will use.
+                            item.store.as_ref()?.recheck_root_dir().ok()??;
+                            item.contents.as_ref().zip(item.parent.as_ref())
                         })
-                    && check
-                        .proof
-                        .missing_paths
-                        .iter()
-                        .all(|rel| !super::present_or_unknown(&check.journal.join(rel))) =>
+                        .is_some_and(|(snapshot, (path, _))| {
+                            Dir::open(path).is_ok_and(|dir| snapshot.capture_unchanged(&dir))
+                                && check
+                                    .proof
+                                    .missing_paths
+                                    .iter()
+                                    .all(|rel| !super::present_or_unknown(&path.join(rel)))
+                        }) =>
             {
                 None
             }
