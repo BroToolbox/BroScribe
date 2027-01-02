@@ -272,6 +272,11 @@ pub struct Entry {
     /// can still delete the meeting. Losing it never renews authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_lifetime: Option<visual::Lifetime>,
+    /// Only a live capture's journal entry can authorize the handoff of
+    /// these exact bytes. Adoption carries it to the final job. An older
+    /// writer dropping the receipt cancels the handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_approval: Option<Mark>,
 }
 
 impl Entry {
@@ -284,6 +289,7 @@ impl Entry {
             legacy: Some(false),
             file_id: None,
             visual_lifetime: None,
+            visual_approval: None,
         }
     }
 

@@ -1955,6 +1955,151 @@ fn selected_text_doc(fx: &Fx, m: &Meeting, end: DateTime<FixedOffset>) -> serde_
 }
 
 #[test]
+fn selected_visual_text_requires_the_exact_confirmed_preview_across_restart() {
+    use crate::config::Config;
+    use ledger::visual::{self, SelectionPreview};
+
+    use Case::*;
+    enum Case {
+        NoConsent,
+        Replaced,
+        BeforePublish,
+        AfterUnlink,
+    }
+
+    for case in [NoConsent, Replaced, BeforePublish, AfterUnlink] {
+        let mut fx = Fx::new();
+        let data = fx.data_dir();
+        let _lease = crate::maintenance::ModeLease::acquire(&data, Duration::ZERO).unwrap();
+        fx.lib = fx.lib.with_cleanup_profile(&data);
+        let journal = fx.journal_in(SESSION, "recording", 4242, JOURNAL_START);
+        let source = journal.join(cleanup::VISUAL_CONTEXT);
+        let proof = cleanup::journal_proof_path(&source);
+        let m = recording("m-000001", ProcessingStatus::Done);
+        let end = at("2099-12-01T10:00:00Z");
+        let mut doc = selected_text_doc(&fx, &m, end);
+        let prepare = || {
+            fx.lib
+                .write(|tx| {
+                    SelectionPreview::prepare(
+                        tx,
+                        SESSION,
+                        m.started_at,
+                        60_000u64.try_into().unwrap(),
+                        end,
+                        serde_json::from_value(doc["excerpts"].clone()).unwrap(),
+                    )
+                })
+                .unwrap()
+        };
+        let config = Config::path(&data);
+        let enabled = "[visual_context]\nmeetings = true\n";
+        assert!(prepare().is_none());
+        fs::write(&config, enabled).unwrap();
+        let stale = prepare().unwrap();
+        fs::write(
+            &config,
+            format!("{enabled}excluded_apps = ['example.slides']\n"),
+        )
+        .unwrap();
+        assert!(prepare().is_none());
+        assert!(fx.lib.write(|tx| stale.confirm(tx)).unwrap().is_none());
+        fs::write(&config, enabled).unwrap();
+        drop(prepare().unwrap());
+        assert!(!source.exists() && !proof.exists());
+        let pending = prepare().unwrap();
+        assert_eq!(pending.excerpts()[0].text, "BUG-42");
+        assert_eq!(pending.expires_at(), end);
+        let late = prepare().unwrap();
+        if matches!(case, BeforePublish) {
+            // Provisional publication can precede the save decision.
+            fx.adopt(SESSION, &m.id);
+        }
+        if !matches!(case, NoConsent) {
+            let approved = fx.lib.write(|tx| pending.confirm(tx)).unwrap().unwrap();
+            assert_eq!(approved, ledger::full_file_mark(&source).unwrap());
+            assert!(prepare().is_none());
+            if matches!(case, Replaced) {
+                doc["excerpts"][0]["text"] = "BUG-99".into();
+                cleanup::write_journal_metadata_checked(&source, &doc, Some(&approved)).unwrap();
+            }
+        }
+        let manifest = journal.join(SESSION_MANIFEST);
+        let mut stopped: serde_json::Value = fsutil::read_json(&manifest).unwrap();
+        stopped["state"] = "stopped".into();
+        fs::write(&manifest, stopped.to_string()).unwrap();
+        assert!(fx.lib.write(|tx| late.confirm(tx)).unwrap().is_none());
+        if matches!(case, NoConsent) {
+            // Even a valid file and cleanup proof cannot substitute for consent.
+            cleanup::write_journal_metadata_checked(&source, &doc, None).unwrap();
+        }
+        fx.save(&m);
+        let dest = fx.dir(&m.id).join(cleanup::VISUAL_CONTEXT);
+        let finish = |lib: &Library| {
+            lib.write(|tx| finish_saved_journal(tx, &journal, SESSION, Some(&m.id)))
+        };
+        if matches!(case, BeforePublish) {
+            // A retry without the profile cannot authorize removal either.
+            let unbound = Library::open(fx.lib.root()).unwrap();
+            assert!(finish(&unbound).is_err());
+            assert!(source.is_file() && proof.is_file() && !dest.exists());
+            // The reservation is visible, but publication did not happen.
+            fsutil::fail_next_dir_sync_for(Some(ledger::LIBRARY_DIR));
+            assert!(finish(&fx.lib).is_err());
+            assert!(source.is_file() && proof.is_file() && !dest.exists());
+        }
+        let expected = matches!(case, AfterUnlink);
+        if expected {
+            // A refused preview can outlive the ledger repair. Wait until
+            // the preview is rechecked without consuming the selection.
+            let file = ledger::Store::library(fx.lib.root()).file(&Owner::Meeting(m.id.clone()));
+            let saved = fs::read(&file).unwrap();
+            fs::write(&file, b"{ torn").unwrap();
+            let preview =
+                remember_delete_refusal_checked(&fx.lib, &fx.probe, &fx.opts(), &m.id, || Ok(()))
+                    .unwrap();
+            assert!(preview.pending.unwrap().is_meeting_preview());
+            fs::write(&file, saved).unwrap();
+            assert!(finish(&fx.lib).is_err());
+            assert!(source.is_file() && proof.is_file() && !dest.exists());
+            recheck_delete_preview(&fx.lib, &fx.probe, &fx.opts(), &m.id, || Ok(())).unwrap();
+
+            // Lose the result after unlink, without losing the approved copy.
+            fsutil::fail_next_dir_sync_for(Some(SESSION));
+            assert!(finish(&fx.lib).is_err());
+            assert!(dest.is_file() && !source.exists());
+        }
+        let reopened = Library::open(fx.lib.root())
+            .unwrap()
+            .with_cleanup_profile(&data);
+        if matches!(case, BeforePublish) {
+            assert!(finish(&reopened).is_err());
+            assert!(source.is_file() && proof.is_file() && !dest.exists());
+            continue;
+        }
+        assert!(finish(&reopened).unwrap().is_empty());
+        assert!(!journal.exists());
+        assert_eq!(dest.is_file(), expected);
+        let revision = || {
+            reopened
+                .write(|tx| visual::selected_text_revision(tx, &m.id))
+                .unwrap()
+        };
+        assert_eq!(revision().is_some(), expected);
+        if let Some(mark) = revision() {
+            let text = reopened
+                .write(|tx| visual::with_selected_text(tx, &m.id, &mark, |e, _| e[0].text.clone()))
+                .unwrap();
+            assert_eq!(text.as_deref(), Some("BUG-42"));
+            reopened
+                .write(|tx| visual::retire(tx, &m.id, visual::Request::Revoke(&mark)))
+                .unwrap();
+            assert!(revision().is_none());
+        }
+    }
+}
+
+#[test]
 fn selected_visual_text_transfer_retries_only_the_approved_capture() {
     use ledger::visual::{self, Request, transfer_selected_text};
     let mut fx = Fx::new();
@@ -1970,8 +2115,18 @@ fn selected_visual_text_transfer_retries_only_the_approved_capture() {
     fx.save(&m);
     let dir = fx.dir(&m.id);
     let dest = dir.join(cleanup::VISUAL_CONTEXT);
-    let transfer =
-        |lib: &Library, mark: &Mark| lib.write(|tx| transfer_selected_text(tx, &m.id, mark));
+    let transfer = |lib: &Library, mark: &Mark| {
+        lib.write(|tx| transfer_selected_text(tx, &m.id, &journal, mark))
+    };
+    let other = fx.tmp.path().join("other-profile").join(SESSION);
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join(cleanup::VISUAL_CONTEXT), b"unrelated").unwrap();
+    assert!(
+        fx.lib
+            .write(|tx| transfer_selected_text(tx, &m.id, &other, &approved))
+            .is_err()
+    );
+    assert!(!dest.exists() && source.is_file());
     let manifest = journal.join(SESSION_MANIFEST);
     let stopped = fs::read(&manifest).unwrap();
     let mut active: serde_json::Value = serde_json::from_slice(&stopped).unwrap();
@@ -3685,6 +3840,7 @@ fn r41_invalid_ledgers_block_preview_commit_and_sharing() {
                 recording_sha256: None,
                 file_id: None,
                 visual_lifetime: None,
+                visual_approval: None,
                 legacy: Some(false),
             });
             if invalid == "version" {
