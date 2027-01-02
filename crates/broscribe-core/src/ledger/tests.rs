@@ -356,6 +356,7 @@ fn r43_a_journal_folder_without_its_session_record_never_matches() {
         file_id: None,
         visual_lifetime: None,
         visual_approval: None,
+        visual_expired: None,
         legacy: Some(false),
     };
     assert!(matches!(check(&store, &entry), Check::Changed));

@@ -825,9 +825,12 @@ pub fn finish_saved_journal(
             .or_else(|| store.current_mark(&session_owner, dir, ledger::Kind::Journal));
         let mut left_reason = None;
         if listed.as_ref() == Some(&mark) {
-            if let (Some(id), Some(approved)) =
-                (meeting, adopted.and_then(|entry| entry.visual_approval))
-            {
+            if let (Some(id), Some(approved)) = (
+                meeting,
+                adopted
+                    .filter(|entry| entry.visual_expired.is_none())
+                    .and_then(|entry| entry.visual_approval),
+            ) {
                 ledger::visual::transfer_selected_text(tx, id, dir, &approved)?;
             }
             let mut removal = Removal::new(Target::Session(session.to_owned()), None, dir);
@@ -1680,7 +1683,7 @@ fn session_candidate(lib: &Library, dir: &Path, session_id: &str) -> Result<Opti
 /// Capture identity as written in the manifest. A foreign library is an
 /// explicit non-match. An existing journal without identity, behind a symlink,
 /// or holding a non-regular manifest needs repair.
-fn library_journal_start(
+pub(crate) fn library_journal_start(
     library: &Path,
     dir: &Path,
     session_id: &str,

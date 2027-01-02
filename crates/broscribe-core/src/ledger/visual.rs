@@ -1,5 +1,5 @@
 //! The ledger binds the deadline to one published file of selected visual
-//! text. Retirement never needs to decode the text.
+//! text. Retirement of the published file never needs to decode the text.
 
 use super::{Kind, Mark, Owner, RecordingReferences, ReferenceProtection, Store};
 use crate::cleanup::{FileIdentity, Left, StoreRoot, VISUAL_CONTEXT};
@@ -33,8 +33,8 @@ pub enum Outcome {
 mod selected;
 pub(crate) use selected::transfer_selected_text;
 pub use selected::{
-    Area, Excerpt, ExcerptKind, Method, SelectionPreview, selected_text_revision,
-    with_selected_text,
+    Area, Excerpt, ExcerptKind, Method, SelectionPreview, expire_journal_text,
+    selected_text_revision, with_selected_text,
 };
 
 /// Both reading and retirement need one unambiguous entry for this exact
