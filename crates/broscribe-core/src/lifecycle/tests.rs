@@ -1942,6 +1942,105 @@ fn visual_context_proof_cannot_be_swapped_with_speaker_evidence() {
     }
 }
 
+fn selected_text_doc(fx: &Fx, m: &Meeting, end: DateTime<FixedOffset>) -> serde_json::Value {
+    serde_json::json!({
+        "version": 1, "profile": fx.lib.job_profile().unwrap(),
+        "session": SESSION, "started_at": m.started_at, "capture_ms": 60000, "expires_at": end,
+        "excerpts": [{
+            "id": 1, "revision": 2, "app": "example.slides", "area": "region",
+            "method": "local_ocr", "kind": "ticket", "first_ms": 59820, "last_ms": 59990,
+            "text": "BUG-42"
+        }]
+    })
+}
+
+#[test]
+fn selected_visual_text_transfer_retries_only_the_approved_capture() {
+    use ledger::visual::{self, Request, transfer_selected_text};
+    let mut fx = Fx::new();
+    let data = fx.data_dir();
+    let _lease = crate::maintenance::ModeLease::acquire(&data, Duration::ZERO).unwrap();
+    fx.lib = fx.lib.with_cleanup_profile(&data);
+    let journal = fx.journal(SESSION);
+    let source = journal.join(cleanup::VISUAL_CONTEXT);
+    let proof = cleanup::journal_proof_path(&source);
+    let m = recording("m-000001", ProcessingStatus::Done);
+    let doc = selected_text_doc(&fx, &m, at("2099-12-01T10:00:00Z"));
+    let approved = cleanup::write_journal_metadata_checked(&source, &doc, None).unwrap();
+    fx.save(&m);
+    let dir = fx.dir(&m.id);
+    let dest = dir.join(cleanup::VISUAL_CONTEXT);
+    let transfer =
+        |lib: &Library, mark: &Mark| lib.write(|tx| transfer_selected_text(tx, &m.id, mark));
+    let manifest = journal.join(SESSION_MANIFEST);
+    let stopped = fs::read(&manifest).unwrap();
+    let mut active: serde_json::Value = serde_json::from_slice(&stopped).unwrap();
+    active["state"] = "recording".into();
+    fs::write(&manifest, active.to_string()).unwrap();
+    assert!(transfer(&fx.lib, &approved).unwrap().is_none());
+    fs::write(&manifest, stopped).unwrap();
+    assert!(
+        transfer(&fx.lib, &ledger::full_bytes_mark(b"old"))
+            .unwrap()
+            .is_none()
+    );
+    let mut other = doc.clone();
+    other["session"] = "different".into();
+    let changed =
+        cleanup::write_journal_metadata_checked(&source, &other, Some(&approved)).unwrap();
+    assert!(transfer(&fx.lib, &approved).unwrap().is_none());
+    assert!(transfer(&fx.lib, &changed).unwrap().is_none());
+    let mut expired = doc.clone();
+    expired["expires_at"] = "2026-11-02T10:01:00Z".into();
+    let late = cleanup::write_journal_metadata_checked(&source, &expired, Some(&changed)).unwrap();
+    assert!(transfer(&fx.lib, &late).unwrap().is_none());
+    cleanup::write_journal_metadata_checked(&source, &doc, Some(&late)).unwrap();
+    let original_proof = fs::read(&proof).unwrap();
+    fs::write(&proof, b"wrong proof").unwrap();
+    assert!(transfer(&fx.lib, &approved).unwrap().is_none());
+    assert!(source.is_file() && !dest.exists());
+    fs::write(&proof, original_proof).unwrap();
+    fs::write(&dest, b"unrelated").unwrap();
+    assert!(transfer(&fx.lib, &approved).is_err());
+    assert_eq!(fs::read(&dest).unwrap(), b"unrelated");
+    fs::remove_file(&dest).unwrap();
+
+    crate::fsutil::fail_next_dir_sync_for(Some("2026-11-02-1000-synthetic-planning-000001"));
+    assert!(transfer(&fx.lib, &approved).is_err());
+    assert!(source.is_file() && dest.is_file());
+    let identity = || cleanup::FileIdentity::from_file(&fs::File::open(&dest).unwrap()).unwrap();
+    let before = identity();
+    let reopened = Library::open(fx.lib.root())
+        .unwrap()
+        .with_cleanup_profile(&data);
+    let saved = transfer(&reopened, &approved).unwrap().unwrap();
+    assert_eq!(identity(), before);
+    assert!(!source.exists() && cleanup::orphaned_visual_proof(&journal).is_some());
+    assert_eq!(saved, ledger::full_file_mark(&dest).unwrap());
+    let read = || {
+        reopened
+            .write(|tx| {
+                visual::with_selected_text(tx, &m.id, &saved, |cues, _| cues[0].text.clone())
+            })
+            .unwrap()
+    };
+    assert_eq!(read().as_deref(), Some("BUG-42"));
+    assert!(transfer(&reopened, &approved).unwrap().is_none());
+
+    // A replay of both original journal files cannot undo a revocation.
+    let result = reopened
+        .write(|tx| visual::retire(tx, &m.id, Request::Revoke(&saved)))
+        .unwrap();
+    assert!(matches!(result, visual::Outcome::Removed));
+    fs::write(&source, crate::fsutil::json_bytes(&source, &doc).unwrap()).unwrap();
+    assert!(transfer(&reopened, &approved).unwrap().is_none());
+    assert!(read().is_none() && !dest.exists());
+    let left = reopened
+        .write(|tx| finish_saved_journal(tx, &journal, SESSION, Some(&m.id)))
+        .unwrap();
+    assert!(left.is_empty() && !journal.exists());
+}
+
 #[test]
 fn selected_visual_text_checks_the_original_revision_on_each_use() {
     use ledger::visual::{self, Area, ExcerptKind, Lifetime, Method};
@@ -1953,15 +2052,8 @@ fn selected_visual_text_checks_the_original_revision_on_each_use() {
     fx.save(&m);
     let path = fx.dir(&m.id).join(cleanup::VISUAL_CONTEXT);
     let end = at("2099-12-01T10:00:00Z");
-    let doc = serde_json::json!({
-        "version": 1, "meeting": m.id, "profile": fx.lib.job_profile().unwrap(),
-        "session": SESSION, "started_at": m.started_at, "capture_ms": 60000, "expires_at": end,
-        "excerpts": [{
-            "id": 1, "revision": 2, "app": "example.slides", "area": "region",
-            "method": "local_ocr", "kind": "ticket", "first_ms": 59820, "last_ms": 59990,
-            "text": "BUG-42"
-        }]
-    });
+    let mut doc = selected_text_doc(&fx, &m, end);
+    doc["meeting"] = serde_json::json!(m.id);
     let store = ledger::Store::library(fx.lib.root());
     let owner = Owner::Meeting(m.id.clone());
     let install = |doc: &serde_json::Value, lifetime| {

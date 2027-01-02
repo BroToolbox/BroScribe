@@ -3043,6 +3043,12 @@ pub struct PreparedFile {
 }
 
 impl PreparedFile {
+    /// Record the expected identity before publishing a sensitive sidecar.
+    /// A filesystem that needs a copy can return a different identity.
+    pub(crate) fn identity(&self) -> FileIdentity {
+        self.stamp.identity()
+    }
+
     /// Re-checks the scratch identity and mark, then publishes it at `path`
     /// without replacing an existing file. Returns `Ok(None)` when `path` is
     /// already taken, keeping this scratch file ready for another name.
