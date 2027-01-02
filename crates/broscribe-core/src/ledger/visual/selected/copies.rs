@@ -142,7 +142,7 @@ pub fn save_screen_copy(tx: &WriteTx<'_>, copy: ScreenCopy) -> Result<MeetingId>
     if entries.iter().any(|entry| store.resolve(entry) == path) {
         return Err(ledger::write_conflict(&path));
     }
-    root.create_visual_text(&path, &bytes, |identity, expected| {
+    root.create_visual_file(&path, &bytes, |identity, expected| {
         let mut entry = Entry::new(store.relative(&path)?, Kind::Sidecar, expected.clone());
         entry.file_id = Some(identity.to_journal());
         ledger.put(entry);

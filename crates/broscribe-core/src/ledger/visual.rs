@@ -52,10 +52,10 @@ pub enum Outcome {
 mod selected;
 pub(crate) use selected::transfer_selected_text;
 pub use selected::{
-    Area, Crop, Excerpt, ExcerptKind, Method, ScreenCopies, ScreenCopy, ScreenDestination,
-    ScreenHit, ScreenIndex, ScreenReference, SelectionPreview, expire_journal_text,
-    save_screen_copy, screen_copies, selected_crops_revision, selected_text_revision,
-    validate_screen_edit, with_selected_crops, with_selected_text,
+    ApprovedCrops, Area, Crop, CropPreview, Excerpt, ExcerptKind, Method, ScreenCopies, ScreenCopy,
+    ScreenDestination, ScreenHit, ScreenIndex, ScreenReference, SelectionPreview,
+    expire_journal_text, save_screen_copy, screen_copies, selected_crops_revision,
+    selected_text_revision, validate_screen_edit, with_selected_crops, with_selected_text,
 };
 
 /// Both reading and retirement need one unambiguous entry for this exact

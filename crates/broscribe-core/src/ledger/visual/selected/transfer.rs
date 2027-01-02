@@ -1,7 +1,7 @@
 //! Move one explicitly authorized revision out of the capture journal. Never
 //! infer a save request from the presence of a journal file or its proof.
 
-use super::{Document, MAX_FILE_BYTES, Recording, with_selected_text};
+use super::{Document, MAX_FILE_BYTES, Recording, SelectionFile, with_selected_text};
 use crate::cleanup::{self, FileIdentity, StoreRoot, VISUAL_CONTEXT};
 use crate::ledger::{self, Entry, Kind, Mark, Owner, Store, visual::Lifetime};
 use crate::{MeetingId, Result, WriteTx, fsutil, lifecycle, schema};
@@ -80,10 +80,13 @@ pub(crate) fn transfer_selected_text(
         let Some((bound, end)) = bind_selection(&bytes, &recording, id) else {
             return Ok(None);
         };
-        let mark = ledger::full_bytes_mark(&bound);
-        if !publish_selection(tx, id, &recording, &bound, &mark, end)? {
+        let Some(mark) =
+            publish_selection(tx, id, &recording, SelectionFile::Text, &bound, end, || {
+                true
+            })?
+        else {
             return Ok(None);
-        }
+        };
 
         // A retry can reach this point after publication but before unlink.
         // Confirm the original, readable destination and both durable names
@@ -149,14 +152,17 @@ fn bind_selection(
     (bound.len() <= MAX_FILE_BYTES).then_some((bound, doc.expires_at))
 }
 
-fn publish_selection(
+/// Publish once, at the final name. Callers verify the returned revision
+/// through their own reader before reporting success.
+pub(super) fn publish_selection(
     tx: &WriteTx<'_>,
     id: &MeetingId,
     recording: &Recording,
+    selection: SelectionFile,
     bytes: &[u8],
-    mark: &Mark,
     end: DateTime<FixedOffset>,
-) -> Result<bool> {
+    still_allowed: impl Fn() -> bool,
+) -> Result<Option<Mark>> {
     let store = Store::library(tx.root());
     let owner = Owner::Meeting(id.clone());
     if store.awaiting_repair(&store.file(&owner)) {
@@ -178,7 +184,7 @@ fn publish_selection(
         ));
     }
     store.rebase_meeting(&mut ledger, &recording.dir)?;
-    let path = recording.dir.join(VISUAL_CONTEXT);
+    let path = recording.dir.join(selection.name());
     let Some(root) = StoreRoot::open(tx.root())? else {
         return Err(cleanup::unproven(
             tx.root(),
@@ -192,35 +198,36 @@ fn publish_selection(
     {
         // Never replace a reservation. Only a matching live one calls for
         // read-back. A revoked or superseded selection can be discarded.
-        if entry.mark != *mark || entry.visual_lifetime != Some(Lifetime::Until(end)) {
-            return Ok(false);
+        let mark = ledger::full_bytes_mark(bytes);
+        if entry.mark != mark || entry.visual_lifetime != Some(Lifetime::Until(end)) {
+            return Ok(None);
         }
         let identity = entry
             .file_id
             .as_deref()
             .and_then(FileIdentity::from_journal)
             .ok_or_else(|| ledger::write_conflict(&path))?;
-        root.sync_visual_text(&recording.dir, identity)?;
-        return Ok(true);
+        root.sync_visual_file(&path, identity)?;
+        return Ok(Some(mark));
     }
-    if schema::now() >= end {
-        return Ok(false);
+    if !still_allowed() || schema::now() >= end {
+        return Ok(None);
     }
     // Reserve the final identity, full mark and deadline before writing any
-    // selection data. The journal remains authoritative until verified read-back.
-    root.create_visual_text(&path, bytes, |identity, expected| {
+    // selection data. The caller keeps its source until verified read-back.
+    let mark = root.create_visual_file(&path, bytes, |identity, expected| {
         let mut entry = Entry::new(store.relative(&path)?, Kind::Sidecar, expected.clone());
         entry.file_id = Some(identity.to_journal());
         entry.visual_lifetime = Some(Lifetime::Until(end));
         ledger.put(entry);
         store.write(&ledger)?;
-        if schema::now() >= end {
+        if !still_allowed() || schema::now() >= end {
             return Err(cleanup::unproven(
                 &path,
-                "the selection expired during reservation",
+                "the selection is no longer authorized",
             ));
         }
         Ok(())
     })?;
-    Ok(true)
+    Ok(Some(mark))
 }

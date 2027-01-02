@@ -1705,7 +1705,7 @@ mod tests {
             "PreparedFile {",
             "cleanup::PreparedFile",
             "prepare_verified_file(",
-            "create_visual_text(",
+            "create_visual_file(",
             "publish_verified_file(",
             "save_private(",
         ];
@@ -1776,7 +1776,7 @@ mod tests {
             ),
             (
                 "broscribe-core/src/cleanup/removal.rs",
-                "pub(crate) fn create_visual_text(",
+                "pub(crate) fn create_visual_file(",
             ),
             (
                 "broscribe-core/src/cleanup/removal.rs",
@@ -1848,7 +1848,7 @@ mod tests {
             ),
             (
                 "broscribe-core/src/ledger/visual/selected/transfer.rs",
-                "fn publish_selection(",
+                "pub(super) fn publish_selection(",
             ),
             ("broscribe-pipeline/src/record.rs", "fn publish_pass("),
             (

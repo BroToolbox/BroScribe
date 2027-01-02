@@ -6,21 +6,24 @@ use crate::config::VisualAppId;
 use crate::ledger::Mark;
 use crate::{MeetingId, Result, WriteTx, schema};
 use chrono::{DateTime, FixedOffset};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
+
+mod approval;
+pub use approval::{ApprovedCrops, CropPreview};
 
 const HEADER_BYTES: usize = 64 * 1024;
 const PIXEL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EDGE: u32 = 8192;
 const MAX_CROPS: usize = 32;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
     version: u32,
     profile: String,
-    meeting: MeetingId,
+    meeting: Option<MeetingId>,
     session: String,
     started_at: DateTime<FixedOffset>,
     capture_ms: NonZeroU64,
@@ -28,7 +31,7 @@ struct Header {
     crops: Vec<Description>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Description {
     id: NonZeroU64,
@@ -58,40 +61,50 @@ fn decode<'a>(
 ) -> Option<Vec<Crop<'a>>> {
     let mut parts = bytes.splitn(2, |&byte| byte == b'\n');
     let line = parts.next()?;
-    let mut pixels = parts.next()?;
+    let pixels = parts.next()?;
     if line.len() > HEADER_BYTES || pixels.len() > PIXEL_BYTES {
         return None;
     }
     let header: Header = serde_json::from_slice(line).ok()?;
     if header.version != 1
         || header.profile != recording.profile
-        || &header.meeting != id
+        || header.meeting.as_ref() != Some(id)
         || header.session != recording.session
         || header.started_at != recording.started_at
         || header.expires_at != end
         || end <= header.started_at
-        || !(1..=MAX_CROPS).contains(&header.crops.len())
     {
+        return None;
+    }
+    views(&header, pixels)
+}
+
+impl Description {
+    fn byte_len(&self) -> Option<usize> {
+        if !(1..=MAX_EDGE).contains(&self.width) || !(1..=MAX_EDGE).contains(&self.height) {
+            return None;
+        }
+        (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(3)
+    }
+}
+
+fn views<'a>(header: &Header, mut pixels: &'a [u8]) -> Option<Vec<Crop<'a>>> {
+    if !(1..=MAX_CROPS).contains(&header.crops.len()) {
         return None;
     }
     let mut ids = BTreeSet::new();
     let mut crops = Vec::with_capacity(header.crops.len());
-    for item in header.crops {
-        if !ids.insert(item.id)
-            || item.at_ms > header.capture_ms.get()
-            || !(1..=MAX_EDGE).contains(&item.width)
-            || !(1..=MAX_EDGE).contains(&item.height)
-        {
+    for item in &header.crops {
+        if !ids.insert(item.id) || item.at_ms > header.capture_ms.get() {
             return None;
         }
-        let len = (item.width as usize)
-            .checked_mul(item.height as usize)?
-            .checked_mul(3)?;
-        let (rgb, rest) = pixels.split_at_checked(len)?;
+        let (rgb, rest) = pixels.split_at_checked(item.byte_len()?)?;
         pixels = rest;
         crops.push(Crop {
             id: item.id,
-            app: item.app,
+            app: item.app.clone(),
             area: item.area,
             at_ms: item.at_ms,
             width: item.width,
