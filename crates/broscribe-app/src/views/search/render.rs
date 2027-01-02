@@ -123,6 +123,27 @@ impl gpui::Render for SearchView {
                     .justify_between()
                     .gap(kit::SPACE_2)
                     .child(div().flex_1().min_w_0().child(self.status(loading, cx)))
+                    .when(
+                        self.state.read(cx).config().visual_context.meetings,
+                        |row| {
+                            row.child(
+                                kit::Button::new("search-screen-toggle")
+                                    .debug_selector(|| "search-screen-toggle".into())
+                                    .ghost()
+                                    .label(i18n::t(
+                                        if self.screen.is_some() {
+                                            Key::CommonClose
+                                        } else {
+                                            Key::SearchScreen
+                                        },
+                                        cx,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_screen(window, cx);
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         kit::Button::new("search-all-action-items")
                             .debug_selector(|| "search-all-action-items".into())
@@ -133,6 +154,7 @@ impl gpui::Render for SearchView {
                             })),
                     ),
             )
+            .children(self.screen.as_ref().map(|panel| panel.render(cx)))
             .when(prompt || settled_empty, |page| {
                 let (title, body, action, event) = if prompt {
                     (

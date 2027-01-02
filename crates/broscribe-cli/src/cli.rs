@@ -264,6 +264,11 @@ pub(crate) enum Command {
     Import(ImportArgs),
     /// Search transcripts; results carry meeting, timestamp and speaker.
     Search(SearchArgs),
+    /// Work locally with screen text explicitly saved in meetings.
+    Visual {
+        #[command(subcommand)]
+        action: VisualCmd,
+    },
     /// Find meetings by title, tags or participants; without words or
     /// filters, the most recent meetings.
     Meetings(MeetingsArgs),
@@ -2415,6 +2420,19 @@ impl TryFrom<ImportSpecFields> for ImportSpec {
             _ => Err("give exactly one of \"path\" and \"manifest\""),
         }
     }
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum VisualCmd {
+    /// Find a phrase in saved screen text. Never searches speech or calls a provider.
+    Search {
+        /// Read the phrase as plain UTF-8 from stdin (up to 4096 bytes).
+        #[arg(long, required = true)]
+        query_stdin: bool,
+        /// Maximum number of excerpts, newest meetings first.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+    },
 }
 
 #[derive(Debug, Args)]

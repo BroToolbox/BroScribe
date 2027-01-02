@@ -90,6 +90,7 @@ pub(crate) fn allowed(command: &Command) -> bool {
         | Command::Diagnostics
         | Command::Import(_)
         | Command::Search(_)
+        | Command::Visual { .. }
         | Command::Meetings(_)
         | Command::Meeting { .. }
         | Command::Transcript {

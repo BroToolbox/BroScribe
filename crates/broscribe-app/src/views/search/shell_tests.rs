@@ -5,6 +5,60 @@ mod tests {
     use crate::i18n::{self, Locale, apply_locale};
 
     #[gpui::test]
+    fn screen_search_starts_without_a_toolbar_query(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (main, visual) = split_shell(&state, cx);
+        visual.simulate_resize(size(px(640.), px(900.)));
+        state.update(visual, |s, cx| {
+            let mut config = s.config().clone();
+            config.visual_context.meetings = true;
+            s.set_config(config, cx);
+        });
+        visual.run_until_parked();
+        main.update_in(visual, |shell, window, cx| {
+            shell.focus_toolbar_search(window, cx)
+        });
+        kit::dialog_gate::draw(visual);
+        visual.update(|window, cx| window.focus_prev(cx));
+        kit::dialog_gate::draw(visual);
+        visual.update(|window, cx| assert!(main.read(cx).screen_search_focus.is_focused(window)));
+        visual.simulate_keystrokes("enter");
+        visual.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        visual.simulate_input("BUG-42");
+        visual.run_until_parked();
+        // A refresh of unrelated meetings may discard hits, never this query.
+        state.update(visual, |s, cx| {
+            s.library_changed(
+                &crate::watch::Changes {
+                    index: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(matches!(state.read(cx).route(), Route::Search { query } if query.is_empty()));
+            let shell = main.read(cx);
+            assert!(shell.toolbar_search.read(cx).value().is_empty());
+            assert!(
+                shell
+                    .search
+                    .test_view()
+                    .read(cx)
+                    .test_screen_query(cx)
+                    .is_some_and(|query| query == "BUG-42")
+            );
+            assert!(!shell.toolbar_search.focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
     fn search_results_clear_the_scrollbar_at_both_text_sizes(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());

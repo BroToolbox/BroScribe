@@ -55,6 +55,7 @@ const SURFACES: &[Surface] = &[
     ("menu.rs", "show_shortcut_dialog", Dialog, 1, Component),
     ("ui.rs", "new", Field, 1, Persistent),
     ("ui.rs", "open_main_menu", Menu, 1, Component),
+    ("views/search/screen.rs", "toggle_screen", Field, 1, In("Seen on screen")),
     ("views/actions/mod.rs", "new", Field, 1, Persistent),
     ("views/actions/editor.rs", "begin", Field, 1, In("Action form")),
     ("views/actions/editor.rs", "confirm_delete", Confirm, 1, SharedConfirmation),

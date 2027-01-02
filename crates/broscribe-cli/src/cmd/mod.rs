@@ -60,6 +60,7 @@ mod timeline;
 mod translate;
 mod uninstall;
 pub(crate) mod update;
+mod visual;
 mod voice;
 mod write;
 
@@ -163,6 +164,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             import::import(ctx, a)
         }
         Command::Search(a) => read::search(ctx, a),
+        Command::Visual { action } => visual::run(ctx, action),
         Command::Meetings(a) => read::meetings(ctx, a),
         Command::Meeting { action } => match action {
             MeetingCmd::Notes {

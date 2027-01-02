@@ -405,6 +405,7 @@ pub struct MainWindow {
     main_menu_bounds: Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     toolbar_search: Entity<InputState>,
     toolbar_search_button: gpui::FocusHandle,
+    screen_search_focus: gpui::FocusHandle,
     keywords_only_focus: gpui::FocusHandle,
     sidebar_focus: gpui::FocusHandle,
     sidebar_overlay_focus: gpui::FocusHandle,
@@ -481,6 +482,7 @@ impl MainWindow {
             cx.new(|cx| record_control::RecordAnnouncements::new(recording_control.clone(), cx));
         let mut capturing = recording_control.read(cx).in_capture();
         let keywords_only_focus = cx.focus_handle();
+        let screen_search_focus = cx.focus_handle();
         let subscriptions = vec![
             cx.on_blur(
                 &toolbar_search.read(cx).focus_handle(cx),
@@ -490,6 +492,7 @@ impl MainWindow {
                 },
             ),
             cx.on_blur(&keywords_only_focus, window, |_, _, cx| cx.notify()),
+            cx.on_blur(&screen_search_focus, window, |_, _, cx| cx.notify()),
             cx.subscribe_in(&toolbar_search, window, |this, input, event, window, cx| {
                 let value = input.read(cx).value();
                 let query = value.trim();
@@ -926,6 +929,7 @@ impl MainWindow {
             main_menu_bounds: Rc::default(),
             toolbar_search,
             toolbar_search_button: cx.focus_handle(),
+            screen_search_focus,
             keywords_only_focus,
             sidebar_focus: cx.focus_handle(),
             sidebar_overlay_focus: cx.focus_handle(),
@@ -2973,6 +2977,34 @@ impl MainWindow {
             .when(inline, |field| field.w(TOOLBAR_SEARCH_WIDTH))
             .when(!inline, |field| field.w_full().min_w_0())
             .capture_key_down(cx.listener(Self::toolbar_search_key))
+            .when(
+                self.state.read(cx).config().visual_context.meetings
+                    && !matches!(self.state.read(cx).route(), Route::Search { .. }),
+                |field| {
+                    let label = i18n::t(Key::SearchScreen, cx);
+                    field.flex().items_center().gap(kit::SPACE_1).child(
+                        Button::new("toolbar-search-screen")
+                            .debug_selector(|| "toolbar-search-screen".into())
+                            .track_focus(&self.screen_search_focus)
+                            .icon(gpui::assets::IconName::Frame)
+                            .ghost()
+                            .accessibility_label(label)
+                            .tooltip(label)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.go(
+                                    Route::Search {
+                                        query: String::new(),
+                                    },
+                                    cx,
+                                );
+                                this.sync_route(window, cx);
+                                if matches!(this.state.read(cx).route(), Route::Search { .. }) {
+                                    this.search.open_screen(window, cx);
+                                }
+                            })),
+                    )
+                },
+            )
             .child(
                 Input::new(&self.toolbar_search)
                     .prefix(icons::icon(icons::SEARCH).text_color(cx.theme().muted_foreground))
@@ -3150,6 +3182,7 @@ impl MainWindow {
             && (matches!(self.shown.route, Route::Search { .. })
                 || search_focus.is_focused(window)
                 || self.keywords_only_focus.is_focused(window)
+                || self.screen_search_focus.is_focused(window)
                 || self
                     .main_menu
                     .as_ref()
