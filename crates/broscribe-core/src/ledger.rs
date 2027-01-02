@@ -268,7 +268,7 @@ pub struct Entry {
     /// a matching full-content mark and this identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_id: Option<String>,
-    /// Only for selected visual text. Older readers ignore this field and
+    /// For selected text or image crops. Older readers ignore this field and
     /// can still delete the meeting. Losing it never renews authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_lifetime: Option<visual::Lifetime>,

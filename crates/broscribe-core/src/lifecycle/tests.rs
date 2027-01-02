@@ -2416,6 +2416,34 @@ fn selected_visual_text_search_rechecks_old_results_and_keeps_transcripts_separa
     assert!(find(&rebuild(), "BUG-42", 10).is_empty());
 }
 
+fn install_selection(
+    fx: &Fx,
+    id: &MeetingId,
+    path: &Path,
+    bytes: &[u8],
+    lifetime: Option<ledger::visual::Lifetime>,
+) -> Mark {
+    let store = ledger::Store::library(fx.lib.root());
+    let owner = Owner::Meeting(id.clone());
+    fs::write(path, bytes).unwrap();
+    let mark = ledger::full_file_mark(path).unwrap();
+    let identity = cleanup::FileIdentity::from_file(&fs::File::open(path).unwrap()).unwrap();
+    store
+        .record_owned_mark(&owner, path, ledger::Kind::Sidecar, mark.clone(), identity)
+        .unwrap();
+    store
+        .update(&owner, |ledger| {
+            let entry = ledger
+                .entries
+                .iter_mut()
+                .find(|e| store.resolve(e) == path)
+                .unwrap();
+            entry.visual_lifetime = lifetime;
+        })
+        .unwrap();
+    mark
+}
+
 #[test]
 fn selected_visual_text_checks_the_original_revision_on_each_use() {
     use ledger::visual::{self, Area, ExcerptKind, Lifetime, Method};
@@ -2429,26 +2457,14 @@ fn selected_visual_text_checks_the_original_revision_on_each_use() {
     let end = at("2099-12-01T10:00:00Z");
     let mut doc = selected_text_doc(&fx, &m, end);
     doc["meeting"] = serde_json::json!(m.id);
-    let store = ledger::Store::library(fx.lib.root());
-    let owner = Owner::Meeting(m.id.clone());
     let install = |doc: &serde_json::Value, lifetime| {
-        fs::write(&path, serde_json::to_vec(doc).unwrap()).unwrap();
-        let mark = ledger::full_file_mark(&path).unwrap();
-        let identity = cleanup::FileIdentity::from_file(&fs::File::open(&path).unwrap()).unwrap();
-        store
-            .record_owned_mark(&owner, &path, ledger::Kind::Sidecar, mark.clone(), identity)
-            .unwrap();
-        store
-            .update(&owner, |ledger| {
-                let entry = ledger
-                    .entries
-                    .iter_mut()
-                    .find(|e| store.resolve(e) == path)
-                    .unwrap();
-                entry.visual_lifetime = lifetime;
-            })
-            .unwrap();
-        mark
+        install_selection(
+            &fx,
+            &m.id,
+            &path,
+            &serde_json::to_vec(doc).unwrap(),
+            lifetime,
+        )
     };
     let visible = |lib: &Library, mark: &Mark| {
         lib.write(|tx| {
@@ -2584,6 +2600,130 @@ fn selected_visual_text_checks_the_original_revision_on_each_use() {
 }
 
 #[test]
+fn selected_visual_crops_require_exact_pixels_and_independent_live_permission() {
+    use ledger::visual::{self, Lifetime, Outcome, Request, SelectionFile};
+    let mut fx = Fx::new();
+    let data = fx.data_dir();
+    let _lease = crate::maintenance::ModeLease::acquire(&data, Duration::ZERO).unwrap();
+    fx.lib = fx.lib.with_cleanup_profile(&data);
+    let m = recording("m-000001", ProcessingStatus::Done);
+    fx.save(&m);
+    let dir = fx.dir(&m.id);
+    let path = dir.join(cleanup::VISUAL_CROPS);
+    let end = at("2099-12-01T10:00:00Z");
+    let mut doc = selected_text_doc(&fx, &m, end);
+    doc["meeting"] = serde_json::json!(m.id);
+    install_selection(
+        &fx,
+        &m.id,
+        &dir.join(cleanup::VISUAL_CONTEXT),
+        &serde_json::to_vec(&doc).unwrap(),
+        Some(Lifetime::Until(end)),
+    );
+    doc.as_object_mut().unwrap().remove("excerpts");
+    doc["crops"] = serde_json::json!([
+        {"id": 1, "app": "example.slides", "area": "region", "at_ms": 100, "width": 1, "height": 2},
+        {"id": 2, "app": "example.editor", "area": "window", "at_ms": 60000, "width": 1, "height": 1}
+    ]);
+    let pixels = [0, 10, 255, 4, 5, 6, 7, 8, 9];
+    let install = |doc: &serde_json::Value, rgb: &[u8], end| {
+        let mut bytes = serde_json::to_vec(doc).unwrap();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(rgb);
+        install_selection(&fx, &m.id, &path, &bytes, Some(Lifetime::Until(end)))
+    };
+    let revision = || {
+        fx.lib
+            .write(|tx| visual::selected_crops_revision(tx, &m.id))
+            .unwrap()
+    };
+    let visible = |lib: &Library, mark: &Mark| {
+        lib.write(|tx| {
+            visual::with_selected_crops(tx, &m.id, mark, |crops, deadline| {
+                assert_eq!(deadline, end);
+                assert_eq!(crops.len(), 2);
+                assert_eq!(crops[0].rgb, &pixels[..6]);
+                assert_eq!(crops[1].rgb, &pixels[6..]);
+            })
+        })
+        .unwrap()
+        .is_some()
+    };
+    for (field, value) in [
+        ("/profile", "other".into()),
+        ("/meeting", "m-000002".into()),
+        ("/crops/1/id", 1.into()),
+        ("/crops/1/width", 0.into()),
+        ("/crops/1/height", u32::MAX.into()),
+        ("/crops/1/at_ms", 60001.into()),
+    ] {
+        let mut invalid = doc.clone();
+        *invalid.pointer_mut(field).unwrap() = value;
+        install(&invalid, &pixels, end);
+        assert!(revision().is_none(), "{field}");
+    }
+    let short = install(&doc, &pixels[..8], end);
+    assert!(revision().is_none());
+    install(&doc, &[1; 10], end);
+    assert!(revision().is_none());
+    let past = at("2026-12-01T10:00:00Z");
+    install(&doc, &pixels, end + chrono::TimeDelta::days(1));
+    assert!(revision().is_none());
+    let mut expired = doc.clone();
+    expired["expires_at"] = serde_json::json!(past);
+    let old = install(&expired, &pixels, past);
+    assert!(!visible(&fx.lib, &old) && path.is_file());
+    let mark = install(&doc, &pixels, end);
+    assert_eq!(revision().as_ref(), Some(&mark));
+    assert!(!visible(&fx.lib, &short));
+    assert!(!visible(&Library::open(fx.lib.root()).unwrap(), &mark));
+    assert!(visible(&fx.lib, &mark));
+
+    let retire = |request| {
+        fx.lib
+            .write(|tx| visual::retire_selection(tx, &m.id, SelectionFile::Crops, request))
+            .unwrap()
+    };
+    assert_eq!(
+        retire(Request::Revoke(&old)),
+        Outcome::Retained(cleanup::Left::Changed)
+    );
+    let mut uninstall = visual::uninstall_files(fx.lib.root(), &dir, &m.id).unwrap();
+    let original = fx.tmp.path().join("original");
+    fs::rename(&path, &original).unwrap();
+    fs::copy(&original, &path).unwrap();
+    assert!(!visible(&fx.lib, &mark));
+    assert!(
+        !uninstall
+            .remove(&path)
+            .unwrap()
+            .remove(fx.lib.root())
+            .unwrap()
+    );
+    assert_eq!(
+        retire(Request::Revoke(&mark)),
+        Outcome::Retained(cleanup::Left::Changed)
+    );
+    fs::remove_file(&path).unwrap();
+    fs::rename(original, &path).unwrap();
+    assert!(!visible(&fx.lib, &mark));
+    assert_eq!(
+        retire(Request::Expire(crate::schema::now())),
+        Outcome::Removed
+    );
+    assert!(!path.exists());
+    let hits = fx
+        .lib
+        .write(|tx| visual::ScreenIndex::rebuild(tx)?.search(tx, "BUG-42", 1))
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    install(&expired, &pixels, past);
+    let mut files = visual::uninstall_files(fx.lib.root(), &dir, &m.id).unwrap();
+    assert!(files.remove(&path).unwrap().remove(fx.lib.root()).unwrap());
+    assert!(!path.exists());
+}
+
+#[test]
 fn visual_context_in_a_meeting_is_separate_from_audio_and_speaker_evidence() {
     let fx = Fx::new();
     let m = meeting("m-000001", Handling::Copy, "audio.m4a");
@@ -2606,14 +2746,22 @@ fn visual_context_in_a_meeting_is_separate_from_audio_and_speaker_evidence() {
             .read_meeting_sidecar(&m.id, &dir, cleanup::VISUAL_CONTEXT)
             .is_none()
     );
+    let crops = dir.join(cleanup::VISUAL_CROPS);
+    install_selection(&fx, &m.id, &crops, b"synthetic pixels", None);
+    assert!(
+        store
+            .read_meeting_sidecar(&m.id, &dir, cleanup::VISUAL_CROPS)
+            .is_none()
+    );
     let saved = fx.lib.load_meeting(&m.id).unwrap();
     let stores = stores(&fx.lib, None, None);
     let (plan, _) = plan_recording_removal(&fx.probe, &stores, &saved, (&fx.lib, &dir));
     assert!(plan.lists(&audio));
     assert!(!plan.lists(&path));
+    assert!(!plan.lists(&crops));
     let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
     assert_eq!(report.state, DeleteState::Deleted, "{report:?}");
-    assert!(!path.exists());
+    assert!(!path.exists() && !crops.exists());
 }
 
 #[test]

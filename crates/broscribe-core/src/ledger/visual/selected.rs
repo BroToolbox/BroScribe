@@ -1,8 +1,8 @@
-//! Local access to explicitly saved presentation excerpts. No legacy fallback,
-//! image field, transcript integration or outbound serialization.
+//! Local access to separately authorized excerpts and crops. No legacy
+//! fallback, transcript integration or outbound serialization.
 
-use super::{Lifetime, tracked_entry};
-use crate::cleanup::{FileIdentity, StoreRoot, VISUAL_CONTEXT};
+use super::{Lifetime, SelectionFile, tracked_entry};
+use crate::cleanup::{FileIdentity, StoreRoot};
 use crate::config::VisualAppId;
 use crate::ledger::{Mark, Owner, Store};
 use crate::schema::{self, ProcessingStatus};
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 mod consent;
 mod copies;
+mod crops;
 mod expiry;
 mod search;
 mod transfer;
@@ -23,6 +24,7 @@ pub use copies::{
     ScreenCopies, ScreenCopy, ScreenDestination, save_screen_copy, screen_copies,
     validate_screen_edit,
 };
+pub use crops::{Crop, selected_crops_revision, with_selected_crops};
 pub use expiry::expire_journal_text;
 pub use search::{ScreenHit, ScreenIndex, ScreenReference};
 pub(crate) use transfer::transfer_selected_text;
@@ -209,6 +211,37 @@ fn read_document(
     recording: &Recording,
     expected: Option<&Mark>,
 ) -> Result<Option<(Document, Mark)>> {
+    let Some(file) = read_selection(
+        tx,
+        id,
+        recording,
+        SelectionFile::Text,
+        expected,
+        MAX_FILE_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice::<Document>(&file.bytes)
+        .ok()
+        .filter(|doc| doc.expires_at == file.end && doc.valid_for(recording, Some(id)))
+        .map(|doc| (doc, file.mark)))
+}
+
+struct SelectionBytes {
+    bytes: Vec<u8>,
+    end: DateTime<FixedOffset>,
+    mark: Mark,
+}
+
+fn read_selection(
+    tx: &WriteTx<'_>,
+    id: &MeetingId,
+    recording: &Recording,
+    selection: SelectionFile,
+    expected: Option<&Mark>,
+    limit: usize,
+) -> Result<Option<SelectionBytes>> {
     let store = Store::library(tx.root());
     let owner = Owner::Meeting(id.clone());
     if store.awaiting_repair(&store.file(&owner)) {
@@ -218,7 +251,7 @@ fn read_document(
         return Ok(None);
     };
     store.rebase_meeting(&mut ledger, &recording.dir)?;
-    let path = recording.dir.join(VISUAL_CONTEXT);
+    let path = recording.dir.join(selection.name());
     let Ok(entry) = tracked_entry(&store, &mut ledger, &path) else {
         return Ok(None);
     };
@@ -231,13 +264,13 @@ fn read_document(
     let Some(root) = StoreRoot::open(tx.root())? else {
         return Ok(None);
     };
-    let Some(bytes) = verified_bytes(&root, &path, entry, MAX_FILE_BYTES)? else {
-        return Ok(None);
-    };
-    Ok(serde_json::from_slice::<Document>(&bytes)
-        .ok()
-        .filter(|doc| doc.expires_at == end && doc.valid_for(recording, Some(id)))
-        .map(|doc| (doc, entry.mark.clone())))
+    Ok(
+        verified_bytes(&root, &path, entry, limit)?.map(|bytes| SelectionBytes {
+            bytes,
+            end,
+            mark: entry.mark.clone(),
+        }),
+    )
 }
 
 fn verified_bytes(

@@ -165,6 +165,7 @@ fn scheduled(locale: Locale, stopped: bool, words: &str) -> Option<String> {
     ];
     for key in [
         Key::ActivityReceiptVisualRemoved,
+        Key::ActivityReceiptCropsRemoved,
         Key::ActivityReceiptLeftovers,
     ] {
         let (line, tail) = sentence(rest);
@@ -175,6 +176,7 @@ fn scheduled(locale: Locale, stopped: bool, words: &str) -> Option<String> {
     }
     for key in [
         Key::ActivityReceiptVisualPending,
+        Key::ActivityReceiptCropsPending,
         Key::ActivityReceiptRetained,
     ] {
         // A detailed receipt can outlive a successful retry. Describe that
@@ -272,6 +274,23 @@ mod tests {
                 PluralKey::MaintenanceUntouchedOtherRemovals,
                 2
             )));
+            let mixed = interrupted
+                .replace(
+                    " Leftover recording",
+                    " Screen crop files removed: 1. Leftover recording",
+                )
+                .replace(
+                    " Some files",
+                    " Screen crop cleanup was incomplete. Some files",
+                );
+            let rendered = words_in(locale, Key::ActivityReceiptStopped, &mixed);
+            assert!(rendered.contains(&fmt_in(
+                locale,
+                Key::ActivityReceiptCropsRemoved,
+                &[("n", "1")]
+            )));
+            assert!(rendered.contains(t_in(locale, Key::ActivityReceiptCropsPending)));
+            assert!(rendered.contains(t_in(locale, Key::ActivityReceiptVisualPending)));
             let custom = format!("{interrupted} Custom note.");
             assert_eq!(
                 words_in(locale, Key::ActivityReceiptStopped, &custom),

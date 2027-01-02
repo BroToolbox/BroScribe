@@ -45,6 +45,8 @@ pub(crate) use removal::set_copy_exclusive_failpoint;
 pub const OPEN_CHUNK_PROOF: &str = ".open-checkpoint";
 /// Selected text staged in a capture, kept separate from speaker evidence.
 pub const VISUAL_CONTEXT: &str = "visual-context.json";
+/// A separately authorized set of cropped images in a meeting folder.
+pub const VISUAL_CROPS: &str = "visual-crops.bin";
 pub use removal::{CAPTURE_METADATA, DiscardJournalFile, DiscardJournalProof};
 #[cfg(any(test, feature = "test-support"))]
 pub use source_checks::*;
@@ -1718,6 +1720,8 @@ mod tests {
             "\"captions.jsonl\"",
             "\"visual-context.json\"",
             "VISUAL_CONTEXT",
+            "\"visual-crops.bin\"",
+            "VISUAL_CROPS",
             "screen-copy-",
             "\"calendar.json\"",
             "\"title.json\"",

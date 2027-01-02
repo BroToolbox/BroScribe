@@ -109,6 +109,9 @@ pub struct RetentionReport {
     /// A journal need not have a meeting ID. Report only a count.
     #[serde(skip_serializing_if = "is_zero")]
     pub journal_visual_text_removed: usize,
+    /// Image selections removed on schedule, counting files rather than crops.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub visual_crops_removed: usize,
     /// Folders whose `meeting.json` could not be read and whose name gives
     /// no meeting ID (one that does is pending instead).
     pub unreadable: usize,
@@ -289,6 +292,12 @@ fn publish_storage_receipt(lib: &Library, report: &RetentionReport) {
     if visual_files > 0 {
         words.push_str(&format!(" Visual text files removed: {visual_files}."));
     }
+    if report.visual_crops_removed > 0 {
+        words.push_str(&format!(
+            " Screen crop files removed: {}.",
+            report.visual_crops_removed
+        ));
+    }
     if report.leftovers_removed > 0 {
         words.push_str(&format!(
             " Leftover recording files removed: {}.",
@@ -307,6 +316,12 @@ fn publish_storage_receipt(lib: &Library, report: &RetentionReport) {
         .any(|item| item.path.ends_with(cleanup::VISUAL_CONTEXT));
     if visual_pending {
         words.push_str(" Visual text cleanup was incomplete.");
+    }
+    if retained
+        .iter()
+        .any(|item| item.path.ends_with(cleanup::VISUAL_CROPS))
+    {
+        words.push_str(" Screen crop cleanup was incomplete.");
     }
     if !retained.is_empty() {
         words.push_str(" Some files stayed in place. See Copy details.");
@@ -793,8 +808,11 @@ fn apply_with(
                 report.expire_journal_text(writer, &root, now);
             }
         }
+        use ledger::visual::SelectionFile;
         for (candidate, _) in candidates.as_slice() {
-            report.expire_visual_text(writer, candidate, now);
+            for selection in [SelectionFile::Text, SelectionFile::Crops] {
+                report.expire_visual_selection(writer, candidate, now, selection);
+            }
         }
     }
     while let Some((candidate, accepted)) = candidates.next() {
@@ -1085,13 +1103,14 @@ impl RetentionReport {
 
     /// Reuse the scheduled meeting scan. Keep explicit audio removals, policy
     /// previews and saves out of this path, even if a deadline has passed.
-    fn expire_visual_text(
+    fn expire_visual_selection(
         &mut self,
         writer: &mut Writer<'_, '_>,
         candidate: &Candidate,
         now: DateTime<FixedOffset>,
+        selection: ledger::visual::SelectionFile,
     ) {
-        use ledger::visual::{self, Outcome, Request};
+        use ledger::visual::{self, Outcome, Request, SelectionFile};
         let (dir, meeting) = match candidate {
             Candidate::Meeting(dir, meeting) => (dir, meeting),
             Candidate::Blocked(removal) => {
@@ -1100,7 +1119,7 @@ impl RetentionReport {
                     .into_iter()
                     .flat_map(|pending| pending.items)
                 {
-                    let path = item.path.join(cleanup::VISUAL_CONTEXT);
+                    let path = item.path.join(selection.name());
                     if cleanup::present_or_unknown(&path) {
                         self.left_in_place.push(cleanup::LeftItem {
                             path,
@@ -1111,19 +1130,22 @@ impl RetentionReport {
                 return;
             }
         };
-        let path = dir.join(cleanup::VISUAL_CONTEXT);
+        let path = dir.join(selection.name());
         if !cleanup::present_or_unknown(&path) {
             return;
         }
         let id = &meeting.id;
-        match writer.write(|tx| visual::retire(tx, id, Request::Expire(now))) {
+        match writer.write(|tx| visual::retire_selection(tx, id, selection, Request::Expire(now))) {
             Ok(Outcome::Absent | Outcome::NotDue) => {}
-            Ok(Outcome::Removed) => self.visual_text_removed.push(id.clone()),
+            Ok(Outcome::Removed) => match selection {
+                SelectionFile::Text => self.visual_text_removed.push(id.clone()),
+                SelectionFile::Crops => self.visual_crops_removed += 1,
+            },
             Ok(Outcome::Retained(reason)) => {
                 self.left_in_place.push(cleanup::LeftItem { path, reason })
             }
             Err(error) => {
-                tracing::warn!(code = error.code(), "visual text cleanup is pending");
+                tracing::warn!(code = error.code(), "visual cleanup is pending");
                 self.left_in_place.push(cleanup::LeftItem {
                     path,
                     reason: cleanup::Left::Unreadable,
@@ -1241,6 +1263,7 @@ impl RetentionReport {
             && (self.leftovers_removed > 0
                 || !self.visual_text_removed.is_empty()
                 || self.journal_visual_text_removed > 0
+                || self.visual_crops_removed > 0
                 || self.enrollment_files_removed > 0
                 || self.deleted.iter().any(|deletion| deletion.files > 0))
     }
@@ -5829,12 +5852,18 @@ mod tests {
     }
 
     fn add_visual_text(fx: &Fixture, id: &MeetingId, end: DateTime<FixedOffset>) -> PathBuf {
-        let path = fx
-            .lib
-            .meeting_dir(id)
-            .unwrap()
-            .join(cleanup::VISUAL_CONTEXT);
-        fs::write(&path, b"synthetic text").unwrap();
+        add_visual_file(fx, id, end, cleanup::VISUAL_CONTEXT, b"synthetic text")
+    }
+
+    fn add_visual_file(
+        fx: &Fixture,
+        id: &MeetingId,
+        end: DateTime<FixedOffset>,
+        name: &str,
+        bytes: &[u8],
+    ) -> PathBuf {
+        let path = fx.lib.meeting_dir(id).unwrap().join(name);
+        fs::write(&path, bytes).unwrap();
         let store = ledger::Store::library(fx.lib.root());
         let owner = ledger::Owner::Meeting(id.clone());
         store
@@ -5969,6 +5998,48 @@ mod tests {
     }
 
     #[test]
+    fn visual_crops_expire_without_expiring_text_or_audio() {
+        let end = schema::now();
+        let (fx, data, id, text) = visual_text_fixture(end + TimeDelta::days(1));
+        let crops = add_visual_file(&fx, &id, end, cleanup::VISUAL_CROPS, b"synthetic pixels");
+        let apply = |options| apply_current(&fx.lib, &data, &fx.probe, &options).unwrap();
+        let due = RetentionOptions {
+            now: Some(end),
+            ..Default::default()
+        };
+        for options in [
+            RetentionOptions {
+                now: Some(end - TimeDelta::seconds(1)),
+                ..due.clone()
+            },
+            RetentionOptions {
+                dry_run: true,
+                ..due.clone()
+            },
+            RetentionOptions {
+                meetings: Some(vec![id.clone()]),
+                ..due.clone()
+            },
+        ] {
+            assert!(!apply(options).has_deletions());
+            assert!(crops.is_file());
+        }
+        let report = apply(due.clone());
+        assert_eq!(report.visual_crops_removed, 1);
+        assert!(!crops.exists());
+        assert!(report.has_deletions() && report.visual_text_removed.is_empty());
+        assert!(text.is_file());
+        let feed = broscribe_core::activity::snapshot(&fx.lib, &fx.probe, end).unwrap();
+        assert!(
+            feed.items
+                .iter()
+                .any(|row| row.progress.words.contains("Screen crop files removed: 1."))
+        );
+        assert_eq!(state(&fx, &id), RecordingState::Available);
+        assert!(!apply(due).has_deletions());
+    }
+
+    #[test]
     fn visual_text_expiry_reaches_both_meetings_even_if_audio_cleanup_stops_at_the_first() {
         let end = schema::now();
         let (mut fx, data, first, path) = visual_text_fixture(end);
@@ -6040,6 +6111,13 @@ mod tests {
     fn visual_text_with_lifetime_lost_to_an_older_writer_stays_for_review() {
         use broscribe_core::activity;
         let (fx, data, id, path) = visual_text_fixture(schema::now());
+        let crops = add_visual_file(
+            &fx,
+            &id,
+            schema::now(),
+            cleanup::VISUAL_CROPS,
+            b"synthetic pixels",
+        );
         let store = ledger::Store::library(fx.lib.root());
         let owner = ledger::Owner::Meeting(id);
         // A pre-expiry version can read Entry but drops fields it doesn't know
@@ -6060,6 +6138,7 @@ mod tests {
                 .any(|item| { item.path == path && item.reason == cleanup::Left::Unreadable })
         );
         assert!(path.is_file() && report.visual_text_removed.is_empty());
+        assert!(crops.is_file() && report.visual_crops_removed == 0);
         let feed = activity::snapshot(&fx.lib, &fx.probe, schema::now()).unwrap();
         let row = feed
             .items
@@ -6067,6 +6146,11 @@ mod tests {
             .find(|row| row.id == activity::SCHEDULED_STORAGE_ROW)
             .unwrap();
         assert_eq!(row.state, activity::ActivityState::DoneWithProblems);
+        assert!(
+            row.progress
+                .words
+                .contains("Screen crop cleanup was incomplete.")
+        );
         assert!(
             row.progress
                 .words

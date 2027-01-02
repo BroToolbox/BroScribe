@@ -4365,6 +4365,8 @@
   "activity.receipt.imported": "Importação de uma gravação concluída.",
   "activity.receipt.journal": "Pasta da gravação removida",
   "activity.receipt.journal_cleared": "O BroScribe retirou a solicitação de descarte da pasta de gravação que você removeu.",
+  "activity.receipt.crops_pending": "A limpeza dos recortes de tela ficou incompleta.",
+  "activity.receipt.crops_removed": "Arquivos de recortes de tela removidos: {n}.",
   "activity.receipt.leftovers": "Arquivos de gravação restantes removidos: {n}.",
   "activity.receipt.merged": "Perfis mesclados",
   "activity.receipt.moved": "O BroScribe recuperou uma transferência de arquivo interrompida.",
